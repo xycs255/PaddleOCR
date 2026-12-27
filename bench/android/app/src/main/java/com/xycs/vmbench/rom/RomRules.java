@@ -124,6 +124,9 @@ final class RomRules {
       new Rule("vintf.maker", Group.MAKER, "矩阵里的厂商接口", false, "vintf", RomRules::matrix),
       new Rule("hal.known", Group.MAKER, "出过问题的厂商接口", false, "jars", RomRules::knownHals),
       new Rule("hal.refs", Group.MAKER, "框架里提到的厂商接口", false, "jars", RomRules::refs),
+      new Rule("gap.self", Group.MAKER, "我们缺、已经补上的", false, "", f -> gaps(f, RomKnow.Col.SELF)),
+      new Rule("gap.boot", Group.MAKER, "我们缺、开机才知道的", false, "", f -> gaps(f, RomKnow.Col.BOOT)),
+      new Rule("gap.none", Group.MAKER, "我们缺、补不了的", false, "", f -> gaps(f, RomKnow.Col.NONE)),
 
       new Rule("dev.props", Group.DEVICE, "机型和屏幕的属性", false, "props", RomRules::takesOver),
       new Rule("prop.path", Group.DEVICE, "属性指到的文件", false, "props", RomRules::propPath),
@@ -508,8 +511,9 @@ final class RomRules {
   }
 
   private static Say sfHals(RomFacts f) {
-    return f.sfHals.isEmpty() ? say(State.HAVE, "没有提到厂商的接口")
-        : say(State.UNSURE, "提到了我们没有的厂商接口，没有它们画面起不起得来，要开机才知道").with(f.sfHals);
+    List<String> l = others(f.sfHals);
+    return f.sfHals.isEmpty() ? say(State.HAVE, "没有提到厂商的接口") : l.isEmpty() ? say(State.INFO, TOLD)
+        : say(State.UNSURE, "提到了我们没有的厂商接口，没有它们画面起不起得来，要开机才知道").with(l);
   }
 
   private static Say level(RomFacts f) {
@@ -540,11 +544,31 @@ final class RomRules {
     return e.isEmpty() ? say(State.HAVE, "没碰到") : say(State.FIX, "别人移植时在这几个上卡过，要给它们做替身").with(e);
   }
 
+  /** {@link RomKnow#GAPS} 里这个包用得到的，归这一栏的。没碰到就不说：有没有全查到，上面两条已经写了 */
+  private static Say gaps(RomFacts f, RomKnow.Col col) {
+    List<String> e = new ArrayList<>();
+    for (RomKnow.Gap g : RomKnow.GAPS) if (g.col == col && g.in(f)) e.add(g.toString());
+    if (e.isEmpty()) return null;
+    if (col == RomKnow.Col.SELF) return say(State.ADAPT, "这些我们本来没有，现在开机时会处理。处理了也不一定能开机").with(e);
+    return col == RomKnow.Col.BOOT ? say(State.UNSURE, "这些我们没有，也没有处理，有没有影响要开机才知道").with(e)
+        : say(State.ADAPT, "这些补不了，先告诉你。不拦着导入，但很可能开不了机").with(e);
+  }
+
+  /** 去掉 {@link RomKnow#GAPS} 里单独说了的 */
+  private static List<String> others(Collection<String> hals) {
+    List<String> l = new ArrayList<>();
+    for (String h : hals) if (!RomKnow.told(h)) l.add(h);
+    return l;
+  }
+
+  private static final String TOLD = "提到的几个都单独写在「我们缺」的那几条里";
+
   private static Say refs(RomFacts f) {
     if (f.jars == 0) return say(State.UNSURE, "没读到框架的 jar");
     if (f.jarHals.isEmpty()) return f.jarsCut ? say(State.UNSURE, "没碰到，但没有全查到") : say(State.HAVE, "没有提到");
-    List<String> both = new ArrayList<>(), rest = new ArrayList<>();
-    for (String h : f.jarHals) {
+    List<String> both = new ArrayList<>(), rest = new ArrayList<>(), hals = others(f.jarHals);
+    if (hals.isEmpty()) return f.jarsCut ? say(State.UNSURE, TOLD + "，但没有全查到") : say(State.INFO, TOLD);
+    for (String h : hals) {
       boolean own = false;
       for (String v : f.vendorHals) own |= h.startsWith(v);
       (own ? both : rest).add(h);

@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -116,6 +117,55 @@ public class RomSlotTest {
     assertFalse(p, p.contains("\noverlay ") || p.contains("\ndisable "));
   }
 
+  /** 要关的功能都在，不该关的不在；压日志只在减负时；来由不能张冠李戴 */
+  @Test
+  public void featuresAndQuietLogs() throws Exception {
+    RomSlot s = slot();
+    String on = s.plan(true, true), off = s.plan(false, true);
+    for (String p : new String[] {on, off}) {
+      for (String f : new String[] {"display.color_space_support", "display.truecolor_eyes_protection_2.0_enable", "display.game_color_space_support", "display.sharpness_switch", "radio.virtualmodem_support"})
+        assertTrue(f, p.contains("<unavailable-oplus-feature name=\"oplus.software." + f + "\"/>"));
+      assertFalse(p, p.contains("colormode_support"));
+      assertTrue(p.split("\n").length <= 256 && p.length() <= 64 << 10);
+    }
+    for (String l : new String[] {"\nprop log.tag.CompositionEngine=W\n", "\nprop log.tag.PerformanceManager=S\n"}) assertTrue(l, on.contains(l) && !off.contains(l));
+    int n = 0;
+    for (RomFix x : s.fixes(true, true)) {
+      assertNotEquals(x.key, "没有写来由", x.why);
+      if (!x.key.matches(".*(virtualmodem_support|sharpness_switch)|log\\.tag\\..*")) continue;
+      n++;
+      assertFalse(x.why, x.why.contains("蓝牙"));
+      assertEquals(x.why, x.key.contains("sharpness"), x.why.contains("照代码看的"));
+    }
+    assertEquals(4, n);
+  }
+
+  /** 一加那份的三栏：我们缺的分别落在该在的地方，照样能导入 */
+  @Test
+  public void whatWeLackFallsIntoTheThreeColumns() throws Exception {
+    t.ext.put("framework/m.jar", RomKit.zip(false, "classes.dex", RomKit.b("dex\n035\0\"vendor$oplus$hardware$performance$IPerformance\0\"vendor$oplus$hardware$cryptoeng$ICryptoeng\0"
+        + "\"vendor$oplus$hardware$displaycolorfeature$IDisplayColorFeature\0")));
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    said(rep);
+    java.util.Map<String, RomReport.Item> by = new java.util.HashMap<>();
+    for (RomReport.Item i : rep.items) by.put(i.id, i);
+    assertEquals(RomReport.Fate.SELF, RomSlot.fate(by.get("gap.self")));
+    assertEquals(by.get("gap.self").evidence.toString(), 4, by.get("gap.self").evidence.size());
+    assertEquals(RomReport.Fate.BOOT, RomSlot.fate(by.get("gap.boot")));
+    assertTrue(by.get("gap.boot").evidence.get(0).startsWith("vendor.oplus.hardware.performance："));
+    assertNull(by.get("gap.none"));
+    // 补不了的只先告诉用户：进第三栏，不拦导入，颜色也不变
+    t.sys.put("system/framework/s.jar", RomKit.zip(false, "classes.dex", RomKit.b("dex\n035\0\"vendor$samsung$hardware$keymint$ISehKeyMint\0")));
+    RomReport.Result was = rep.result;
+    s = slot();
+    assertNull(s.why, s.why);
+    said(rep);
+    assertEquals(was, rep.result);
+    assertEquals("gap.none", rep.of(RomReport.Fate.NO).get(0).id);
+    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入") && rep.conclusion().contains("还有 1 处补不了。"));
+  }
+
   // ---- 三栏、结论和能不能导入 ----
 
   private static RomReport with(RomReport r, List<RomReport.Item> l) {
@@ -139,10 +189,11 @@ public class RomSlotTest {
       RomReport r = with(rep, l);
       r.slot = RomSlot.of(f, r);
       String at = x.id + " " + st;
-      boolean blocks = RomSlot.fate(it) == RomReport.Fate.NO;
+      boolean third = RomSlot.fate(it) == RomReport.Fate.NO, blocks = third && !RomSlot.told(it);
+      assertEquals(at, x.id.equals("gap.none") && st == RomReport.State.ADAPT, RomSlot.told(it));
       assertEquals(at, blocks, r.slot.why != null);
       assertEquals(at, !blocks, r.canImport());
-      assertEquals(at, blocks ? 1 : 0, r.of(RomReport.Fate.NO).size());
+      assertEquals(at, third ? 1 : 0, r.of(RomReport.Fate.NO).size());
       if (blocks) assertTrue(at, r.slot.why.contains(x.title));
       // 红、没有结论的一定不放行
       if (r.result == RomReport.Result.RED || r.result == RomReport.Result.UNKNOWN) assertTrue(at, blocks);
@@ -154,12 +205,12 @@ public class RomSlotTest {
     assertTrue(yes + " " + no, yes > 100 && no > 40);
   }
 
-  /** 结论那一句和 slot 对得上；能导入的「处理不了」一栏一定是空的 */
+  /** 结论那一句和 slot 对得上；能导入的「处理不了」一栏里只有先告诉用户的 */
   private static void said(RomReport r) {
     boolean ok = r.slot.why == null;
     assertEquals(ok, r.canImport());
     assertEquals(ok ? "可以导入" : "现在不能导入", r.verdict());
-    if (ok) assertEquals(0, r.of(RomReport.Fate.NO).size());
+    if (ok) for (RomReport.Item i : r.of(RomReport.Fate.NO)) assertTrue(i.id, RomSlot.told(i));
     else assertEquals(r.slot.why + "。", r.because());
     String t = r.toText();
     assertTrue(t, t.startsWith("==ROM 检查==\n结论：" + r.conclusion() + "\n") && t.contains(ok ? "\n导入：可以试\n" : "\n导入：不能，" + r.slot.why + "\n"));
@@ -578,6 +629,7 @@ public class RomSlotTest {
     assertTrue(on.remove(head + xml) && on.remove("prop persist.sys.oplus.anim_level=4") && on.remove("prop ro.radio.noril=true"));
     // 停了 obrain，等 ocenter 的那个就要一起关掉
     assertTrue(pkg.contains("com.oplus.obrain") && on.remove("prop persist.sys.ocenter.enable=false"));
+    assertTrue(on.remove("prop log.tag.CompositionEngine=W") && on.remove("prop log.tag.PerformanceManager=S"));
     assertTrue(on.remove("blank /system/lib64/lib_oplus_security.so") && on.remove("blank /system_ext/bin/minidumpreader"));
     assertEquals(off, on);
   }

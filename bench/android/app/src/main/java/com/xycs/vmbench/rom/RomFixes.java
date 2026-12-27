@@ -34,11 +34,16 @@ final class RomFixes {
       {"persist.sys.oplus.anim_level", "用厂商给低端机的动画，不拉起模糊服务，它在我们的图形上一起来就崩（真机日志）"},
       {"ro.radio.noril", "没有基带。不说的话电话进程每秒去找一次（真机日志）"},
       {"persist.sys.ocenter.enable", "它要连的数据中心停了，不关掉会一直等，每次 5 秒（真机日志）"},
+      {"log.tag.CompositionEngine", "画面合成反复记同一句，一次开机五千多行（真机日志）。只省写日志"},
+      {"log.tag.PerformanceManager", "没有厂商性能服务，每次找不到都记十几行（真机日志）。只省写日志，出的错照样报"},
       {"persist.sys.activity_manager_native_boot.", "少几个应用同时收开机广播，把名额让给急的"},
   };
 
   /** 按 {@link RomSlot#FEATURES_OFF}、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
   private static final String[][] NAMES = {
+      // 先碰到的算，所以具体的要放在同开头的前面
+      {"oplus.software.display.sharpness_switch", "设置里拨一下，画面合成就去等一个我们没有的颜色服务，显示会卡住（照代码看的）"},
+      {"oplus.software.radio.virtualmodem_support", "没有虚拟基带。不关的话有个后台每 3 秒找它一次，一直找（真机日志）"},
       {"oplus.software.display.", "显示线程会一直等高通的颜色服务，我们没有，五分钟后整个系统重启"},
       {"oplus.software.radio.", "没有蓝牙，电话进程一建它就碰到空的蓝牙适配器"},
       {"com.oplus.battery com.oplus.battery.OplusBatteryService", "拿到空的蓝牙适配器不检查就用，一起来就崩（真机日志）"},

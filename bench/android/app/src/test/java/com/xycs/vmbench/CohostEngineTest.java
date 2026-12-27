@@ -201,7 +201,7 @@ public class CohostEngineTest {
     assertFalse(r.old || r.running);
     assertTrue(r.env, r.env.startsWith("同址模式"));
     String l = new String(Files.readAllBytes(VmEngine.kernelCheckLog(c).toPath()), StandardCharsets.UTF_8);
-    assertTrue(l, l.contains(" cohost=all vm.kcheck=only um_bpf_trace=1 vmbatt=1\n"));
+    assertTrue(l, l.contains(" cohost=all vm.kcheck=only um_bpf_trace=1 vmbatt=1 um_cpu_policy=4320000 um_psi_any=1\n"));
     assertFalse("JIT 由 kcheck 在最后自己打开，开机时不带", l.contains("ubd") || l.contains("loglevel=7") || l.contains("um_bpf_jit"));
     assertEquals(before, prefs());
     assertEquals("上一次正常开机\n", log());

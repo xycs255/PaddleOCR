@@ -18,7 +18,7 @@
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
 - `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0179（0153–0179 是 v162 的，要和 `android.config` 里的大块页缓存、内存整理、压缩内存一起上，`kernelsu*.ko` 也要一起重编：0153 手机的刷新时刻和触摸时刻；0154/0164 `cohost_pin=`；0155/0168 `binder.wake_here=`；0156/0167 `cohost: launch` 每个应用启动花了什么；0157/0169 `um_mremap_lazy=`；0158/0166 `erofs.bounce=`；0159/0160/0170 两个编译选项，关着；0161 `ubd=merge`；0162/0165 `um_host_huge=2`；0171 性能采样头几分钟记得密；0172–0174 `um_file_order=`；0175/0176 `um_mem_flow=`；0177–0179 内存账和 `zram.num_devices=`。都默认关，见下面「厂商系统：新加速」；0145–0152 是 v160 治厂商系统卡顿的：0145/0150 同步时放页表锁、映射数到上限只拆附近、init_mm 失败会重试；0146 少踢页；0147 `um_lock_nap_us=` 等锁等久了在宿主里睡；0148 `um_stream_task=`；0149 多几行 `cohost: profile`；0151 线程栈池和会等的 clone；0152 `set_ptes()` 每次进一页；四个默认关的开关由 App 只给「厂商系统 + 同址」带上，`RunMode.injectMaker`；0144 给 irq_work 一个自己的中断，没有它，不预分配的 BPF 表连着写几条就 ENOMEM，`um_irq_work=0` 退回原样；0143 `um_cpu_policy=`：给厂商系统一个只有两个文件的 cpufreq 目录，不能加频率表，加了安卓会在每次切换进程时跑 BPF；0133、0134 没有；0138 是 v147 修同址入口把标记写进客户机内存的；0139 是 v148 把每个核的信号栈加到 64 KB；0130 `um_soft_ipi`（默认关）、0131 空闲核为什么醒、0132 相机往图形缓冲里写画面、0135 缺页计数、0136 `um_host_huge`、0137 `um_anon_contig` / `um_anon_around`（后两个默认关）是 v146 的；0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v162）。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v165）。
 - 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 162。每发一个给手机的包加 1。
 
 ## 设备
@@ -53,7 +53,7 @@
 - 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v134 时 818 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
 - 声音收发离线检查：`bash android/tools/check-vmsnd.sh`。
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
-- 内核能力自测（`android/vinit/kcheck.c`）的离线检查：`bash android/vinit/kcheck-test.sh`（要 root，不开虚拟机，半分钟）。改 `KC` 开头那几种行时，`KernelCheck.java` 要一起改。
+- 内核能力自测（`android/vinit/kcheck.c`）的离线检查：`bash android/vinit/kcheck-test.sh`（要 root，不开虚拟机，半分钟）。改 `KC` 开头那几种行时，`KernelCheck.java` 要一起改。要带参数才测得到的项，参数加在 `KernelCheck.STEP`，那里带了不等于平常开机带。
 - 安卓 15 起缺的 bpf 表由 `android/vinit/bpfmaps.c` 补空的，离线检查：`bash android/vinit/bpfmaps-test.sh`（要 root）。安卓 10–13 的 vinit 检查：`bash android/vinit/old-test.sh <解开的镜像目录>`，不带参数只查 `main()` 建 /dev 的顺序。
 - v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
@@ -95,12 +95,15 @@
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
+  - 我们缺什么写在 `RomKnow.GAPS` 一张表（v165）：哪一栏、缺了会怎样、我们怎么办、依据（只有三种写法）。写「已经补上」要真有那一行：`RomNeeds` 的「处理了」由 `RomNeedsTest` 对着开机清单查，加一条就要填对应的行。「补不了」的一栏只告诉用户、不拦导入，由 `RomSlot.TOLD` 管；表里有的接口，`hal.known`、`hal.refs` 不再重复说。
   - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
   - 导入：`RomSlot` 判断能不能导入，并把包里的事实写成系统目录里的 `ROM` 文件；开机要的挂载清单（`/rom/plan`，格式见 `android/vinit/rom.h`）每次开机由它现拼，所以改做法不用让用户重新导入。绝不能给厂商系统写 `API` 文件，那表示自带 vendor。
   - 新认一家：先改 `RomSlot.refuse` 和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `why`），再看 `HANDLED`（哪些「要处理」不拦着导入）。属性写在 `my_company/build.prop`，因为 OPLUS 的 init 差不多最后读它；别家没有这个文件，要另找。
   - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。加属性前先对一遍，写了没用是最容易犯的错。
   - 厂商代码里等硬件服务常常没有超时。缺一个服务不等于会卡：先看有没有先问 `isDeclared`、有没有功能开关，再决定关功能还是补服务。`ro.soc.model=vsoc_arm64` 还会让看门狗整机重启，所以 vinit 盖住了 `/proc/sysrq-trigger`（关机时由追加的 rc 拿掉，init 清场要用它）。看门狗是 300 秒（`ro.hw_timeout_multiplier=5`），早于这个时间别下「卡死」的结论。
   - 系统服务崩的地方常常不是原因：前面多半有一句「BOOT FAILURE …」，先找它。
+  - 摘要的「我们缺的」（`RomWhy.GAPS`，v165）只给人看，不给「自己试」用（`look` 不数）。进程没了跟着没的路径（`/proc/数字`、cgroup 的 `pid_`）不收。`RomWhy.machine` 里新加的原因只认系统服务自己崩的：应用读不到节点就崩还算应用的，不然「自己试」不会停它。括号里放细节，合并时按 `thing()` 去掉括号比。
+  - `um_psi_any=1`（补丁 0185，默认关）故意不在 `RunMode.MAKER_ARGS`：厂商的后台清理能用以后会不会多杀应用没有真机证据。厂商系统的亮度补丁由 vinit 打，App 不传 `vm.hwc.bright`，那是留给用户退回的（写 0）；它说的 `vinit: brightness patch ok / skipped (原因)` 摘要要留着。
   - `rom.h` 的 `blank` 把一个文件换成空的，只许 `/system_ext/etc` 下面的；VINTF 清单不能用它，一个空片段会让整个目录都读失败。
   - 厂商虚拟机默认断网、不装 Root、只用兼容图形；`BootDoctor.trial` 是真，所以开不成不自动再开，但照样记下原因。换系统、恢复快照、导出快照都会换到厂商系统，别漏了断网。系统日志由 `RomLog` 从头收到尾，在「完整日志」里。
   - 换了 vendor、改了内核的 BPF 或文件系统选项，`RomKnow`、`RomPolicy` 要一起改。

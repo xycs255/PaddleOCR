@@ -1011,6 +1011,59 @@ public class RomRulesTest {
     expect(Result.YELLOW, "hal.known", State.FIX);
   }
 
+  /** 「我们缺的」那张表：每行都认得到、也都有认不到的时候；三家不串；一个接口不说两遍 */
+  @Test
+  public void everyGapIsFoundAndNotGuessed() throws Exception {
+    String props = "ro.product.cpu.abilist=arm64-v8a\nro.build.version.sdk=", oplus = "ro.build.version.oplusrom=V16.0.7\n";
+    assertEquals(Result.GREEN, check());
+    for (RomKnow.Gap g : RomKnow.GAPS) {
+      assertFalse(g.name, g.in(facts));
+      assertTrue(g.toString(), g.toString().length() <= 120 && g.basis.matches("真机日志|照代码看的|公开的移植记录") && !g.toString().contains("一定能"));
+      for (String[] b : RomKnow.BAD_HALS) assertFalse(b[0], g.name.startsWith(b[0]) || b[0].startsWith(g.name));
+    }
+    for (String id : new String[] {"gap.self", "gap.boot", "gap.none"}) assertNull(id, item(id));
+    // 按哪家、按版本认的
+    sys.put("system/build.prop", props + "35\n" + oplus);
+    check();
+    assertEquals("[" + RomKnow.GAPS[0] + "]", item("gap.self").evidence.toString());
+    sys.put("system/build.prop", props + "35\nro.mi.os.version.name=OS3.0\n");
+    check();
+    assertNull(item("gap.self"));
+    sys.put("system/build.prop", props + "36\nro.mi.os.version.name=OS3.0\n");
+    check();
+    assertEquals("[" + RomKnow.GAPS[1] + "]", item("gap.self").evidence.toString());
+    // 按接口认的：在框架、画面合成的库、矩阵里都算；名字只是开头一样的不算
+    int hals = 0;
+    for (RomKnow.Gap g : RomKnow.GAPS) {
+      if (!g.name.startsWith("vendor.")) continue;
+      hals++;
+      String id = "gap." + g.col.name().toLowerCase(java.util.Locale.ROOT);
+      clean();
+      ext.put("framework/m.jar", jar(g.name.replace('.', '$') + "x$IThing"));
+      assertEquals(Result.GREEN, check());
+      assertNull(g.name, item(id));
+      assertEquals(1, item("hal.refs").evidence.size());
+      ext.put("framework/m.jar", jar(g.name.replace('.', '$') + "$IThing"));
+      assertEquals(Result.GREEN, check());
+      assertEquals("[" + g + "]", item(id).evidence.toString());
+      assertEquals(State.INFO, item("hal.refs").state);  // 上面单独说了
+      assertEquals(State.HAVE, item("hal.known").state);
+      ext.rm("framework");
+      sys.put("system/etc/vintf/m.xml", "<compatibility-matrix level='7'><hal format='aidl'><name>" + g.name + "</name></hal></compatibility-matrix>");
+      check();
+      assertEquals("[" + g + "]", item(id).evidence.toString());
+      for (String o : new String[] {"gap.self", "gap.boot", "gap.none"}) if (!o.equals(id)) assertNull(o, item(o));
+    }
+    assertEquals(4, hals);
+    // 画面合成的库里只提到它：不再说「起不起得来不知道」
+    clean();
+    sys.put("system/bin/surfaceflinger", RomKit.elf(A64, "", "libui.so", "libmaker.so"));
+    ext.put("lib64/libmaker.so", RomKit.elf(A64, "x vendor.oplus.hardware.displaycolorfeature.IDisplayColorFeature/default"));
+    check();
+    assertEquals(State.INFO, item("sf.hals").state);
+    assertEquals(State.ADAPT, item("gap.self").state);
+  }
+
   @Test
   public void unreadablePartsGiveNoResult() throws Exception {
     RomPackage p = RomPackage.of(parts, RomKit.guard());

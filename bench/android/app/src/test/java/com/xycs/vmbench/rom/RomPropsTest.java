@@ -40,9 +40,12 @@ public class RomPropsTest {
     return b.toString();
   }
 
+  /** v165 加的：两个要关的功能；减负时两种少写的日志 */
+  private static final String[] V165 = {"display.sharpness_switch", "radio.virtualmodem_support"}, V165_LEAN = {"prop log.tag.CompositionEngine=W", "prop log.tag.PerformanceManager=S"};
+
   /**
-   * 一加 13 的开机清单和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
-   * 以后有意改了清单（{@link RomSlot#PROPS} 之类），这几个数要跟着换；没打算改却不过，就是改坏了
+   * 一加 13 的开机清单，去掉 {@link #V165}、{@link #V165_LEAN} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
+   * 以后有意改了清单（{@link RomSlot#PROPS} 之类），加的写进那两张单子；没打算改却不过，就是改坏了
    */
   @Test
   public void onePlus13BootsExactlyAsBefore() throws Exception {
@@ -52,6 +55,15 @@ public class RomPropsTest {
       boolean lean = (k & 1) != 0, few = k > 1;
       String old = slot().plan(lean, few), now = slot(CPH2649).plan(lean, few);
       assertEquals(old, now);
+      for (String f : V165) {
+        String x = "<unavailable-oplus-feature name=\"oplus.software." + f + "\"/>";
+        assertTrue(f, now.contains(x));
+        now = now.replace(x, "");
+      }
+      for (String p : V165_LEAN) {
+        assertEquals(p, lean, now.contains("\n" + p + "\n"));
+        now = now.replace("\n" + p + "\n", "\n");
+      }
       assertEquals("减负 " + lean + "，减半 " + few, was[k], sha(now));
     }
     RomSlot s = slot(CPH2649);

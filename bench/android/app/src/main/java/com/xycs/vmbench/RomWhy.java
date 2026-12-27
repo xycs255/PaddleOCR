@@ -27,13 +27,16 @@ import java.util.regex.Pattern;
  * <p>另一节是「在等什么」：按等了多少毫秒排（主线程的在前），不按次数，查一万次每次一毫秒的不值得看。
  * 整机的原因（建不出线程、系统服务死了、好几个应用同一句）合成一行，不算到应用和硬件头上。
  *
+ * <p>最后一节「我们缺的」给我们自己看，好知道下次补什么：读不到、写不了的内核文件，和几样固定的失败，按后果排。
+ *
  * <p>同一份日志还能变成给程序用的（{@link #look}）：谁、崩在哪个组件、几次、是不是整机的原因，给「自己试」（{@link RomTrial}）用。
  * 日志谁都能写，所以那边只认系统服务自己记过的进程，对不上的只报告。
  */
 final class RomWhy {
   static final String TITLE = "==厂商系统：为什么退出==";
   static final String WAITS = "==厂商系统：在等什么==";
-  static final int MAX = 4000, WAITS_MAX = 1800;
+  static final String GAPS = "==厂商系统：我们缺的==";
+  static final int MAX = 4000, WAITS_MAX = 1800, GAPS_MAX = 1500, GAPS_ROWS = 12;
   /** 一条最多几行（第一行是什么事，后面是调用栈的头几帧） */
   private static final int LINES = 6;
   private static final int MAX_KINDS = 400;
@@ -151,18 +154,54 @@ final class RomWhy {
   /** 安卓自己说的「哪个组件没起来」：只认这两句 */
   private static final Pattern UNABLE = Pattern.compile("java\\.lang\\.RuntimeException: Unable to (?:create service|start receiver) ([\\w.$]{3,200}): (.*)");
 
+  /** 我们缺的一样东西：几次、谁、看到它以后怎么样 */
+  private static final class Gap {
+    final String name;
+    int n;
+    /** 上一次在哪一毫秒；前后两次隔的时间加起来 */
+    long last, span;
+    boolean died;
+    final Set<String> pids = new LinkedHashSet<>();
+    String tag = "";
+
+    Gap(String name) {
+      this.name = name;
+    }
+
+    String after() {
+      return died ? "一秒内那个线程就崩了" : n < 10 ? "只看到日志" : span < 1000L * (n - 1) ? "平均不到 1 秒一次" : "平均 " + Math.round(span / 1000.0 / (n - 1)) + " 秒一次";
+    }
+  }
+
+  private final Map<String, Gap> gaps = new LinkedHashMap<>();
+  /** 线程 → 哪一毫秒、碰到了什么。最近用过的在后面 */
+  private final Map<String, Object[]> near = new LinkedHashMap<>(64, 0.75f, true);
+  /** 只有写摘要时才数「我们缺的」；日志里有没有性能服务那个标签（减负时静音了） */
+  private boolean count, perf;
+  /** 只取字母、数字和这几个符号；前面要是空白、引号、括号这些，别的目录里的 /dev、/proc 不算 */
+  private static final Pattern NODE = Pattern.compile("(?:^|[\\s'\"(\\[=:,<])(/(?:sys|proc|dev)/[A-Za-z0-9/._-]{1,200})");
+  private static final String[][] HOW = {{"没有 ", "No such file", "ENOENT"}, {"没权限 ", "Permission denied", "EACCES"}, {"参数不认 ", "Invalid argument", "EINVAL"},
+      {"没做 ", "Function not implemented", "ENOSYS"}, {"不支持 ", "Operation not supported", "EOPNOTSUPP"}};
+  /** 几样固定写法的：标签或原文里有、还要有、叫什么 */
+  private static final String[][] FIXED = {
+      {"/proc/pressure/", "errno=22", "内存压力触发器登记不了（um_psi_any）"},
+      {"executeDisplayCommandSetBrightness", "failed", "调亮度（底座的画面合成不收）"},
+      {"AudioEffect initCheck failed", "", "声音效果（找不到那个效果）"},
+      {"ip link add ifb", "failed", "ifb 网卡（按应用限速）"}};
+
   /** boot.txt.7 … boot.txt，早的在前；一个都没有是空串 */
   static String of(List<File> logs) {
-    return read(logs).section();
+    return read(logs, true).section();
   }
 
   /** 给程序用的那一份，见 {@link #look()} */
   static RomTrial.Boot look(List<File> logs) {
-    return read(logs).look();
+    return read(logs, false).look();
   }
 
-  private static RomWhy read(List<File> logs) {
+  private static RomWhy read(List<File> logs, boolean count) {
     RomWhy w = new RomWhy();
+    w.count = count;
     for (File f : logs) {
       try (Reader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8), 1 << 16)) {
         StringBuilder b = new StringBuilder();
@@ -187,6 +226,7 @@ final class RomWhy {
     char level = m.group(5).charAt(0);
     long now = ms(at, m.group(2));
     if (!sys.isEmpty() && !pid.equals(sys) && (old.contains(pid) || tag.equals("am_proc_start") && !started.containsKey(pid))) fooled();
+    if (count && !down) lacks(now, pid, tid, tag, msg, key);
     if (level == 'F') {
       fatal(at, now, pid, tag, msg, key);
       return;
@@ -258,6 +298,70 @@ final class RomWhy {
     }
     Item i = open.get(key);
     if (i != null && !java(i, t)) finish(key);
+  }
+
+  /** 一行里说没有、写不了哪个内核文件：路径，抹掉长数字；没有、或者是进程自己没了就跟着没的那种，是 null */
+  private static String node(String s) {
+    Matcher m = NODE.matcher(s);
+    if (!m.find() || s.lastIndexOf("/data/", m.start(1)) >= 0 || s.lastIndexOf("/storage/", m.start(1)) >= 0) return null;
+    String p = m.group(1);
+    while (p.endsWith(".") || p.endsWith("/") || p.endsWith("-")) p = p.substring(0, p.length() - 1);
+    if (p.lastIndexOf('/') < 4 || p.matches("/proc/\\d+(?:/.*)?") || p.startsWith("/sys/fs/cgroup/") && p.contains("/pid_") || p.contains("NO_SUCH") || p.startsWith("/dev/block/by-name/")) return null;
+    p = p.replaceAll("\\d{3,}", "N").replaceAll("(cpu|policy|event)\\d+", "$1N");
+    return p.length() > 100 ? p.substring(0, 100) : p;
+  }
+
+  /**
+   * 数「我们缺的」。只认 logcat 的行：init 写不进去的在内核日志里，不收，原版安卓也有一大堆，只是记一条。
+   * 服务归「在等什么」那一节，这里不重复。
+   */
+  private void lacks(long now, String pid, String tid, String tag, String msg, String key) {
+    if (tag.equals("PerformanceManager")) perf = true;
+    String name = null;
+    for (String[] f : FIXED) if (name == null && msg.contains(f[0]) && msg.contains(f[1])) name = f[2];
+    if (name == null && (msg.contains("/sys/") || msg.contains("/proc/") || msg.contains("/dev/")))
+      for (String[] h : HOW) if (name == null && (msg.contains(h[1]) || msg.contains(h[2]))) {
+        String p = node(msg);
+        if (p == null) return;
+        name = h[0] + p;
+      }
+    if (name == null) return;
+    Gap g = gaps.get(name);
+    if (g == null) {
+      if (gaps.size() >= MAX_KINDS) return;
+      gaps.put(name, g = new Gap(name));
+    }
+    if (g.n++ > 0) g.span += gap(g.last, now);
+    g.last = now;
+    g.tag = tag;
+    if (g.pids.size() < 16) g.pids.add(pid);
+    if (tag.equals("AndroidRuntime") && open.containsKey(key)) g.died = true;  // 就写在崩溃的那句里
+    near.put(tid, new Object[] {now, g});
+    if (near.size() > 256) near.remove(near.keySet().iterator().next());
+  }
+
+  /** 崩了的在前，再按次数，所以反复的（10 次起）在只有日志的前面；没有是空串。waits = 上一节有没有 */
+  private String gaps(boolean waits) {
+    if (gaps.isEmpty()) return "";
+    List<Gap> l = new ArrayList<>(gaps.values());
+    l.sort((x, y) -> x.died != y.died ? (x.died ? -1 : 1) : y.n - x.n);
+    StringBuilder b = new StringBuilder(GAPS).append('\n');
+    int rows = 0;
+    for (Gap g : l) {
+      Set<String> who = new LinkedHashSet<>();
+      for (String p : g.pids) if (names.containsKey(p) && who.size() < 3) who.add(LogDigest.cut(names.get(p), 60));
+      if (who.isEmpty() && !g.tag.isEmpty()) who.add("标签 " + LogDigest.cut(g.tag, 40));
+      String s = say(g.name, 120) + "：" + g.n + " 次" + (who.isEmpty() ? "" : "，" + say(String.join("、", who), 200)) + "，" + g.after() + "\n";
+      if (rows == GAPS_ROWS || b.length() + s.length() > GAPS_MAX - 120) break;
+      b.append(s);
+      rows++;
+    }
+    if (rows < l.size()) b.append("（还有 ").append(l.size() - rows).append(gaps.size() >= MAX_KINDS ? " 种以上" : " 种").append("没放）\n");
+    if (waits) b.append("缺的服务见上一节。\n");
+    boolean quiet = false;
+    for (String s : this.waits.keySet()) quiet |= RomNeeds.brief(s).equals("IPerformance");
+    if (quiet && !perf) b.append("性能服务的日志在减负时是静音的，这里看不到它报的错。\n");
+    return b.toString();
   }
 
   /** 有两个进程都像系统服务：分不清哪个是真的。这一轮认过的都不算，到下次真的重来之前也不再认，只报告 */
@@ -333,8 +437,10 @@ final class RomWhy {
     if (waited.size() > 256) waited.remove(waited.keySet().iterator().next());
   }
 
-  /** 线程 tid 刚崩：是不是刚等完谁 */
+  /** 线程 tid 刚崩：是不是刚等完谁、刚碰到我们缺的什么 */
   private void after(String tid, long now) {
+    Object[] g = near.remove(tid);
+    if (g != null && gap((Long) g[0], now) <= 1000 && now >= (Long) g[0]) ((Gap) g[1]).died = true;
     Object[] w = waited.remove(tid);
     if (w != null && gap((Long) w[0], now) <= 1000 && now >= (Long) w[0]) need((String) w[1]).died = true;
   }
@@ -403,18 +509,54 @@ final class RomWhy {
     }
   }
 
-  /** 不怪应用的：整机的原因；看不出来是 null */
+  /** 系统服务真的死了；只是一个服务没起来、zygote 自己说的那句不算 */
+  private static boolean dead(Item i) {
+    return i.rank == SYSTEM && !i.text.get(0).contains("BOOT FAILURE") && !i.who.equals("Zygote");
+  }
+
+  private static final Pattern THREAD = Pattern.compile("pthread_create \\((\\d{1,9}KB) stack\\) failed: ([A-Za-z ]{1,40})"), PINNED = Pattern.compile("/sys/fs/bpf/([A-Za-z0-9/._-]{1,200})");
+  private static final String REFILL = "（内核给小缓存补货慢，补丁 0144）", CPUFREQ = "没有 cpufreq 目录（补丁 0143）";
+
+  /**
+   * 不怪应用的：整机的原因，能说出缺什么就带上名字；看不出来是 null。括号里的是细节，合并、比较时用 {@link #thing}。
+   * 应用读不到一个内核文件就崩，还是算应用的（「自己试」要能停它），所以最后两样只认系统服务自己。
+   */
   private static String machine(Item i) {
     for (String s : i.text) {
       if (s.contains("DeadSystemException") || s.contains("DeadSystemRuntimeException")) return "系统服务死了，跟着死的";
-      if (s.contains("pthread_create") || s.contains("unable to create new native thread")) return "建不出线程";
+      if (s.contains("pthread_create") || s.contains("unable to create new native thread")) {
+        Matcher m = THREAD.matcher(s);
+        return "建不出线程" + (m.find() ? "（" + m.group(1) + " 栈，" + m.group(2).trim() + "）" : "");
+      }
       if (s.contains("No space left on device") || s.contains("ENOSPC") || s.contains("SQLiteFullException")) return "磁盘满了";
-      if (s.contains("/sys/fs/bpf") || s.contains("BPF map")) return "BPF 写不进";
+      if (s.contains("uid permission chunk map")) return "BPF 写不进：uid_permission_chunk_map" + REFILL;
+      if (s.contains("nativeWriteToMapEntry") && s.contains("ENOMEM")) return "BPF 写不进" + REFILL;  // 没说是哪张表，不猜
+      if (s.contains("/sys/fs/bpf") || s.contains("BPF map")) {
+        Matcher m = PINNED.matcher(s);
+        String p = m.find() ? m.group(1).replaceAll("[/.-]+$", "") : "";
+        return "BPF 写不进" + (p.isEmpty() ? "" : "：" + LogDigest.cut(p.substring(p.lastIndexOf('/') + 1), 100));
+      }
+      if (!dead(i)) continue;
+      if (i.java() && (s.contains("getCpuClusters") || s.contains("NullPointerException") && s.contains("uifirst.TpdManager"))) return CPUFREQ;
+      String p = s.contains("No such file") || s.contains("ENOENT") ? node(s) : null;
+      if (p != null) return "没有 " + p;
     }
     return null;
   }
 
-  /** 给程序用的多认几句：对方的进程死了、发不了广播、网络服务写不进 uid 权限表、内存不够。给人看的那份不动 */
+  /** 去掉括号里的细节（线程栈多大这些）：同一样东西每次都是同一个名字 */
+  private static String thing(String machine) {
+    int at = machine == null ? -1 : machine.indexOf('（');
+    return at < 0 ? machine : machine.substring(0, at);
+  }
+
+  /** 出了这种事，到系统服务重来为止，别的崩溃都可能是它带出来的 */
+  private static boolean spreads(String m) {
+    for (String s : new String[] {"建不出线程", "磁盘满", "BPF", "没有 "}) if (m.startsWith(s)) return true;
+    return false;
+  }
+
+  /** 给程序用的多认几句：对方的进程死了、发不了广播、网络服务写不进权限表、内存不够。给人看的那份不动 */
   private static String notItsFault(Item i) {
     String m = machine(i);
     if (m != null) return m;
@@ -438,12 +580,12 @@ final class RomWhy {
     int hurt = -1, sysDead = 0;
     String why = null;
     for (Item i : raw) {
-      boolean dead = i.rank == SYSTEM && !i.text.get(0).contains("BOOT FAILURE") && !i.who.equals("Zygote");  // 前者只是一个服务没起来
+      boolean dead = dead(i);
       if (dead) sysDead++;
       if (dead && b.evidence.isEmpty()) b.evidence = say(String.join(" ", i.text.subList(0, Math.min(2, i.text.size()))), 200);
-      String m = notItsFault(i), last = i.text.size() > 1 ? i.text.get(1) : i.text.get(0);
+      String m = thing(notItsFault(i)), last = i.text.size() > 1 ? i.text.get(1) : i.text.get(0);
       if (m == null && hurt == i.run && i.rank != SYSTEM) m = why + "以后";
-      if (i.rank != ABORT && m != null && (m.startsWith("建不出线程") || m.startsWith("磁盘满") || m.startsWith("BPF")) && hurt != i.run) {
+      if (i.rank != ABORT && m != null && spreads(m) && hurt != i.run) {
         hurt = i.run;
         why = m;
       }
@@ -491,7 +633,7 @@ final class RomWhy {
       }
       String why = machine(i), last = i.text.size() > 1 ? i.text.get(1) : "";
       for (String s : i.text) if (s.startsWith("Caused by: ")) last = s.substring(11);
-      by.computeIfAbsent(why != null ? why : "\n" + last.replaceAll("0x[0-9a-fA-F]+|\\d+", "#"), k -> new ArrayList<>()).add(i);
+      by.computeIfAbsent(why != null ? thing(why) : "\n" + last.replaceAll("0x[0-9a-fA-F]+|\\d+", "#"), k -> new ArrayList<>()).add(i);
     }
     for (Map.Entry<String, List<Item>> e : by.entrySet()) {
       Set<String> who = new LinkedHashSet<>();
@@ -506,7 +648,7 @@ final class RomWhy {
         rest.addAll(e.getValue());
         continue;
       }
-      StringBuilder b = new StringBuilder(e.getValue().get(0).first).append(" 起 ").append(n).append(" 次 整机的原因，不是应用自己的错：").append(known ? e.getKey() : "好几个应用同一句").append("（");
+      StringBuilder b = new StringBuilder(e.getValue().get(0).first).append(" 起 ").append(n).append(" 次 整机的原因，不是应用自己的错：").append(known ? machine(e.getValue().get(0)) : "好几个应用同一句").append("（");
       int k = 0;
       for (String w : who) if (k++ < 5) b.append(k == 1 ? "" : "、").append(w);
       out.add(b.append(who.size() > 5 ? " 等 " + who.size() + " 个" : "").append(known ? "）" : "）：" + say(e.getKey().substring(1), 200)).toString());
@@ -594,10 +736,13 @@ final class RomWhy {
         isolated |= k > 1 && i.text.get(k).startsWith("at com.android.internal.os.Zygote.specializeAppProcess(") && i.text.get(k - 1).contains("java.lang.NullPointerException");
       }
       if (isolated) s.append("    （多半是隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c，看内核日志里的 rom soc）\n");
+      String lack = i.rank == SYSTEM ? machine(i) : null;
+      if (lack != null) s.append("    （我们缺的：").append(lack).append("）\n");
       if (left > 0 || b.length() + s.length() > MAX) left++;
       else b.append(s);
     }
     String w = waits();
+    w += gaps(!w.isEmpty());
     if (b.length() == 0) return w;
     return TITLE + "\n" + b + (left > 0 ? "（还有 " + left + " 种没放，在完整日志里）\n" : "") + (downDied > 0 ? "（关机以后又死了 " + downDied + " 个，不算）\n" : "") + w;
   }
