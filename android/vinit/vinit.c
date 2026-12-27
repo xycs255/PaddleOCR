@@ -810,7 +810,7 @@ static void cover_bt_eth_usb(int usb) {
 // 镜像里有两个驱动：ranchu 的向主机要画面，没人答它就空转（占 86% CPU）；2.7-service-google 的不用主机，自己画几个假的（前、后、深度）。
 // 假的那个总是停掉；ranchu 的打开了相机才留。停掉的也要从清单里去掉：安卓 15 起 cameraserver 会一直等清单里声明过的驱动。
 // 两个驱动都停掉以后，vendor 的好几个 XML 还声明着有相机，扫码页、自带相机照常去开，然后报错或闪退。所以再盖住其中一个 XML，把没有的
-// 逐个声明成不可用（和蓝牙一样，SystemConfig 读完所有文件才删，和顺序无关）。GSI 用的也是这个 vendor。盖不上也照常开机，只记日志。
+// 逐个声明成不可用（和蓝牙一样，SystemConfig 读完所有文件才删，和顺序无关；OPLUS 分高低档，见 setup_root() 里指纹那段）。GSI 用的也是这个 vendor。盖不上也照常开机，只记日志。
 // 名字列表要和镜像对得上：vintf-test.sh 会拿镜像里的真实 XML 逐个核对
 enum { CAM_BACK = 1, CAM_FRONT = 2 };
 static int camera_lens(void) {
@@ -1734,7 +1734,10 @@ static void setup_root(int turnip) {
     // 加起来白白占掉两个多核（4 核时更是占了一大半，桌面每帧要多等 20 多 ms 才轮到主线程）。
     // 摄像头（用户没打开相机时）和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
     // 指纹 HAL 是按需启动的（servicemanager 收到请求就拉起，disabled 拦不住），
-    // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
+    // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL。
+    // 这只对原版安卓成立（读完所有文件后才删，和顺序无关）。OPLUS 的 SystemConfig 分高低档：/vendor 最低，my_stock 更高，
+    // my_company 几乎最高，低档的删不掉高档声明的。一加的指纹由 my_stock 声明，这里就删不掉（v166 日志：
+    // can't remove unavailable feature android.hardware.fingerprint），指纹服务照样起来。要删得由 RomSlot 写进 my_company
     if (!old_api) {
         camera_hals(camera_lens());
         if (!with_modem) disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
@@ -1788,7 +1791,8 @@ static void setup_root(int turnip) {
     }
     // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
     // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
-    // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙
+    // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙。
+    // OPLUS 的分高低档，低档的删不掉高档的（见上面指纹那段）；蓝牙只有 /vendor 这一档声明，同档删得掉，v166 日志里是 Removed
     static const char NO_BT[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
         "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
         "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";

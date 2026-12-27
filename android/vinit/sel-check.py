@@ -43,6 +43,7 @@ ALLOW = [
     ("ueventd", "ram_device", "blk_file", "getattr setattr relabelfrom relabelto", "压缩内存的 zram0：标签改对以后 ueventd 才管得了"),
     ("lmkd", "proc_swaps", "file", "read open getattr", "厂商的 lmkd 找 zram0"),
     ("system_server zygote untrusted_app platform_app", "soc_prop", "file", "read open getattr map", "romsoc 改过的属性照样读得到"),
+    ("system_server", "system_prop", "file", "read open getattr map", "厂商留在 persist.sys. 的开关：读不到就等于没设"),
     ("init zygote system_server", "vendor_overlay_file", "file", "read open getattr map", "叠到 /product/overlay 的资源包"),
     ("ueventd vold servicemanager hwservicemanager", "vendor_configs_file", "file", "open read getattr", "换过的 fstab、清单"),
     ("mediaextractor mediacodec", "vendor_configs_file", "file", "open read getattr", "媒体沙箱的规则"),

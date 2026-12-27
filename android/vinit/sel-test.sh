@@ -5,7 +5,7 @@
 #       SYSTEM_ONLY="目录…"          只有 system（可以有 system_ext、product）的：GSI、厂商系统。配第一个参数的 vendor
 #       FULL=1                       再编一次带 neverallow 的（真机的系统在出厂时查，开机时不查；每个约 40 秒）
 # 每套：1. 跑 setup_root + sel_setup，查换过的文件和标签；2. 照 init 的参数现编一次；3. sel-check.py 逐条查放行和拒绝；
-#       4. 故意写坏四种规则，每种都要抓到（第四种要 FULL=1）。
+#       4. 故意写坏五种规则，每种都要抓到（第四种要 FULL=1，第五种改的是系统的策略，不是 vendor 的）。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PY="${PY:-/usr/bin/python3}"
@@ -77,6 +77,16 @@ one() {   # 目录 vendor
     echo '(typeattributeset vm_shm (zygote_tmpfs))' >> "$w"
     compile "$o" "$T/pol2" -N >/dev/null 2>&1 && "$PY" -I "$HERE/sel-check.py" "$T/pol2" "$o" > "$T/w1" 2>&1 && ok 1 "应用能写 zygote 的 JIT 代码：没抓到" || { grep -q 'FAIL.*zygote_tmpfs' "$T/w1"; ok $? "故意写坏 3：应用能写 zygote 的 JIT 代码，抓到了"; }
     cp "$T/good" "$w"
+    # 第 5 种改的是另一个文件（系统的策略），单独存、单独恢复。删的是让 system_server 读得到 persist.sys.* 的两条
+    local p="$o/system/etc/selinux/plat_sepolicy.cil" gone
+    cp "$p" "$T/good-plat"
+    sed -i -E '/^\(allow (system_server system_prop|coredomain core_property_type) \(file \([a-z ]*\)\)\)$/d' "$p"
+    gone=$(($(wc -l < "$T/good-plat") - $(wc -l < "$p")))
+    if [ "$gone" = 0 ]; then ok 1 "故意写坏 5：系统的策略里没找到要删的那两条，写法变了，没测成"
+    elif ! compile "$o" "$T/pol2" -N >/dev/null 2>&1; then ok 1 "故意写坏 5：删掉 $gone 条以后编不过，没测成"
+    elif "$PY" -I "$HERE/sel-check.py" "$T/pol2" "$o" > "$T/w1" 2>&1; then ok 1 "系统服务读不到 persist.sys. 的属性：没抓到（删了 $gone 条；要么还有别的规则放行，要么 sel-check.py 没查这一条）"
+    else grep -q 'FAIL.*system_server system_prop file read' "$T/w1"; ok $? "故意写坏 5：系统服务读不到 persist.sys. 的属性，抓到了（删了 $gone 条）"; fi
+    cp "$T/good-plat" "$p"
     if [ -n "${FULL:-}" ]; then
         echo '(allow shell system_file (file (write)))' >> "$w"
         compile "$o" "$T/pol2" > "$T/nv" 2>&1 || true
