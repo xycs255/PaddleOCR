@@ -236,7 +236,7 @@ grep -q '^GPU tiles.other SKIP info=skip reason=vm' "$OUT/matrix-vmbuf.txt" || f
 texels() { # <标签> <GH_FAKE> <GH_FIX> <期望的 tiles.texels 行> [参数…]
   local tag="texels-$1" f="$2" fix="$3" re="$4"
   shift 4
-  run "$tag" 0 "^GPU tiles.texels $re" 5 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "${HAL[@]}" --glyph-only --glyph-ms 8000 --other "$OUT/nothere.so" "$@"
+  run "$tag" 0 "^GPU tiles.texels $re" 5 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so" "$@"
 }
 hast() { grep -qE "$2" "$OUT/texels-$1.txt" || { fail "texels-$1：没有 /$2/"; cat "$OUT/texels-$1.txt" >&2; }; }
 texels clean none "" 'PASS info=clean ok=4/4 ms=[0-9]+ beside=0 junk=clean$'
@@ -249,11 +249,27 @@ run texels-asan 0 '^GPU tiles.texels SKIP info=corrupt ok=2/4 .* where=atlas bad
 # 丢一块、错开几个像素、采样读到上一次的：都要报，还要分得清是图坏了还是读的时候错
 texels drop updrop a2dregs 'SKIP info=corrupt ok=2/4 .* again=corrupt where=atlas bad=glyph/glyph.sysmem fix=a2dregs$'
 hast drop '^GPU tiles.glyph SKIP info=corrupt .* why=stale tex=r8 '
-hast drop '^GPU tiles.retry.a2dregs PASS info=clean .*cell=glyph frames=[0-9]+ '
+hast drop '^GPU tiles.retry.again SKIP info=corrupt .* hits=([3-9]|1[0-9]) runs='
+hast drop '^GPU tiles.retry.a2dregs PASS info=clean .*cell=glyph frames=[0-9]+ .* hits=0 runs=[0-9]+ need=[0-9]+$'
 texels shift upshift syncdraw 'SKIP info=corrupt ok=2/4 .* again=corrupt where=atlas bad=glyph/glyph.sysmem fix=sync$'
 hast shift '^GPU tiles.glyph SKIP info=corrupt .* why=shift shift=\+3:\+0 '
 texels late uplate "" 'SKIP info=corrupt ok=2/4 .* again=corrupt where=sample bad=glyph/glyph.sysmem fix=none$'
 hast late '^GPU tiles.glyph SKIP info=corrupt .* why=stale '
+# 条外面被盖了一小块：不能说成采样错。只坏了 16x4 一小块，那里后一半才传：周围是对的，不能说成「还是旧内容」
+texels spill spill "" 'SKIP info=corrupt ok=2/4 .* again=corrupt where=outside bad=glyph/glyph.sysmem fix=(none|untested)( untried=.*)?$'
+hast spill '^GPU tiles.glyph SKIP info=corrupt .* where=outside bad=192 out=192 .* mode=strip$'
+texels half half "" 'SKIP info=corrupt ok=2/4 .* bad=glyph/glyph.sysmem fix=none$'
+hast half '^GPU tiles.glyph SKIP info=corrupt .* why=idle tex=r8 bad=64 part=64 .* mode=pause$'
+# 碰运气才出、什么开关都治不好的错：不能说哪个有用。每个进程的运气不同，但每次做都一样（GH_SEED）
+luck() { # <标签> <环境变量…>：同 texels，结论里不许有 fix=<某个开关>
+  rm -f "$OUT/luck.seed"
+  run "texels-$1" 0 "$2" 5 env GH_SEED="$OUT/luck.seed" "${@:3}" "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so"
+}
+luck rand '^GPU tiles.texels SKIP info=corrupt .* again=corrupt where=[a-z]+ bad=glyph.* fix=(none|untested)( untried=.*)?$' GH_FAKE=uprand GH_RAND=2500
+luck rare '^GPU tiles.texels SKIP info=corrupt .* fix=(none|untested|unsure)( untried=.*)?$' GH_FAKE=uprand GH_RAND=12000
+# 先坏过几次，后来自己好了：同样不能说换的开关有用。原样重跑一次也没再坏：写 unsure
+luck cured '^GPU tiles.texels SKIP info=corrupt .* again=corrupt where=atlas bad=glyph/glyph.sysmem fix=untested untried=sysmem/noubwc/a2dregs/sync$' GH_FAKE=uponce GH_ONCE=6
+luck once '^GPU tiles.texels SKIP info=corrupt .* again=clean where=atlas bad=glyph/glyph.sysmem fix=unsure$' GH_FAKE=uponce GH_ONCE=2
 # 用户截图里的样子：16x4、16x16 的坏块
 texels layer4 layer4 noubwc 'SKIP info=corrupt ok=2/4 .* again=corrupt where=layer bad=layer/layer.sysmem fix=noubwc$'
 hast layer4 '^GPU tiles.layer SKIP info=corrupt .* where=layer grid=16x4 colors=3 '
@@ -263,7 +279,7 @@ texels layergm layergm "" 'SKIP info=corrupt ok=3/4 .* bad=layer fix=sysmem$'
 # 反向试验只说明残值会不会弄坏，不算进结论；没压缩、没分块的不能说 clean
 texels junk junkshift "" 'PASS info=clean ok=4/4 .* junk=corrupt$'
 texels noubwc noubwc "" 'SKIP info=partial ok=2/2 .* left=layer/layer.sysmem$'
-texels sysmem nogmem "" 'SKIP info=failed ok=2/4 .* err=layer/glyph$'
+texels sysmem nogmem "" 'SKIP info=partial ok=2/2 .* left=layer/glyph$'
 texels hang gmemhang "" 'SKIP info=failed ok=0/1 .* err=layer left=glyph/layer.sysmem/glyph.sysmem$' --glyph-ms 2000
 # 平时那一遍：和对照表合起来不超过它那 4.5 秒
 run texels-default 0 '^GPU tiles.texels (PASS info=clean ok=4/4|SKIP info=partial|SKIP reason=time)' 14 env GH_FAKE=none "${HAL[@]}" --frames 5 --other "$LAVAPIPE"

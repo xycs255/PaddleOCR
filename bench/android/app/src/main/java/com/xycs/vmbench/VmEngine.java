@@ -5139,7 +5139,7 @@ public final class VmEngine {
     if (soft != null) b.append("没算失败的（").append(stamp(soft.time)).append("）：").append(soft.text).append('\n');
     if (booted && gpuNow && gpuFence != null) b.append("hwc3 的栅栏补丁没打上").append(gpuFence).append("：画面可能闪、缺块\n");
     b.append(gpuLive(c));
-    if (gl != null) b.append(gl.section(GpuCheck.MIN_BUDGET * 2));
+    if (gl != null) b.append(gl.glyphSection(budget - b.length(), r != null));
     if (r != null) b.append(r.section(budget - b.length()));
     return b.toString();
   }
@@ -5174,7 +5174,9 @@ public final class VmEngine {
     }
     if (r == null) return null;
     r.old = e != null && e.testOld(r.app, r.time);
-    return r.settled(e != null && e.gpuCheckBusy && e.gpuCheckGlyph == glyph);
+    r.settled(e != null && e.gpuCheckBusy && e.gpuCheckGlyph == glyph);
+    GpuCheck.recover(r, gpuCheckLog(c, r.cur, glyph));
+    return r;
   }
 
   /** 每一步的完整输出存在这（下一次测试覆盖） */
@@ -5224,7 +5226,7 @@ public final class VmEngine {
         gpuCheckBusy = false;
       }
       if (r.end.equals(CohostCheck.Report.CANCEL)) throw new GuestShell.Cancelled();
-      String s = r.summary() + (r.passed() || glyph ? "" : "。" + GpuCheck.DONT);
+      String s = r.summary() + (glyph ? "" : !r.passed() ? "。" + GpuCheck.DONT : r.troubled() ? "。" + r.advice() : "");
       toast(r.title() + "做完了：" + s);
       VmService.notifyDone(ctx, r.title() + "做完了", s);
     }, null, null);
@@ -5235,6 +5237,7 @@ public final class VmEngine {
   private GpuCheck.Host gpuCheckHost(VmConfig c, File rd, int cpus, long mem, boolean glyph) {
     return new GpuCheck.Host() {
       private Writer out;
+      private FileOutputStream file;
       private int outPart = -1;
       private long left;
 
@@ -5271,7 +5274,8 @@ public final class VmEngine {
         outPart = part;
         left = 2 << 20;
         try {
-          out = new OutputStreamWriter(new FileOutputStream(gpuCheckLog(c, part, glyph)), StandardCharsets.UTF_8);
+          file = new FileOutputStream(gpuCheckLog(c, part, glyph));
+          out = new OutputStreamWriter(file, StandardCharsets.UTF_8);
         } catch (IOException e) {
           out = null;  // 存不了完整日志不耽误测
         }
@@ -5317,6 +5321,7 @@ public final class VmEngine {
           out.write(line);
           out.write('\n');
           out.flush();
+          if (glyph && line.contains("GPU tiles.")) file.getFD().sync();  // 一分钟才十来行；手机要是重启了，就靠它知道画坏过
         } catch (IOException ignored) {
         }
       }

@@ -144,6 +144,7 @@ static int tu(const char *w) { return word(getenv("TU_DEBUG"), w); }
 static int gmem(void) { return !fault("nogmem") && (tu("gmem") || (tu("rplog") && fault("defgmem"))); }
 /* 最近开始的渲染通道是什么样的。n = 分几块，th = 一块多高：A830 上带深度模板分三块、四倍采样分五块（照驱动的算法算的，没在手机上看过） */
 static struct pass { VkRenderPass rp; VkAttachmentLoadOp load; VkAttachmentStoreOp store; int stencil, ms; uint32_t n, th; VkRect2D part; } passes[32], *now;
+static VkRenderPassBeginInfo rp_now; /* 正在画的通道，后面借它再开一次 */
 static VkRect2D in_layer; /* 正在画一张矮的离屏图：它的范围 */
 /* 哪些图是线性的、每个 framebuffer 多大：日志里要说 */
 static struct { VkImage i; int linear; } imgs[64];
@@ -252,6 +253,7 @@ static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPas
 			gmem() ? "gmem" : "sysmem", n, (w + 95) / 96 * 96, now->th, w, h, a.offset.x, a.offset.y, a.extent.width, a.extent.height,
 			linear ? 'l' : fault("noubwc") ? 't' : 'u');
 	in_layer = !linear && h < 256 && !now->part.extent.width ? bi->renderArea : (VkRect2D){ 0 };
+	rp_now = linear && tu("rplog") && now->load == VK_ATTACHMENT_LOAD_OP_LOAD ? *bi : (VkRenderPassBeginInfo){ 0 };
 	if (fault("stcrash") && tu("rplog") && now->stencil)
 		*(volatile int *)(uintptr_t)16 = 1;
 	NEXT(CmdBeginRenderPass)(c, bi, sc);
@@ -262,13 +264,42 @@ static void VKAPI_CALL f_CmdClearAttachments(VkCommandBuffer c, uint32_t n, cons
 		*(volatile int *)(uintptr_t)16 = 1;
 	NEXT(CmdClearAttachments)(c, n, a, m, r);
 }
-/* texels.h 的错。都能用 GH_FIX 治好（TU_DEBUG 里有那个词就不错）：
+/* texels.h 的错。前面几种能用 GH_FIX 治好（TU_DEBUG 里有那个词就不错）：
      updrop = 隔一阵漏传一块；upshift = 有的块起点错开 3 列；junkshift = 同上，只在 TU_DEBUG 里有 a2djunk 时；
-     uplate = 有的块画完才传到（采样读到上一次的）；layer4、layer16 = 离屏层里有 16x4、16x16 的坏块；layergm = 同 layer4，只在分块时 */
+     uplate = 有的块画完才传到（采样读到上一次的）；layer4、layer16 = 离屏层里有 16x4、16x16 的坏块；layergm = 同 layer4，只在分块时。
+   GH_FIX 管不着的：uprand = 每次上传有 1/GH_RAND 的机会漏掉（每个进程的运气不同，按 GH_SEED 那个文件里数到第几个进程定，好重做）；
+     uponce = 前 GH_ONCE 个进程同 updrop，之后自己好了；spill = 只重画一条时，条的正下方 24x8 也被写了；half = 画到一半再上传的那种，
+     后一半才传的格子里有 16x4 的坏块 */
 static int bad_tex(const char *f)
 {
 	const char *fix = getenv("GH_FIX");
 	return fault(f) && tu("rplog") && !(fix && tu(fix));
+}
+/* 自己是第几个跑 texels.h 的进程，从 0 数 */
+static unsigned nth(void)
+{
+	static int n = -1;
+	const char *f = getenv("GH_SEED");
+	struct stat st;
+	int fd;
+	if (n >= 0 || !f)
+		return n < 0 ? 0 : (unsigned)n;
+	fd = (int)syscall(SYS_openat, AT_FDCWD, f, O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0600);
+	n = fstat(fd, &st) ? 0 : (int)st.st_size;
+	if (write(fd, "x", 1) < 0)
+		n = 0;
+	close(fd);
+	return (unsigned)n;
+}
+/* 1/GH_RAND 的机会 */
+static int unlucky(void)
+{
+	static uint32_t s;
+	const char *e = getenv("GH_RAND");
+	if (!s)
+		s = (nth() + 1) * 2654435761u | 1;
+	s ^= s << 13, s ^= s >> 17, s ^= s << 5;
+	return e && s % (uint32_t)atoi(e) == 0;
 }
 static struct { VkCommandBuffer c; VkBuffer b; VkImage i; VkBufferImageCopy r; } tardy[3];
 static void VKAPI_CALL f_CmdCopyBufferToImage(VkCommandBuffer c, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r)
@@ -276,8 +307,10 @@ static void VKAPI_CALL f_CmdCopyBufferToImage(VkCommandBuffer c, VkBuffer b, VkI
 	static unsigned count;
 	VkBufferImageCopy x[8];
 	memcpy(x, r, n * sizeof(*r));
+	if (fault("uprand") && tu("rplog") && unlucky() && !--n)
+		return;
 	if (++count % 701 == 700) {
-		if (bad_tex("updrop") && !--n)
+		if ((bad_tex("updrop") || (fault("uponce") && tu("rplog") && getenv("GH_ONCE") && nth() < (unsigned)atoi(getenv("GH_ONCE")))) && !--n)
 			return;
 		if (bad_tex("upshift") || (fault("junkshift") && tu("a2djunk")))
 			x[0].bufferOffset += r->imageExtent.width > 64 ? 0 : 3;
@@ -315,6 +348,24 @@ static void VKAPI_CALL f_CmdEndRenderPass(VkCommandBuffer c)
 				NEXT(CmdClearAttachments)(c, 1, &a, 1, &q);
 		}
 	in_layer.extent.width = 0;
+	if (rp_now.renderPass && (fault("spill") || fault("half"))) {
+		const VkRect2D a = rp_now.renderArea;
+		const int strip = a.offset.x || a.offset.y;
+		VkClearAttachment v = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = { 0.2f, 0.4f, 0.6f, 1 } };
+		/* 整张字形图贴在 (3,1826)，第 1、3、5、7… 格后一半才传 */
+		VkClearRect q = { { { 3 + 64 * 7 + 24, 1826 + 24 }, { 16, 4 } }, 0, 1 };
+		if (!strip && fault("half"))
+			NEXT(CmdClearAttachments)(c, 1, &v, 1, &q);
+		NEXT(CmdEndRenderPass)(c);
+		/* 条的下边落在那张字形图上：盖住的地方这一帧「画过」，只是被裁掉了 */
+		if (strip && fault("spill") && a.offset.y + a.extent.height >= 1840 && a.offset.y + a.extent.height < 2800) {
+			q.rect = rp_now.renderArea = (VkRect2D){ { a.offset.x + 100, a.offset.y + (int32_t)a.extent.height }, { 24, 8 } };
+			NEXT(CmdBeginRenderPass)(c, &rp_now, VK_SUBPASS_CONTENTS_INLINE);
+			NEXT(CmdClearAttachments)(c, 1, &v, 1, &q);
+			NEXT(CmdEndRenderPass)(c);
+		}
+		return;
+	}
 	NEXT(CmdEndRenderPass)(c);
 }
 static VkResult VKAPI_CALL f_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *i)

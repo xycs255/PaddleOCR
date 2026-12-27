@@ -187,7 +187,7 @@ private fun GpuResult(c: VmConfig, glyph: Boolean) {
         LinkButton("分享", { AppState.host.share(text(), rep.title()) }, pad = 0.dp)
       }
     }
-    ResultHead(rep.summary(), rep.corrupt() && glyph || rep.parts.any { it.state == GpuCheck.FAIL || it.state == GpuCheck.TIMEOUT }, "${relTime(rep.time)}，App ${rep.app}，${rep.vm}", rep.old)
+    ResultHead(rep.summary(), rep.troubled() || rep.parts.any { it.state == GpuCheck.FAIL || it.state == GpuCheck.TIMEOUT }, "${relTime(rep.time)}，App ${rep.app}，${rep.vm}", rep.old)
     rep.advice()?.let { Txt(it, Ty.Body, modifier = Modifier.padding(horizontal = Dim.Edge)) }
     ListGroup {
       rep.parts.forEachIndexed { n, i ->

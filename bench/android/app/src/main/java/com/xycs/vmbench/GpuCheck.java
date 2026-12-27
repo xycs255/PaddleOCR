@@ -36,7 +36,7 @@ final class GpuCheck {
   static final int PHONE = 0, VM = 1;
   static final String[] NAME = {"手机上", "虚拟机里"};
   /** 摘要里最多这么多字 */
-  static final int BUDGET = 5000, MIN_BUDGET = 1200;
+  static final int BUDGET = 5000, MIN_BUDGET = 1200, BRIEF = 800;
   private static final int MAX_LINES = 200, MAX_LAST = 8;
 
   /** 手机上那步 / 虚拟机那步最多这么久；虚拟机说测完以后再等这么久就停掉它。虚拟机里两个程序自己各有 60、120 秒的限制（vinit.c） */
@@ -69,31 +69,58 @@ final class GpuCheck {
   private static final Pattern KV = Pattern.compile("(?:^| )([a-z]+)=(\\S+)");
   private static final String[][] TEX_NAMES = {{"layer.sysmem", "离屏层（不分块）"}, {"glyph.sysmem", "字形图（不分块）"}, {"layer", "离屏层（分块）"}, {"glyph", "字形图（分块）"}};
 
-  /** 结论那一行里的一项；没有那一行、没有这一项都是空串 */
-  private static String texel(Part p, String key) {
+  /** 某一格那一行里的一项；没有那一行、没有这一项都是空串 */
+  private static String value(Part p, String step, String key) {
     for (String l : p.lines) {
       Matcher m = STEP.matcher(l);
-      if (!m.find() || !m.group(2).equals(TEXELS) || m.group(4) == null) continue;
+      if (!m.find() || !m.group(2).equals(step) || m.group(4) == null) continue;
       Matcher k = KV.matcher(m.group(4));
       while (k.find()) if (k.group(1).equals(key)) return k.group(2);
     }
     return "";
   }
 
-  /** 字形图那一步在哪一边怎么样了，一句话 */
-  private static String texels(int part, Part p) {
-    String info = texel(p, "info"), fix = texel(p, "fix"), who = NAME[part];
-    if (info.equals("clean")) return who + "没画错";
-    if (!info.equals("corrupt")) return who + "没测全";
-    StringBuilder b = new StringBuilder(who).append("画坏了：");
-    String[] bad = texel(p, "bad").split("/");
-    for (int i = 0; i < bad.length; i++) {
-      String n = bad[i];
-      for (String[] t : TEX_NAMES) if (t[0].equals(n)) n = t[1];
-      b.append(i > 0 ? "、" : "").append(n);
+  private static String texel(Part p, String key) {
+    return value(p, TEXELS, key);
+  }
+
+  /** 画坏了、卡死、崩溃、出错。没轮到、没测全的不算 */
+  private static boolean trouble(Part p) {
+    return texel(p, "info").equals("corrupt") || texel(p, "info").equals("failed");
+  }
+
+  private static String texName(String n) {
+    for (String[] t : TEX_NAMES) if (t[0].equals(n)) return t[1];
+    return n;
+  }
+
+  /** 画字和透明层那一步怎么样了，一句话 */
+  private static String texels(Part p) {
+    if (texel(p, "info").equals("clean")) return "没画错";
+    List<String> w = new ArrayList<>();
+    if (!texel(p, "bad").isEmpty()) {
+      List<String> l = new ArrayList<>();
+      for (String n : texel(p, "bad").split("/")) l.add(texName(n));
+      w.add("画坏了：" + String.join("、", l) + retried(p));
     }
-    if (!fix.isEmpty() && !fix.equals("none") && !fix.equals("untested")) b.append("，换成 ").append(fix.replace("/", "、").replaceAll("\\bsync\\b", "flushall,syncdraw")).append(" 重跑没坏");
-    return b.toString();
+    for (String[] k : new String[][] {{"hang", "画到一半卡死"}, {"crash", "画到一半崩溃"}, {"", "画的时候出错"}}) {
+      List<String> l = new ArrayList<>();
+      for (String n : texel(p, "err").split("/")) {
+        String i = value(p, "tiles." + n, "info");
+        if (!n.isEmpty() && (i.equals("hang") || i.equals("crash") ? i : "").equals(k[0])) l.add(texName(n));
+      }
+      if (!l.isEmpty()) w.add(k[1] + "：" + String.join("、", l));
+    }
+    return w.isEmpty() ? "没测全" : String.join("，另外", w);
+  }
+
+  /** 画坏了以后重跑的结果。原样也没再坏时，换什么都会「没坏」，不能说成有用（gpu-hello 那边的规矩见 texels.h 的 tx_need） */
+  private static String retried(Part p) {
+    String again = texel(p, "again"), fix = texel(p, "fix");
+    if (again.equals("clean")) return "，原样重跑没再坏，看不出换哪个有用";
+    if (!again.equals("corrupt") || fix.isEmpty()) return "";
+    if (!fix.matches("none|untested|unsure")) return "，换成 " + fix.replace("/", "、").replaceAll("\\bsync\\b", "flushall,syncdraw") + " 重跑没坏";
+    return texel(p, "untried").isEmpty() ? "，换了几种选项还是坏" : "，换选项重跑的画得不够多，看不出哪个有用";
   }
 
   /** 一个测试程序说的话：几项过、第一项没过的是谁 */
@@ -123,6 +150,8 @@ final class GpuCheck {
   /** 逐行喂，最后给出这一步的结果。读的线程喂、等的线程问，所以都同步 */
   static final class Judge {
     private final int part;
+    /** 是「字形图一分钟」：画坏了、没测全就是这一步没过。平常那项里只报情况 */
+    private final boolean glyph;
     private final Part r = new Part();
     private final Prog gpu = new Prog(), g2 = new Prog();
     private final List<String> last = new ArrayList<>();
@@ -131,7 +160,12 @@ final class GpuCheck {
     private int dropped;
 
     Judge(int part) {
+      this(part, false);
+    }
+
+    Judge(int part, boolean glyph) {
       this.part = part;
+      this.glyph = glyph;
     }
 
     synchronized void line(String raw) {
@@ -205,12 +239,27 @@ final class GpuCheck {
         if (end == CohostCheck.STUCK) w.add("测完了但关不了机");
         else if (part == PHONE && code != 0 && (w.isEmpty() || !gpu.done)) w.add(exit(code));
         else if (part == VM && !over && fatal == null) w.add("没等到测完就停了，" + exit(code));
+        if (glyph && (trouble(r) || w.isEmpty() && !texel(r, "info").equals("clean"))) w.add(0, texels(r));
         r.state = w.isEmpty() ? OK : FAIL;
       }
       r.why = w.isEmpty() ? "通过 " + (gpu.pass + g2.pass) + " 项" + (gpu.skip + g2.skip > 0 ? "，跳过 " + (gpu.skip + g2.skip) + " 项" : "") : String.join("；", w);
       if (dropped > 0) r.lines.add("（还有 " + dropped + " 行略）");
-      // 没跑起来时上面那几种行一行也没有，最后几行才说得清（比如链接器说缺哪个库）
-      if (r.state != OK) for (String l : last) if (!r.lines.contains(l)) r.lines.add("| " + l);
+      if (r.state != OK) tail();
+      return r;
+    }
+
+    /** 没跑起来时要留的那几种行一行也没有，最后几行才说得清（比如链接器说缺哪个库） */
+    private void tail() {
+      for (String l : last) if (!r.lines.contains(l)) r.lines.add("| " + l);
+    }
+
+    /** 没测完就停了（取消、App 没了）：收到的行都留着，已经画坏的说出来 */
+    synchronized Part partial(String why) {
+      closed = true;
+      List<String> bad = new ArrayList<>();
+      for (String[] t : TEX_NAMES) if (value(r, "tiles." + t[0], "info").equals("corrupt")) bad.add(t[1]);
+      r.why = why + (bad.isEmpty() ? "" : "。停之前已经画坏了：" + String.join("、", bad));
+      tail();
       return r;
     }
   }
@@ -260,6 +309,11 @@ final class GpuCheck {
       return glyph ? GLYPH_TITLE : TITLE;
     }
 
+    /** 有一边的字形图、离屏层画坏了、卡死、崩溃 */
+    boolean troubled() {
+      return trouble(parts[PHONE]) || trouble(parts[VM]);
+    }
+
     /** 有一边的字形图、离屏层画坏了 */
     boolean corrupt() {
       return texel(parts[PHONE], "info").equals("corrupt") || texel(parts[VM], "info").equals("corrupt");
@@ -282,8 +336,14 @@ final class GpuCheck {
       if (end.equals(CohostCheck.Report.RUN)) return "还在测";
       if (end.equals(CohostCheck.Report.CANCEL)) return "中途取消了，没做完";
       if (end.equals(CohostCheck.Report.KILLED)) return "中途 App 没了，没做完";
-      if (glyph) return passed() ? "各画了一分钟，字和透明层都没画错。只能说这样用没坏，不等于不会花" : texels(PHONE, parts[PHONE]) + "；" + texels(VM, parts[VM]);
+      if (glyph) return passed() ? "各画了一分钟，字和透明层都没画错。只能说这样用没坏，不等于不会花"
+          : NAME[PHONE] + texels(parts[PHONE]) + "；" + NAME[VM] + texels(parts[VM]);
       boolean p = parts[PHONE].state == OK, v = parts[VM].state == OK;
+      if (p && v && troubled()) {
+        List<String> l = new ArrayList<>();
+        for (int i = PHONE; i <= VM; i++) if (trouble(parts[i])) l.add(NAME[i] + texels(parts[i]));
+        return "两步都通过，但画字或透明层时不对：" + String.join("；", l);
+      }
       return p && v ? "两步都通过，可以到这台的设置里试「" + GpuPass.TITLE + "」"
           : p ? "驱动在手机上能用，虚拟机里没过：问题在转发或画面缓冲"
           : v ? "虚拟机里过了，手机上没过：多半是 App 自己碰不到某样东西，看下面的原因"
@@ -297,6 +357,7 @@ final class GpuCheck {
 
     /** 没过时给用户的下一步；不用说就是 null */
     String advice() {
+      if (!glyph && passed() && troubled()) return "点「复制」把结果发给开发者。有空再做一遍「" + GLYPH_TITLE + "」，看得更准";
       if (!bad()) return null;
       if (glyph) return "点「复制」把结果发给开发者" + (corrupt() ? "。平时用着也花的话，先换回兼容图形" : "");
       return DONT + (end.equals(CohostCheck.Report.KILLED) ? "。再测一次，还是这样就" : "；") + "点「复制」把结果发给开发者";
@@ -305,6 +366,11 @@ final class GpuCheck {
     /** 摘要里的内容（不带标题） */
     String section(int budget) {
       return text(Math.max(MIN_BUDGET, Math.min(BUDGET, budget)));
+    }
+
+    /** 「字形图一分钟」排在平常那份前面：这个版本测的、有问题的才多放几行，别的只放结论。room = 两份一共还能放多少 */
+    String glyphSection(int room, boolean other) {
+      return text(old || !troubled() ? BRIEF : Math.max(MIN_BUDGET, Math.min(2 * MIN_BUDGET, room - (other ? MIN_BUDGET : 0))));
     }
 
     /** 「复制 / 分享」的内容：不限字数 */
@@ -322,7 +388,7 @@ final class GpuCheck {
       if (!stats.isEmpty()) b.append("渲染器：").append(stats).append('\n');
       // 字数不够时从后面丢
       int left = 0;
-      for (int rank = 0; rank <= LAST_RANK; rank++) {
+      for (int rank = glyph ? -1 : 0; rank <= LAST_RANK; rank++) {
         for (String l : pick(rank)) {
           if (left > 0 || b.length() + l.length() + 1 > budget - 30) left++;
           else b.append(l).append('\n');
@@ -354,7 +420,7 @@ final class GpuCheck {
       List<String> l = new ArrayList<>();
       for (int i = 0; i < parts.length; i++)
         for (String s : parts[i].lines)
-          if (rank(s) == rank) l.add((i == PHONE ? "手机 " : "虚拟机 ") + s);
+          if ((glyph && s.contains(" " + TEXELS + " ") ? -1 : rank(s)) == rank) l.add((i == PHONE ? "手机 " : "虚拟机 ") + s);
       return l;
     }
 
@@ -461,12 +527,12 @@ final class GpuCheck {
     for (int i = PHONE; i <= VM; i++) {
       rep.cur = i;
       h.save(rep);
-      Judge j = new Judge(i);
+      Judge j = new Judge(i, rep.glyph);
       try {
         h.progress(i);
         rep.parts[i] = one(i, j);
       } catch (GuestShell.Cancelled | InterruptedException e) {
-        rep.parts[i].why = "取消了";
+        rep.parts[i] = j.partial("取消了");
         rep.end = CohostCheck.Report.CANCEL;
         h.save(rep);
         return rep;
@@ -482,6 +548,21 @@ final class GpuCheck {
     rep.end = CohostCheck.Report.DONE;
     h.save(rep);
     return rep;
+  }
+
+  /** App 没了、手机重启了：结果里没有正在做的那一步，它的完整日志里有。只看最后一段 */
+  static void recover(Report r, File log) {
+    if (!r.end.equals(CohostCheck.Report.KILLED) || r.cur < PHONE || r.cur > VM || r.parts[r.cur].state != SKIP || !r.parts[r.cur].lines.isEmpty() || !log.isFile()) return;
+    Judge j = new Judge(r.cur, r.glyph);
+    try (RandomAccessFile f = new RandomAccessFile(log, "r")) {
+      byte[] raw = new byte[(int) Math.min(f.length(), 128 << 10)];
+      f.seek(f.length() - raw.length);
+      f.readFully(raw);
+      for (String l : new String(raw, StandardCharsets.UTF_8).split("\n")) if (!l.startsWith("启动：")) j.line(l);
+    } catch (IOException e) {
+      return;
+    }
+    r.parts[r.cur] = j.partial(r.parts[r.cur].why);
   }
 
   static final int MAX_GFX = 16;

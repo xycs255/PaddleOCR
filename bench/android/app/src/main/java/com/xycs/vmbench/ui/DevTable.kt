@@ -252,7 +252,7 @@ internal val DEV: List<DevSection> = listOf(
     DevGo("vib", "试震动", "振动 触感 马达 没震", Ic.Pulse, { if (trying) "试着…" else if (engine.booted()) "从虚拟手机里震一下，再直接从手机震一下，看断在哪一段" else "开机后才能试" }, enabled = { engine.booted() && !trying }) { tryVibrate() },
     DevGo("slide", SlideTest.TITLE, "卡顿 帧率 流畅 掉帧", Ic.Gauge, { "App 自己上下滑 20 秒，看卡在哪一段；改设置前后各测一次就能比" }) { AppState.go(Route.SlideTest) },
     DevGo("gap", Gap.TITLE, "跑分 差距 慢几倍", Ic.Gauge, { if (engine.gap.busy) "测着…" else "同一套测试在手机和虚拟机里各做几遍，看每一项慢几倍（快速约四分钟）" }) { AppState.go(Route.Gap) },
-    DevGo("gpu", GpuCheck.TITLE, "显卡 直通 图形", Ic.Chip, { if (engine.gpuCheckBusy) "测着…" + GpuCheck.NAME[engine.gpuCheckPart] else "手机上和虚拟机里各画一遍，看这台手机能不能用 GPU 直通" }, needVm = true) {
+    DevGo("gpu", GpuCheck.TITLE, "显卡 直通 图形 字形图 花字 花屏 色块 一分钟", Ic.Chip, { if (engine.gpuCheckBusy) "测着…" + GpuCheck.NAME[engine.gpuCheckPart] else "手机上和虚拟机里各画一遍，看这台手机能不能用 GPU 直通。字偶尔花掉也在这里测" }, needVm = true) {
       AppState.go(Route.GpuCheck(it!!.id))
     },
     DevGo("kcheck", KernelCheck.TITLE, "kernel 内核", Ic.Chip, { if (engine.kernelCheckBusy) "测着…" else "开一次很短的虚拟机，看内核缺哪些安卓 10–17 要用的东西" }, needVm = true) { AppState.go(Route.KernelCheck(it!!.id)) },

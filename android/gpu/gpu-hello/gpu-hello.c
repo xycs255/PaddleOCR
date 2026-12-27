@@ -716,7 +716,7 @@ static int make_pipelines(void)
 		/* 上一帧对这张图的读写要先完；画完要能被采样、复制 */
 		VkSubpassDependency dep[2] = {
 			{ VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-			  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0 },
+			  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, 0 }, /* 几种通道写成一样，才能混着用同一批管线 */
 			{ 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, 0 },
 		};
@@ -732,7 +732,6 @@ static int make_pipelines(void)
 		VkDescriptorPoolCreateInfo dp = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 32, .poolSizeCount = 2, .pPoolSizes = ps };
 		TRY(vkCreateRenderPass(g.dev, &ri, NULL, &g.rp));
 		ad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, ad.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-		dep[0].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
 		TRY(vkCreateRenderPass(g.dev, &ri, NULL, &g.rp_load));
 		TRY(vkCreateDescriptorSetLayout(g.dev, &di, NULL, &g.dsl_tex));
 		di.pBindings = &bb;

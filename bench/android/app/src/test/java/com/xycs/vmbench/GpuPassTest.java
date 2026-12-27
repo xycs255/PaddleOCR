@@ -65,13 +65,13 @@ public class GpuPassTest {
   /** 填的词原样传给驱动，说明只加在后面。不说「和默认一样」：别的显卡默认不是这样 */
   @Test public void debugWordsAboutGmem() {
     assertEquals("gmem,resolvecntl", GpuPass.debug("gmem,resolvecntl"));
-    for (String same : new String[] {"gmem", "gmem,resolvecntl", "resolvecntl,gmem"})
+    for (String same : new String[] {"gmem", "gmem,resolvecntl", "resolvecntl,gmem", "gmem,resolvecntl,rpnote", "gmem,resolvecntl,a2dregs", "gmem,resolvecntl,noubwc"})
       assertTrue(same, GpuPass.debugShown(same).startsWith(same + "（强制分块渲染；看到花字"));
     assertEquals("sysmem（不分块，直接画到内存）", GpuPass.debugShown("sysmem"));
     assertTrue("sysmem 比 gmem 优先", GpuPass.debugShown("gmem,resolvecntl,sysmem").contains("不分块"));
     assertTrue(GpuPass.debugShown("noresolvecntl").contains("对照"));
     assertTrue(GpuPass.debugShown("gmem,resolvefull").contains("故意画坏"));
-    for (String other : new String[] {"", "nobin", "nobin,noubwc", "gmem,resolvecntl,rpnote", "log_skip_gmem_ops"}) assertEquals(other, GpuPass.debugShown(other));
+    for (String other : new String[] {"", "nobin", "nobin,noubwc", "resolvecntl,rpnote", "log_skip_gmem_ops"}) assertEquals(other, GpuPass.debugShown(other));
   }
 
   @Test public void whyNot() {
@@ -217,10 +217,16 @@ public class GpuPassTest {
 
   private static GpuCheck.Report glyphs(String[] phone, String[] vm) {
     GpuCheck.Report r = new GpuCheck.Report(1_700_000_000_000L, "172", "4 核 4096 MB", true);
-    r.parts[0] = judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, phone);
-    r.parts[1] = judge(GpuCheck.VM, CohostCheck.ENDED, 0, vm);
+    r.parts[0] = judged(GpuCheck.PHONE, phone);
+    r.parts[1] = judged(GpuCheck.VM, vm);
     r.end = CohostCheck.Report.DONE;
     return GpuCheck.Report.parse(r.toText());
+  }
+
+  private static GpuCheck.Part judged(int part, String... lines) {
+    GpuCheck.Judge j = new GpuCheck.Judge(part, true);
+    for (String l : lines) j.line(l);
+    return j.result(CohostCheck.ENDED, 0, 61_000);
   }
 
   @Test public void glyphMinuteOnlyClaimsWhatItSaw() {
@@ -238,10 +244,95 @@ public class GpuPassTest {
     assertTrue(r.summary(), !r.passed() && r.corrupt() && r.bad());
     assertEquals("手机上没画错；虚拟机里画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
     assertTrue(r.advice(), r.advice().contains("发给开发者") && r.advice().contains("兼容图形"));
+    // 画坏了的那一步不能标「通过」
+    assertEquals(GpuCheck.OK, r.parts[0].state);
+    assertEquals(GpuCheck.FAIL, r.parts[1].state);
+    assertEquals("画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.parts[1].why);
     // 字数不够：结论、原样再跑的、有用的在前，坏的那格也在
     String s = r.section(GpuCheck.MIN_BUDGET);
     assertTrue(s, s.length() <= GpuCheck.MIN_BUDGET && s.contains("虚拟机 " + TEX_BAD[7]) && s.contains("tiles.retry.again") && s.contains("tiles.retry.noubwc") && s.contains(TEX_BAD[1]));
     assertTrue(s, s.indexOf("tiles.texels SKIP") < s.indexOf("tiles.retry.again") && s.indexOf("tiles.retry.noubwc") < s.indexOf("tiles.layer SKIP"));
+  }
+
+  /** 原样重跑没再坏、画得不够多，都不能说哪个开关有用 */
+  @Test public void glyphMinuteDoesNotGuessWhatHelped() {
+    String[][] want = {
+        {"again=clean where=layer bad=layer fix=unsure", "画坏了：离屏层（分块），原样重跑没再坏，看不出换哪个有用"},
+        {"again=clean where=layer bad=layer fix=sysmem/noubwc", "画坏了：离屏层（分块），原样重跑没再坏，看不出换哪个有用"},
+        {"again=corrupt where=layer bad=layer fix=none", "画坏了：离屏层（分块），换了几种选项还是坏"},
+        {"again=corrupt where=atlas bad=glyph/glyph.sysmem fix=none untried=noubwc/sync", "画坏了：字形图（分块）、字形图（不分块），换选项重跑的画得不够多，看不出哪个有用"},
+        {"again=corrupt where=atlas bad=glyph.sysmem fix=gmem/sync/clearsync", "画坏了：字形图（不分块），换成 gmem、flushall,syncdraw、clearsync 重跑没坏"},
+        {"again=skip bad=layer fix=untested", "画坏了：离屏层（分块）"}, {"again=hang bad=layer fix=unsure", "画坏了：离屏层（分块）"}};
+    for (String[] w : want)
+      assertEquals(w[1], judged(GpuCheck.PHONE, "GPU load PASS", "GPU tiles.texels SKIP info=corrupt ok=3/4 ms=1 " + w[0], "GPU done pass=1 fail=0 skip=1").why);
+  }
+
+  /** 卡死、崩溃比花字还重：要说出来，那一步标没过 */
+  @Test public void glyphMinuteHangsAndCrashes() {
+    String[] dead = {"GPU load PASS entry=HMI", "GPU tiles.layer SKIP info=hang bins=1x2 frames=3 ms=6000 wait_ms=6000", "GPU tiles.glyph SKIP info=crash frames=1 ms=300 signal=11",
+        "GPU tiles.layer.sysmem SKIP info=skip frames=0 ms=0 reason=too_many_hangs", "GPU tiles.texels SKIP info=failed ok=0/2 ms=7000 beside=4 err=layer/glyph left=layer.sysmem/glyph.sysmem", "GPU done pass=1 fail=0 skip=1"};
+    GpuCheck.Report r = glyphs(dead, inVm(TEX_OK));
+    assertEquals("手机上画到一半卡死：离屏层（分块），另外画到一半崩溃：字形图（分块）；虚拟机里没画错", r.summary());
+    assertTrue(r.parts[0].why, r.parts[0].state == GpuCheck.FAIL && r.parts[0].why.startsWith("画到一半卡死：") && r.troubled() && !r.corrupt() && r.bad());
+    assertTrue(r.advice(), r.advice().contains("发给开发者"));
+    // 一边画坏一边出错；没轮到的不算出错，但也不算过
+    assertEquals("画坏了：离屏层（分块），另外画的时候出错：字形图（分块）", judged(GpuCheck.PHONE, "GPU load PASS", "GPU tiles.glyph SKIP info=failed frames=0 ms=9 err=x",
+        "GPU tiles.texels SKIP info=corrupt ok=0/2 ms=1 bad=layer err=glyph", "GPU done pass=1 fail=0 skip=1").why);
+    GpuCheck.Part p = judged(GpuCheck.PHONE, "GPU load PASS", "GPU tiles.texels SKIP info=partial ok=2/2 ms=1 left=layer/layer.sysmem", "GPU done pass=1 fail=0 skip=1");
+    assertTrue(p.why, p.state == GpuCheck.FAIL && p.why.equals("没测全"));
+  }
+
+  /** 平常那项里的画字部分画坏了：两步仍算通过，但结论里要说 */
+  @Test public void theUsualCheckMentionsGlyphs() {
+    GpuCheck.Report r = report(judge(0, CohostCheck.ENDED, 0, TEX_BAD), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
+    assertTrue(r.passed() && r.troubled() && !r.bad());
+    assertEquals("两步都通过，但画字或透明层时不对：手机上画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
+    assertTrue(r.advice(), r.advice().contains("复制") && r.advice().contains("字形图一分钟"));
+    r = report(judge(0, CohostCheck.ENDED, 0, TEX_OK), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
+    assertTrue(r.summary(), r.summary().startsWith("两步都通过，可以到") && r.advice() == null);
+  }
+
+  /** 画到一半取消、App 没了：已经画坏的不能丢 */
+  @Test public void glyphMinuteStoppedHalfway() throws Exception {
+    String bad = "GPU tiles.layer SKIP info=corrupt bins=1x2 frames=31 ms=700 where=layer grid=16x4";
+    Fake h = new Fake(echo("GPU load PASS", bad) + "exec sleep 30", echo(VM_OK));
+    h.cancelAfter = 1500;
+    GpuCheck k = new GpuCheck(h);
+    k.softMs = k.hardMs = 700;
+    k.tick = 20;
+    GpuCheck.Report r = k.run(new GpuCheck.Report(1, "172", "", true));
+    assertEquals(CohostCheck.Report.CANCEL, r.end);
+    assertEquals("取消了。停之前已经画坏了：离屏层（分块）", r.parts[0].why);
+    assertTrue(r.full(), r.parts[0].state == GpuCheck.SKIP && r.full().contains("手机 " + bad) && r.parts[1].lines.isEmpty());
+    // App 没了：盘上的结果里没有这一步，从它自己的日志里捡回来
+    File f = File.createTempFile("gpuglyph", ".log");
+    Files.write(f.toPath(), ("启动：/x --glyph-only\nGPU load PASS\n" + bad + "\n").getBytes(StandardCharsets.UTF_8));
+    r = new GpuCheck.Report(1, "172", "", true);
+    GpuCheck.recover(r, f);
+    assertTrue("还在测的不动", r.parts[0].lines.isEmpty());
+    GpuCheck.recover(r.settled(false), f);
+    assertTrue(r.parts[0].why, r.parts[0].why.contains("App 没了") && r.parts[0].why.endsWith("停之前已经画坏了：离屏层（分块）"));
+    assertTrue(r.full(), r.full().contains("手机 " + bad) && !r.full().contains("启动："));
+    f.delete();
+    r = new GpuCheck.Report(1, "172", "", true).settled(false);
+    GpuCheck.recover(r, f);
+    assertTrue(r.parts[0].why, r.parts[0].why.endsWith("手机重启了）") && r.parts[0].lines.isEmpty());
+  }
+
+  /** 摘要里字形图那份排在前面：有问题的才多占地方，两份挤的时候给平常那份留够 */
+  @Test public void glyphSectionShares() {
+    List<String> many = new ArrayList<>(Arrays.asList(TEX_BAD));
+    for (int i = 0; i < 40; i++) many.add(1, "GPU tiles.x" + i + " SKIP info=corrupt bins=1x2 frames=31 ms=700 where=layer grid=16x4 colors=5");
+    GpuCheck.Report bad = glyphs(many.toArray(new String[0]), inVm(TEX_BAD)), ok = glyphs(TEX_OK, inVm(TEX_OK));
+    int full = bad.glyphSection(9000, true).length();
+    assertTrue(full + "", full > 2000 && full <= 2400);
+    for (int room : new int[] {-500, 0, 2000}) assertTrue(bad.glyphSection(room, true).length() <= GpuCheck.MIN_BUDGET);
+    assertTrue(bad.glyphSection(3000, true).length() <= 1800);
+    bad.old = true;
+    for (GpuCheck.Report r : new GpuCheck.Report[] {ok, bad}) {
+      String s = r.glyphSection(9000, false);
+      assertTrue(s, s.length() <= GpuCheck.BRIEF && s.contains("手机 GPU tiles.texels ") && s.contains("虚拟机 GPU tiles.texels "));
+    }
   }
 
   @Test public void glyphMinuteNotFinished() {
@@ -249,7 +340,8 @@ public class GpuPassTest {
     assertTrue(r.summary(), !r.passed() && !r.corrupt() && r.summary().equals("手机上没测全；虚拟机里没画错"));
     // 普通的那份存盘格式不变，旧的也读得出来
     assertFalse(GpuCheck.Report.parse(new GpuCheck.Report(1, "171", "").toText()).glyph);
-    // 平时那一遍里字形图画错了：和分块对照表一样只报情况
+    assertTrue(r.parts[0].why, r.parts[0].why.startsWith("gpu-hello 1 项没过"));
+    // 平时那一遍里字形图画错了：和分块对照表一样只报情况，说在整份的结论里
     assertEquals(GpuCheck.OK, judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, TEX_BAD).state);
   }
 
@@ -266,7 +358,7 @@ public class GpuPassTest {
     for (String s : new String[] {"gmem,resolvecntl,rpnote,a2dregs,flushall,syncdraw", "sysmem,noubwc,a2dregs,clearsync,flushall,syncdraw,rpnote", "gmem,resolvecntl,noubwc,a2dregs,flushall,syncdraw,rpnote"})
       assertEquals(s, GpuPass.debug(s));
     assertTrue(GpuPass.debugShown("gmem,a2djunk").contains("只给测试用"));
-    assertEquals("gmem,a2dregs", GpuPass.debugShown("gmem,a2dregs"));
+    assertTrue(GpuPass.debugShown("sysmem,clearsync").contains("不分块"));
   }
 
   /** 累计的漏帧数按时间记，才分得清是开机时漏的 */
@@ -603,6 +695,9 @@ public class GpuPassTest {
     final String[] sh;
     final List<String> saved = new ArrayList<>(), kills = new ArrayList<>();
     int cancelAt = -1;
+    /** 开始这么多毫秒以后取消 */
+    long cancelAfter = Long.MAX_VALUE;
+    final long t0 = now();
 
     Fake(String phone, String vm) {
       sh = new String[] {phone, vm};
@@ -621,7 +716,7 @@ public class GpuPassTest {
       else p.destroy();
     }
     @Override public void progress(int p) throws IOException {
-      if (p == cancelAt) throw new GuestShell.Cancelled();
+      if (p == cancelAt || now() - t0 > cancelAfter) throw new GuestShell.Cancelled();
     }
     @Override public void save(GpuCheck.Report r) { saved.add(r.end + r.cur); }
     @Override public void line(int p, String l) {}

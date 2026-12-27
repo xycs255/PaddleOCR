@@ -537,7 +537,7 @@ public class GpuEngineTest {
   /** 「字形图一分钟」：同样的两步，参数多几个，结果和日志另存，不盖掉平常那份 */
   @Test public void theGlyphMinute() throws Exception {
     HostFacts.setReaderForTest(k -> "false");
-    String tex = "echo 'GPU tiles.texels SKIP info=corrupt ok=3/4 ms=9 bad=layer fix=noubwc'; ";
+    String tex = "echo 'GPU tiles.texels SKIP info=corrupt ok=3/4 ms=9 again=corrupt bad=layer fix=noubwc'; ";
     kernelIs("exit 1", VM_OK.replace("echo 'GPU done", tex + "echo 'GPU done"));
     e.setGpuMode(c, GpuPass.STD);
     assertTrue(e.gpuCheckRun(c, true));
@@ -553,6 +553,15 @@ public class GpuEngineTest {
     assertFalse(VmEngine.gpuCheckLog(c, GpuCheck.PHONE).exists());
     String d = e.digestNow(c);
     assertTrue(d, d.contains("==GPU 直通==") && d.contains("\n字形图一分钟 ") && d.contains("虚拟机 GPU tiles.texels SKIP info=corrupt"));
+    // 做到虚拟机那步时 App 没了：从它的完整日志里捡回来
+    GpuCheck.Report cut = new GpuCheck.Report(System.currentTimeMillis(), "172", "", true);
+    cut.cur = GpuCheck.VM;
+    File saved = new File(c.logs(), GpuCheck.GLYPH_FILE);
+    byte[] was = Files.readAllBytes(saved.toPath());
+    cut.save(saved);
+    r = VmEngine.gpuCheckReport(c, true);
+    assertTrue(r.full(), r.end.equals(CohostCheck.Report.KILLED) && r.full().contains("虚拟机 GPU tiles.texels SKIP info=corrupt"));
+    Files.write(saved.toPath(), was);
     // 再做平常那项：两份都在
     kernelIs("exit 1", VM_OK);
     assertTrue(e.gpuCheckRun(c));

@@ -4,9 +4,10 @@
      layer：离屏的透明层。同一块内存反复换着用（先留下别的垃圾），建一张宽度不对齐、高六十来行的图，清成透明、只画一小条，再贴到底图上。
             整个和部分 renderArea，loadOp 的 CLEAR、LOAD、DONT_CARE 都有，只用规范说结果是确定的组合。
    两种都在分块和不分块下各跑一遍，和 CPU 自己合成的底稿逐像素比。坏了就地弄清是图写坏了（where=atlas / layer）还是读的时候出的错
-   （where=sample），再原样重跑、逐个开调试选项重跑。只报情况，没有 FAIL。只由 gpu-hello.c 包含，在 matrix.h 后面。
+   （where=sample）、还是没让画的地方被盖了（where=outside），再原样重跑、逐个开调试选项重跑。只报情况，没有 FAIL。
+   只由 gpu-hello.c 包含，在 matrix.h 后面。
 
-   这是偶尔才出的毛病：全对只能说「这样用、这么久没坏」。重跑的要画够三倍的帧数还没坏才记 clean。
+   这是偶尔才出的毛病：全对只能说「这样用、这么久没坏」。哪个选项有用也一样要小心，见 tx_need。
 
    进程和对照表一样：管事的加载驱动之前就 fork 好，每一项另 fork 一个干活的。 */
 
@@ -16,14 +17,16 @@ enum { K_GLYPH, K_LAYER };
 struct txrun {
 	struct mxrun m;
 	int kind, gm;   /* gm：强制分块，否则强制不分块 */
-	int need;       /* 重跑的：画够这么多帧才算好 */
-	int frames, first; /* 画了几帧；第几帧坏的（从 1 数） */
+	int frames;     /* 画了几帧；坏了就停在那一帧 */
 	int64_t until;
+	/* 重跑的：好几次合起来算。坏了几次、跑了几次、要画够几帧不坏才算有用 */
+	bool retry;
+	int hits, runs, need;
 };
 static struct tx {
 	atomic_int n, done;
 	int64_t t0;
-	struct txrun r[TX_RUNS];
+	struct txrun r[TX_RUNS], tmp; /* tmp：重跑的一次，跑完并进 r 里那一项 */
 } *tx;
 static struct { pid_t pid; int go; } txp = { -1, -1 };
 
@@ -42,12 +45,16 @@ static uint32_t mix(uint32_t v) { v = (v ^ (v >> 15)) * 2246822519u; return v ^ 
 struct qpush { float dst[4], src[4], screen[2], tex[2]; uint32_t mode; };
 /* 给人采样的图，now = 里面现在应该是什么 */
 struct tex { struct img im; uint32_t bpp; uint8_t *now; VkDescriptorSet ds; };
-struct quad { struct tex *t; int x, y, w, h, sx, sy; };
+/* x0..y1：在屏幕上真画了的那部分（扣掉裁剪范围）；nu：画它的时候这一帧传过几块了 */
+struct quad { struct tex *t; int x, y, sx, sy, x0, y0, x1, y1, nu; };
 static struct txw {
 	VkPipelineLayout pl;
 	VkPipeline opaque, over;
 	VkRenderPass rp_keep, rp_dc; /* 清成一种颜色但区域以外留着；不管原来的内容 */
 	VkDescriptorPool pool;
+	/* 画一种颜色时绑的 1x1 小图：着色器总会采样一次，绑正在画的那张就成了边画边读自己，规范不许 */
+	struct img blank;
+	VkDescriptorSet blank_ds;
 	struct img im[MAXI];
 	struct buf b[MAXI];
 	VkSubresourceLayout sl[MAXI];
@@ -60,7 +67,8 @@ static struct txw {
 	VkRect2D clip;
 	/* 这一帧画了哪些方块，坏了要查是哪个 */
 	struct quad q[MAXI][600];
-	int nq[MAXI], slot;
+	int nq[MAXI], nu, slot;
+	VkRect2D area[MAXI]; /* 这一帧让画的范围，外面的不该动 */
 } T;
 
 static uint32_t texel(const struct tex *t, const uint8_t *d, int x, int y)
@@ -73,7 +81,7 @@ static uint32_t texel(const struct tex *t, const uint8_t *d, int x, int y)
 }
 
 /* t = NULL：一种颜色。over：按透明度叠上去（只用全透明和不透明，结果是准的） */
-static void quad(struct tex *t, bool over, int x, int y, int w, int h, int sx, int sy, uint32_t color, VkDescriptorSet any)
+static void quad(struct tex *t, bool over, int x, int y, int w, int h, int sx, int sy, uint32_t color)
 {
 	struct qpush p = { { (float)x, (float)y, (float)w, (float)h }, { (float)sx, (float)sy, (float)w, (float)h }, { (float)T.pw, (float)T.ph }, { 1, 1 }, 2 };
 	const int x0 = x > T.clip.offset.x ? x : T.clip.offset.x, y0 = y > T.clip.offset.y ? y : T.clip.offset.y,
@@ -86,11 +94,11 @@ static void quad(struct tex *t, bool over, int x, int y, int w, int h, int sx, i
 	if (x0 >= x1 || y0 >= y1)
 		return;
 	vkCmdBindPipeline(T.c, VK_PIPELINE_BIND_POINT_GRAPHICS, over ? T.over : T.opaque);
-	vkCmdBindDescriptorSets(T.c, VK_PIPELINE_BIND_POINT_GRAPHICS, T.pl, 0, 1, t ? &t->ds : &any, 0, NULL);
+	vkCmdBindDescriptorSets(T.c, VK_PIPELINE_BIND_POINT_GRAPHICS, T.pl, 0, 1, t ? &t->ds : &T.blank_ds, 0, NULL);
 	vkCmdPushConstants(T.c, T.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(p), &p);
 	vkCmdDraw(T.c, 6, 1, 0, 0);
 	if (T.px == T.scr[T.slot] && T.nq[T.slot] < (int)ARRAY(T.q[0]))
-		T.q[T.slot][T.nq[T.slot]++] = (struct quad){ t, x, y, w, h, sx, sy };
+		T.q[T.slot][T.nq[T.slot]++] = (struct quad){ t, x, y, sx, sy, x0, y0, x1, y1, T.nu };
 	for (int j = y0; j < y1; j++) {
 		uint32_t *d = T.px + (size_t)j * T.pw;
 		for (int i = x0; i < x1; i++) {
@@ -183,7 +191,18 @@ static int tx_up(int n)
 		if (!(T.scr[i] = calloc(TX_W * 4, TX_H)))
 			FAILF("err=host_oom");
 	}
-	return 0;
+	if (new_img(&T.blank, 1, 1) || new_set(&T.blank_ds, g.dsl_tex, T.blank.v, VK_NULL_HANDLE) || begin(T.look))
+		goto out;
+	{
+		const VkClearColorValue z = { { 0 } };
+		const VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		img_barrier(T.look, T.blank.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			    VK_ACCESS_TRANSFER_WRITE_BIT);
+		vkCmdClearColorImage(T.look, T.blank.i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
+		img_barrier(T.look, T.blank.i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+	}
+	return run(T.look, NULL);
 out:
 	return -1;
 }
@@ -216,6 +235,11 @@ static uint32_t screen_px(int i, int x, int y)
 	memcpy(&v, (uint8_t *)T.b[i].p + T.sl[i].offset + (size_t)y * T.sl[i].rowPitch + (size_t)x * 4, 4);
 	return v;
 }
+static bool bad_px(int i, int x, int y) { return screen_px(i, x, y) != T.scr[i][(size_t)y * TX_W + (size_t)x]; }
+static bool inside(VkRect2D a, int x, int y)
+{
+	return x >= a.offset.x && y >= a.offset.y && x < a.offset.x + (int)a.extent.width && y < a.offset.y + (int)a.extent.height;
+}
 /* 和底稿比 a 这一块。返回坏了几个，第一个在哪 */
 static uint32_t differ(int i, VkRect2D a, int *bx, int *by)
 {
@@ -224,7 +248,7 @@ static uint32_t differ(int i, VkRect2D a, int *bx, int *by)
 		if (!memcmp((uint8_t *)T.b[i].p + T.sl[i].offset + (size_t)y * T.sl[i].rowPitch + (size_t)a.offset.x * 4, T.scr[i] + (size_t)y * TX_W + a.offset.x, a.extent.width * 4))
 			continue;
 		for (int x = a.offset.x; x < a.offset.x + (int)a.extent.width; x++)
-			if (screen_px(i, x, y) != T.scr[i][(size_t)y * TX_W + (size_t)x] && !bad++)
+			if (bad_px(i, x, y) && !bad++)
 				*bx = x, *by = y;
 	}
 	return bad;
@@ -362,13 +386,13 @@ static void text(int slot, int from, int at)
 	for (int i = from; i < G.nu[slot]; i++) {
 		const struct urect *u = &G.u[slot][i];
 		const int k = (at + i) % 532;
-		quad(u->t, false, 1 + k % 19 * 65 + i % 3, k / 19 * 65 + i % 5, u->w > 192 ? 192 : u->w, u->h, u->x, u->y, 0, VK_NULL_HANDLE);
+		quad(u->t, false, 1 + k % 19 * 65 + i % 3, k / 19 * 65 + i % 5, u->w > 192 ? 192 : u->w, u->h, u->x, u->y, 0);
 	}
 }
 static void sheets(void)
 {
-	quad(&G.a, false, 3, TEXT_H + 2, ATLAS, ATLAS, 0, 0, 0, VK_NULL_HANDLE);
-	quad(&G.s, false, 1035, TEXT_H + 11, SMALL, SMALL, 0, 0, 0, VK_NULL_HANDLE);
+	quad(&G.a, false, 3, TEXT_H + 2, ATLAS, ATLAS, 0, 0, 0);
+	quad(&G.s, false, 1035, TEXT_H + 11, SMALL, SMALL, 0, 0, 0);
 }
 
 static const char *const modes[] = { "full", "strip", "pause" };
@@ -384,10 +408,12 @@ static int glyph_frame(int slot, uint32_t frame)
 	if (begin(T.c))
 		return -1;
 	uploads(slot, frame, mode == 2 ? 1 : 0, !frame);
+	T.nu = G.nu[slot], T.area[slot] = a;
 	if (mode == 1) {
 		a = (VkRect2D){ { 1 + (int)rnd(200), (int)rnd(TX_H - 700) }, { 700 + rnd(390), 101 + rnd(500) } };
+		T.area[slot] = a;
 		pass_begin(g.rp_load, &T.im[slot], T.scr[slot], a, 0);
-		quad(NULL, false, 0, 0, TX_W, TX_H, 0, 0, bg, G.a.ds);
+		quad(NULL, false, 0, 0, TX_W, TX_H, 0, 0, bg);
 	} else {
 		pass_begin(g.rp, &T.im[slot], T.scr[slot], a, bg);
 	}
@@ -397,6 +423,7 @@ static int glyph_frame(int slot, uint32_t frame)
 	if (mode == 2) {
 		n = G.nu[slot];
 		uploads(slot, frame, 2, false);
+		T.nu = G.nu[slot];
 		pass_begin(g.rp_load, &T.im[slot], T.scr[slot], a, 0);
 		text(slot, n, at);
 		vkCmdEndRenderPass(T.c);
@@ -411,90 +438,107 @@ out:
 	return -1;
 }
 
-/* 坏了：屏幕第一个坏点是哪个方块、图里的哪一块、像什么；图现在是不是坏的（抄出来看一次，用着色器再读一次）。写进 why */
+/* 坏了：屏幕第一个坏点是哪个方块、图里的哪一块、像什么；图现在是不是坏的（抄出来看一次，用着色器再读一次）。写进 why。
+   和底稿（T.scr）比，不和图比：画到一半再上传的那种帧，前一半画的方块里本来就该是上传以前的内容 */
 static void glyph_autopsy(int slot, uint32_t frame, uint32_t bad, int bx, int by)
 {
+	const char *const mode = modes[frame < MAXI ? 0 : (frame + frame / 3) % 3];
+	const VkRect2D area = T.area[slot];
 	const struct quad *q = NULL;
 	const struct urect *u = NULL;
 	const char *where = "unknown", *how = "other";
 	const uint8_t *old, *cur, *now;
 	char shift[32] = "";
-	int sx, sy, x0, y0, w, h, dx = 0, dy = 0;
-	uint32_t n = 0, stale = 0, best = 0, best_n = 1;
+	int sx, sy, x0, y0, x1, y1, ix, iy, dx = 0, dy = 0, l = TX_W, t = TX_H, r = 0, b = 0;
+	uint32_t n = 0, stale = 0, best = 0, best_n = 1, out = 0;
+	/* 只重画一条的：条以外的不该动。那里坏了是写回（或者清除）盖过了头，和图、采样都没关系 */
+	for (int y = 0; y < TX_H; y++)
+		for (int x = 0; x < TX_W; x++)
+			if (!inside(area, x, y) && bad_px(slot, x, y) && !out++)
+				bx = x, by = y;
+	if (out) {
+		snprintf(why, sizeof(why), "where=outside bad=%u out=%u at=%d:%d area=%d:%d+%ux%u mode=%s", bad, out, bx, by, area.offset.x, area.offset.y, area.extent.width, area.extent.height, mode);
+		return;
+	}
 	for (int i = T.nq[slot]; i-- > 0 && !q;)
-		if (bx >= T.q[slot][i].x && by >= T.q[slot][i].y && bx < T.q[slot][i].x + T.q[slot][i].w && by < T.q[slot][i].y + T.q[slot][i].h)
+		if (bx >= T.q[slot][i].x0 && by >= T.q[slot][i].y0 && bx < T.q[slot][i].x1 && by < T.q[slot][i].y1)
 			q = &T.q[slot][i];
 	if (!q || !q->t) {
-		snprintf(why, sizeof(why), "where=screen bad=%u at=%d:%d mode=%s", bad, bx, by, modes[frame < MAXI ? 0 : (frame + frame / 3) % 3]);
+		snprintf(why, sizeof(why), "where=screen bad=%u at=%d:%d mode=%s", bad, bx, by, mode);
 		return;
 	}
 	old = q->t == &G.a ? G.a0[slot] : G.s0[slot], cur = q->t == &G.a ? G.a1[slot] : G.s1[slot], now = q->t->now;
-	sx = q->sx + bx - q->x, sy = q->sy + by - q->y;
-	for (int i = 0; i < G.nu[slot] && !u; i++)
+	/* 屏幕坐标加上它就是图里的坐标 */
+	ix = q->sx - q->x, iy = q->sy - q->y;
+	sx = bx + ix, sy = by + iy;
+	for (int i = 0; i < q->nu && !u; i++)
 		if (G.u[slot][i].t == q->t && sx >= G.u[slot][i].x && sy >= G.u[slot][i].y && sx < G.u[slot][i].x + G.u[slot][i].w && sy < G.u[slot][i].y + G.u[slot][i].h)
 			u = &G.u[slot][i];
-	/* 只看这一块（没传过的地方：坏点周围 32x32）；在屏幕上露出来的那部分 */
-	x0 = u ? u->x : sx, y0 = u ? u->y : sy, w = u ? u->w : 32, h = u ? u->h : 32;
-	if (x0 < q->sx)
-		w -= q->sx - x0, x0 = q->sx;
-	if (y0 < q->sy)
-		h -= q->sy - y0, y0 = q->sy;
-	w = x0 + w > q->sx + q->w ? q->sx + q->w - x0 : w, h = y0 + h > q->sy + q->h ? q->sy + q->h - y0 : h;
-#define SEEN(x, y) screen_px(slot, q->x + (x) - q->sx, q->y + (y) - q->sy)
-	for (int y = y0; y < y0 + h; y++)
-		for (int x = x0; x < x0 + w; x++)
-			if (SEEN(x, y) != texel(q->t, cur, x, y))
-				n++, stale += SEEN(x, y) == texel(q->t, old, x, y);
+	/* 只看这一块（画之前没传过的地方：坏点周围 32x32）里真画了的那部分，屏幕坐标 */
+	x0 = u ? u->x - ix : bx, y0 = u ? u->y - iy : by, x1 = x0 + (u ? u->w : 32), y1 = y0 + (u ? u->h : 32);
+	x0 = x0 < q->x0 ? q->x0 : x0, y0 = y0 < q->y0 ? q->y0 : y0, x1 = x1 > q->x1 ? q->x1 : x1, y1 = y1 > q->y1 ? q->y1 : y1;
+	for (int y = y0; y < y1; y++)
+		for (int x = x0; x < x1; x++)
+			if (bad_px(slot, x, y)) {
+				n++, stale += screen_px(slot, x, y) == texel(q->t, old, x + ix, y + iy);
+				l = x < l ? x : l, t = y < t ? y : t, r = x >= r ? x + 1 : r, b = y >= b ? y + 1 : b;
+			}
+	/* 整块错开：坏的那一片里，连碰巧对的像素也要能用同一个错位说通 */
 	for (int j = -12; j <= 12 && u; j++)
 		for (int i = -12; i <= 12; i++) {
 			uint32_t hit = 0, all = 0;
-			for (int y = y0; y < y0 + h; y++)
-				for (int x = x0; x < x0 + w; x++)
-					if (x + i >= u->x && x + i < u->x + u->w && y + j >= u->y && y + j < u->y + u->h)
-						all++, hit += SEEN(x, y) == texel(q->t, cur, x + i, y + j);
+			for (int y = t; y < b; y++)
+				for (int x = l; x < r; x++)
+					if (x + i >= x0 && x + i < x1 && y + j >= y0 && y + j < y1)
+						all++, hit += screen_px(slot, x, y) == T.scr[slot][(size_t)(y + j) * TX_W + (size_t)(x + i)];
 			if ((i || j) && all >= 32 && (uint64_t)hit * best_n > (uint64_t)best * all)
 				best = hit, best_n = all, dx = i, dy = j;
 		}
-#undef SEEN
 	if (n && stale * 10 >= n * 9)
 		how = "stale"; /* 就是这次上传以前的内容 */
 	else if (best * 10 >= best_n * 9)
 		how = "shift", snprintf(shift, sizeof(shift), " shift=%+d:%+d", dx, dy);
 	else if (!u)
-		how = "idle"; /* 这一帧没人往这里传 */
-	/* 后面的帧又传过这里，就说不准了 */
+		how = "idle"; /* 这一帧到画它为止，没人往这里传 */
+	/* 下面都是图里的坐标 */
+	x0 += ix, x1 += ix, y0 += iy, y1 += iy;
 	{
+		/* 画完它以后又有人传过这里（这一帧的后一半，或者后面的帧），就说不准了 */
 		bool same = true;
-		for (int y = y0; y < y0 + h && same; y++)
-			for (int x = x0; x < x0 + w && same; x++)
+		for (int i = q->nu; i < G.nu[slot]; i++) {
+			const struct urect *v = &G.u[slot][i];
+			same = same && (v->t != q->t || v->x >= x1 || v->y >= y1 || v->x + v->w <= x0 || v->y + v->h <= y0);
+		}
+		for (int y = y0; y < y1 && same; y++)
+			for (int x = x0; x < x1 && same; x++)
 				same = texel(q->t, cur, x, y) == texel(q->t, now, x, y);
 		if (same && !begin(T.look)) {
-			struct tex *t = q->t;
-			VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { t->im.w, t->im.h, 1 } };
-			const VkRect2D part = { { x0, y0 }, { (uint32_t)w, (uint32_t)h } };
+			struct tex *tex = q->t;
+			VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { tex->im.w, tex->im.h, 1 } };
+			const VkRect2D part = { { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
 			bool copy_bad = false, read_bad = false;
 			int ax, ay;
 			/* 图不大于屏幕：贴在左上角，屏幕坐标就是图的坐标。底稿也这么画，所以要先看完屏幕 */
 			T.c = T.look, T.slot = slot;
 			pass_begin(g.rp, &T.im[slot], T.scr[slot], whole(&T.im[slot]), 0);
-			quad(t, false, 0, 0, (int)t->im.w, (int)t->im.h, 0, 0, 0, VK_NULL_HANDLE);
+			quad(tex, false, 0, 0, (int)tex->im.w, (int)tex->im.h, 0, 0, 0);
 			vkCmdEndRenderPass(T.c);
 			to_host(T.c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-			img_barrier(T.c, t->im.i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			img_barrier(T.c, tex->im.i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
 				    VK_ACCESS_TRANSFER_READ_BIT);
-			vkCmdCopyImageToBuffer(T.c, t->im.i, VK_IMAGE_LAYOUT_GENERAL, G.out.b, 1, &c);
+			vkCmdCopyImageToBuffer(T.c, tex->im.i, VK_IMAGE_LAYOUT_GENERAL, G.out.b, 1, &c);
 			to_host(T.c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 			if (!run(T.look, NULL) && !for_cpu(&G.out) && !for_cpu(&T.b[slot])) {
 				read_bad = differ(slot, part, &ax, &ay) != 0;
-				for (int y = y0; y < y0 + h && !copy_bad; y++)
-					for (int x = x0; x < x0 + w && !copy_bad; x++)
-						copy_bad = texel(t, G.out.p, x, y) != texel(t, now, x, y);
+				for (int y = y0; y < y1 && !copy_bad; y++)
+					for (int x = x0; x < x1 && !copy_bad; x++)
+						copy_bad = texel(tex, G.out.p, x, y) != texel(tex, now, x, y);
 				where = read_bad && copy_bad ? "atlas" : read_bad ? "read" : copy_bad ? "copy" : "sample";
 			}
 		}
 	}
-	snprintf(why, sizeof(why), "where=%s why=%s%s tex=%s bad=%u part=%u at=%d:%d in=%d:%d+%dx%d mode=%s", where, how, shift, q->t == &G.a ? "r8" : "rgba", bad, n, bx, by, x0, y0, w, h,
-		 modes[frame < MAXI ? 0 : (frame + frame / 3) % 3]);
+	snprintf(why, sizeof(why), "where=%s why=%s%s tex=%s bad=%u part=%u at=%d:%d in=%d:%d+%dx%d mode=%s", where, how, shift, q->t == &G.a ? "r8" : "rgba", bad, n, bx, by, x0, y0, x1 - x0,
+		 y1 - y0, mode);
 }
 
 static int glyph_up(void)
@@ -585,12 +629,12 @@ static void all_barrier(void)
 }
 
 /* 往这张层里画一小条和两个小块，都落在 a 里 */
-static void layer_ink(VkRect2D a, VkDescriptorSet any)
+static void layer_ink(VkRect2D a)
 {
 	const int w = (int)a.extent.width, h = (int)a.extent.height, x = a.offset.x, y = a.offset.y;
-	quad(NULL, false, x + w / 3, y + h / 3, 40 + (int)rnd(200), 3 + (int)rnd(9), 0, 0, 0xFF000000u | mix(rnd(1u << 24)) >> 8, any);
-	quad(NULL, false, x + (int)rnd((uint32_t)w - 20), y + (int)rnd((uint32_t)h - 12), 17, 11, 0, 0, 0xFFFFFFFFu, any);
-	quad(NULL, false, x + 1, y + 1, 5, 7, 0, 0, 0xFF2040E0u, any);
+	quad(NULL, false, x + w / 3, y + h / 3, 40 + (int)rnd(200), 3 + (int)rnd(9), 0, 0, 0xFF000000u | mix(rnd(1u << 24)) >> 8);
+	quad(NULL, false, x + (int)rnd((uint32_t)w - 20), y + (int)rnd((uint32_t)h - 12), 17, 11, 0, 0, 0xFFFFFFFFu);
+	quad(NULL, false, x + 1, y + 1, 5, 7, 0, 0, 0xFF2040E0u);
 }
 
 static void layer_make(int i, uint32_t frame)
@@ -621,7 +665,7 @@ static void layer_make(int i, uint32_t frame)
 		break;
 	case 2: /* 不管原来的，自己把整张画成透明 */
 		pass_begin(T.rp_dc, &t->im, L.px[i], all, 0);
-		quad(NULL, false, 0, 0, (int)t->im.w, (int)t->im.h, 0, 0, 0, t->ds);
+		quad(NULL, false, 0, 0, (int)t->im.w, (int)t->im.h, 0, 0, 0);
 		break;
 	case 3:
 		pass_begin(g.rp_load, &t->im, L.px[i], part, 0);
@@ -631,7 +675,7 @@ static void layer_make(int i, uint32_t frame)
 		break;
 	case 5:
 		pass_begin(T.rp_dc, &t->im, L.px[i], part, 0);
-		quad(NULL, false, part.offset.x, part.offset.y, (int)part.extent.width, (int)part.extent.height, 0, 0, 0, t->ds);
+		quad(NULL, false, part.offset.x, part.offset.y, (int)part.extent.width, (int)part.extent.height, 0, 0, 0);
 		break;
 	default: { /* 渲染中途清 */
 		VkClearAttachment ca = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
@@ -641,7 +685,7 @@ static void layer_make(int i, uint32_t frame)
 		paint(t->im.w, t->im.h, all, 0);
 	}
 	}
-	layer_ink(T.clip, t->ds);
+	layer_ink(T.clip);
 	vkCmdEndRenderPass(T.c);
 }
 
@@ -649,9 +693,9 @@ static void layer_make(int i, uint32_t frame)
 static void layer_compose(uint32_t frame)
 {
 	pass_begin(g.rp, &T.im[0], T.scr[0], whole(&T.im[0]), 0xFF604020u | (frame & 31));
-	quad(NULL, false, 0, 700, TX_W, 1100, 0, 0, 0xFF207050u, L.t[0].ds);
+	quad(NULL, false, 0, 700, TX_W, 1100, 0, 0, 0xFF207050u);
 	for (int i = 0; i < NLAYER; i++)
-		quad(&L.t[i], true, L.x[i], L.y[i], (int)L.t[i].im.w, (int)L.t[i].im.h, 0, 0, 0, VK_NULL_HANDLE);
+		quad(&L.t[i], true, L.x[i], L.y[i], (int)L.t[i].im.w, (int)L.t[i].im.h, 0, 0, 0);
 	vkCmdEndRenderPass(T.c);
 }
 
@@ -757,7 +801,7 @@ static void tx_run(struct txrun *r)
 		goto out;
 	}
 	/* 至少每种帧、每种写法各一次 */
-	while (!bad && (f < (r->kind == K_GLYPH ? MAXI * 2 : 2) || (now_ns() < r->until && (!r->need || f < r->need)))) {
+	while (!bad && (f < (r->kind == K_GLYPH ? MAXI * 2 : 2) || now_ns() < r->until)) {
 		for (int i = 0; i < n; i++)
 			if (r->kind == K_GLYPH ? glyph_frame(i, (uint32_t)(f + i)) : layer_frame((uint32_t)f))
 				goto out;
@@ -773,7 +817,6 @@ static void tx_run(struct txrun *r)
 		for (int i = 0; i < n && !bad; i++) {
 			f++;
 			if ((bad = differ(i, whole(&T.im[i]), &x, &y))) {
-				r->first = f;
 				if (r->kind == K_GLYPH)
 					glyph_autopsy(i, (uint32_t)f - 1, bad, x, y);
 				else
@@ -790,10 +833,8 @@ static void tx_run(struct txrun *r)
 	h = (int)strlen(why);
 	if (ver == V_CLEAN && r->gm && r->m.bw < 0)
 		ver = V_SYSMEM; /* 要它分块，它没分 */
-	else if (ver == V_CLEAN && r->kind == K_LAYER && r->m.lay && r->m.lay != 'u' && !strstr(r->m.tu, "noubwc"))
+	else if (ver == V_CLEAN && !r->retry && r->kind == K_LAYER && r->m.lay && r->m.lay != 'u' && !strstr(r->m.tu, "noubwc"))
 		ver = V_SKIP, h = snprintf(why, sizeof(why), "reason=not_ubwc");
-	else if (ver == V_CLEAN && r->need && f < r->need)
-		ver = V_SKIP, h = snprintf(why, sizeof(why), "reason=too_short need=%d", r->need);
 	if (r->kind == K_GLYPH && !bad)
 		h += snprintf(why + h, sizeof(why) - (size_t)h, "%suploads=%ld", h ? " " : "", G.ups);
 	goto out;
@@ -849,7 +890,7 @@ static void tx_one(const char *path, struct txrun *r, int64_t until)
 	pid_t w;
 	int64_t mark = now_ns();
 	r->until = until;
-	if (stuck >= 2 || until - mark < (int64_t)opt_glyph_ms * 1000000 / 50) {
+	if (stuck >= 2 || until - mark < (int64_t)(opt_glyph_ms / 50 < 300 ? opt_glyph_ms / 50 : 300) * 1000000) {
 		give_up(&r->m, V_SKIP, stuck >= 2 ? "reason=too_many_hangs" : "reason=time", 0);
 		return;
 	}
@@ -885,15 +926,111 @@ static void tx_one(const char *path, struct txrun *r, int64_t until)
 	}
 }
 
-/* 坏了以后重跑的。mode = 换成另一种（分块 / 不分块） */
+/* ---- 坏了以后重跑 ---- */
+/* 换的开关。mode = 换成另一种（分块 / 不分块） */
 static const struct { const char *name, *tu; bool mode, sysmem_only; } tries[] = {
-	{ "again", "", false, false },
 	{ "mode", "", true, false },
 	{ "noubwc", "noubwc", false, false },
 	{ "a2dregs", "a2dregs", false, false },
 	{ "sync", "flushall,syncdraw", false, false },
 	{ "clearsync", "clearsync", false, true }, /* 只管不分块时的清除 */
 };
+
+/* 毛病是碰运气出的，没用的开关也会碰巧不坏。原样重跑画了 frames 帧、坏了 hits 次，带着开关要画多少帧都不坏才算它有用？
+   每帧出错的机会一样时，没用的开关撑过 need 帧的机会是 (frames / (frames + need))^hits，要它不到百分之一：
+   need = frames * (100^(1/hits) - 1)。表里是括号里那个数的一千倍，第一个对应坏了一次。
+   前后变了（热了、别的程序停了）也骗不过去：每一轮后面都再原样跑，不坏的话 frames 变大，need 跟着变大 */
+static int tx_need(int frames, int hits)
+{
+	static const int k[] = { 99000, 9000, 3642, 2163, 1512, 1155, 931, 779, 669, 585 };
+	const int64_t n = hits < 1 ? 0 : ((int64_t)frames * k[(hits < (int)ARRAY(k) ? hits : (int)ARRAY(k)) - 1] + 999) / 1000;
+	return n < 9 ? 9 : n > 1000000000 ? 1000000000 : (int)n;
+}
+
+/* 再跑一次，并进 x。false：没跑成（没时间，或者卡死、崩溃：结果已经写进 x） */
+static bool tx_more(const char *path, struct txrun *x, int64_t until)
+{
+	struct txrun *t = &tx->tmp;
+	int v;
+	memset(t, 0, sizeof(*t));
+	memcpy(t->m.name, x->m.name, sizeof(t->m.name));
+	memcpy(t->m.tu, x->m.tu, sizeof(t->m.tu));
+	t->kind = x->kind, t->gm = x->gm, t->retry = true;
+	tx_one(path, t, until);
+	v = atomic_load(&t->m.verdict);
+	if (v == V_SKIP)
+		return false;
+	x->runs++, x->frames += t->frames;
+	atomic_fetch_add(&x->m.ms, atomic_load(&t->m.ms));
+	if (t->m.bw)
+		x->m.bw = t->m.bw, x->m.bh = t->m.bh;
+	if (v == V_CORRUPT && !x->hits++)
+		memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt));
+	if (v == V_CLEAN || v == V_CORRUPT)
+		return true;
+	if (!x->hits) {
+		memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt));
+		atomic_store(&x->m.verdict, v);
+	}
+	return false;
+}
+
+/* 原样先坏够几次（不然不知道多久坏一次），再一轮轮换着开关跑，每轮后面再原样跑一次。一直跑到时间用完，坏过的开关不再跑 */
+static void tx_retry(const char *path, const struct txrun *bad, int64_t end)
+{
+	const int64_t t0 = now_ns(), first = t0 + (end - t0) / 4;
+	struct txrun *again = tx_add("retry.again", bad->kind, bad->gm, ""), *x[ARRAY(tries)];
+	int n = 0, live, rounds, need;
+	bool ok = true, moved = true;
+	while (ok && again->hits < 6 && now_ns() < (again->hits < 3 ? end : first))
+		ok = tx_more(path, again, again->hits < 3 ? end : first);
+	/* 原样不再坏：换什么都会「没坏」，说明不了什么，时间都已经用来原样跑了 */
+	for (size_t i = 0; i < ARRAY(tries) && again->hits; i++) {
+		char nm[24];
+		if (tries[i].sysmem_only && bad->gm)
+			continue;
+		snprintf(nm, sizeof(nm), "retry.%s", tries[i].mode ? bad->gm ? "sysmem" : "gmem" : tries[i].name);
+		x[n++] = tx_add(nm, bad->kind, tries[i].mode ? !bad->gm : bad->gm, tries[i].tu);
+	}
+	/* 起一次驱动要几十到一百毫秒：一次至少跑一秒半，才值得多分几轮。坏得早的省下了时间，就再加一轮，直到用完 */
+	rounds = (int)((end - now_ns()) / 1500000000 / (n + 1));
+	rounds = rounds < 1 ? 1 : rounds > 3 ? 3 : rounds;
+	live = n;
+	for (int k = 0; live && moved; k++) {
+		const int more = k + 1 < rounds ? rounds - 1 - k : 0; /* 后面还打算跑几轮 */
+		int todo = live; /* 这一轮还有几个开关没跑 */
+		moved = false;
+		for (int i = 0; i < n; i++) {
+			if (atomic_load(&x[i]->m.verdict) || x[i]->hits)
+				continue;
+			moved |= tx_more(path, x[i], now_ns() + (end - now_ns()) / (todo + 1 + more * (live + 1)));
+			todo--;
+			if (atomic_load(&x[i]->m.verdict) || x[i]->hits)
+				live--;
+		}
+		if (live)
+			moved |= tx_more(path, again, now_ns() + (end - now_ns()) / (1 + more * (live + 1)));
+	}
+	need = tx_need(again->frames, again->hits);
+	for (int i = 0; i < n; i++) {
+		if (!atomic_load(&x[i]->m.verdict) && !x[i]->hits) {
+			x[i]->need = need;
+			if (x[i]->frames < need)
+				snprintf(x[i]->m.txt, sizeof(x[i]->m.txt), "reason=%s", x[i]->frames ? "too_short" : "time");
+			atomic_store(&x[i]->m.verdict, x[i]->frames < need ? V_SKIP : V_CLEAN);
+		} else if (x[i]->hits) {
+			atomic_store(&x[i]->m.verdict, V_CORRUPT);
+		}
+	}
+	if (again->hits || !atomic_load(&again->m.verdict)) {
+		if (!again->runs)
+			snprintf(again->m.txt, sizeof(again->m.txt), "reason=time");
+		atomic_store(&again->m.verdict, again->hits ? V_CORRUPT : again->runs ? V_CLEAN : V_SKIP);
+	}
+	atomic_store(&again->m.st, 2);
+	for (int i = 0; i < n; i++)
+		atomic_store(&x[i]->m.st, 2);
+}
 
 static void tx_main(const char *path, int go) __attribute__((noreturn));
 static void tx_main(const char *path, int go)
@@ -924,17 +1061,8 @@ static void tx_main(const char *path, int go)
 		if (!bad && atomic_load(&x->m.verdict) == V_CORRUPT)
 			bad = x;
 	}
-	for (size_t i = 0; bad && i < ARRAY(tries); i++) {
-		const int left = (int)(ARRAY(tries) - i);
-		char nm[24];
-		struct txrun *x;
-		if (tries[i].sysmem_only && bad->gm)
-			continue;
-		snprintf(nm, sizeof(nm), "retry.%s", tries[i].mode ? bad->gm ? "sysmem" : "gmem" : tries[i].name);
-		x = tx_add(nm, bad->kind, tries[i].mode ? !bad->gm : bad->gm, tries[i].tu);
-		x->need = bad->first * 3 < 9 ? 9 : bad->first * 3;
-		tx_one(path, x, now_ns() + (tx_at(95) - now_ns()) * (left > 1 ? 3 : 2) / 2 / left);
-	}
+	if (bad)
+		tx_retry(path, bad, tx_at(93));
 	/* 反过来试：故意在那几个寄存器里留下别的值再上传。画错了 = 残值真会弄坏字形图，这一格也看得出来 */
 	{
 		const int64_t t = now_ns() + (int64_t)opt_glyph_ms * 10000 * 6;
@@ -1001,8 +1129,8 @@ static int st_texels(void)
 			struct txrun *r = &tx->r[shown];
 			const bool retry = !strncmp(r->m.name, "retry.", 6);
 			const char *nm = r->m.name;
-			char full[40], bins[48] = "";
-			int v;
+			char full[40], bins[48] = "", more[48] = "", line[320];
+			int v, k;
 			if (atomic_load(&r->m.st) != 2) {
 				if (!last)
 					break;
@@ -1015,9 +1143,18 @@ static int st_texels(void)
 			if (r->m.bw > 0)
 				snprintf(bins, sizeof(bins), "bins=%dx%d ", r->m.bw, r->m.bh);
 			snprintf(full, sizeof(full), "tiles.%s", nm);
-			if (retry)
+			if (retry) {
 				snprintf(bins + strlen(bins), sizeof(bins) - strlen(bins), "cell=%s ", badl.n ? badl.v[0] : "none");
-			say(full, v == V_CLEAN ? "PASS" : "SKIP", "info=%s %sframes=%d ms=%d %s", verdicts[v], bins, r->frames, atomic_load(&r->m.ms), r->m.txt);
+				snprintf(more, sizeof(more), "hits=%d runs=%d ", r->hits, r->runs);
+				if (r->need)
+					snprintf(more + strlen(more), sizeof(more) - strlen(more), "need=%d ", r->need);
+			}
+			/* 一行最多 199 个字符：放不下就从后面整项地丢 */
+			k = snprintf(line, sizeof(line), "info=%s %sframes=%d ms=%d %s%s", verdicts[v], bins, r->frames, atomic_load(&r->m.ms), more, r->m.txt);
+			for (const int room = 199 - 10 - (int)strlen(full); k > room; line[k] = 0)
+				while (k > 0 && line[--k] != ' ')
+					;
+			say(full, v == V_CLEAN ? "PASS" : "SKIP", "%s", line);
 			if (!strcmp(nm, "junk")) {
 				junk = verdicts[v];
 			} else if (retry) {
@@ -1030,8 +1167,8 @@ static int st_texels(void)
 				} else {
 					add_name(&un, nm + 6);
 				}
-			} else if (v == V_SKIP) {
-				add_name(&left, nm);
+			} else if (v == V_SKIP || v == V_SYSMEM) {
+				add_name(&left, nm); /* 没轮到；或者要它分块，它没分 */
 			} else {
 				ran++, ok += v == V_CLEAN;
 				if (v == V_CORRUPT)
@@ -1061,7 +1198,7 @@ static int st_texels(void)
 			if (lists[i].l->n)
 				n += put_names(b + n, sizeof(b) - n, lists[i].l);
 			else
-				n += (size_t)snprintf(b + n, sizeof(b) - n, "%s", tried ? "none" : "untested");
+				n += (size_t)snprintf(b + n, sizeof(b) - n, "%s", again && !strcmp(again, "clean") ? "unsure" : tried ? "none" : "untested"); /* unsure：原样也没再坏 */
 		}
 	report(S_TEXELS, !strcmp(info, "clean") ? "PASS" : "SKIP", "%s", b);
 	return 0;
