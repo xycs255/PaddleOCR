@@ -1,0 +1,234 @@
+Subject: [PATCH] erofs, ext4: files that are in the store of um_direct=
+
+At mount time, ask whether the store has this image, by its first block and
+size, and at mmap() time whether it has this file. EROFS also gives the CRC
+of the inode as it is on the disk. That says where and how the data are, so a
+file that was made anew with the same number and size is not taken for the
+old one.
+
+ext4 only if nobody can write to it: mounted read-only from a block device
+that is read-only itself. Nothing is asked and no block is read without a
+store.
+
+diff --git a/fs/erofs/data.c b/fs/erofs/data.c
+index 9aa48c8d6..c3bdfec4f 100644
+--- a/fs/erofs/data.c
++++ b/fs/erofs/data.c
+@@ -5,6 +5,8 @@
+  * Copyright (C) 2021, Alibaba Cloud
+  */
+ #include "internal.h"
++#include <linux/um_direct.h>
++#include <linux/crc32.h>
+ #include <linux/filelock.h>
+ #include <linux/sched/mm.h>
+ #include <trace/events/erofs.h>
+@@ -530,6 +532,44 @@ static loff_t erofs_file_llseek(struct file *file, loff_t offset, int whence)
+ 	return vfs_setpos(file, offset, inode->i_sb->s_maxbytes);
+ }
+ 
++#ifdef CONFIG_UML_DIRECT
++/* um_direct: the inode as it is on the disk, which says where and how the data are */
++static int erofs_um_direct_crc(struct inode *inode, u32 *crc)
++{
++	struct super_block *sb = inode->i_sb;
++	struct erofs_buf buf = __EROFS_BUF_INITIALIZER;
++	unsigned int len = EROFS_I(inode)->inode_isize, done, n;
++	erofs_off_t at = erofs_iloc(inode);
++	const void *p;
++	u32 c = ~0U;
++
++	/* two blocks at most */
++	for (done = 0; done < len; done += n) {
++		n = min_t(unsigned int, len - done, sb->s_blocksize - erofs_blkoff(sb, at + done));
++		p = erofs_read_metabuf(&buf, sb, at + done, erofs_inode_in_metabox(inode));
++		if (IS_ERR(p))
++			return PTR_ERR(p);
++		c = crc32_le(c, p, n);
++	}
++	erofs_put_metabuf(&buf);
++	*crc = ~c;
++	return 0;
++}
++
++static int erofs_um_direct_mmap_prepare(struct vm_area_desc *desc)
++{
++	struct inode *inode = file_inode(desc->file);
++	int err = erofs_file_mmap_prepare(desc);
++
++	if (!err)
++		um_direct_mmap(desc, EROFS_I_SB(inode)->um_direct, EROFS_I(inode)->nid,
++			       erofs_um_direct_crc);
++	return err;
++}
++#else
++#define erofs_um_direct_mmap_prepare	erofs_file_mmap_prepare
++#endif
++
+ const struct file_operations erofs_file_fops = {
+ 	.llseek		= erofs_file_llseek,
+ 	.read_iter	= erofs_file_read_iter,
+@@ -537,7 +577,7 @@ const struct file_operations erofs_file_fops = {
+ #ifdef CONFIG_COMPAT
+ 	.compat_ioctl   = erofs_compat_ioctl,
+ #endif
+-	.mmap_prepare	= erofs_file_mmap_prepare,
++	.mmap_prepare	= erofs_um_direct_mmap_prepare,
+ 	.get_unmapped_area = thp_get_unmapped_area,
+ 	.splice_read	= filemap_splice_read,
+ 	.setlease	= generic_setlease,
+diff --git a/fs/erofs/internal.h b/fs/erofs/internal.h
+index 580f8d9f1..ac690dc98 100644
+--- a/fs/erofs/internal.h
++++ b/fs/erofs/internal.h
+@@ -144,6 +144,8 @@ struct erofs_sb_info {
+ 	erofs_off_t dir_ra_bytes;
+ 
+ 	char *domain_id;
++
++	struct um_direct_mount *um_direct;	/* its files in the store of um_direct= */
+ };
+ 
+ #define EROFS_SB(sb) ((struct erofs_sb_info *)(sb)->s_fs_info)
+diff --git a/fs/erofs/super.c b/fs/erofs/super.c
+index ecb0cca95..7e4c68fc8 100644
+--- a/fs/erofs/super.c
++++ b/fs/erofs/super.c
+@@ -4,6 +4,7 @@
+  *             https://www.huawei.com/
+  * Copyright (C) 2021, Alibaba Cloud
+  */
++#include <linux/um_direct.h>
+ #include <linux/statfs.h>
+ #include <linux/seq_file.h>
+ #include <linux/crc32c.h>
+@@ -626,6 +627,23 @@ static const struct export_operations erofs_export_ops = {
+ 	.get_parent = erofs_get_parent,
+ };
+ 
++/* um_direct: is this image in the host's store? Blocks of 4 KB, one device, no DAX */
++static void erofs_um_direct_mount(struct super_block *sb)
++{
++	struct erofs_sb_info *sbi = EROFS_SB(sb);
++	struct erofs_buf buf = __EROFS_BUF_INITIALIZER;
++	void *first;
++
++	if (!um_direct_on() || sb->s_blocksize != PAGE_SIZE || PAGE_SIZE != SZ_4K ||
++	    sbi->devs->extra_devices || test_opt(&sbi->opt, DAX_ALWAYS))
++		return;
++	first = erofs_read_metabuf(&buf, sb, 0, false);
++	if (!IS_ERR(first))
++		sbi->um_direct = um_direct_mount(1 /* UM_DS_EROFS */, first,
++						 sbi->dif0.blocks << sbi->blkszbits, sb->s_id);
++	erofs_put_metabuf(&buf);
++}
++
+ static int erofs_fc_fill_super(struct super_block *sb, struct fs_context *fc)
+ {
+ 	struct inode *inode;
+@@ -769,6 +787,7 @@ static int erofs_fc_fill_super(struct super_block *sb, struct fs_context *fc)
+ 
+ 	sbi->dir_ra_bytes = EROFS_DIR_RA_BYTES;
+ 	erofs_info(sb, "mounted with root inode @ nid %llu.", sbi->root_nid);
++	erofs_um_direct_mount(sb);
+ 	return 0;
+ }
+ 
+@@ -842,6 +861,7 @@ static void erofs_free_dev_context(struct erofs_dev_context *devs)
+ 
+ static void erofs_sb_free(struct erofs_sb_info *sbi)
+ {
++	um_direct_umount(sbi->um_direct);
+ 	erofs_free_dev_context(sbi->devs);
+ 	kfree_sensitive(sbi->domain_id);
+ 	if (sbi->dif0.file)
+diff --git a/fs/ext4/ext4.h b/fs/ext4/ext4.h
+index b37c136ea..6565f54a6 100644
+--- a/fs/ext4/ext4.h
++++ b/fs/ext4/ext4.h
+@@ -1860,6 +1860,8 @@ struct ext4_sb_info {
+ 	int s_fc_debug_max_replay;
+ #endif
+ 	struct ext4_fc_replay_state s_fc_replay_state;
++
++	struct um_direct_mount *s_um_direct;	/* its files in the store of um_direct= */
+ };
+ 
+ static inline struct ext4_sb_info *EXT4_SB(struct super_block *sb)
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+index eb1a32396..a1051f291 100644
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -19,6 +19,7 @@
+  *	(jj@sunsite.ms.mff.cuni.cz)
+  */
+ 
++#include <linux/um_direct.h>
+ #include <linux/time.h>
+ #include <linux/fs.h>
+ #include <linux/iomap.h>
+@@ -843,6 +844,8 @@ static int ext4_file_mmap_prepare(struct vm_area_desc *desc)
+ 		vma_desc_set_flags(desc, VMA_HUGEPAGE_BIT);
+ 	} else {
+ 		desc->vm_ops = &ext4_file_vm_ops;
++		if (sb_rdonly(inode->i_sb) && bdev_read_only(inode->i_sb->s_bdev))
++			um_direct_mmap(desc, EXT4_SB(inode->i_sb)->s_um_direct, inode->i_ino, NULL);
+ 	}
+ 	return 0;
+ }
+diff --git a/fs/ext4/super.c b/fs/ext4/super.c
+index 245f67d10..7ebfdd1b3 100644
+--- a/fs/ext4/super.c
++++ b/fs/ext4/super.c
+@@ -17,6 +17,7 @@
+  *        David S. Miller (davem@caip.rutgers.edu), 1995
+  */
+ 
++#include <linux/um_direct.h>
+ #include <linux/module.h>
+ #include <linux/string.h>
+ #include <linux/fs.h>
+@@ -1379,6 +1380,7 @@ static void ext4_put_super(struct super_block *sb)
+ 	 */
+ 	kobject_put(&sbi->s_kobj);
+ 	wait_for_completion(&sbi->s_kobj_unregister);
++	um_direct_umount(sbi->s_um_direct);
+ 	kfree(sbi->s_blockgroup_lock);
+ 	fs_put_dax(sbi->s_daxdev, NULL);
+ 	fscrypt_free_dummy_policy(&sbi->s_dummy_enc_policy);
+@@ -5805,6 +5807,27 @@ failed_mount8: __maybe_unused
+ 	return err;
+ }
+ 
++/*
++ * um_direct: is this image in the host's store? Only one that nobody can write to,
++ * now or after a remount.
++ */
++static void ext4_um_direct_mount(struct super_block *sb)
++{
++	struct ext4_sb_info *sbi = EXT4_SB(sb);
++	struct buffer_head *bh;
++
++	if (!um_direct_on() || sb->s_blocksize != PAGE_SIZE || PAGE_SIZE != SZ_4K ||
++	    !sb_rdonly(sb) || !bdev_read_only(sb->s_bdev))
++		return;
++	bh = sb_bread(sb, 0);
++	if (!bh)
++		return;
++	sbi->s_um_direct = um_direct_mount(2 /* UM_DS_EXT4 */, bh->b_data,
++					   ext4_blocks_count(sbi->s_es) << sb->s_blocksize_bits,
++					   sb->s_id);
++	brelse(bh);
++}
++
+ static int ext4_fill_super(struct super_block *sb, struct fs_context *fc)
+ {
+ 	struct ext4_fs_context *ctx = fc->fs_private;
+@@ -5847,6 +5870,7 @@ static int ext4_fill_super(struct super_block *sb, struct fs_context *fc)
+ 
+ 	/* Update the s_overhead_clusters if necessary */
+ 	ext4_update_overhead(sb, false);
++	ext4_um_direct_mount(sb);
+ 	return 0;
+ 
+ free_sbi:

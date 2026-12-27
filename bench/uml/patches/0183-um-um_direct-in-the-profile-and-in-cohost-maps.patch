@@ -1,0 +1,141 @@
+Subject: [PATCH] um: um_direct in the profile and in "cohost: maps:"
+
+- "cohost: profile direct": how many PTEs came from the store, with how many
+  mmap()s, and why the others did not; how long faults slept for the disk.
+  A line of its own, and none with um_direct=0.
+- "cohost: maps:" has a second line that says how many of the file mappings
+  are the store's. They are no copies, and have no struct page to look at.
+
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 5c5b468db..5bec72ce0 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -73,6 +73,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/vmstat.h>
+ #include <linux/workqueue.h>
++#include <asm/um_direct.h>
+ #include <asm/cohost.h>
+ #include <asm/lock_nap.h>
+ #include <asm/pgtable.h>
+@@ -692,7 +693,7 @@ void cohost_prof_room(int tables, bool all)
+  * As many as all the sections of a report may begin: with fewer the last ones
+  * are left out and nothing says so. tests/proflines adds them up.
+  */
+-#define PROF_LINES	16
++#define PROF_LINES	17
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -1087,6 +1088,10 @@ enum {
+ 	/* mm/: pages, but for the stalls and the major faults */
+ 	PROF_SCAN_KSWAPD, PROF_STEAL_KSWAPD, PROF_SCAN_DIRECT, PROF_STEAL_DIRECT,
+ 	PROF_REFAULT_FILE, PROF_REFAULT_ANON, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
++#ifdef CONFIG_UML_DIRECT
++	PROF_DIRECT,			/* + enum um_direct_cnt */
++	PROF_DIRECT_END = PROF_DIRECT + UMD_CNTS - 1,
++#endif
+ 	PROF_CNTS
+ };
+ 
+@@ -1145,6 +1150,10 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_MAJFAULT] = prof_vm_event(PGMAJFAULT);
+ 	v[PROF_SWPIN] = prof_vm_event(PSWPIN);
+ 	v[PROF_SWPOUT] = prof_vm_event(PSWPOUT);
++#ifdef CONFIG_UML_DIRECT
++	for (i = 0; i < UMD_CNTS; i++)
++		v[PROF_DIRECT + i] = atomic_long_read(&um_direct_cnt[i]);
++#endif
+ }
+ 
+ static void prof_cnt_read(long *v)
+@@ -1323,7 +1332,7 @@ static void prof_put_mem2(struct prof_text *t, const long *v)
+ }
+ 
+ /*
+- * Five lines that say why, where "waits" only says how long. v: the counters since
++ * Six lines that say why, where "waits" only says how long. v: the counters since
+  * the last report.
+  */
+ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+@@ -1340,6 +1349,22 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 	}
+ 	prof_item(t, "; host mmaps %ld; lazy %ld; around pages %ld mmaps %ld", v[PROF_MMAPS],
+ 		  v[PROF_LAZY], v[PROF_AROUND_PAGES], v[PROF_AROUND_MMAPS]);
++#ifdef CONFIG_UML_DIRECT
++	/* um_direct: PTEs/faults; what went the old way, and why; how long faults slept for the disk */
++	if (um_direct_mode) {
++		const long *d = &v[PROF_DIRECT];
++
++		prof_section(t, "direct", 1);
++		prof_item(t, " ptes %ld/%ld maps %ld remaps %ld copies %ld unmaps %ld", d[UMD_PTES],
++			  d[UMD_FAULTS], d[UMD_MAPS], d[UMD_REMAPS], d[UMD_COPIES], d[UMD_UNMAPS]);
++		prof_item(t, "; old_way cold %ld svc %ld weak %ld off %ld later %ld", d[UMD_NO + UMD_COLD],
++			  d[UMD_NO + UMD_SVC], d[UMD_NO + UMD_WEAK], d[UMD_NO + UMD_OFF],
++			  d[UMD_NO + UMD_LATER]);
++		prof_item(t, "; readahead %ld waits %ld wait_ms %ld timeouts %ld bad %ld%s",
++			  d[UMD_READAHEADS], d[UMD_WAITS], d[UMD_WAIT_US] / 1000, d[UMD_TIMEOUTS],
++			  d[UMD_BADS], um_direct_live() ? "" : " dead");
++	}
++#endif
+ 
+ 	prof_section(t, "locks", 1);
+ 	prof_item(t, " map_fault %ld held_ms %lu max_us %lu", v[UM_MAPF], prof_ms(v[UM_MAPF_TICKS]),
+diff --git a/arch/um/kernel/maps_count.c b/arch/um/kernel/maps_count.c
+index 5c28faf07..0ca4f9274 100644
+--- a/arch/um/kernel/maps_count.c
++++ b/arch/um/kernel/maps_count.c
+@@ -24,6 +24,7 @@
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+ #include <asm/mmu_context.h>
++#include <asm/um_direct.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+ 
+@@ -37,6 +38,7 @@ static struct maps_count {
+ 	unsigned long n[MAPS_KINDS], pages[MAPS_KINDS];
+ 	/* of the files': private copies of their pages, and shared memory. The rest is page cache */
+ 	unsigned long cow_n, cow_pages, shm_n, shm_pages;
++	unsigned long direct_n, direct_pages;	/* of the files': from the store, um_direct */
+ } maps_count;
+ static unsigned long maps_busy;
+ static atomic_t maps_left = ATOMIC_INIT(MAPS_PROCS);
+@@ -63,6 +65,15 @@ static int maps_kind(struct vm_area_struct *vma)
+ 	return MAPS_ANON;
+ }
+ 
++static bool maps_direct(struct mm_struct *mm, unsigned long addr)
++{
++	pte_t *pte;
++
++	guard(rcu)();
++	pte = virt_to_pte(mm, addr);
++	return pte && pte_present(READ_ONCE(*pte)) && um_direct_pte(READ_ONCE(*pte));
++}
++
+ /* the page at addr was written to: it is the process's own now, no folio of the file's */
+ static bool maps_private_copy(struct mm_struct *mm, unsigned long addr)
+ {
+@@ -83,7 +94,10 @@ static bool maps_private_copy(struct mm_struct *mm, unsigned long addr)
+ static void maps_add_file(struct maps_count *c, struct vm_area_struct *vma,
+ 			  unsigned long addr, unsigned long pages)
+ {
+-	if (vma_is_shmem(vma)) {
++	if (um_direct_mode && maps_direct(c->mm, addr)) {
++		c->direct_n++;
++		c->direct_pages += pages;
++	} else if (vma_is_shmem(vma)) {
+ 		c->shm_n++;
+ 		c->shm_pages += pages;
+ 	} else if (maps_private_copy(c->mm, addr)) {
+@@ -152,6 +166,9 @@ void um_count_maps(struct mm_struct *mm)
+ 		c->n[MAPS_DEV], c->pages[MAPS_DEV], c->n[MAPS_NONE], c->pages[MAPS_NONE],
+ 		c->n[MAPS_KERN], c->pages[MAPS_KERN], os_prof_ns(t) / NSEC_PER_MSEC, err,
+ 		c->cow_n, c->cow_pages, c->shm_n, c->shm_pages);
++	if (um_direct_mode)
++		pr_info("cohost: maps: host pid %d: direct %lu/%lu of the file ones\n",
++			os_cohost_host_pid(), c->direct_n, c->direct_pages);
+ out:
+ 	clear_bit_unlock(0, &maps_busy);
+ }

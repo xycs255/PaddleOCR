@@ -1,0 +1,312 @@
+Subject: [PATCH] mm: um_direct: PTEs of pages that the host maps from a file of its own
+
+A co-hosted guest reads its libraries and .oat files from compressed EROFS
+images: every page is decompressed into guest memory, and then mapped by the
+host with an mmap() for each page. The host could as well map them from a
+file that has them uncompressed, in one piece, with pages of its own page
+cache that all guest processes share.
+
+What the generic code has to know of such PTEs, for the patches that follow:
+
+- They have no struct page. A pfn far above all memory, for which
+  vm_normal_page() says NULL, is all there is: a memmap would cost 16 MB for
+  each GB, and ZONE_DEVICE brings the rules of DAX. The price is that RSS,
+  PSS and /proc/meminfo do not count them.
+- The page cache can always give a page with the same content. So whoever
+  needs a struct page (get_user_pages()) clears the PTE and has it faulted
+  in the usual way; so does mprotect() that makes the mapping executable,
+  as the page has to be looked at for that. fork() leaves them out.
+- Copy-on-write reads the page through the kernel's own mapping, not the
+  user's, and can fail when the host cannot read the file.
+- madvise(MADV_WILLNEED), MAP_POPULATE and mincore() are about the host's
+  page cache then, and must not fill the guest's.
+
+Without CONFIG_UML_DIRECT, which nothing sets yet, all of it is constant
+false.
+
+diff --git a/include/linux/um_direct.h b/include/linux/um_direct.h
+new file mode 100644
+index 000000000..12ecbbc11
+--- /dev/null
++++ b/include/linux/um_direct.h
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * um_direct: pages of read-only files that the host maps from a file of its own
++ * (arch/um/kernel/direct.c, mm/um_direct.c). What the generic mm and the
++ * filesystems need to know.
++ *
++ * Such a PTE is present, read-only and clean, and its pfn is in a window far
++ * above all memory. It has no struct page: vm_normal_page() says NULL, nothing
++ * is counted, and there is nothing to reclaim. Its page has the same content as
++ * the file's page in the page cache would have. So whoever needs a struct page,
++ * or does not know what to do with such a PTE, clears it, and the next fault
++ * brings the page cache's page, or this one again.
++ */
++#ifndef _LINUX_UM_DIRECT_H
++#define _LINUX_UM_DIRECT_H
++
++#include <linux/mm_types.h>
++
++struct inode;
++struct um_direct_mount;
++struct vm_fault;
++
++#ifdef CONFIG_UML_DIRECT
++
++/* Of physical addresses. A PTE has 52 bits for them, memory ends below 1 << 37. */
++#define UM_DIRECT_PHYS		(1UL << 40)
++#define UM_DIRECT_PFN		(UM_DIRECT_PHYS >> PAGE_SHIFT)
++
++extern unsigned long um_direct_pages;		/* of the store; 0: off, for good */
++
++static inline bool um_direct_on(void)
++{
++	return um_direct_pages;
++}
++
++static inline bool um_direct_pfn(unsigned long pfn)
++{
++	return unlikely(pfn - UM_DIRECT_PFN < um_direct_pages);
++}
++
++/* as a macro: not every arch header that comes before this one has pte_pfn() */
++#define um_direct_pte(pte)	um_direct_pfn(pte_pfn(pte))
++
++extern bool um_direct_vma(struct vm_area_struct *vma);
++extern bool um_direct_willneed(struct vm_area_struct *vma, unsigned long start,
++			       unsigned long end);
++extern void um_direct_mincore(struct vm_area_struct *vma, pgoff_t pgoff, unsigned long nr,
++			      unsigned char *vec);
++extern bool um_direct_wp_copy(struct page *dst, struct vm_fault *vmf);
++extern void um_direct_gup(struct vm_area_struct *vma, unsigned long address, pte_t *ptep);
++
++/* type: as in the store (asm/um_direct_store.h); first: the first 4096 bytes */
++extern struct um_direct_mount *um_direct_mount(int type, const void *first, u64 fs_size,
++					       const char *dev);
++extern void um_direct_umount(struct um_direct_mount *m);
++extern void um_direct_mmap(struct vm_area_desc *desc, struct um_direct_mount *m, u64 ino,
++			   int (*inode_crc)(struct inode *inode, u32 *crc));
++
++#else
++
++static inline bool um_direct_on(void)
++{
++	return false;
++}
++
++#define um_direct_pfn(pfn)	false
++#define um_direct_pte(pte)	false
++
++static inline bool um_direct_vma(struct vm_area_struct *vma)
++{
++	return false;
++}
++
++static inline bool um_direct_willneed(struct vm_area_struct *vma, unsigned long start,
++				      unsigned long end)
++{
++	return false;
++}
++
++static inline void um_direct_mincore(struct vm_area_struct *vma, pgoff_t pgoff,
++				     unsigned long nr, unsigned char *vec)
++{
++}
++
++static inline bool um_direct_wp_copy(struct page *dst, struct vm_fault *vmf)
++{
++	return false;
++}
++
++static inline void um_direct_gup(struct vm_area_struct *vma, unsigned long address, pte_t *ptep)
++{
++}
++
++static inline struct um_direct_mount *um_direct_mount(int type, const void *first,
++						      u64 fs_size, const char *dev)
++{
++	return NULL;
++}
++
++static inline void um_direct_umount(struct um_direct_mount *m)
++{
++}
++
++static inline void um_direct_mmap(struct vm_area_desc *desc, struct um_direct_mount *m,
++				  u64 ino, int (*inode_crc)(struct inode *inode, u32 *crc))
++{
++}
++
++#endif
++#endif
+diff --git a/mm/gup.c b/mm/gup.c
+index 0692119b7..c3607fc17 100644
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -5,6 +5,7 @@
+ #include <linux/spinlock.h>
+ 
+ #include <linux/mm.h>
++#include <linux/um_direct.h>
+ #include <linux/memfd.h>
+ #include <linux/memremap.h>
+ #include <linux/pagemap.h>
+@@ -817,6 +818,11 @@ static struct page *follow_page_pte(struct vm_area_struct *vma,
+ 		goto no_page;
+ 	if (pte_protnone(pte) && !gup_can_follow_protnone(vma, flags))
+ 		goto no_page;
++	if (um_direct_pte(pte) && (flags & (FOLL_GET | FOLL_PIN))) {
++		um_direct_gup(vma, address, ptep);
++		pte = __pte(0);
++		goto no_page;
++	}
+ 
+ 	page = vm_normal_page(vma, address, pte);
+ 
+@@ -1836,6 +1842,9 @@ long populate_vma_page_range(struct vm_area_struct *vma,
+ 	if (!vma_is_accessible(vma))
+ 		return -EFAULT;
+ 
++	if (!(vma->vm_flags & VM_WRITE) && um_direct_willneed(vma, start, end))
++		return nr_pages;
++
+ 	gup_flags = FOLL_TOUCH;
+ 	/*
+ 	 * We want to touch writable mappings with a write fault in order
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 7933a75fa..57c2df1bf 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/mman.h>
++#include <linux/um_direct.h>
+ #include <linux/pagemap.h>
+ #include <linux/syscalls.h>
+ #include <linux/mempolicy.h>
+@@ -309,6 +310,9 @@ static long madvise_willneed(struct madvise_behavior *madv_behavior)
+ 		return 0;
+ 	}
+ 
++	if (um_direct_willneed(vma, start, end))
++		return 0;
++
+ 	/*
+ 	 * Filesystem's fadvise may need to take various locks.  We need to
+ 	 * explicitly grab a reference because the vma (and hence the
+diff --git a/mm/memory.c b/mm/memory.c
+index ff338c2ab..e3c34bc06 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -41,6 +41,7 @@
+ 
+ #include <linux/kernel_stat.h>
+ #include <linux/mm.h>
++#include <linux/um_direct.h>
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/numa_balancing.h>
+@@ -740,6 +741,8 @@ static inline struct page *__vm_normal_page(struct vm_area_struct *vma,
+ 	}
+ 
+ 	if (unlikely(pfn > highest_memmap_pfn)) {
++		if (um_direct_pfn(pfn))
++			return NULL;
+ 		/* Corrupted page table entry. */
+ 		print_bad_page_map(vma, addr, entry, NULL, level);
+ 		return NULL;
+@@ -1315,6 +1318,11 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 			 */
+ 			WARN_ON_ONCE(ret != -ENOENT);
+ 		}
++		if (um_direct_pte(ptent)) {
++			/* the child faults it in again, with all around it */
++			progress++;
++			continue;
++		}
+ 		/* copy_present_ptes() will clear `*prealloc' if consumed */
+ 		max_nr = (end - addr) / PAGE_SIZE;
+ 		ret = copy_present_ptes(dst_vma, src_vma, dst_pte, src_pte,
+@@ -3568,6 +3576,9 @@ static inline int __wp_page_copy_user(struct page *dst, struct page *src,
+ 		return 0;
+ 	}
+ 
++	if (um_direct_pte(vmf->orig_pte))
++		return um_direct_wp_copy(dst, vmf) ? 0 : -EAGAIN;
++
+ 	/*
+ 	 * If the source page was a PFN mapping, we don't have
+ 	 * a "struct page" for it. We do a best-effort copy by
+diff --git a/mm/mincore.c b/mm/mincore.c
+index c8757c508..9d9d07c97 100644
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -12,6 +12,7 @@
+ #include <linux/gfp.h>
+ #include <linux/pagewalk.h>
+ #include <linux/mman.h>
++#include <linux/um_direct.h>
+ #include <linux/syscalls.h>
+ #include <linux/swap.h>
+ #include <linux/leafops.h>
+@@ -144,6 +145,7 @@ static int __mincore_unmapped_range(unsigned long addr, unsigned long end,
+ 		pgoff = linear_page_index(vma, addr);
+ 		for (i = 0; i < nr; i++, pgoff++)
+ 			vec[i] = mincore_page(vma->vm_file->f_mapping, pgoff);
++		um_direct_mincore(vma, pgoff - nr, nr, vec);
+ 	} else {
+ 		for (i = 0; i < nr; i++)
+ 			vec[i] = 0;
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+index 9cbf932b0..2c57c708d 100644
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -13,6 +13,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/shm.h>
+ #include <linux/mman.h>
++#include <linux/um_direct.h>
+ #include <linux/fs.h>
+ #include <linux/highmem.h>
+ #include <linux/security.h>
+@@ -351,6 +352,17 @@ static long change_pte_range(struct mmu_gather *tlb,
+ 			if (prot_numa && pte_protnone(oldpte))
+ 				continue;
+ 
++			/*
++			 * Mapped for reading, and to be executed now: that takes
++			 * another look at the page, and maybe the page cache's.
++			 */
++			if (um_direct_pte(oldpte) && (vma->vm_flags & VM_EXEC)) {
++				ptep_get_and_clear(vma->vm_mm, addr, pte);
++				tlb_flush_pte_range(tlb, addr, PAGE_SIZE);
++				pages++;
++				continue;
++			}
++
+ 			page = vm_normal_page(vma, addr, oldpte);
+ 			if (page)
+ 				folio = page_folio(page);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 2f8d3f1f6..95418ae37 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -13,6 +13,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/mm.h>
++#include <linux/um_direct.h>
+ #include <linux/sched/mm.h>
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+@@ -3382,7 +3383,7 @@ static unsigned long get_pte_pfn(pte_t pte, struct vm_area_struct *vma, unsigned
+ 	if (!pte_present(pte) || is_zero_pfn(pfn))
+ 		return -1;
+ 
+-	if (WARN_ON_ONCE(pte_special(pte)))
++	if (WARN_ON_ONCE(pte_special(pte)) || um_direct_pfn(pfn))
+ 		return -1;
+ 
+ 	if (!pte_young(pte) && !mm_has_notifiers(vma->vm_mm))

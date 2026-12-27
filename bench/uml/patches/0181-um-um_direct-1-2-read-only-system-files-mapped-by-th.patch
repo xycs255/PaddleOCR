@@ -1,0 +1,2010 @@
+Subject: [PATCH] um: um_direct=1, 2: read-only system files mapped by the host from a store
+
+um_direct_store= names a file that the App has made from the system images:
+the pages of their .so, .odex, .oat, .vdex, .art, .jar and .apk files,
+uncompressed, with checksums. Faults in private mappings of these files set
+PTEs of the store's pages, for all of the page table around it that the host
+has in memory, and the host maps each run with one mmap(). um_direct=1 does
+it for what is not executed; =2 also for code, if the host lets the App map
+the file PROT_EXEC, else it is as 1. The default is 0: nothing is opened,
+read or mapped.
+
+Wrong content must never be seen:
+
+- An image is known by the SHA-256 of its first block and its size, a file
+  by inode number, size and the CRC of the inode on the disk, and every page
+  by its CRC-32 before the first use in each boot. An image of which the
+  store says that this is weak, or any with um_direct_check=1, is compared
+  with the page cache as well, page by page.
+- Whatever does not fit turns off the page, the file or the image, says so
+  once, and is read the old way from then on. The same if the store is
+  truncated under us: SIGBUS turns off all of it, and the access is done
+  again with the page cache's page.
+- Pages with an SVC instruction are never mapped executable: cohost_svc.c
+  rewrites these, for which it needs a page of its own.
+
+A page that the host does not have in memory would keep the CPU while the
+host reads it, without the guest's scheduler knowing. So faults ask first,
+start the host's readahead, and sleep without the mmap lock for up to
+um_direct_wait_us=. After that the old way is taken.
+
+The kernel sees the store in a window at the end of its own region, below
+which vmalloc ends then; um_direct_win= is the largest store it takes. The
+window is outside all zones and not in physmem's file: what gives memory back
+to the host, makes large pages or compacts memory never comes across it.
+
+diff --git a/arch/um/Kconfig b/arch/um/Kconfig
+index 403d4eb6c..b18b4cf45 100644
+--- a/arch/um/Kconfig
++++ b/arch/um/Kconfig
+@@ -68,6 +68,15 @@ config MMU
+ 	bool
+ 	default y
+ 
++config UML_DIRECT
++	def_bool y
++	depends on 64BIT && PAGE_SIZE_4KB && PGTABLE_LEVELS = 4
++	select CRC32
++	select CRYPTO_LIB_SHA256
++	help
++	  Read-only system files of co-hosted guests mapped by the host from a
++	  file of its own, see arch/um/kernel/direct.c. Off without um_direct=.
++
+ config UML_DMA_EMULATION
+ 	bool "Emulate the DMA API"
+ 	help
+diff --git a/arch/um/include/asm/um_direct.h b/arch/um/include/asm/um_direct.h
+new file mode 100644
+index 000000000..921ca7cd6
+--- /dev/null
++++ b/arch/um/include/asm/um_direct.h
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * um_direct: between arch/um/kernel/direct.c, mm/um_direct.c and the co-hosted
++ * code. For the rest of the kernel: linux/um_direct.h.
++ */
++#ifndef __ASM_UM_DIRECT_H
++#define __ASM_UM_DIRECT_H
++
++#include <linux/um_direct.h>
++
++struct address_space;
++struct seq_file;
++
++#include <direct_host.h>
++
++/* one file of a mounted image; a VMA of it has this in vm_private_data */
++struct um_direct_file {
++	struct um_direct_mount *m;
++	u64 ino, size;
++	unsigned long page;		/* its first page in the store */
++	unsigned long base;		/* and in um_direct_mount.same */
++	unsigned int npages;
++	u32 inode_crc;
++	u8 state;
++};
++#define UMD_FILE_NEW	0
++#define UMD_FILE_OK	1		/* the image's inode is the one the store was made from */
++#define UMD_FILE_OFF	2
++
++/* why a page is not mapped directly */
++enum um_direct_why {
++	UMD_YES,
++	UMD_COLD,	/* the host does not have it in memory */
++	UMD_SVC,	/* to be executed, and it has system calls: cohost_svc.c wants a page */
++	UMD_WEAK,	/* it was never compared, and the page cache does not have it */
++	UMD_OFF,	/* the file, the image or the store turned out bad; or past the end */
++	UMD_LATER,	/* enough pages checked in one fault */
++	UMD_WHYS
++};
++
++enum um_direct_cnt {
++	UMD_PTES,	/* set by faults */
++	UMD_FAULTS,	/* that did */
++	UMD_MAPS,	/* host mmap()s for them, and ... */
++	UMD_REMAPS,	/* ... for pages that had a PTE and no mapping */
++	UMD_COPIES,	/* copy-on-write from the store */
++	UMD_NO,		/* + um_direct_why: faults that went the old way */
++	UMD_NO_END = UMD_NO + UMD_WHYS - 1,
++	UMD_UNMAPS,	/* PTEs cleared because somebody needs a struct page or an executable one */
++	UMD_READAHEADS,
++	UMD_WAITS, UMD_WAIT_US, UMD_TIMEOUTS,
++	UMD_CHECKED,	/* pages: checksum */
++	UMD_COMPARED,	/* pages: with the page cache's */
++	UMD_BADS,	/* files and images given up */
++	UMD_CNTS
++};
++
++#ifdef CONFIG_UML_DIRECT
++
++extern int um_direct_mode;		/* um_direct=, and 0 without a good store */
++extern bool um_direct_dead;		/* the store went bad at run time */
++extern unsigned long um_direct_kmap;	/* where all kernel code can read it */
++extern int um_direct_fd;
++extern atomic_long_t um_direct_cnt[UMD_CNTS];
++
++static inline void um_direct_count(enum um_direct_cnt i, long n)
++{
++	atomic_long_add(n, &um_direct_cnt[i]);
++}
++
++/* are pages mapped, now? */
++static inline bool um_direct_live(void)
++{
++	return um_direct_pages && !READ_ONCE(um_direct_dead);
++}
++
++static inline void *um_direct_kaddr(unsigned long pfn)
++{
++	return (void *) um_direct_kmap + ((pfn - UM_DIRECT_PFN) << PAGE_SHIFT);
++}
++
++/*
++ * What the host maps such a page with, of what the PTE would have. Never write.
++ * um_direct=1: not execute either, for a host that does not allow that for the
++ * app's files; see um_direct_exec_fault().
++ */
++static inline int um_direct_prot(int prot, int w, int x)
++{
++	return prot & ~w & (um_direct_mode >= 2 ? ~0 : ~x);
++}
++
++extern unsigned long um_direct_run(struct um_direct_file *f, struct address_space *mapping,
++				   pgoff_t at, pgoff_t lo, pgoff_t hi, bool exec,
++				   pgoff_t *first, enum um_direct_why *why);
++extern bool um_direct_wait(struct um_direct_file *f, pgoff_t at);
++extern void um_direct_readahead(struct um_direct_file *f, pgoff_t from, unsigned long n);
++extern void um_direct_file_incore(struct um_direct_file *f, pgoff_t at, unsigned long n,
++				  unsigned char *vec);
++extern bool um_direct_good(struct um_direct_file *f);
++extern bool um_direct_is_weak(struct um_direct_file *f);
++extern bool um_direct_touch(unsigned long pfn);
++extern bool um_direct_copy(void *to, unsigned long pfn);
++extern bool um_direct_drop(struct mm_struct *mm, unsigned long addr);
++extern void um_direct_exec_fault(struct mm_struct *mm, unsigned long addr);
++extern void um_direct_early(void);
++extern void um_direct_show(struct seq_file *m, const char *prefix);
++
++extern const struct vm_operations_struct um_direct_vm_ops;
++
++#else
++
++#define um_direct_mode	0
++
++static inline bool um_direct_live(void)
++{
++	return false;
++}
++
++static inline void *um_direct_kaddr(unsigned long pfn)
++{
++	return NULL;
++}
++
++static inline int um_direct_prot(int prot, int w, int x)
++{
++	return prot;
++}
++
++static inline void um_direct_count(enum um_direct_cnt i, long n) { }
++static inline bool um_direct_touch(unsigned long pfn) { return false; }
++static inline bool um_direct_drop(struct mm_struct *mm, unsigned long addr) { return false; }
++static inline void um_direct_exec_fault(struct mm_struct *mm, unsigned long addr) { }
++static inline void um_direct_early(void) { }
++static inline void um_direct_show(struct seq_file *m, const char *prefix) { }
++
++#endif
++#endif
+diff --git a/arch/um/include/asm/um_direct_store.h b/arch/um/include/asm/um_direct_store.h
+new file mode 100644
+index 000000000..939e713a8
+--- /dev/null
++++ b/arch/um/include/asm/um_direct_store.h
+@@ -0,0 +1,197 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * um_direct: the store, one host file with the contents of the guest's
++ * read-only system files, page aligned and not compressed. The app writes it on
++ * the phone, once per set of system images; the kernel only reads it. Little
++ * endian, all offsets from the start of the file, every checksum CRC-32 (IEEE).
++ *
++ *	header		4096 bytes
++ *	images		image_count * 256
++ *	files		file_count * 64, by image, then by inode number
++ *	page checksums	page_count * 4
++ *	data		page_count * 4096, up to the end of the file
++ *
++ * Nothing here trusts the file: what does not add up is a reason not to use it.
++ * No allocation, no locks: arch/um/kernel/direct.c and the test on the build
++ * machine (bench/uml/tests/direct) use the same code.
++ */
++#ifndef __ASM_UM_DIRECT_STORE_H
++#define __ASM_UM_DIRECT_STORE_H
++
++#define UM_DS_MAGIC		"UMDSTORE"
++#define UM_DS_VERSION		1
++#define UM_DS_PAGE		4096UL
++#define UM_DS_IMAGES		256
++#define UM_DS_FILES		65536
++
++#define UM_DS_EROFS		1
++#define UM_DS_EXT4		2
++
++#define UM_DS_STRONG		1	/* the app vouches for the image's bytes */
++#define UM_DS_IN_FILE		2	/* it is part of a file of another image; only said */
++
++struct um_ds_header {
++	u8 magic[8];
++	__le32 version, header_size, page_size, flags;
++	__le64 total_size;
++	__le32 image_count, file_count;
++	__le64 image_off, file_off, crc_off, page_count, data_off;
++	u8 store_id[16];
++	__le64 created;
++	__le32 image_crc, file_crc, crc_crc;
++	u8 zero[3976];
++	__le32 header_crc;
++};
++
++struct um_ds_image {
++	__le32 fs_type, flags, first_file, file_count;
++	u8 id[32];			/* SHA-256 of the filesystem's first 4096 bytes */
++	__le64 fs_size;
++	__le32 parent_image, zero0;
++	__le64 parent_ino, parent_off;
++	char name[64];
++	u8 zero1[112];
++};
++
++struct um_ds_file {
++	__le64 ino, size, data_off;
++	__le32 inode_crc, flags;
++	u8 sha256[32];			/* the app's */
++};
++
++static inline u32 um_ds_crc(const void *p, unsigned long len)
++{
++	return ~crc32_le(~0U, p, len);
++}
++
++static inline bool um_ds_zero(const u8 *p, unsigned long len)
++{
++	while (len--)
++		if (*p++)
++			return false;
++	return true;
++}
++
++/*
++ * The header of a file of size bytes. NULL: good, and every offset and count in
++ * it can be used without another look; else what is wrong with it.
++ */
++static inline const char *um_ds_check_header(const struct um_ds_header *h, u64 size)
++{
++	u64 images = le32_to_cpu(h->image_count), files = le32_to_cpu(h->file_count);
++	u64 pages = le64_to_cpu(h->page_count), at = sizeof(*h);
++
++	BUILD_BUG_ON(sizeof(*h) != 4096 || sizeof(struct um_ds_image) != 256 ||
++		     sizeof(struct um_ds_file) != 64);
++	if (size < sizeof(*h) || memcmp(h->magic, UM_DS_MAGIC, 8))
++		return "not a store";
++	if (um_ds_crc(h, sizeof(*h) - 4) != le32_to_cpu(h->header_crc))
++		return "header checksum";
++	if (le32_to_cpu(h->version) != UM_DS_VERSION || h->flags)
++		return "version";
++	if (le32_to_cpu(h->header_size) != sizeof(*h) || le32_to_cpu(h->page_size) != UM_DS_PAGE ||
++	    !um_ds_zero(h->zero, sizeof(h->zero)))
++		return "header";
++	if (le64_to_cpu(h->total_size) != size)
++		return "file size";
++	if (!images || images > UM_DS_IMAGES || !files || files > UM_DS_FILES ||
++	    !pages || pages > size / UM_DS_PAGE)
++		return "counts";
++	/* each part begins at or after the end of the one before; no sum can wrap */
++	if (le64_to_cpu(h->image_off) < at || le64_to_cpu(h->image_off) > size ||
++	    le64_to_cpu(h->image_off) % 8)
++		return "layout: images";
++	at = le64_to_cpu(h->image_off) + images * sizeof(struct um_ds_image);
++	if (le64_to_cpu(h->file_off) < at || le64_to_cpu(h->file_off) > size ||
++	    le64_to_cpu(h->file_off) % 8)
++		return "layout: files";
++	at = le64_to_cpu(h->file_off) + files * sizeof(struct um_ds_file);
++	if (le64_to_cpu(h->crc_off) < at || le64_to_cpu(h->crc_off) > size ||
++	    le64_to_cpu(h->crc_off) % 4)
++		return "layout: checksums";
++	at = le64_to_cpu(h->crc_off) + pages * 4;
++	if (le64_to_cpu(h->data_off) < at || le64_to_cpu(h->data_off) > size ||
++	    le64_to_cpu(h->data_off) % UM_DS_PAGE)
++		return "layout: data";
++	if (le64_to_cpu(h->data_off) + pages * UM_DS_PAGE != size)
++		return "layout: size";
++	return NULL;
++}
++
++/* The tables behind a good header, in memory at base */
++static inline const char *um_ds_check_tables(const void *base)
++{
++	const struct um_ds_header *h = base;
++	const struct um_ds_image *im = base + le64_to_cpu(h->image_off);
++	const struct um_ds_file *f = base + le64_to_cpu(h->file_off);
++	u32 images = le32_to_cpu(h->image_count), files = le32_to_cpu(h->file_count);
++	u64 data = le64_to_cpu(h->data_off), end = le64_to_cpu(h->total_size);
++	u32 i, j, at = 0;
++
++	if (um_ds_crc(im, images * sizeof(*im)) != le32_to_cpu(h->image_crc))
++		return "image table checksum";
++	if (um_ds_crc(f, files * sizeof(*f)) != le32_to_cpu(h->file_crc))
++		return "file table checksum";
++	if (um_ds_crc(base + le64_to_cpu(h->crc_off), le64_to_cpu(h->page_count) * 4) !=
++	    le32_to_cpu(h->crc_crc))
++		return "page checksum table checksum";
++	for (i = 0; i < images; i++) {
++		u32 type = le32_to_cpu(im[i].fs_type), n = le32_to_cpu(im[i].file_count);
++
++		if ((type != UM_DS_EROFS && type != UM_DS_EXT4) ||
++		    (le32_to_cpu(im[i].flags) & ~(UM_DS_STRONG | UM_DS_IN_FILE)) ||
++		    im[i].name[sizeof(im[i].name) - 1] || im[i].zero0 ||
++		    !um_ds_zero(im[i].zero1, sizeof(im[i].zero1)))
++			return "image table";
++		if (le32_to_cpu(im[i].first_file) != at || n > files - at)
++			return "image table: files";
++		for (j = at; j < at + n; j++) {
++			u64 size = le64_to_cpu(f[j].size), off = le64_to_cpu(f[j].data_off);
++
++			if (f[j].flags || !size || off < data || off >= end ||
++			    off % UM_DS_PAGE || size > end - off)
++				return "file table";
++			if (j > at && le64_to_cpu(f[j].ino) <= le64_to_cpu(f[j - 1].ino))
++				return "file table: order";
++		}
++		at += n;
++	}
++	return at == files ? NULL : "image table: files";
++}
++
++/*
++ * The image with this identity: its index, -1: none, or -2: two of them, and no
++ * way to say which it is. APEXes all have the same UUID and no build time.
++ */
++static inline int um_ds_find_image(const void *base, u32 type, const u8 *id, u64 fs_size)
++{
++	const struct um_ds_header *h = base;
++	const struct um_ds_image *im = base + le64_to_cpu(h->image_off);
++	int i, found = -1;
++
++	for (i = 0; i < le32_to_cpu(h->image_count); i++) {
++		if (le32_to_cpu(im[i].fs_type) != type || le64_to_cpu(im[i].fs_size) != fs_size ||
++		    memcmp(im[i].id, id, sizeof(im[i].id)))
++			continue;
++		if (found >= 0)
++			return -2;
++		found = i;
++	}
++	return found;
++}
++
++/* The words of svc #0, as cohost_svc.c looks for them */
++#define UM_DS_SVC0	0xd4000001U
++
++static inline bool um_ds_has_svc(const void *page)
++{
++	const u32 *p = page;
++	unsigned int i;
++	u32 any = 0;
++
++	for (i = 0; i < UM_DS_PAGE / 4; i++)
++		any |= p[i] == UM_DS_SVC0;
++	return any;
++}
++
++#endif
+diff --git a/arch/um/include/shared/as-layout.h b/arch/um/include/shared/as-layout.h
+index cf4a31f76..d876eaba4 100644
+--- a/arch/um/include/shared/as-layout.h
++++ b/arch/um/include/shared/as-layout.h
+@@ -95,6 +95,7 @@ static inline int um_in_kernel_vm(unsigned long addr)
+ }
+ 
+ extern unsigned long brk_start;
++extern unsigned long um_kern_end;
+ 
+ extern unsigned long stub_start;
+ 
+diff --git a/arch/um/include/shared/direct_host.h b/arch/um/include/shared/direct_host.h
+new file mode 100644
+index 000000000..8e8767d7f
+--- /dev/null
++++ b/arch/um/include/shared/direct_host.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* um_direct: os-Linux/direct.c */
++#ifndef __DIRECT_HOST_H
++#define __DIRECT_HOST_H
++
++extern int os_direct_open(const char *path, unsigned long long *size);
++extern void os_direct_close(int fd);
++extern int os_direct_may_exec(int fd);
++extern int os_direct_map(unsigned long addr, int fd, unsigned long len);
++extern int os_direct_cover(unsigned long addr);
++extern int os_direct_incore(unsigned long addr, unsigned long pages, unsigned char *vec);
++extern int os_direct_readahead(int fd, unsigned long long off, unsigned long len);
++
++/* kernel/direct.c, for the entries in os-Linux/cohost.c; the second: 1: go on */
++extern void um_direct_guest_bus(unsigned long addr);
++extern int um_direct_kernel_bus(unsigned long addr);
++
++#endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 9fddf8ffd..749744d08 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -22,6 +22,7 @@ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+ obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o \
+ 	maps_count.o launch_stat.o
+ 
++obj-$(CONFIG_UML_DIRECT) += direct.o
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+ obj-$(CONFIG_OF) += dtb.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 74b90ccad..d9c687482 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -55,6 +55,7 @@
+ #include <asm/unistd.h>
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
++#include <asm/um_direct.h>
+ #include <asm/um_fault.h>
+ #include <asm/um_launch.h>
+ #include <linux/smp-internal.h>
+@@ -1097,7 +1098,7 @@ static __always_inline int cohost_fault_full(unsigned long addr, unsigned long i
+ 	 * work -- the PTE does not allow the access yet, the host refused --
+ 	 * the old way does it.
+ 	 */
+-	if (!around || !um_cohost_map_fault(current->mm, addr, is_write))
++	if (!(around || um_direct_live()) || !um_cohost_map_fault(current->mm, addr, is_write))
+ 		cohost_resync_page(current->mm, addr);
+ 	err = um_tlb_sync_back(current->mm);
+ 	if (unlikely(err))
+@@ -1130,6 +1131,9 @@ int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+ 	t->mid = 0;
+ 	t->addr = addr;
+ 	t->in = 1;
++	/* um_direct=1: code in a page that we map without PROT_EXEC */
++	if (unlikely(um_direct_mode == 1) && !is_write && !((addr ^ ip) & PAGE_MASK))
++		um_direct_exec_fault(current->mm, addr);
+ 	err = cohost_exec_fault_do(addr, ip, is_write);
+ 	t->in = 0;
+ 	um_fault_account(t0, mmaps, pages);
+@@ -1850,6 +1854,7 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 	um_fault_stat_show(m, prefix);
+ 	um_block_show(m, prefix);
+ 	um_host_huge_show(m, prefix);
++	um_direct_show(m, prefix);
+ 	/*
+ 	 * 0084: park: waits for a CPU that spun by time (N), found it (H), or
+ 	 * slept after all (M); short: those that did not (the old short spin).
+@@ -2082,7 +2087,7 @@ void cohost_host_check(void)
+ 		return;
+ 	if (cohost_range_test)
+ 		os_cohost_range_test(TASK_SIZE / 2);
+-	err = os_cohost_guest_range(TASK_SIZE, VMALLOC_END + 2 * PAGE_SIZE, &start, &below,
++	err = os_cohost_guest_range(TASK_SIZE, um_kern_end, &start, &below,
+ 				    buf, sizeof(buf));
+ 	if (below > 0)
+ 		pr_err("cohost: host VMAs below guest_top: %d, the first at %s; nothing reserved\n",
+diff --git a/arch/um/kernel/cohost_svc.c b/arch/um/kernel/cohost_svc.c
+index 3aceeaf0b..c85a0f9bb 100644
+--- a/arch/um/kernel/cohost_svc.c
++++ b/arch/um/kernel/cohost_svc.c
+@@ -86,6 +86,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/security.h>
+ #include <linux/sizes.h>
++#include <asm/um_direct.h>
+ #include <asm/cacheflush.h>
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+@@ -1055,6 +1056,10 @@ static int svc_rewrite(struct mm_struct *mm, struct cohost_svc_mm *svc, unsigned
+ 	}
+ 	if (!pte_present(*pte)) {
+ 		ret = 0;
++	} else if (um_direct_pte(*pte)) {
++		/* never with an svc in it, in an executable VMA; so not this mapping */
++		ptep_clear_flush(vma, va, pte);
++		ret = 0;
+ 	} else if (pte_exec(*pte) && !pte_write(*pte)) {
+ 		page = pte_page(*pte);
+ 		/* the file's own page: not a private copy (relocations, a breakpoint) */
+@@ -1138,7 +1143,7 @@ void __init cohost_svc_init(void)
+ 	if (os_cohost_svc_stub() >> 48 || host_fp_size < 32 * 16 + 2 * 4)
+ 		err = -EINVAL;
+ 	else
+-		err = os_cohost_svc_setup(VMALLOC_END + 2 * PAGE_SIZE);
++		err = os_cohost_svc_setup(um_kern_end);
+ 	if (err) {
+ 		pr_warn("cohost: cohost_svc=%d: not possible here (%d), every syscall traps\n",
+ 			cohost_svc_mode, err);
+diff --git a/arch/um/kernel/direct.c b/arch/um/kernel/direct.c
+new file mode 100644
+index 000000000..0775b2dbf
+--- /dev/null
++++ b/arch/um/kernel/direct.c
+@@ -0,0 +1,761 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_direct: the guest's read-only system files, mapped by the host from a file
++ * of its own.
++ *
++ * Libraries, ART's images and resources are most of what a guest process maps,
++ * and each page of them was a page of guest memory: read through a virtual disk
++ * and unpacked by the guest, mapped by the host page by page, given up by reclaim
++ * and read again. The app has written the same bytes, page aligned and not
++ * compressed, into one file on the phone, the store (asm/um_direct_store.h). A
++ * fault on such a file maps a whole run of it with one host mmap(). The host has
++ * the pages in its own page cache, once for all processes, and fills in its page
++ * tables without telling us.
++ *
++ * What this kernel sees is a PTE with a pfn in a window far above memory, and no
++ * struct page. The other choice is ZONE_DEVICE pages: 64 bytes for each page of
++ * the store (16 MB for 1 GB), a reference and a mapcount to take and drop with
++ * each PTE, and code in mm that knows them as DAX. What a struct page is for --
++ * to find the mappings again, write back, reclaim, migrate -- does not exist for
++ * these pages. And there is always a way out that needs none: the page cache has
++ * the same bytes, so a PTE that is in anyone's way is cleared, and the next fault
++ * of get_user_pages() and its like brings an ordinary page. The price: RSS, PSS
++ * and /proc/meminfo do not count these pages, and a few places in mm have to be
++ * told (linux/um_direct.h).
++ *
++ * Never a wrong byte:
++ *  - The mounted filesystem is found by the SHA-256 of its first 4096 bytes and
++ *    its size. Two alike in the store: neither is used.
++ *  - The file is found by its inode number, its size and, in EROFS, the checksum
++ *    of its inode on the disk.
++ *  - Each page is read once per boot and has to have the checksum that the store
++ *    has for it, before it is mapped or copied for the first time.
++ *  - An image that the app does not vouch for, and with um_direct_check=1 any
++ *    image: each page is compared with the page cache's, once per mount, before.
++ *    So it goes the old way first.
++ * Something is wrong: that file, or image, goes the old way for the rest of this
++ * boot. The host cannot read the store (SIGBUS): all do.
++ *
++ * Not to wait for the disk with a CPU held: a page that is not in the host's
++ * memory (mincore()) is not mapped. The fault asks the host to read it, sleeps
++ * as a disk read would, and tries again; after um_direct_wait_us it goes the old
++ * way. A page that the host drops after it was mapped is read by the host's own
++ * fault, with the CPU held; that is what this leaves to chance.
++ *
++ * Code with system calls stays in the page cache: cohost_svc.c makes a shadow of
++ * such a page, and wants the page itself. A few pages of a few libraries.
++ */
++#include <linux/bitops.h>
++#include <linux/crc32.h>
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/highmem.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/pagemap.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++#include <crypto/sha2.h>
++
++#include <asm/cohost.h>
++#include <asm/mmu_context.h>
++#include <asm/sections.h>
++#include <asm/um_direct.h>
++#include <asm/um_direct_store.h>
++#include <as-layout.h>
++#include <init.h>
++#include <kern_util.h>
++#include <os.h>
++
++/*
++ * um_direct=0: off, all as before. 1: only mappings that are not executable. 2:
++ * these, too. Needs cohost_layout=1 and um_direct_store=. At boot only.
++ */
++int um_direct_mode;
++core_param(um_direct, um_direct_mode, int, 0444);
++
++static int um_direct_check;		/* compare every image, not only the weak ones */
++core_param(um_direct_check, um_direct_check, int, 0444);
++static unsigned int um_direct_wait_us = 3000;	/* for the disk, then the old way; 0: at once */
++core_param(um_direct_wait_us, um_direct_wait_us, uint, 0644);
++static unsigned int um_direct_ra = 32;	/* pages to read with one that is missing */
++core_param(um_direct_ra, um_direct_ra, uint, 0644);
++
++unsigned long um_direct_pages, um_direct_kmap;
++bool um_direct_dead;
++int um_direct_fd = -1;
++atomic_long_t um_direct_cnt[UMD_CNTS];
++
++#define UMD_CHUNK	64	/* pages the host is asked about at a time */
++#define UMD_BUDGET	128	/* pages one fault may check: some 50 us */
++
++/* of each page of the store */
++#define PG_CHECKED	1
++#define PG_SVC		2
++#define PG_BAD		4
++static u8 *pg_state;
++
++static const struct um_ds_header *ds;
++static const __le32 *ds_crc;
++static unsigned long ds_data;		/* the first page with data */
++
++struct um_direct_mount {
++	char name[64], dev[32];
++	bool weak, off;
++	unsigned int nr;
++	unsigned long *same;		/* weak: the page is the same in both */
++	struct um_direct_file files[] __counted_by(nr);
++};
++
++static void um_direct_kill(const char *why, unsigned long addr)
++{
++	if (!xchg(&um_direct_dead, true))
++		printk_deferred(KERN_ERR "um_direct: off: %s at store offset %#lx: from now on files are read the old way\n",
++				why, addr - um_direct_kmap);
++}
++
++static void mount_off(struct um_direct_mount *m, const char *why, u64 ino, pgoff_t at)
++{
++	if (xchg(&m->off, true))
++		return;
++	um_direct_count(UMD_BADS, 1);
++	pr_err("um_direct: %s (%s): %s, inode %llu page %lu: this image is read the old way\n",
++	       m->name, m->dev, why, ino, at);
++}
++
++static void file_off(struct um_direct_file *f, const char *why, pgoff_t at)
++{
++	if (xchg(&f->state, UMD_FILE_OFF) == UMD_FILE_OFF)
++		return;
++	um_direct_count(UMD_BADS, 1);
++	pr_err_ratelimited("um_direct: %s: %s, inode %llu page %lu: this file is read the old way\n",
++			   f->m->name, why, f->ino, at);
++}
++
++/* CRC-32 of a page: the CPU has an instruction for it, for this very polynomial */
++static u32 page_crc(const void *page)
++{
++#ifdef CONFIG_UML_ARM64
++	extern long elf_aux_hwcap;
++
++	if (likely(elf_aux_hwcap & (1L << 7))) {	/* HWCAP_CRC32 */
++		const u64 *p = page, *end = page + UM_DS_PAGE;
++		u32 crc = ~0U;
++
++		for (; p < end; p += 4)
++			asm(".arch_extension crc\n"
++			    "crc32x %w0, %w0, %1\n"
++			    "crc32x %w0, %w0, %2\n"
++			    "crc32x %w0, %w0, %3\n"
++			    "crc32x %w0, %w0, %4\n"
++			    : "+r" (crc) : "r" (p[0]), "r" (p[1]), "r" (p[2]), "r" (p[3]));
++		return ~crc;
++	}
++#endif
++	return um_ds_crc(page, UM_DS_PAGE);
++}
++
++static void *store_page(unsigned long page)
++{
++	return (void *) um_direct_kmap + (page << PAGE_SHIFT);
++}
++
++/*
++ * The first look at a page of the store in this boot. Two may do it at a time and
++ * come to the same. A page that turned to zeroes under us has the wrong checksum,
++ * or is one of zeroes.
++ */
++static u8 page_check(unsigned long page)
++{
++	const void *p = store_page(page);
++	u8 st = PG_CHECKED;
++
++	if (page_crc(p) != le32_to_cpu(READ_ONCE(ds_crc[page - ds_data])))
++		st |= PG_BAD;
++	if (um_ds_has_svc(p))
++		st |= PG_SVC;
++	um_direct_count(UMD_CHECKED, 1);
++	WRITE_ONCE(pg_state[page], st);
++	return st;
++}
++
++/* Is the page cache's page there, and is it this one? Does not sleep. */
++static enum um_direct_why page_compare(struct um_direct_file *f, struct address_space *mapping,
++				       pgoff_t at)
++{
++	struct folio *folio = filemap_get_folio(mapping, at);
++	enum um_direct_why why = UMD_WEAK;
++
++	if (IS_ERR(folio))
++		return UMD_WEAK;
++	if (folio_test_uptodate(folio)) {
++		const void *p = folio_address(folio) + offset_in_folio(folio, at << PAGE_SHIFT);
++
++		if (!memcmp(p, store_page(f->page + at), PAGE_SIZE)) {
++			set_bit(f->base + at, f->m->same);
++			why = UMD_YES;
++		} else {
++			why = UMD_OFF;
++		}
++		um_direct_count(UMD_COMPARED, 1);
++	}
++	folio_put(folio);
++	if (why == UMD_OFF && !READ_ONCE(um_direct_dead))
++		mount_off(f->m, "the store has other data", f->ino, at);
++	return why;
++}
++
++/* May page at of the file, which the host has in memory, be mapped? */
++static enum um_direct_why page_ok(struct um_direct_file *f, struct address_space *mapping,
++				  pgoff_t at, bool exec, int *budget)
++{
++	unsigned long page = f->page + at;
++	u8 st = READ_ONCE(pg_state[page]);
++	enum um_direct_why why;
++
++	if (unlikely(!(st & PG_CHECKED))) {
++		if (--*budget < 0)
++			return UMD_LATER;
++		st = page_check(page);
++	}
++	if (unlikely(st & PG_BAD)) {
++		if (!READ_ONCE(um_direct_dead))
++			file_off(f, "wrong checksum in the store", at);
++		return UMD_OFF;
++	}
++	if (unlikely((st & PG_SVC) && exec))
++		return UMD_SVC;
++	if (f->m->weak && !test_bit(f->base + at, f->m->same)) {
++		if (--*budget < 0)
++			return UMD_LATER;
++		why = page_compare(f, mapping, at);
++		if (why != UMD_YES)
++			return why;
++	}
++	return UMD_YES;
++}
++
++bool um_direct_good(struct um_direct_file *f)
++{
++	return um_direct_live() && !READ_ONCE(f->m->off) && READ_ONCE(f->state) == UMD_FILE_OK;
++}
++
++bool um_direct_is_weak(struct um_direct_file *f)
++{
++	return f->m->weak;
++}
++
++/* n <= UMD_CHUNK pages of the file from at on: which are in the host's memory? */
++void um_direct_file_incore(struct um_direct_file *f, pgoff_t at, unsigned long n,
++			   unsigned char *vec)
++{
++	if (os_direct_incore((unsigned long) store_page(f->page + at), n, vec))
++		memset(vec, 0, n);
++}
++
++/*
++ * The pages around at, in [lo, hi), that can be mapped now: how many, and the
++ * first of them. at is one of them, or there are none, and why says so. In the
++ * host's memory, checked, good for this kind of mapping. Does not sleep.
++ */
++unsigned long um_direct_run(struct um_direct_file *f, struct address_space *mapping,
++			    pgoff_t at, pgoff_t lo, pgoff_t hi, bool exec,
++			    pgoff_t *first, enum um_direct_why *why)
++{
++	unsigned char vec[UMD_CHUNK], vec_at[UMD_CHUNK];
++	int budget = UMD_BUDGET;
++	pgoff_t a, b, chunk;
++
++	*why = UMD_OFF;
++	hi = min_t(pgoff_t, hi, f->npages);
++	if (at < lo || at >= hi || !um_direct_good(f))
++		return 0;
++
++	/* the chunk with at in it, and then the ones above and below as far as it goes on */
++	chunk = ALIGN_DOWN(at, UMD_CHUNK);
++	um_direct_file_incore(f, chunk, min_t(pgoff_t, UMD_CHUNK, f->npages - chunk), vec_at);
++	if (!(vec_at[at - chunk] & 1)) {
++		*why = UMD_COLD;
++		return 0;
++	}
++	*why = page_ok(f, mapping, at, exec, &budget);
++	if (*why != UMD_YES)
++		return 0;
++
++	memcpy(vec, vec_at, sizeof(vec));
++	for (b = at + 1; b < hi; b++) {
++		if (!(b % UMD_CHUNK))
++			um_direct_file_incore(f, b, min_t(pgoff_t, UMD_CHUNK, f->npages - b), vec);
++		if (!(vec[b % UMD_CHUNK] & 1) || page_ok(f, mapping, b, exec, &budget) != UMD_YES)
++			break;
++	}
++	memcpy(vec, vec_at, sizeof(vec));
++	for (a = at; a > lo; a--) {
++		if (!(a % UMD_CHUNK))
++			um_direct_file_incore(f, a - UMD_CHUNK, UMD_CHUNK, vec);
++		if (!(vec[(a - 1) % UMD_CHUNK] & 1) ||
++		    page_ok(f, mapping, a - 1, exec, &budget) != UMD_YES)
++			break;
++	}
++	/* it went bad while we looked: what was read may have been zeroes */
++	if (unlikely(!um_direct_good(f))) {
++		*why = UMD_OFF;
++		return 0;
++	}
++	*first = a;
++	return b - a;
++}
++
++void um_direct_readahead(struct um_direct_file *f, pgoff_t from, unsigned long n)
++{
++	if (from >= f->npages)
++		return;
++	n = min_t(unsigned long, n, f->npages - from);
++	um_direct_count(UMD_READAHEADS, 1);
++	os_direct_readahead(um_direct_fd, (u64) (f->page + from) << PAGE_SHIFT, n << PAGE_SHIFT);
++}
++
++/*
++ * Page at is not in the host's memory: have it read, with some after it, and
++ * sleep until it is there, so that somebody else has the CPU. More of them if
++ * the page before is there, which looks like reading from one end to the other.
++ * False: it takes too long.
++ */
++bool um_direct_wait(struct um_direct_file *f, pgoff_t at)
++{
++	unsigned int ra = clamp(READ_ONCE(um_direct_ra), 1U, 512U);
++	unsigned int limit = READ_ONCE(um_direct_wait_us), step = 40;
++	pgoff_t from = ALIGN_DOWN(at, rounddown_pow_of_two(ra));
++	unsigned char vec = 0;
++	u64 t0, us = 0;
++
++	if (!limit || !um_direct_good(f))
++		return false;
++	if (at)
++		um_direct_file_incore(f, at - 1, 1, &vec);
++	um_direct_readahead(f, vec & 1 ? at : from, vec & 1 ? 4 * ra : ra);
++	t0 = ktime_get_ns();
++	for (;;) {
++		um_direct_file_incore(f, at, 1, &vec);
++		if ((vec & 1) || us >= limit || fatal_signal_pending(current))
++			break;
++		usleep_range(step, 2 * step);
++		step = min(2 * step, 320U);
++		us = div_u64(ktime_get_ns() - t0, NSEC_PER_USEC);
++	}
++	um_direct_count(UMD_WAITS, 1);
++	um_direct_count(UMD_WAIT_US, us);
++	if (!(vec & 1))
++		um_direct_count(UMD_TIMEOUTS, 1);
++	return vec & 1;
++}
++
++/*
++ * Is the page there to be read? A SIGBUS on it is dealt with inside this, by
++ * um_direct_kernel_bus(). What reads it next may find zeroes only if the file was
++ * cut in between, and asks um_direct_live() after.
++ */
++bool um_direct_touch(unsigned long pfn)
++{
++	(void) READ_ONCE(*(u8 *) um_direct_kaddr(pfn));
++	barrier();
++	return um_direct_live();
++}
++
++/* Copy-on-write. False: to has nothing useful in it */
++bool um_direct_copy(void *to, unsigned long pfn)
++{
++	if (!um_direct_live())
++		return false;
++	copy_page(to, um_direct_kaddr(pfn));
++	barrier();
++	return um_direct_live();
++}
++
++/*
++ * This mm's PTE at addr goes, if it is one of ours; the next fault decides anew.
++ * Only for current's own mm: the mark is for the sync on its way back. May be
++ * called with any lock held, or where faults are disabled.
++ */
++bool um_direct_drop(struct mm_struct *mm, unsigned long addr)
++{
++	unsigned long page = addr & PAGE_MASK;
++	bool ours = false;
++	pte_t *ptep;
++
++	if (!faulthandler_disabled())
++		spin_lock(&mm->page_table_lock);
++	else if (!spin_trylock(&mm->page_table_lock))
++		return false;
++	rcu_read_lock();
++	ptep = virt_to_pte(mm, page);
++	if (ptep && pte_present(ptep_get(ptep)) && um_direct_pte(ptep_get(ptep))) {
++		ptep_get_and_clear(mm, page, ptep);
++		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
++		ours = true;
++	}
++	rcu_read_unlock();
++	spin_unlock(&mm->page_table_lock);
++	if (ours)
++		um_direct_count(UMD_UNMAPS, 1);
++	return ours;
++}
++
++/*
++ * um_direct=1: the guest executes code in the page at addr, which is not mapped
++ * executable, neither by the guest nor by us. The host's fault would come again
++ * for ever. Every other page can be executed here, whatever the guest said (UML
++ * has no execute bit), so be it: the old way for this file.
++ */
++void um_direct_exec_fault(struct mm_struct *mm, unsigned long addr)
++{
++	struct vm_area_struct *vma;
++
++	if (!um_direct_drop(mm, addr))
++		return;
++	mmap_read_lock(mm);
++	vma = vma_lookup(mm, addr);
++	if (vma && um_direct_vma(vma))
++		file_off(vma->vm_private_data, "executed without PROT_EXEC", linear_page_index(vma, addr));
++	mmap_read_unlock(mm);
++}
++
++/* A SIGBUS of guest code: the host cannot read the page. (No PTE of ours: not our business.) */
++void um_direct_guest_bus(unsigned long addr)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned long pfn = 0;
++	pte_t *ptep;
++
++	if (!um_direct_pages || !mm || addr >= TASK_SIZE)
++		return;
++	scoped_guard(rcu) {
++		ptep = virt_to_pte(mm, addr);
++		if (ptep && pte_present(ptep_get(ptep)))
++			pfn = pte_pfn(ptep_get(ptep));
++	}
++	if (um_direct_pfn(pfn) && um_direct_drop(mm, addr))
++		um_direct_kill("SIGBUS of the guest", (unsigned long) um_direct_kaddr(pfn));
++}
++
++/*
++ * A SIGBUS of kernel code. If it read the store: zeroes from now on, here, and
++ * nobody believes what is read. 1: go on. No locks, no sleep, anywhere.
++ */
++int um_direct_kernel_bus(unsigned long addr)
++{
++	if (!um_direct_kmap || addr - um_direct_kmap >= um_direct_pages << PAGE_SHIFT)
++		return 0;
++	um_direct_kill("SIGBUS", addr);
++	return !os_direct_cover(addr);
++}
++
++/* ---- mounts and files ---- */
++
++struct um_direct_mount *um_direct_mount(int type, const void *first, u64 fs_size, const char *dev)
++{
++	const struct um_ds_image *im;
++	const struct um_ds_file *f;
++	struct um_direct_mount *m;
++	unsigned long pages = 0;
++	u8 id[SHA256_DIGEST_SIZE];
++	unsigned int i, n;
++	int at;
++
++	if (!um_direct_live())
++		return NULL;
++	sha256(first, UM_DS_PAGE, id);
++	at = um_ds_find_image(ds, type, id, fs_size);
++	if (at < 0) {
++		pr_info("um_direct: %s: %s\n", dev,
++			at == -2 ? "two images in the store look like it, not used" : "not in the store");
++		return NULL;
++	}
++	im = (const void *) ds + le64_to_cpu(ds->image_off);
++	im += at;
++	f = (const void *) ds + le64_to_cpu(ds->file_off);
++	f += le32_to_cpu(im->first_file);
++	n = le32_to_cpu(im->file_count);
++	m = kvzalloc(struct_size(m, files, n), GFP_KERNEL);
++	if (!m)
++		return NULL;
++	m->nr = n;
++	m->weak = um_direct_check || !(le32_to_cpu(im->flags) & UM_DS_STRONG);
++	memcpy(m->name, im->name, sizeof(m->name));
++	m->name[sizeof(m->name) - 1] = 0;
++	strscpy(m->dev, dev, sizeof(m->dev));
++	for (i = 0; i < n; i++) {
++		struct um_direct_file *to = &m->files[i];
++		u64 off = le64_to_cpu(f[i].data_off);
++
++		to->m = m;
++		to->ino = le64_to_cpu(f[i].ino);
++		to->size = le64_to_cpu(f[i].size);
++		to->page = off >> PAGE_SHIFT;
++		to->npages = DIV_ROUND_UP_ULL(to->size, PAGE_SIZE);
++		to->base = pages;
++		to->inode_crc = le32_to_cpu(f[i].inode_crc);
++		pages += to->npages;
++		/* checked at boot, and in memory of the host's since then: once more, it costs nothing */
++		if (to->page < ds_data || to->page + to->npages > um_direct_pages)
++			goto fail;
++	}
++	if (m->weak) {
++		m->same = kvcalloc(BITS_TO_LONGS(pages), sizeof(long), GFP_KERNEL);
++		if (!m->same)
++			goto fail;
++	}
++	if (!um_direct_live())
++		goto fail;
++	pr_info("um_direct: %s (%s): matched, %s, %u files %lu MB\n", m->name, dev,
++		m->weak ? "weak" : "strong", n, pages >> (20 - PAGE_SHIFT));
++	return m;
++fail:
++	kvfree(m->same);
++	kvfree(m);
++	return NULL;
++}
++
++/* No VMA of its files is left, each has the file open */
++void um_direct_umount(struct um_direct_mount *m)
++{
++	if (!m)
++		return;
++	kvfree(m->same);
++	kvfree(m);
++}
++
++static struct um_direct_file *file_find(struct um_direct_mount *m, u64 ino)
++{
++	unsigned int lo = 0, hi = m->nr;
++
++	while (lo < hi) {
++		unsigned int mid = lo + (hi - lo) / 2;
++
++		if (m->files[mid].ino == ino)
++			return &m->files[mid];
++		if (m->files[mid].ino < ino)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	return NULL;
++}
++
++/*
++ * An mmap() of a file that the filesystem has set up as any other: is it in the
++ * store? The faults then come to um_direct_vm_ops, which go the old way for every
++ * page they cannot do better. inode_crc: NULL if the store has none for this kind.
++ */
++void um_direct_mmap(struct vm_area_desc *desc, struct um_direct_mount *m, u64 ino,
++		    int (*inode_crc)(struct inode *inode, u32 *crc))
++{
++	struct inode *inode = file_inode(desc->file);
++	struct um_direct_file *f;
++	u32 crc;
++
++	if (!m || !um_direct_live() || READ_ONCE(m->off))
++		return;
++	/* faults that are more than the page cache's, or pages that could be written */
++	if (desc->vm_ops->fault != filemap_fault || desc->vm_ops->map_pages != filemap_map_pages ||
++	    desc->vm_file != desc->file ||
++	    desc->file->f_mapping != inode->i_mapping ||
++	    vma_desc_test_all(desc, VMA_SHARED_BIT, VMA_MAYWRITE_BIT))
++		return;
++	f = file_find(m, ino);
++	if (!f)
++		return;
++	if (READ_ONCE(f->state) == UMD_FILE_NEW) {
++		if (i_size_read(inode) != f->size) {
++			file_off(f, "another size in the image", 0);
++		} else if (inode_crc) {
++			if (inode_crc(inode, &crc))
++				return;		/* not read: the next time */
++			if (crc != f->inode_crc)
++				file_off(f, "another inode in the image", 0);
++		}
++		cmpxchg(&f->state, UMD_FILE_NEW, UMD_FILE_OK);
++	}
++	if (READ_ONCE(f->state) != UMD_FILE_OK)
++		return;
++	desc->vm_ops = &um_direct_vm_ops;
++	desc->private_data = f;
++}
++
++/* ---- boot ---- */
++
++static char ds_path[512] __initdata;
++static unsigned long long ds_win __initdata = 4ULL << 30;
++static struct um_ds_header ds_head __initdata;
++static int ds_no_exec __initdata;	/* why um_direct=2 is um_direct=1 */
++static char um_direct_off[96] = "";	/* why um_direct=1|2 is not on */
++static unsigned long long ds_size;
++
++static int __init um_direct_setup(char *line, int *add)
++{
++	*add = 0;
++	if (kstrtoint(line, 10, &um_direct_mode) || um_direct_mode < 0 || um_direct_mode > 2) {
++		os_warn("um_direct=%s: expected 0, 1 or 2\n", line);
++		um_direct_mode = 0;
++	}
++	return 0;
++}
++__uml_setup("um_direct=", um_direct_setup,
++"um_direct=<0|1|2>\n"
++"    Map read-only system files from the store on the host (um_direct_store=)\n"
++"    instead of through the guest's page cache. 1: mappings that are not\n"
++"    executable. 2: all. Default 0: off.\n\n");
++
++static int __init um_direct_store_setup(char *line, int *add)
++{
++	*add = 0;		/* a path of the host's: nothing for the guest's /proc/cmdline */
++	if (strscpy(ds_path, line, sizeof(ds_path)) < 0)
++		ds_path[0] = 0;
++	return 0;
++}
++__uml_setup("um_direct_store=", um_direct_store_setup,
++"um_direct_store=<path>\n"
++"    The store for um_direct=, a file on the host.\n\n");
++
++static int __init um_direct_win_setup(char *line, int *add)
++{
++	*add = 0;
++	ds_win = memparse(line, NULL);
++	return 0;
++}
++__uml_setup("um_direct_win=", um_direct_win_setup,
++"um_direct_win=<size>\n"
++"    The largest store that is used. Default 4G.\n\n");
++
++/*
++ * From linux_main(), on the host's stack, when the layout is known. The store is
++ * mapped at the end of the kernel's region, and vmalloc ends before it: every
++ * borrower is forked from this process and has it, too.
++ */
++void __init um_direct_early(void)
++{
++	unsigned long base, len;
++	const char *why;
++	int err;
++
++	if (!um_direct_mode)
++		return;
++	why = "no um_direct_store=";
++	if (!ds_path[0])
++		goto off;
++	why = "it needs cohost_layout=1 and 4 KB pages";
++	if (!cohost_layout_is_on() || PAGE_SIZE != UM_DS_PAGE)
++		goto off;
++	um_direct_fd = os_direct_open(ds_path, &ds_size);
++	if (um_direct_fd < 0) {
++		snprintf(um_direct_off, sizeof(um_direct_off), "cannot open the store: %d",
++			 um_direct_fd);
++		goto off_said;
++	}
++	why = "the store is larger than um_direct_win=";
++	if (ds_size > ds_win)
++		goto close;
++	why = "not a store";
++	if (ds_size < sizeof(*ds) || ds_size % PAGE_SIZE)
++		goto close;
++	/* read, not mapped: nobody would handle a SIGBUS yet */
++	why = "cannot read the store";
++	if (os_pread_file(um_direct_fd, &ds_head, sizeof(ds_head), 0) != sizeof(ds_head))
++		goto close;
++	why = um_ds_check_header(&ds_head, ds_size);
++	if (why)
++		goto close;
++	why = "no room in the kernel's region";
++	len = ALIGN(ds_size, SZ_2M) + SZ_2M;
++	base = (unsigned long) __binary_start + physmem_size + SZ_4G;	/* and some for vmalloc */
++	if (um_vmalloc_end < len + SZ_2M || um_vmalloc_end - len - SZ_2M < base)
++		goto close;
++	base = ALIGN_DOWN(um_vmalloc_end - len, SZ_2M);
++	err = os_direct_map(base, um_direct_fd, ds_size);
++	if (err) {
++		snprintf(um_direct_off, sizeof(um_direct_off), "cannot map the store: %d", err);
++		os_direct_close(um_direct_fd);
++		goto off_said;
++	}
++	if (um_direct_mode == 2) {
++		ds_no_exec = os_direct_may_exec(um_direct_fd);
++		if (ds_no_exec)
++			um_direct_mode = 1;
++	}
++	um_direct_kmap = base;
++	um_vmalloc_end = base - SZ_2M;
++	return;
++close:
++	os_direct_close(um_direct_fd);
++off:
++	strscpy(um_direct_off, why, sizeof(um_direct_off));
++off_said:
++	um_direct_fd = -1;
++	um_direct_mode = 0;
++}
++
++static int __init um_direct_init(void)
++{
++	const char *why = um_direct_off;
++	unsigned long pages = ds_size >> PAGE_SHIFT;
++
++	if (!um_direct_kmap) {
++		if (why[0])
++			pr_warn("um_direct: off: %s\n", why);
++		return 0;
++	}
++	ds = (const void *) um_direct_kmap;
++	/* first, so that um_direct_kernel_bus() knows the window */
++	um_direct_pages = pages;
++	why = um_ds_check_tables(ds);
++	if (!why && READ_ONCE(um_direct_dead))
++		why = "cannot read the store";
++	if (!why) {
++		pg_state = kvzalloc(pages, GFP_KERNEL);
++		if (!pg_state)
++			why = "no memory";
++	}
++	if (why) {
++		um_direct_pages = 0;
++		um_direct_mode = 0;
++		strscpy(um_direct_off, why, sizeof(um_direct_off));
++		pr_warn("um_direct: off: %s\n", why);
++		return 0;
++	}
++	ds_crc = (const void *) ds + le64_to_cpu(ds->crc_off);
++	ds_data = le64_to_cpu(ds->data_off) >> PAGE_SHIFT;
++	pr_info("um_direct: store %*phN images %u files %u %lu MB, window at %#lx, um_direct=%d%s\n",
++		(int) sizeof(ds->store_id), ds->store_id, le32_to_cpu(ds->image_count),
++		le32_to_cpu(ds->file_count), pages >> (20 - PAGE_SHIFT), um_direct_kmap,
++		um_direct_mode, um_direct_check ? ", every page is compared" : "");
++	if (ds_no_exec)
++		pr_warn("um_direct: the host does not map the store executable (%d): only as um_direct=1\n",
++			ds_no_exec);
++	return 0;
++}
++arch_initcall(um_direct_init);
++
++void um_direct_show(struct seq_file *m, const char *prefix)
++{
++	if (!um_direct_mode && !um_direct_off[0])
++		return;
++#define N(x) atomic_long_read(&um_direct_cnt[x])
++	seq_printf(m, "%sdirect mode %d%s%s%s ptes %ld faults %ld maps %ld remaps %ld copies %ld unmaps %ld; "
++		   "old_way cold %ld svc %ld weak %ld off %ld later %ld; "
++		   "readaheads %ld waits %ld wait_us %ld timeouts %ld; checked %ld compared %ld bad %ld\n",
++		   prefix, um_direct_mode, READ_ONCE(um_direct_dead) ? " dead" : "",
++		   um_direct_off[0] ? " off: " : "", um_direct_off,
++		   N(UMD_PTES), N(UMD_FAULTS), N(UMD_MAPS), N(UMD_REMAPS), N(UMD_COPIES), N(UMD_UNMAPS),
++		   N(UMD_NO + UMD_COLD), N(UMD_NO + UMD_SVC), N(UMD_NO + UMD_WEAK),
++		   N(UMD_NO + UMD_OFF), N(UMD_NO + UMD_LATER),
++		   N(UMD_READAHEADS), N(UMD_WAITS), N(UMD_WAIT_US), N(UMD_TIMEOUTS),
++		   N(UMD_CHECKED), N(UMD_COMPARED), N(UMD_BADS));
++#undef N
++}
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+index fde888ed7..029bcb442 100644
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -10,6 +10,7 @@
+ #include <asm/cohost.h>
+ #include <asm/page.h>
+ #include <asm/sections.h>
++#include <asm/um_direct.h>
+ #include <as-layout.h>
+ #include <init.h>
+ #include <kern.h>
+@@ -164,6 +165,12 @@ int phys_mapping(unsigned long phys, unsigned long long *offset_out)
+ 	if (phys < physmem_size) {
+ 		fd = physmem_fd;
+ 		*offset_out = phys;
++#ifdef CONFIG_UML_DIRECT
++	} else if (um_direct_pfn(phys >> PAGE_SHIFT)) {
++		/* a page of a system file: from the store, not from physmem */
++		fd = um_direct_fd;
++		*offset_out = phys - UM_DIRECT_PHYS;
++#endif
+ 	}
+ 
+ 	return fd;
+diff --git a/arch/um/kernel/skas/uaccess.c b/arch/um/kernel/skas/uaccess.c
+index d1381c947..795922cfb 100644
+--- a/arch/um/kernel/skas/uaccess.c
++++ b/arch/um/kernel/skas/uaccess.c
+@@ -14,6 +14,7 @@
+ #include <asm/cohost.h>
+ #include <asm/current.h>
+ #include <asm/page.h>
++#include <asm/um_direct.h>
+ #include <kern_util.h>
+ #include <asm/futex.h>
+ #include <os.h>
+@@ -146,6 +147,8 @@ static inline bool pte_still(struct mm_struct *mm, unsigned int moves, pte_t *pt
+ 
+ static inline void *pfn_kaddr(unsigned long pfn, unsigned long addr)
+ {
++	if (um_direct_pfn(pfn))
++		return um_direct_kaddr(pfn) + offset_in_page(addr);
+ 	return __va(PFN_PHYS(pfn)) + offset_in_page(addr);
+ }
+ 
+@@ -208,7 +211,8 @@ static int op_unlock(struct mm_struct *mm, unsigned long addr,
+ 	ptep = virt_to_pte(mm, addr);
+ 	if (ptep) {
+ 		pte = ptep_get(ptep);
+-		if (pte_usable(pte, is_write))
++		/* a page of the store has become that just now: do_op_one_page() knows how */
++		if (pte_usable(pte, is_write) && !um_direct_pte(pte))
+ 			n = run_op(pte_pfn(pte), addr, len, op, off, arg);
+ 	}
+ 	rcu_read_unlock();
+@@ -296,6 +300,25 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 			return n;
+ 		}
+ 
++		if (um_direct_pfn(pfn)) {
++			/*
++			 * A page of the store, never written through (no such
++			 * PTE has the write bit): it stays what it is without a
++			 * reference. Unless the host cannot read it any more:
++			 * then the PTE goes, and the fault brings the page
++			 * cache's page. op must not have run before that.
++			 */
++			if (likely(um_direct_touch(pfn))) {
++				n = run_op(pfn, addr, len, op, off, arg);
++				rcu_read_unlock();
++				return likely(um_direct_live()) ? n : -EFAULT;
++			}
++			rcu_read_unlock();
++			if (!um_direct_drop(mm, addr) && faulthandler_disabled())
++				break;
++			continue;
++		}
++
+ 		/*
+ 		 * put_user(): with the lock, which costs no more than a
+ 		 * reference. That write is not done twice: a word is what
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 31c68b74d..9c2ce4ddf 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -16,6 +16,7 @@
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+ #include <asm/lock_nap.h>
++#include <asm/um_direct.h>
+ #include <asm/um_fault.h>
+ #include <asm/um_launch.h>
+ #include <as-layout.h>
+@@ -358,7 +359,8 @@ static int pte_host_prot(pte_t val)
+ 		w = 0;
+ 	} else if (!pte_dirty(val))
+ 		w = 0;
+-	return (r ? UM_PROT_READ : 0) | (w ? UM_PROT_WRITE : 0) | (x ? UM_PROT_EXEC : 0);
++	r = (r ? UM_PROT_READ : 0) | (w ? UM_PROT_WRITE : 0) | (x ? UM_PROT_EXEC : 0);
++	return um_direct_pte(val) ? um_direct_prot(r, UM_PROT_WRITE, UM_PROT_EXEC) : r;
+ }
+ 
+ /*
+@@ -410,6 +412,9 @@ static unsigned long cohost_phys_of(struct mm_struct *mm, unsigned long addr, pt
+ {
+ 	unsigned long phys = pte_val(pte) & PAGE_MASK, shadow;
+ 
++	/* um_direct: nothing with an svc in it is one of those */
++	if (um_direct_pte(pte))
++		return phys;
+ 	if (READ_ONCE(mm->context.svc) && pte_exec(pte) && !pte_write(pte)) {
+ 		shadow = cohost_svc_phys(mm, addr, phys);
+ 		if (shadow)
+@@ -476,6 +481,23 @@ static unsigned int pte_run(struct mm_struct *mm, pte_t *pte, unsigned long addr
+ 	return n;
+ }
+ 
++/*
++ * um_direct: pte[0], val, is of the store. How many follow it, each the next page
++ * of the store and else just the same, up to the end of the table: one mmap() for
++ * all of them, whatever um_tlb_batch says, and no snapshots: pte[n] was
++ * val + n * PAGE_SIZE.
++ */
++static unsigned int direct_run(pte_t *pte, unsigned long addr, unsigned long end, pte_t val)
++{
++	unsigned int n = 1, max = (end - addr + PAGE_SIZE - 1) >> PAGE_SHIFT;
++
++	/* the last page of the store is the last: a pfn after it is not there */
++	while (n < max && pte_val(READ_ONCE(pte[n])) == pte_val(val) + n * PAGE_SIZE &&
++	       um_direct_pfn(pte_pfn(val) + n))
++		n++;
++	return n;
++}
++
+ /*
+  * The same for the PTEs that need their page unmapped: how many from pte[0]
+  * (snap[0]) on can one munmap() cover. Only PTEs with a mark of their own:
+@@ -607,6 +629,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 	do {
+ 		unsigned int run = 1;	/* 0077: PTEs this round covers */
+ 		bool same = false;	/* all of them are val */
++		bool direct = false;	/* they are val, val + PAGE_SIZE, ... */
+ 		pte_t snap[UM_TLB_BATCH_MAX];
+ 
+ 		/*
+@@ -649,7 +672,12 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			       (w ? UM_PROT_WRITE : 0) |
+ 			       (x ? UM_PROT_EXEC : 0);
+ 
+-			if (ops->batch && fd >= 0) {
++			if (ops->user && um_direct_pte(val)) {
++				prot = um_direct_prot(prot, UM_PROT_WRITE, UM_PROT_EXEC);
++				direct = true;
++				run = direct_run(pte, addr, end, val);
++				um_direct_count(UMD_MAPS, 1);
++			} else if (ops->batch && fd >= 0) {
+ 				snap[0] = val;
+ 				run = pte_run(ops->user, pte, addr, end, phys, fd, prot, snap);
+ 			}
+@@ -660,7 +688,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				current->thread.flt.mmaps++;
+ 				current->thread.flt.pages += run;
+ 			}
+-			if (run > 1 && !ret) {
++			if (run > 1 && !ret && !direct) {
+ 				atomic_long_inc(&um_tlb_batched);
+ 				atomic_long_add(run - 1, &um_tlb_batched_saved);
+ 				/* dirty: written by the kernel a moment ago, so the host has them */
+@@ -700,7 +728,8 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			unsigned int i;
+ 
+ 			for (i = 1; i < run; i++) {
+-				pte_t was = same ? val : snap[i];
++				pte_t was = same ? val : direct ? __pte(pte_val(val) + i * PAGE_SIZE) :
++					    snap[i];
+ 
+ 				cmpxchg(&pte_val(pte[i]), pte_val(was),
+ 					pte_val(pte_mkuptodate(was)));
+@@ -1590,6 +1619,40 @@ static int around_map(struct around *a, unsigned int first, unsigned int last)
+ 	return 0;
+ }
+ 
++/*
++ * um_direct: a page of the store has its PTE, unmarked, and no mapping: a flush or
++ * cohost_make_room() has dropped it, and then mostly the ones next to it as well.
++ * All of the run, with one mmap(): a neighbour that is mapped gets the same page
++ * again. No PTE changes. The page table lock is held; ptep is the PTE of page.
++ */
++static bool direct_refault(struct mm_struct *mm, struct vm_area_struct *vma, unsigned long page,
++			   pte_t *ptep, pte_t val)
++{
++	unsigned long lo = max(vma->vm_start, page & PMD_MASK);
++	unsigned long hi = min(vma->vm_end, (page & PMD_MASK) + PMD_SIZE);
++	unsigned int n = direct_run(ptep, page, hi, val);
++	unsigned long long off;
++	int fd;
++
++	while (page > lo && um_direct_pfn(pte_pfn(val) - 1) &&
++	       pte_val(READ_ONCE(ptep[-1])) == pte_val(val) - PAGE_SIZE) {
++		val = __pte(pte_val(val) - PAGE_SIZE);
++		page -= PAGE_SIZE;
++		ptep--;
++		n++;
++	}
++	fd = phys_mapping(pte_val(val) & PAGE_MASK, &off);
++	atomic_long_inc(&um_tlb_mmaps);
++	um_direct_count(UMD_REMAPS, 1);
++	current->thread.flt.mmaps++;
++	current->thread.flt.pages += n;
++	if (cohost_map(&mm->context.id, page, n * PAGE_SIZE, pte_host_prot(val), fd, off)) {
++		atomic_long_inc(&um_lazy.fails);
++		return false;
++	}
++	return true;
++}
++
+ /* does this PTE allow the access as it is? */
+ static inline bool pte_allows(pte_t val, int is_write)
+ {
+@@ -1705,6 +1768,10 @@ bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write)
+ 	val = READ_ONCE(a.ptep[at]);
+ 	if (!pte_allows(val, is_write))
+ 		goto unlock;
++	if (um_direct_pte(val) && !pte_needsync(val) && pte_young(val)) {
++		ok = direct_refault(mm, vma, page, a.ptep + at, val);
++		goto unlock;
++	}
+ 	/* mapped for this very access once, by the PTE, and yet it faulted */
+ 	dropped = !pte_needsync(val) && (pte_host_prot(val) & need);
+ 	for (i = 0; i < a.nr; i++) {
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 4e91841c0..19dfb6a01 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -14,6 +14,7 @@
+ #include <asm/current.h>
+ #include <asm/tlbflush.h>
+ #include <asm/cohost.h>
++#include <asm/um_direct.h>
+ #include <asm/um_fault.h>
+ #include <arch.h>
+ #include <as-layout.h>
+@@ -886,6 +887,11 @@ void relay_signal(int sig, struct siginfo *si, struct uml_pt_regs *regs,
+ {
+ 	int code, err;
+ 	if (!UPT_IS_USER(regs)) {
++#ifdef CONFIG_UML_DIRECT
++		/* a read of the store that the host could not do */
++		if (sig == SIGBUS && um_direct_kernel_bus((unsigned long) si->si_addr))
++			return;
++#endif
+ 		if (mc)
+ 			os_crash_mc(OS_CRASH_DEAD, "a signal in kernel code", sig, si->si_code, 0, mc);
+ 		if (sig == SIGBUS)
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index f96660f65..637ffdd36 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -24,6 +24,7 @@
+ #include <asm/cohost.h>
+ #include <asm/processor.h>
+ #include <asm/sections.h>
++#include <asm/um_direct.h>
+ #include <asm/setup.h>
+ #include <asm/text-patching.h>
+ #include <as-layout.h>
+@@ -333,6 +334,9 @@ bool cohost_layout_is_on(void)
+ 
+ unsigned long brk_start;
+ 
++/* where the kernel's own region ends in co-hosted mode: vmalloc, and the store of um_direct after it */
++unsigned long um_kern_end;
++
+ #define MIN_VMALLOC (32 * 1024 * 1024)
+ 
+ static void __init parse_cache_line(char *line)
+@@ -505,6 +509,9 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 		}
+ 	}
+ 
++	um_kern_end = um_vmalloc_end + 2 * PAGE_SIZE;
++	um_direct_early();
++
+ 	os_info("Address space: host top 0x%lx, stub at 0x%lx, guest TASK_SIZE 0x%lx\n",
+ 		stub_start + STUB_SIZE, stub_start, task_size);
+ 
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index 21c46b2d3..d87ac26a4 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -7,6 +7,7 @@
+ KCOV_INSTRUMENT                := n
+ 
+ obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o lock_nap.o main.o \
++	direct.o \
+ 	mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+@@ -19,7 +20,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ 
+ obj-$(CONFIG_SMP) += smp.o
+ 
+-USER_OBJS := $(user-objs-y) close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o \
++USER_OBJS := $(user-objs-y) close.o cohost.o crash.o direct.o elf_aux.o execvp.o file.o helper.o irq.o \
+ 	lock_nap.o main.o mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 026955388..5bc71fb2b 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -91,6 +91,7 @@
+ #include <sysdep/ptrace.h>
+ #include <longjmp.h>
+ #include <smp.h>
++#include <direct_host.h>
+ #include <cohost_prof.h>
+ #include <crash.h>
+ #include <devwin.h>
+@@ -2355,6 +2356,11 @@ cohost_kernel_fault(struct cohost_perproc *pp, int sig, siginfo_t *si, mcontext_
+ 	} else if (!pp->kfault) {
+ 		err = -ENOSYS;
+ 	} else {
++#ifdef CONFIG_UML_DIRECT
++		/* a read of the store that the host could not do; no lock, no fault in it */
++		if (sig == SIGBUS && um_direct_kernel_bus(addr))
++			return 0;
++#endif
+ 		pp->kdepth++;
+ 		ipi_open = 0;		/* 0130: this handler's mask */
+ 		err = pp->kfault(addr, mc->pc);
+@@ -2469,6 +2475,11 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	} else if (sig == SIGBUS && pp->relay && cohost_bus_is_guests(si->si_code)) {
+ 		pp->relay(sig, si->si_code, (unsigned long) si->si_addr, r);
+ 	} else {
++#ifdef CONFIG_UML_DIRECT
++		/* a page of the store that the host cannot read: what follows finds no PTE */
++		if (sig == SIGBUS)
++			um_direct_guest_bus((unsigned long) si->si_addr);
++#endif
+ 		err = pp->fault((unsigned long) si->si_addr, ip, is_write);
+ 		if (err) {
+ 			pp->crash = os_crash_mc(OS_CRASH_LOST, "lost, a guest fault", sig,
+diff --git a/arch/um/os-Linux/direct.c b/arch/um/os-Linux/direct.c
+new file mode 100644
+index 000000000..5e15a20b9
+--- /dev/null
++++ b/arch/um/os-Linux/direct.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0
++/* um_direct: the host's side of the store, see kernel/direct.c */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <errno.h>
++#include <fcntl.h>
++#include <stddef.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <direct_host.h>
++
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE	0x100000
++#endif
++
++int os_direct_open(const char *path, unsigned long long *size)
++{
++	struct stat st;
++	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++
++	if (fd < 0)
++		return -errno;
++	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
++		close(fd);
++		return -EINVAL;
++	}
++	*size = st.st_size;
++	return fd;
++}
++
++void os_direct_close(int fd)
++{
++	close(fd);
++}
++
++/*
++ * Would the host map its first page executable, as um_direct=2 does with all of
++ * them? Its security policy may have another opinion on that than on reading.
++ */
++int os_direct_may_exec(int fd)
++{
++	void *p = mmap(NULL, getpagesize(), PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
++
++	if (p == MAP_FAILED)
++		return -errno;
++	munmap(p, getpagesize());
++	return 0;
++}
++
++/* All of it, for the kernel's own reads, at an address where there is nothing yet */
++int os_direct_map(unsigned long addr, int fd, unsigned long len)
++{
++	void *p = mmap((void *) addr, len, PROT_READ, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
++
++	if (p == MAP_FAILED)
++		return -errno;
++	if (p != (void *) addr) {
++		munmap(p, len);
++		return -EEXIST;
++	}
++	return 0;
++}
++
++/* A page of zeroes in place of one the host cannot read */
++int os_direct_cover(unsigned long addr)
++{
++	unsigned long page = getpagesize();
++	void *p = mmap((void *) (addr & ~(page - 1)), page, PROT_READ,
++		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++
++	return p == MAP_FAILED ? -errno : 0;
++}
++
++/*
++ * Bit 0 of vec[i]: page i is in the host's memory, so that reading it does not
++ * wait for the disk. (The host tells only who may write the file, or owns it:
++ * the app made it.)
++ */
++int os_direct_incore(unsigned long addr, unsigned long pages, unsigned char *vec)
++{
++	return mincore((void *) addr, pages * getpagesize(), vec) < 0 ? -errno : 0;
++}
++
++/* Have it read, and do not wait for that */
++int os_direct_readahead(int fd, unsigned long long off, unsigned long len)
++{
++	return -posix_fadvise(fd, off, len, POSIX_FADV_WILLNEED);
++}
+diff --git a/mm/Makefile b/mm/Makefile
+index 89468b69a..2431e17f3 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -118,6 +118,7 @@ obj-$(CONFIG_PAGE_OWNER) += page_owner.o
+ obj-$(CONFIG_MEMORY_ISOLATION) += page_isolation.o
+ obj-$(CONFIG_ZSMALLOC)	+= zsmalloc.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
++obj-$(CONFIG_UML_DIRECT) += um_direct.o
+ obj-$(CONFIG_CMA)	+= cma.o
+ obj-$(CONFIG_NUMA) += numa.o
+ obj-$(CONFIG_NUMA_MEMBLKS) += numa_memblks.o
+diff --git a/mm/um_direct.c b/mm/um_direct.c
+new file mode 100644
+index 000000000..77cc56549
+--- /dev/null
++++ b/mm/um_direct.c
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_direct: the mm's side of files that the host maps from its store. What it is
++ * for, and why there is no struct page: arch/um/kernel/direct.c.
++ */
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/highmem.h>
++#include <linux/mm.h>
++#include <linux/pagemap.h>
++#include <linux/sched/mm.h>
++#include <linux/userfaultfd_k.h>
++#include <asm/tlbflush.h>
++#include <asm/um_direct.h>
++#include "internal.h"
++
++bool um_direct_vma(struct vm_area_struct *vma)
++{
++	return vma->vm_ops == &um_direct_vm_ops;
++}
++
++/*
++ * Do this VMA's pages come from the store if somebody reads them? Its flags may
++ * have changed since the mmap().
++ */
++static bool vma_wants(struct vm_area_struct *vma)
++{
++	return vma->vm_mm->context.cohost && (vma->vm_flags & VM_READ) &&
++	       (um_direct_mode >= 2 || !(vma->vm_flags & VM_EXEC)) && !userfaultfd_armed(vma);
++}
++
++/*
++ * PTEs for the page of this fault and for what can be mapped along with it, in
++ * this VMA and this page table. Only where there is none yet: a page that was
++ * written to stays. 0: the page is not to be had here, why; else it is there.
++ */
++static vm_fault_t direct_map(struct vm_fault *vmf, enum um_direct_why *why)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	pgoff_t table = vmf->pgoff - min_t(pgoff_t, vmf->pgoff, pte_index(vmf->address));
++	pgoff_t lo = max(vma->vm_pgoff, table), hi, first, at = vmf->pgoff;
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long n, a, b, addr;
++	spinlock_t *ptl;
++	pte_t *ptep, pte;
++
++	hi = min(vma->vm_pgoff + vma_pages(vma),
++		 at + PTRS_PER_PTE - pte_index(vmf->address));
++	n = um_direct_run(vma->vm_private_data, vma->vm_file->f_mapping, at, lo, hi,
++			  vma->vm_flags & VM_EXEC, &first, why);
++	if (!n)
++		return 0;
++	if (pmd_none(*vmf->pmd)) {
++		if (!vmf->prealloc_pte) {	/* no fault-around: the old way makes the table */
++			*why = UMD_LATER;
++			return 0;
++		}
++		pmd_install(mm, vmf->pmd, &vmf->prealloc_pte);
++	}
++	addr = vmf->address - ((at - first) << PAGE_SHIFT);
++	ptep = pte_offset_map_lock(mm, vmf->pmd, addr, &ptl);
++	if (!ptep)
++		return VM_FAULT_NOPAGE;		/* the table went: again */
++	at -= first;
++	if (pte_none(ptep_get(ptep + at))) {
++		for (a = at; a > 0 && pte_none(ptep_get(ptep + a - 1)); a--)
++			;
++		for (b = at + 1; b < n && pte_none(ptep_get(ptep + b)); b++)
++			;
++		pte = pfn_pte(UM_DIRECT_PFN + ((struct um_direct_file *) vma->vm_private_data)->page +
++			      first + a, vma->vm_page_prot);
++		set_ptes(mm, addr + a * PAGE_SIZE, ptep + a, pte_mkyoung(pte_wrprotect(pte_mkclean(pte))),
++			 b - a);
++		um_direct_count(UMD_FAULTS, 1);
++		um_direct_count(UMD_PTES, b - a);
++	}
++	pte_unmap_unlock(ptep, ptl);
++	return VM_FAULT_NOPAGE;
++}
++
++/*
++ * A read fault, under RCU: nothing here sleeps. Not for get_user_pages(), which
++ * has no FAULT_FLAG_USER: it wants a struct page.
++ */
++static vm_fault_t um_direct_map_pages(struct vm_fault *vmf, pgoff_t start, pgoff_t end)
++{
++	enum um_direct_why why = UMD_YES;
++	vm_fault_t ret;
++
++	if ((vmf->flags & FAULT_FLAG_USER) && vma_wants(vmf->vma)) {
++		ret = direct_map(vmf, &why);
++		if (ret)
++			return ret;
++		/* a cold one is not decided yet, um_direct_fault() */
++		if (why != UMD_COLD && why != UMD_WEAK)
++			um_direct_count(UMD_NO + why, 1);
++	}
++	return filemap_map_pages(vmf, start, end);
++}
++
++/* Is a private copy of this page to be made, and from the store? 0: not from there */
++static vm_fault_t direct_cow(struct vm_fault *vmf, enum um_direct_why *why)
++{
++	struct um_direct_file *f = vmf->vma->vm_private_data;
++	vm_fault_t ret;
++	pgoff_t first;
++
++	/* read by the kernel only: neither PROT_EXEC nor system calls matter */
++	if (!um_direct_run(f, vmf->vma->vm_file->f_mapping, vmf->pgoff, vmf->pgoff,
++			   vmf->pgoff + 1, false, &first, why))
++		return 0;
++	if (!um_direct_copy(page_address(vmf->cow_page), UM_DIRECT_PFN + f->page + vmf->pgoff)) {
++		*why = UMD_OFF;
++		return 0;
++	}
++	__SetPageUptodate(vmf->cow_page);
++	um_direct_count(UMD_COPIES, 1);
++	ret = finish_fault(vmf);
++	return ret ? ret : VM_FAULT_DONE_COW;
++}
++
++static vm_fault_t um_direct_fault(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct um_direct_file *f = vma->vm_private_data;	/* after the lock, vma may be gone */
++	bool wants = (vmf->flags & FAULT_FLAG_USER) && vma_wants(vma);
++	enum um_direct_why why = UMD_OFF;
++	struct file *fpin;
++	vm_fault_t ret;
++
++	if (vmf->cow_page) {
++		if (vma->vm_mm->context.cohost) {
++			ret = direct_cow(vmf, &why);
++			if (ret)
++				return ret;
++		}
++	} else if (wants) {
++		pgoff_t first;
++
++		/* um_direct_map_pages() has not found it: is that for the disk? */
++		if (um_direct_run(f, vma->vm_file->f_mapping, vmf->pgoff, vmf->pgoff,
++				  vmf->pgoff + 1, vma->vm_flags & VM_EXEC, &first, &why))
++			why = UMD_COLD;		/* it is there by now: try again */
++	}
++	if (why == UMD_COLD && (wants || vmf->cow_page) && um_direct_live()) {
++		/* without the mmap lock, as filemap_fault() waits for a page */
++		fpin = maybe_unlock_mmap_for_io(vmf, NULL);
++		if (fpin) {
++			/* the open file keeps the mount, and that keeps f */
++			um_direct_wait(f, vmf->pgoff);
++			fput(fpin);
++			return VM_FAULT_RETRY;
++		}
++		um_direct_count(UMD_NO + UMD_COLD, 1);
++	}
++
++	ret = filemap_fault(vmf);
++	/* the other reasons are counted in um_direct_map_pages() */
++	if (why != UMD_WEAK)
++		return ret;
++	/* never compared: now it can be. Then the page cache's page need not be mapped. */
++	if (wants && !vmf->cow_page &&
++	    !(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY | VM_FAULT_DONE_COW)) &&
++	    (ret & VM_FAULT_LOCKED)) {
++		vm_fault_t mapped = direct_map(vmf, &why);
++
++		if (mapped) {
++			unlock_page(vmf->page);
++			put_page(vmf->page);
++			vmf->page = NULL;
++			return (ret & VM_FAULT_MAJOR) | mapped;
++		}
++	}
++	um_direct_count(UMD_NO + why, 1);
++	return ret;
++}
++
++const struct vm_operations_struct um_direct_vm_ops = {
++	.fault		= um_direct_fault,
++	.map_pages	= um_direct_map_pages,
++	.page_mkwrite	= filemap_page_mkwrite,
++};
++
++/*
++ * MADV_WILLNEED, MAP_POPULATE and mlock() of what is only read: the pages belong
++ * into the host's memory, not into ours as well. False: do it the usual way.
++ */
++bool um_direct_willneed(struct vm_area_struct *vma, unsigned long start, unsigned long end)
++{
++	struct um_direct_file *f;
++	unsigned long n, at;
++
++	if (!um_direct_vma(vma) || !vma_wants(vma))
++		return false;
++	f = vma->vm_private_data;
++	/* weak: the page cache is needed to compare with */
++	if (!um_direct_good(f) || um_direct_is_weak(f))
++		return false;
++	at = linear_page_index(vma, start);
++	for (n = (end - start) >> PAGE_SHIFT; n; n -= min(n, 512UL), at += 512) {
++		um_direct_readahead(f, at, min(n, 512UL));
++		cond_resched();
++	}
++	return true;
++}
++
++/* mincore(): what the page cache does not have, but the host has for us */
++void um_direct_mincore(struct vm_area_struct *vma, pgoff_t pgoff, unsigned long nr,
++		       unsigned char *vec)
++{
++	struct um_direct_file *f = vma->vm_private_data;
++	unsigned char host[64];
++	unsigned long i, n;
++
++	if (!um_direct_vma(vma) || !vma_wants(vma) || !um_direct_good(f))
++		return;
++	for (; nr && pgoff < f->npages; nr -= n, pgoff += n, vec += n) {
++		n = min3(nr, sizeof(host), (unsigned long) f->npages - pgoff);
++		um_direct_file_incore(f, pgoff, n, host);
++		for (i = 0; i < n; i++)
++			vec[i] |= host[i] & 1;
++	}
++}
++
++/*
++ * A write to a page of the store that a private mapping has a PTE for: dst becomes
++ * the copy, straight from the store. (The address may be another process's.)
++ * False: the PTE is gone, and the next fault goes the old way.
++ */
++bool um_direct_wp_copy(struct page *dst, struct vm_fault *vmf)
++{
++	spinlock_t *ptl;
++	pte_t *ptep;
++
++	if (um_direct_copy(page_address(dst), pte_pfn(vmf->orig_pte))) {
++		um_direct_count(UMD_COPIES, 1);
++		return true;
++	}
++	ptep = pte_offset_map_lock(vmf->vma->vm_mm, vmf->pmd, vmf->address, &ptl);
++	if (ptep) {
++		if (pte_same(ptep_get(ptep), vmf->orig_pte))
++			ptep_clear_flush(vmf->vma, vmf->address, ptep);
++		pte_unmap_unlock(ptep, ptl);
++	}
++	return false;
++}
++
++/*
++ * get_user_pages() wants a struct page and has found a PTE of the store: it goes,
++ * and the fault that follows brings the page cache's page. Under the PTE's lock.
++ */
++void um_direct_gup(struct vm_area_struct *vma, unsigned long address, pte_t *ptep)
++{
++	ptep_clear_flush(vma, address, ptep);
++	um_direct_count(UMD_UNMAPS, 1);
++}
