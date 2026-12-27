@@ -234,14 +234,14 @@ class RemoteLabShotTest {
 
   private val FLAG = WindowManager.LayoutParams.FLAG_SECURE
 
-  /** （开发者选项里的入口放在同一个测试里：Robolectric 里同一个 JVM 的第二个 Activity 偶尔拿不到全局状态的重组，单拎出来会读到旧页面） */
+  /** （「开发与测试」里的入口放在同一个测试里：Robolectric 里同一个 JVM 的第二个 Activity 偶尔拿不到全局状态的重组，单拎出来会读到旧页面） */
   @Test fun pagesRenderAndStayPrivate() {
     val a = activity()
     fake.info = SessionInfo.off()
     go(a, Route.AppSettings, Route.Developer)
     shot(a, "lab-10-developer-entry")
     val t = texts(a)
-    assertTrue("开发者选项里有「远程测试」一节 tree=" + t.replace("\n", "|").take(300) + " top=" + AppState.top, t.contains("远程测试"))
+    assertTrue("「开发与测试」里有「远程测试」 tree=" + t.replace("\n", "|").take(300) + " top=" + AppState.top, t.contains("远程测试"))
     assertFalse("关着时没有「立即关闭远程测试」", t.contains("立即关闭远程测试"))
     fake.push(info(SessionInfo.Phase.ON) { durationMs = 60_000; remainingMs = 50_000 })
     idle()

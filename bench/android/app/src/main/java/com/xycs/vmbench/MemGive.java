@@ -382,7 +382,7 @@ final class MemGive {
     end();
     if (!crashed || at == 0 || SystemClock.elapsedRealtime() - at > SUSPECT_MS) return;
     prefs.edit().putBoolean(PREF, false).putBoolean(PREF_OFF, true).apply();
-    io.log(LOG + "归还内存后不到一分钟虚拟机就出错停了，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发者选项里可以再打开）");
+    io.log(LOG + "归还内存后不到一分钟虚拟机就出错停了，不知道和它有没有关系，先把「" + TITLE + "」关掉（「设置 → 更多」里可以再打开）");
   }
 
   private void end() {

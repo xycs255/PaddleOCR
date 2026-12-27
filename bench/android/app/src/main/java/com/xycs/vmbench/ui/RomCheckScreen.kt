@@ -24,7 +24,7 @@ import com.xycs.vmbench.rom.RomReport.Fate
 import com.xycs.vmbench.rom.RomReport.Result
 import com.xycs.vmbench.rom.RomReport.State
 
-// ROM 检查（系统库、开发者选项进）：选一个官方完整包，只读不开机，说出是什么系统、缺什么。查的部分在 RomScan 和 rom 包。
+// ROM 检查（系统、开发与测试进）：选一个官方完整包，只读不开机，说出是什么系统、缺什么。查的部分在 RomScan 和 rom 包。
 // 查完先说能不能导入，按钮就在下面；然后分三栏：App 会自己处理、开机才知道、处理不了。整份报告收在「看细节」里。
 // 最要紧的是不能让人以为「能导入 = 能用」，也不能让人去刷真手机：RomReport.NOTICES 那几句在每种状态下都画出来。
 

@@ -20,7 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// 滑动测试（开发者选项 → 测试）：App 自己滑 20 秒，看每一帧卡在哪一段。做事的在 SlideTest，算账、写话的在 SlideLog。
+// 滑动测试（开发与测试 → 测试）：App 自己滑 20 秒，看每一帧卡在哪一段。做事的在 SlideTest，算账、写话的在 SlideLog。
 
 @Composable
 internal fun SlideTestScreen() {

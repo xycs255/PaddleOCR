@@ -19,13 +19,13 @@ fun EngineScreen(c: VmConfig) {
     item("gfx") { GpuModeCards(c) }
     item("lab") {
       ListGroup(Modifier.padding(top = 12.dp)) {
-        ListRow("去实验室对比", "同一组测试，看快速和安全差多少", icon = Ic.Flask, chevron = true, divider = false, onClick = { AppState.selectTab(Route.Lab) })
+        ListRow("测一测差多少", "同一组测试，快速和安全各跑一遍", icon = Ic.Gauge, chevron = true, divider = false, onClick = { AppState.go(Route.Lab) })
       }
     }
   }
 }
 
-/** 两张运行方式卡（全局设置；新建的「更多设置」里 c = null）+ 「这次开机用的和选的不一样」提示 + 子进程限制提示 */
+/** 两张运行方式卡（全局设置；「设置」里也是它，c = 正开着的那台，没有是 null）+ 「这次开机用的和选的不一样」提示 + 子进程限制提示 */
 @Composable
 internal fun RunModeCards(c: VmConfig?) {
   AppState.tick  // 叶子自己读 tick：选了别的模式 / 开机状态变了都重画这一块

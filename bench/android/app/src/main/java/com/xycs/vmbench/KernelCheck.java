@@ -300,7 +300,7 @@ final class KernelCheck {
       if (rest > 0) l.add("还有 " + rest + " 项只影响一部分功能的没法判断");
       if (trace) l.add("跟踪类的 bpf 程序和性能分析（perf_event_open，simpleperf 要它）只在这次测试里打开，平时开机默认关着" + traced() + emptyMap());
       // 这两项好了就不在缺的里面，不说的话会以为平时也有
-      if (jit && good(JIT + " ")) l.add("编译 bpf 程序" + (good(CALLBACK + " ") ? "、bpf 回调" : "") + "只在这次测试里打开，平时开机默认关着（开发者选项「" + RunMode.JIT_TITLE + "」）");
+      if (jit && good(JIT + " ")) l.add("编译 bpf 程序" + (good(CALLBACK + " ") ? "、bpf 回调" : "") + "只在这次测试里打开，平时开机默认关着（开发与测试「" + RunMode.JIT_TITLE + "」）");
       if (w == null && fatal != null) l.add("测完了，但中途内核报过错：" + fatal);
       if (w == null && STUCK.equals(end)) l.add("测完了，但测试内核关不了机，已经强行停掉");
       return l;

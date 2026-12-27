@@ -33,7 +33,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.time.Duration
 
-/** 设置、工具面板、日志、实验室、开发者选项、传输、说明（v147 样稿 FSettings、FTools，其余没有样稿）。图在 app/build/ui-shots/pages-*.png，宽 390，长页面整页画出来 */
+/** 设置、工具面板、日志、M0 基准、开发与测试、传输、说明（v147 样稿 FSettings、FTools，其余没有样稿）。图在 app/build/ui-shots/pages-*.png，宽 390，长页面整页画出来 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
@@ -160,21 +160,21 @@ class PagesShotTest {
 
   private fun pages(tag: String) {
     go("$tag-settings", Route.AppSettings)
-    has("外观", "跟随手机", "主题色", "虚拟手机开着时", "屏幕常亮", "留在后台", "停用子进程限制", "开机好了通知我", "更多", "存储", "开发者选项", "关于", "使用说明、版本")
+    has("外观", "跟随手机", "主题色", "虚拟手机开着时", "屏幕常亮", "留在后台", "停用子进程限制", "开机好了通知我", "更多", "存储", "搜设置，比如「120Hz」", "运行方式", "快速模式", "安全模式", "开发与测试", "帮助和关于")
     shot("$tag-settings-screen", 844)
     tap("更多")
     assertEquals(Route.MoreSettings, AppState.top)
     shot("$tag-more")
-    has("声音", "音量键给虚拟手机", "语言和时区跟随手机", "电量跟随手机")
+    has("声音", "音量键给虚拟手机", "语言和时区跟随手机", "电量跟随手机", MemGive.TITLE, VmEngine.LEAN_TITLE)
     go("$tag-about", Route.AppSettings, Route.About)
     has("使用说明", "版本")
     go("$tag-help", Route.AppSettings, Route.About, Route.Help)
     has("用「Root」页或没开起来那一页里的「停用模块再开」")
     assertFalse("「安全模式」是运行方式的名字", text().contains("安全模式"))
     go("$tag-developer", Route.AppSettings, Route.Developer)
-    go("$tag-kernel", Route.AppSettings, Route.Developer, Route.Kernel)
-    go("$tag-lab", Route.Lab)
-    go("$tag-bench", Route.Lab, Route.Bench)
+    for (p in DevPart.entries) go("$tag-dev-${p.name.lowercase()}", Route.AppSettings, Route.Developer, Route.DevGroup(p))
+    go("$tag-lab", Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Lab)
+    go("$tag-bench", Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Bench)
     go("$tag-transfer-off", Route.Detail(c.id), Route.Transfer(c.id))
     has("发到虚拟机", "从虚拟机取回", "装应用", "先开机", "剪贴板同步")
     run(4)
@@ -226,12 +226,12 @@ class PagesShotTest {
     assertEquals(Route.Transfer(c.id), AppState.top)
   }
 
-  /** 各种测试页的结果、实验室有数据、远程测试 */
+  /** 各种测试页的结果、M0 基准有数据、远程测试 */
   private fun checks(tag: String) {
     val ver = a.packageManager.getPackageInfo(a.packageName, 0).versionName ?: ""
     val now = System.currentTimeMillis()
     c.logs().mkdirs()
-    // 实验室：编的数字，两种模式各一份
+    // M0 基准：编的数字，两种模式各一份
     for ((slot, k) in listOf("seccomp" to 9.0, "cohost" to 1.4)) {
       val r = PerfCompare.Rec().apply { at = now; app = ver; mode = slot; cpus = 6 }
       PerfCompare.ROWS.forEachIndexed { i, x ->
@@ -241,7 +241,7 @@ class PagesShotTest {
       store.prefs().edit().putString("perf.$slot", r.toText()).apply()
     }
     go("$tag-lab-result", Route.Lab)
-    has("综合倍数", "系统调用", "宿主耗时")
+    has("M0 基准", "综合倍数", "系统调用", "宿主耗时", "两种模式对比", "测试记录")
     tap("快速模式")
     shot("$tag-lab-result2")
     // 自检

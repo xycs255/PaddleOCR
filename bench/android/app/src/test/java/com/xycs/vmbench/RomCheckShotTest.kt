@@ -249,7 +249,7 @@ class RomCheckShotTest {
       }
       shot("7-opening")
       // 离开、转屏、切到后台、界面被系统重建：都接着查
-      AppState.reset(Route.Developer)
+      AppState.reset(Route.DevGroup(DevPart.Test))
       page().let { assertTrue(it, it.contains("正在查…")) }
       ctl.configurationChange(Configuration(ctl.get().resources.configuration).apply { orientation = Configuration.ORIENTATION_LANDSCAPE })
       ctl.pause().stop()

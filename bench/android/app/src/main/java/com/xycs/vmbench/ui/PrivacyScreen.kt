@@ -258,8 +258,8 @@ private fun SensorPart(c: VmConfig, n: PermNow, f: PermFacts) {
 private fun MoreRows(c: VmConfig) {
   val (clip, hide) = remember(c.id) { derivedStateOf { AppState.tick; c.clipSync to c.noCapture } }.value
   ListGroup(Modifier.padding(top = 20.dp)) {
-    ToggleRow("剪贴板", null, clip, { engine.setClipSync(c, it) }, leading = Ic.Clipboard, on = "共享", off = "不共享")
-    ToggleRow("防截屏和录屏", null, hide, { engine.setNoCapture(c, it) }, leading = Ic.NoCapture)
+    ToggleRow("剪贴板", null, clip, { engine.setClipSync(c, it) }, leading = Ic.Clipboard, on = "共享", off = "不共享", modifier = Modifier.flash("rows/clip"))
+    ToggleRow("防截屏和录屏", null, hide, { engine.setNoCapture(c, it) }, leading = Ic.NoCapture, modifier = Modifier.flash("rows/secure"))
     ListRow("手机信息", value = Identity.title(c.ident), icon = Ic.Phone, chevron = true, onClick = { AppState.go(Route.DeviceInfo(c.id)) })
     ListRow("照片和通讯录", value = "从不共享", icon = Ic.People)
     ListRow("麦克风", value = "还不支持", icon = Ic.Mic, divider = false)

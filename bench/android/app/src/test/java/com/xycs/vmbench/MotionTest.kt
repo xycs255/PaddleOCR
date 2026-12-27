@@ -223,9 +223,9 @@ class MotionTest {
   /** 退回来，滚到哪还在哪；内容在后台读的也一样 */
   @Test fun scrollStaysAfterComingBack() {
     open(0f)
-    AppState.reset(Route.AppSettings, Route.Developer)
+    AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Graphics))
     step(200)
-    nodes().first { it.config.contains(SemanticsActions.ScrollBy) }.config[SemanticsActions.ScrollBy].action!!(0f, 1500f)
+    nodes().first { it.config.contains(SemanticsActions.ScrollBy) }.config[SemanticsActions.ScrollBy].action!!(0f, 600f)
     step(500)
     fun at() = nodes().first { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }.config[SemanticsProperties.VerticalScrollAxisRange].value()
     val was = at()
@@ -267,7 +267,7 @@ class MotionTest {
     step(40)
     AppState.go(Route.Kernel)
     step(40)
-    AppState.selectTab(Route.Lab)
+    AppState.selectTab(Route.Library)
     step(40)
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     step(600)

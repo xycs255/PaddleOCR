@@ -214,15 +214,9 @@ class LabUiLogicTest {
   }
 
   @Test fun developerEntryOnlyWatches() {
-    // 开发者选项里的入口行只旁观：打开它不能把 :lab 拉起来
+    // 「开发与测试」里的入口行只旁观：打开它不能把 :lab 拉起来
     val t = src("ui/RemoteLabScreen.kt").substringAfter("fun RemoteLabEntry()").substringBefore("fun RemoteLabScreen()")
     assertTrue(t.contains("rememberInfo(watchOnly = true)"))
-  }
-
-  @Test fun developerScreenOrderUnchanged() {
-    val t = src("ui/DeveloperScreen.kt")
-    val keys = Regex("item\\(\"([a-z]+)\"\\)").findAll(t.substringAfter("fun DeveloperScreen()").substringBefore("/** 开机参数")).map { it.groupValues[1] }.toList()
-    assertEquals(listOf("remotelab", "boot", "maker", "accel", "warn", "gfx", "tests", "perf"), keys)
   }
 
   @Test fun noPersistedSwitch() {

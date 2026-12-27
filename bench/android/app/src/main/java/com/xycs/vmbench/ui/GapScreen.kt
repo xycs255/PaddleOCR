@@ -15,7 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// 和真机对比（开发者选项 → 测试）：同一套测试在手机和虚拟机里轮流做。做事的部分在 GapBench，次序在 GapRun，线在 GapScore；下面还有「帧账」。
+// 和真机对比（开发与测试 → 测试）：同一套测试在手机和虚拟机里轮流做。做事的部分在 GapBench，次序在 GapRun，线在 GapScore；下面还有「帧账」。
 
 @Composable
 internal fun GapScreen() {

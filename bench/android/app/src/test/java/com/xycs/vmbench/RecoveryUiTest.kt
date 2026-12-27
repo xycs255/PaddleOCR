@@ -128,7 +128,7 @@ class RecoveryUiTest {
     e.ksuManager = VmEngine.KSU_FAMILIES[0][2].split(" ")[0]
     set("vm", FakeVm())
     set("doctor", d)
-    val pages = listOf<Array<Route>>(arrayOf(Route.Engine(c.id)), arrayOf(Route.Developer), arrayOf(Route.Lab), arrayOf(Route.VmSettings(c.id)))
+    val pages = listOf<Array<Route>>(arrayOf(Route.Engine(c.id)), arrayOf(Route.AppSettings), arrayOf(Route.VmSettings(c.id)))
     for (r in pages) {
       val t = page(*r)
       assertTrue(t, t.contains("先用安全模式"))

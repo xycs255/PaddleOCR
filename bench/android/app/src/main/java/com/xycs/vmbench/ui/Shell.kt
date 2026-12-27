@@ -63,14 +63,14 @@ import androidx.compose.ui.unit.dp
 
 // 外壳：页面骨架、标题栏、底部导航。页面栈 → 当前这一页、换页的过渡在 PageMove.kt。
 
-/** 四个导航页的内容底下留多少。底部导航不再浮在内容上面，所以只是一点空；AppPage(reserveNav = true) 自己用 */
+/** 三个导航页的内容底下留多少。底部导航不再浮在内容上面，所以只是一点空；AppPage(reserveNav = true) 自己用 */
 val LocalNavInset = compositionLocalOf { 0.dp }
 
 private val NoBar: @Composable () -> Unit = {}
 
 /**
  * 页面骨架：背景色、状态栏留白、固定的 header、可滚动的内容、可选的固定底栏。
- * reserveNav = 四个导航页（下面是底部导航，手机导航条的空由它留）；imeSafe = 键盘弹出时整页上移（带输入框的底栏用）。
+ * reserveNav = 三个导航页（下面是底部导航，手机导航条的空由它留）；imeSafe = 键盘弹出时整页上移（带输入框的底栏用）。
  * float = 浮在内容上面的底部滑出条（[SlideBar]），出现时内容底下自动多留出它的高度；jumps = 标题栏下面有分段跳转条（[JumpTabs]）时传进来。
  * 退回来时停在离开时的地方；AppState.jump 跳过来时滚到那一项（每一项都要有 key）。listState 只在页面自己要滚的时候才传
  */
@@ -193,7 +193,7 @@ fun AppMark(size: Dp) {
   }
 }
 
-/** 四个导航页的标题栏（系统库、实验室、设置）：标题 20/600 + 右边的按钮，高 60 */
+/** 导航页的标题栏（系统、设置）：标题 20/600 + 右边的按钮，高 60 */
 @Composable
 fun TopHeader(
   title: String,
@@ -214,12 +214,11 @@ private class NavItem(val route: Route, val label: String, val icon: ImageVector
 
 private val NAV_ITEMS = listOf(
   NavItem(Route.Home, "设备", Ic.Phone),
-  NavItem(Route.Library, "系统库", Ic.Layers),
-  NavItem(Route.Lab, "实验室", Ic.Flask),
+  NavItem(Route.Library, "系统", Ic.Layers),
   NavItem(Route.AppSettings, "设置", Ic.Gear),
 )
 
-/** 底部导航（设备 / 系统库 / 实验室 / 设置）：高 80，贴着底；当前项有 56×32 的淡紫底，字 600 */
+/** 底部导航（设备 / 系统 / 设置）：高 80，贴着底；当前项有 56×32 的淡紫底，字 600 */
 @Composable
 fun BottomNav(active: Route, modifier: Modifier = Modifier) {
   val p = LocalPal.current

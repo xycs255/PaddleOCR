@@ -153,7 +153,7 @@ class MemFlow {
     if (other || s.clue == null || s.gaveAt < 0 || now() - s.gaveAt > SUSPECT_MS) return;
     int n = prefs.getInt(BAD_PREF, 0) + 1;
     prefs.edit().putInt(BAD_PREF, n).putBoolean(PREF, n < MAX_BAD && prefs.getBoolean(PREF, false)).apply();
-    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发者选项「" + MakerBoost.TITLE + "」里重新选一次就打开）"));
+    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发与测试「" + MakerBoost.TITLE + "」里重新选一次就打开）"));
   }
 
   /** 是自动关掉的：每次开机说一声，不然摘要里看不出为什么没有它 */
