@@ -120,7 +120,8 @@ static int uml_vector_recvmmsg(int fd, void *v, unsigned int n, unsigned int fla
 	}
 	return i;
 }
-static bool lossy;
+static bool lossy, deaf;	/* deaf: a Wi-Fi that is not connected (patch 0187) */
+#define um_wifi_deaf(d) deaf
 static void napi_gro_receive(struct napi_struct *n, struct sk_buff *s)
 {
 	int i = next_got, j;
@@ -196,6 +197,22 @@ int main(void)
 		;
 	CHECK(got == want && seen_small > 100 && seen_big > 100 && live <= 16);
 	CHECK(dev.stats.rx_packets == 1000 + want && dev.stats.rx_dropped == 0);
+
+	/* not connected to the Wi-Fi: everything is read, so that the next SIGIO comes, and nobody hears it */
+	reset();
+	deaf = true;
+	for (i = 0; i < 400; i++)
+		add(i % 3 ? 100 : 40000, i % 2);
+	while (vector_mmsg_rx(&V, 16) > 0)
+		CHECK(live <= 16);
+	CHECK(n_taken == 400 && got == 0 && dev.stats.rx_dropped == 0);
+	deaf = false;
+	reset();
+	for (i = 0; i < 40; i++)
+		add(i % 3 ? 100 : 40000, 0);
+	while (vector_mmsg_rx(&V, 16) > 0)
+		;
+	CHECK(got == 40 && live <= 16);
 
 	/* memory runs out now and then: what is lost is counted, what arrives is whole */
 	reset();

@@ -1,4 +1,4 @@
-// Just enough of the kernel around um_wifi.c and vector_kern.c (patches 0186 to 0188) to run them in user space: a
+// Just enough of the kernel around um_wifi.c and vector_kern.c (patches 0186 to 0188, 0191) to run them in user space: a
 // clock the test moves, timers and work that run when it is their time, one NAPI context per device, byte queue limits
 // that count like the kernel's, and a small cfg80211 that keeps the driver's reports in order and complains where the
 // real one has a WARN_ON. The structures, the numbers and the elements of 802.11 are the kernel's own, out of its headers.
@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <linux/filter.h>
+#include <linux/virtio_net.h>
 #include <linux/types.h>
 
 typedef uint8_t u8;
@@ -198,7 +199,7 @@ static inline bool cancel_work_sync(struct work_struct *w) { bool p = w->pending
 typedef u64 netdev_features_t;
 typedef int irqreturn_t;
 enum { IRQ_NONE, IRQ_HANDLED, IRQF_SHARED, IRQ_READ, IRQ_WRITE, NETDEV_TX_OK, NETDEV_TX_BUSY, CHECKSUM_NONE, CHECKSUM_UNNECESSARY };
-enum { NETIF_F_SG = 1, NETIF_F_FRAGLIST = 2, NETIF_F_IP_CSUM = 4, NETIF_F_IPV6_CSUM = 8, NETIF_F_GRO = 16 };
+enum { NETIF_F_SG = 1, NETIF_F_FRAGLIST = 2, NETIF_F_IP_CSUM = 4, NETIF_F_IPV6_CSUM = 8, NETIF_F_GRO = 16, NETIF_F_RXCSUM = 32, NETIF_F_HW_CSUM = 64, NETIF_F_TSO = 128 };
 #define ETHTOOL_COALESCE_TX_USECS 1
 enum { ETH_SS_TEST, ETH_SS_STATS };
 #define SMP_CACHE_BYTES 64
@@ -216,7 +217,9 @@ static inline void platform_device_unregister(struct platform_device *p) { pdev_
 #define dev_set_drvdata(d, v) ((d)->data = (v))
 #define SET_NETDEV_DEV(n, d) ((n)->parent = (d))
 struct net_device;
-struct sk_buff { struct net_device *dev; u8 *data, *buf; unsigned int len, data_len; int ip_summed, protocol; };
+typedef struct { u8 *p; int n, room; } skb_frag_t;
+struct skb_shared_info { int nr_frags; skb_frag_t frags[MAX_SKB_FRAGS]; };
+struct sk_buff { struct net_device *dev; u8 *data, *buf; unsigned int len, data_len, truesize, room; int ip_summed, protocol, gso; struct skb_shared_info sh; };
 struct ethtool_drvinfo { char driver[32]; };
 struct ethtool_flash { char data[32]; };
 struct ethtool_stats { u32 n_stats; };
@@ -259,7 +262,8 @@ struct net_device {
 	u8 dev_addr[ETH_ALEN];
 	unsigned int mtu;
 	int irq, watchdog_timeo;
-	netdev_features_t features, hw_features;
+	netdev_features_t features, hw_features, wanted_features;
+	unsigned int tso_max;
 	const struct net_device_ops *netdev_ops;
 	const struct ethtool_ops *ethtool_ops;
 	struct { unsigned long rx_packets, tx_packets, rx_bytes, tx_bytes, tx_dropped, rx_dropped; } stats;
@@ -306,6 +310,7 @@ static inline void free_netdev(struct net_device *d)	// with what is in it: none
 #define netif_start_queue(d) ((d)->stopped = false)
 #define netif_wake_queue netif_start_queue
 #define netif_trans_update(d) do { } while (0)
+#define netif_set_tso_max_size(d, n) ((d)->tso_max = (n))
 #define netdev_xmit_more() 0
 static inline void netdev_reset_queue(struct net_device *d) { d->queued = d->completed = 0; }
 static inline void netdev_sent_queue(struct net_device *d, unsigned int n) { d->queued += n; }
@@ -358,30 +363,126 @@ static inline void netif_napi_del(struct napi_struct *n)
 static inline void napi_schedule(struct napi_struct *n) { if (!n->added) FAIL("NAPI that is gone is scheduled"); else n->sched = n->enabled; }
 #define napi_complete_done(n, w) do { } while (0)
 extern int delivered;
-#define napi_gro_receive(n, s) do { delivered++; kfree_skb(s); } while (0)
-static inline void kfree_skb(struct sk_buff *s) { if (s) free(s->buf); free(s); }
+void heard(struct sk_buff *s);	// the test: how long, and what is in it
+#define napi_gro_receive(n, s) do { delivered++; heard(s); kfree_skb(s); } while (0)
+static inline void kfree_skb(struct sk_buff *s)
+{
+	if (!s)
+		return;
+	for (int i = 0; i < s->sh.nr_frags; i++)
+		free(s->sh.frags[i].p);
+	free(s->buf);
+	free(s);
+}
 #define dev_kfree_skb_irq kfree_skb
 #define dev_kfree_skb_any kfree_skb
 #define dev_consume_skb_any kfree_skb
 #define consume_skb kfree_skb
-typedef struct { int n; } skb_frag_t;
-struct skb_shared_info { int nr_frags; skb_frag_t frags[MAX_SKB_FRAGS]; };
-static struct skb_shared_info no_frags __attribute__((unused));
-#define skb_shinfo(s) (&no_frags)
-#define skb_frag_address_safe(f) NULL
-#define skb_frag_size(f) 0
+#define skb_shinfo(s) (&(s)->sh)
+#define skb_frag_address_safe(f) ((f)->p)
+#define skb_frag_size(f) ((f)->n)
+#define skb_frag_page(f) (f)
+#define page_size(f) ((f)->room)
+#define SKB_TRUESIZE(n) ((n) + 500)
+#define skb_end_offset(s) ((s)->room)
 #define skb_linearize(s) 0
 #define skb_reserve(s, n) ((s)->data += (n))
-#define skb_put(s, n) ((s)->len += (n))
 #define skb_reset_mac_header(s) do { } while (0)
-#define pskb_trim(s, n) ((s)->len = (n))
-static inline struct sk_buff *alloc_skb_with_frags(unsigned long linear, unsigned long frags, int o, int *err, gfp_t f)
+extern int no_skb;	// so many of the next ones cannot be had
+static inline void *skb_put(struct sk_buff *s, unsigned int n)
 {
-	struct sk_buff *s = calloc(1, sizeof(*s));
+	u8 *p = s->data + s->len;
 
-	s->data = s->buf = malloc(linear);
+	if (s->data_len || p + n > s->buf + s->room)
+		FAIL("skb_over_panic");
+	s->len += n;
+	return p;
+}
+static inline struct sk_buff *alloc_skb_with_frags(unsigned long linear, unsigned long frags, int order, int *err, gfp_t f)
+{
+	struct sk_buff *s;
+
+	if (no_skb) {
+		no_skb--;
+		*err = -ENOBUFS;
+		return NULL;
+	}
+	s = calloc(1, sizeof(*s));
+	s->data = s->buf = malloc(s->room = linear);
+	s->truesize = SKB_TRUESIZE(linear) + frags;
+	while (frags) {
+		skb_frag_t *g = &s->sh.frags[s->sh.nr_frags++];
+
+		g->room = 4096 << order;
+		g->n = frags < g->room ? frags : g->room;
+		g->p = malloc(g->n);
+		frags -= g->n;
+	}
 	return s;
 }
+static inline struct sk_buff *napi_alloc_skb(struct napi_struct *n, unsigned int len)
+{
+	int err;
+	struct sk_buff *s = alloc_skb_with_frags(len, 0, 0, &err, GFP_ATOMIC);
+
+	if (s)
+		s->dev = n->dev;
+	return s;
+}
+static inline int skb_copy_bits(const struct sk_buff *s, int off, void *to, int n)
+{
+	int head = s->len - s->data_len, k;
+
+	if (off + n > s->len)
+		return -EFAULT;
+	k = off >= head ? 0 : n < head - off ? n : head - off;
+	memcpy(to, s->data + off, k);
+	off -= head - k;
+	for (int i = 0; k < n; i++) {
+		const skb_frag_t *g = &s->sh.frags[i];
+		int m = off < 0 ? 0 : off;
+
+		if (m < g->n) {
+			int l = n - k < g->n - m ? n - k : g->n - m;
+
+			memcpy((u8 *)to + k, g->p + m, l);
+			k += l;
+			off = 0;
+		} else {
+			off = m - g->n;
+		}
+	}
+	return 0;
+}
+static inline int pskb_trim(struct sk_buff *s, unsigned int n)	// gives the pages behind it back, truesize stays
+{
+	int left;
+
+	if (n >= s->len)
+		return 0;
+	left = (int)n - (int)(s->len - s->data_len);
+	s->data_len = left > 0 ? left : 0;
+	s->len = n;
+	for (int i = 0, was = s->sh.nr_frags; i < was; i++) {
+		skb_frag_t *g = &s->sh.frags[i];
+
+		if (left <= 0) {
+			free(g->p);
+			s->sh.nr_frags--;
+		} else if (g->n > left) {
+			g->n = left;
+		}
+		left -= g->n;
+	}
+	return 0;
+}
+#define virtio_legacy_is_little_endian() true
+static inline int virtio_net_hdr_from_skb(const struct sk_buff *s, struct virtio_net_hdr *h, bool le, bool valid, int vlan)
+{
+	*h = (struct virtio_net_hdr){ .gso_type = s->gso };
+	return 0;
+}
+static inline int virtio_net_hdr_to_skb(struct sk_buff *s, const struct virtio_net_hdr *h, bool le) { s->gso = h->gso_type; return 0; }
 
 // ---- the host, and the rest of arch/um
 #define user_msghdr msghdr

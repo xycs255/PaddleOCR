@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,6 +200,9 @@ type fakeLink struct {
 	mac tcpip.LinkAddress
 	d   stack.NetworkDispatcher
 	mtu uint32
+
+	vnet bool         // 和 vmnet 说好了 vnet=1：每帧前面有 10 字节的 virtio_net_hdr
+	big  atomic.Int32 // 收到过的最大一帧
 }
 
 func (f *fakeLink) MTU() uint32                      { return 1500 }
@@ -207,6 +211,9 @@ func (f *fakeLink) MaxHeaderLength() uint16          { return header.EthernetMin
 func (f *fakeLink) LinkAddress() tcpip.LinkAddress   { return f.mac }
 func (f *fakeLink) SetLinkAddress(tcpip.LinkAddress) {}
 func (f *fakeLink) Capabilities() stack.LinkEndpointCapabilities {
+	if f.vnet { // 一大段的校验和没有算
+		return stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
+	}
 	return stack.CapabilityResolutionRequired
 }
 func (f *fakeLink) Attach(d stack.NetworkDispatcher)        { f.d = d }
@@ -223,20 +230,32 @@ func (f *fakeLink) AddHeader(p *stack.PacketBuffer) {
 func (f *fakeLink) WritePackets(l stack.PacketBufferList) (int, tcpip.Error) {
 	n := 0
 	for _, p := range l.AsSlice() {
-		if _, err := f.c.Write(p.ToView().AsSlice()); err == nil {
+		b := p.ToView().AsSlice()
+		if f.vnet {
+			b = append(make([]byte, 10, 10+len(b)), b...)
+		}
+		if _, err := f.c.Write(b); err == nil {
 			n++
 		}
 	}
 	return n, nil
 }
 func (f *fakeLink) pump() {
-	b := make([]byte, 65536)
+	b := make([]byte, 65536+10)
+	head := 0
+	if f.vnet {
+		head = 10
+	}
 	for {
 		n, e := f.c.Read(b)
 		if e != nil {
 			return
 		}
-		pk := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), b[:n]...))})
+		if n < head {
+			continue
+		}
+		f.big.Store(max(f.big.Load(), int32(n-head)))
+		pk := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), b[head:n]...))})
 		h, ok := pk.LinkHeader().Consume(header.EthernetMinimumSize)
 		if ok {
 			f.d.DeliverNetworkPacket(header.Ethernet(h).Type(), pk)
