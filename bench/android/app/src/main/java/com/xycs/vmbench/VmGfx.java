@@ -63,6 +63,9 @@ final class VmGfx {
 
   private static native String nativeSlides();
 
+  // 图形上下文快用完了（v169）。同样可能没有
+  private static native String nativeCtxWait(int timeoutMs);
+
   // 虚拟基带（v161）。同样可能没有
   private static native int nativeSetModem(String imei);
 
@@ -119,11 +122,11 @@ final class VmGfx {
   }
 
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
-      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512;
+      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard";
-  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct, oneGo, ctxGuard = true;
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo, ctxGuard = true, ctxSave = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 
@@ -242,6 +245,7 @@ final class VmGfx {
       android.system.Os.setenv("VMGFX_DIRECT", direct ? "1" : "0", true);
       android.system.Os.setenv("VMGFX_ONE_GO", oneGo ? "1" : "0", true);
       android.system.Os.setenv("VMGFX_CTX_GUARD", ctxGuard ? "1" : "0", true);
+      android.system.Os.setenv("VMGFX_CTX_SAVE", ctxSave ? "1" : "0", true);
     } catch (Exception ignored) {  // 设不上就是默认的
     }
     try {
@@ -401,6 +405,19 @@ final class VmGfx {
     if (!canSlides()) return "";
     try {
       return nativeSlides();
+    } catch (UnsatisfiedLinkError e) {
+      return "";
+    }
+  }
+
+  /**
+   * 等到图形上下文快用完了，最多 ms 毫秒；0 = 马上返回，只看数；负数 = 不听了。答的给 {@link CtxRelief.Table} 看。
+   * 老的库没有，是空串。会一直等，别在界面线程叫，也别拿着锁叫
+   */
+  static String ctxWait(int ms) {
+    if (fake != null || (caps() & CAP_CTX) == 0) return "";
+    try {
+      return nativeCtxWait(ms);
     } catch (UnsatisfiedLinkError e) {
       return "";
     }

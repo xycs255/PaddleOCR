@@ -199,6 +199,7 @@ internal val DEV: List<DevSection> = listOf(
     toggle(PhoneVsync.PREF, "跟着手机的屏幕刷新", false, "vsync 刷新率 卡顿 重复帧", trial = true) { "虚拟机的每次刷新和手机屏幕对齐，少一些隔一阵卡一下。只认安卓 14 自带的图形服务，画面不对就关掉。下次开机生效" },
     toggle(VmGfx.ONE_GO_PREF, "合成和送显一次做完", false, "延迟 帧", trial = true) { "每一帧少在两个线程之间来回等。画面不对就关掉，重开 App 后生效" },
     toggle(VmGfx.CTX_GUARD_PREF, "图形上下文建不出来时重试", true, "崩溃 opengl", trial = true) { "手机的图形驱动没答应时，等一会儿再试。关掉的话，应用可能一画图就崩。重开 App 后生效" },
+    toggle(CtxRelief.PREF, "图形上下文快用完时请后台应用放掉", true, "崩溃 opengl 32 闪退", trial = true) { "手机给每个 App 的个数有限，虚拟机里所有应用一起用。快满时请后台应用放掉，实在不够就结束几个缓存着的。关掉的话，应用开多了，新开的可能闪退。重开 App 后生效" },
     toggle(VmGfx.DIRECT_PREF, "直接送手机的合成器", false, "延迟 拷贝 帧", trial = true) { "每帧少拷贝一次。要安卓 10 以上，出了错会自动退回原来的办法。重开 App 后生效" },
     toggle(GuestRefresh.PIN_PREF, GuestRefresh.PIN_TITLE, true, "一加 oppo realme 120hz 高刷 帧率 卡顿", trial = true) {
       "只管导入的一加、OPPO、realme 系统。它们会自己换刷新率，滑动就一顿一顿的；开着时一直用这台设置里选的那一档。关掉就放回系统原来的设置。下次开机生效"

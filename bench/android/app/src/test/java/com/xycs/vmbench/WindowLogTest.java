@@ -39,16 +39,18 @@ public class WindowLogTest {
 
   @Test
   public void contextFailuresKeepHeadAndTail() {
-    assertEquals("", VmEngine.gfxContexts(Collections.emptyList()));
+    assertEquals("", VmEngine.gfxContexts("", Collections.emptyList()));
     java.util.ArrayList<String> l = new java.util.ArrayList<>();
     for (int i = 0; i < 12; i++) l.add("图形上下文：" + i);
-    String all = VmEngine.gfxContexts(l);
+    String all = VmEngine.gfxContexts("", l);
     assertEquals(14, all.split("\n").length);
     org.junit.Assert.assertTrue(all, all.startsWith("==图形上下文==\n") && all.endsWith("图形上下文：10\n图形上下文：11\n"));
     for (int i = 12; i < 100; i++) l.add("图形上下文：" + i);
-    String some = VmEngine.gfxContexts(l);
+    String some = VmEngine.gfxContexts("", l);
     org.junit.Assert.assertTrue(some, some.contains("图形上下文：3\n（中间 88 行没放）\n图形上下文：92\n") && some.endsWith("图形上下文：99\n"));
     assertEquals(15, some.split("\n").length);
+    // 没有失败，但快满过：只有账
+    assertEquals("现在 3 个", VmEngine.gfxContexts("现在 3 个\n", Collections.emptyList()).split("\n")[1]);
   }
 
   @Test
