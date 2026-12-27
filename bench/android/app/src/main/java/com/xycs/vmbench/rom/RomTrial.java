@@ -151,7 +151,7 @@ public final class RomTrial {
     }
   }
 
-  private static String base(String proc) {
+  static String base(String proc) {
     int i = proc.indexOf(':');
     return i < 0 ? proc : proc.substring(0, i);
   }
@@ -164,11 +164,11 @@ public final class RomTrial {
   /** 怎么崩都不停的包 */
   private static final Pattern GUARD = Pattern.compile("(?:android|com\\.android\\.(?:systemui|phone|settings|keychain|managedprovisioning|launcher\\w*|server\\..*|providers\\..*|inputmethod\\..*|packageinstaller|permissioncontroller|shell|se|nfc|bluetooth|networkstack.*|vending)"
       + "|com\\.google\\..*|com\\.oplus\\.(?:subsys|athena|exsystemservice|romupdate))(?:\\..*)?");
-  /** 包名、类名里带这些的也不停：桌面、输入法、账号、查找手机、支付、金融、安全、认证、权限、系统更新、设备管理。宁可多挡 */
+  /** 包名、类名里带这些的也不停：桌面、输入法、电话、短信、闹钟（clock 里有 lock）、网页内核、账号、查找手机、支付、金融、安全、认证、权限、系统更新、设备管理。宁可多挡 */
   private static final Pattern GUARD_WORD = Pattern.compile(
       "systemui|launcher|\\.home\\b|\\binput|inputmethod|\\.ime\\b|keyboard|pinyin|account|find|wallet|pay|bank|secur|safe|lock|auth|cert|attest|integrity|drm|credential|passw|permission|finger|face|biometr|key(?:store|guard|mint|master)"
           + "|crypt|identity|fido|simcard|uicc|telephon|installer|usim"
-          + "|soter|ifaa|keychain|usercenter|finshell|financ|trust|token|strongbox|widevine|\\bota|\\bsau|systemupdat|\\bupdater|provision|devicepolicy|deviceadmin|emergency");
+          + "|soter|ifaa|keychain|usercenter|finshell|financ|trust|token|strongbox|widevine|\\bota|\\bsau|systemupdat|\\bupdater|provision|devicepolicy|deviceadmin|emergency|incall|dialer|contacts|\\.mms\\b|webview");
 
   /** 是不是保护名单里的。home = 这个 ROM 自己说的桌面和输入法 */
   static boolean guarded(String pkg, String cls, Collection<String> home) {
@@ -187,7 +187,7 @@ public final class RomTrial {
   }
 
   /** 清单里本来就有这一条（写死的那几个） */
-  private static boolean already(String plan, Act a) {
+  static boolean already(String plan, Act a) {
     if (a.kind.equals(Act.PROP)) return plan.contains("\nprop " + a.name + "=");
     for (String l : plan.split("\n")) if (l.startsWith("file ") && l.contains("\"" + a.pkg() + "\"") && (l.contains("\"" + a.cls() + "\"") || l.contains("<disable "))) return true;
     return false;
@@ -231,7 +231,7 @@ public final class RomTrial {
   public static int observe(RomAdapt a, Boot b, Known k, boolean full) {
     if (!b.read()) return 0;  // 什么也看不出来，上次的症状也留着
     synchronized (a) {
-      for (Item i : a.on()) proof(i, b, full);
+      for (Item i : a.on()) if (!i.fresh) proof(i, b, full);  // 这次开着的时候才停的：日志里那几次崩溃在停它以前
       int n = 0;
       for (Map.Entry<Act, String> e : picks(b, a.seen, k).entrySet()) {
         if (!a.free(e.getKey())) continue;
@@ -522,6 +522,11 @@ public final class RomTrial {
     return say.isEmpty() ? null : again("这次先" + String.join("、", say));
   }
 
+  /** 崩一次就看得见的：系统界面、电话、桌面、输入法 */
+  static boolean core(String proc, Known k) {
+    return k.home.contains(base(proc)) || proc.matches("system_server|com\\.android\\.(systemui|phone|launcher\\w*)(:.*)?");
+  }
+
   /** 离「好了」还差什么 */
   private List<String> bad(Boot b) {
     List<String> l = new ArrayList<>();
@@ -529,8 +534,7 @@ public final class RomTrial {
     if (b.sysDied > 0) l.add("系统服务重来过 " + b.sysDied + " 次");
     for (Crash c : b.crashes) {
       if (c.machine != null || c.system) continue;
-      boolean core = known.home.contains(base(c.proc)) || c.proc.matches("com\\.android\\.(systemui|phone|launcher\\w*)(:.*)?");
-      if (core || c.n >= 3) l.add(c.proc + " 崩了 " + c.n + " 次");
+      if (core(c.proc, known) || c.n >= 3) l.add(c.proc + " 崩了 " + c.n + " 次");
     }
     if (!b.machines().isEmpty()) l.add("虚拟机的缺口：" + b.machines());
     for (Map.Entry<String, Long> e : b.waits.entrySet()) if (base.read() && !base.waits.containsKey(e.getKey())) l.add("反复等 " + name(e.getKey()) + "，" + e.getValue() / 1000 + " 秒");

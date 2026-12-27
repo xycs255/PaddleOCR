@@ -218,6 +218,9 @@ internal val DEV: List<DevSection> = listOf(
     DevToggle(SlideWatch.WAIT_PREF, "滑动时推后诊断", "卡顿 开机后 自动诊断 diagwait", true, { store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC) > 0 },
       { store.prefs().edit().putInt(SlideWatch.WAIT_PREF, if (it) SlideWatch.WAIT_SEC else 0).apply() },
       { "开机后 App 会自己跑几次诊断，正在滑的时候往后推，最多一分钟，免得拖慢画面。自己点的诊断不推。关掉就到点就跑。马上生效" }),
+    toggle(VmEngine.LATE_PREF, VmEngine.LATE_TITLE, true, "一加 oppo realme 卡顿 开机后 推后 错开 diaglate", trial = true) {
+      ONLY_MAKER + "刚到桌面那半分钟系统最忙，App 自己的几次诊断往后推 35 秒。只推 App 自己的，系统和应用照常。下次开机生效"
+    },
   )),
   // ---------------- 测试 ----------------
   DevSection(DevPart.Test, "near", "常用", listOf(
@@ -262,6 +265,9 @@ internal val DEV: List<DevSection> = listOf(
     },
     toggle(VmEngine.LEAN_PREF, VmEngine.LEAN_TITLE, true, "一加 oppo realme 卡顿 动画 毛玻璃 后台应用", trial = true) {
       ONLY_MAKER + "关掉毛玻璃和部分动画，停掉十几个用不上的后台应用，并告诉系统没有基带。关掉这个开关，停掉的应用会回来，但它们自己的数据是空的。下次开机生效"
+    },
+    toggle(CrashWatch.PREF, CrashWatch.TITLE, true, "一加 oppo realme 崩溃 重启 服务 停用 卡顿 发热 crashstop", trial = true) {
+      "到桌面以后，五分钟里崩了四回、每次又被拉起来的后台服务，一加、OPPO、realme 系统里自动停掉，停了更糟就放回；别的系统只提示。系统离不开的和你自己装的都不停。停了谁在「App 自己改的地方」，能一个个放回。下次开机生效"
     },
   )),
 )

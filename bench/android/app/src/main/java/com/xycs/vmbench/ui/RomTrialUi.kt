@@ -248,10 +248,11 @@ internal fun AdaptScreen(c: VmConfig) {
     }
     item("run") { AdaptRun(c, v, f.cannot) }
     val hint = v.rows.filter { it.state == RomAdapt.State.HINT }
-    val did = v.rows - hint.toSet()
+    val (auto, did) = (v.rows - hint.toSet()).partition { it.auto }
+    if (auto.isNotEmpty()) item("auto") { AdaptRows(c, "反复崩，自动停的", auto) }
     if (did.isNotEmpty()) item("did") { AdaptRows(c, "试出来的", did) }
     if (hint.isNotEmpty()) item("hint") { AdaptRows(c, "建议", hint) }
-    if (did.isNotEmpty() || hint.isNotEmpty()) item("note") {
+    if (v.rows.isNotEmpty()) item("note") {
       Txt("开关下次开机生效。改动只写在开机用的清单里，系统和你的数据都不动，关掉就回到原样。你关掉的，App 不会再自己打开。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp))
     }
     if (f.fixes.isNotEmpty()) item("fixes") { AdaptFixes(c, f.fixes, f.off, all) { all = !all } }

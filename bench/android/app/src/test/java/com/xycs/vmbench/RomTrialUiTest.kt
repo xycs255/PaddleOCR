@@ -408,6 +408,17 @@ class RomTrialUiTest {
     until { !engine.busy && !engine.running() }
   }
 
+  /** 反复崩、自动停的单独一段，写明为什么，一个一个能放回 */
+  @Test fun stoppedWhileRunningIsListedApart() {
+    kernel("while read x; do :; done")
+    engine.adaptOf(c)!!.guard(com.xycs.vmbench.rom.RomAdapt.Act.stop("com.oplus.demo", "com.oplus.demo.server.LoopService"), "5 分钟里崩了 4 回，每次都又被拉起来：x")
+    var t = page(Route.Detail(c.id), Route.Adapt(c.id))
+    has(t, "反复崩，自动停的", "不启动「LoopService」（com.oplus.demo）", "5 分钟里崩了 4 回，每次都又被拉起来：x。", "自动停的，还没有停着它从头开过机", "开关下次开机生效")
+    not(t, "试出来的")
+    tap("不启动「LoopService」（com.oplus.demo）")
+    has(page(), "你关掉了")
+  }
+
   /** 字调大了也放得下；没试过的那台，页面上能自己点开始 */
   @Test @Config(fontScale = 1.6f) fun bigLetters() {
     kernel("while read x; do :; done")

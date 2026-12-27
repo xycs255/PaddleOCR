@@ -32,17 +32,29 @@ if [ "$1" = starts ]; then
     logcat -b events,system -v threadtime -v epoch am_proc_start:I am_proc_died:I am_kill:I BroadcastQueue:I '*:S' 2>/dev/null |
     awk -v base=$((now - up)) -v from=$from -v stop=$D/stop '
       function one(n, what) { if (n) list = list (list == "" ? "" : "、") what " " n }
+      # 一下拉起很多时，是谁要的：最多的三个（厂商系统的这一行里才有 callingPackage）
+      function callers(  i, k, m, s) {
+        for (i = 0; i < 3; i++) {
+          m = ""
+          for (k in who) if (m == "" || who[k] > who[m] || who[k] == who[m] && k < m) m = k
+          if (m == "" || who[m] < 2) break
+          s = s (s == "" ? "" : "、") m " " who[m]
+          delete who[m]
+        }
+        return s == "" ? "" : "；谁要的：" s
+      }
       function flush() {
         if (up + gone && cur * 10 >= from) {  # logcat 断过再接时从头给，写过的不再写，数还要接着数
           list = ""; one(boot, "开机广播"); one(cast, "别的广播"); one(serv, "服务"); one(prov, "内容提供者"); one(act, "界面"); one(etc, "别的")
           s = (cur * 10) "-" (cur * 10 + 10) " 秒：拉起 " (up + 0) (up ? "（" list "）" : "")
           list = ""; one(okill, "厂商清理"); one(crash, "崩溃"); one(sys, "系统收的"); one(self, "自己退的")
           s = s "，没了 " (gone + 0) (gone ? "（" list "）" : "") (brief ? "，其中 " brief " 个起来不到一分钟" : "")
-          print s (up ? "：" names (up > 10 ? " 等" : "") : "")
+          print s (up ? "：" names (up > 10 ? " 等" callers() : "") : "")
           fflush()
         }
         up = gone = boot = cast = serv = prov = act = etc = okill = crash = sys = self = brief = 0
         names = ""
+        for (k in who) delete who[k]
       }
       function dead(pid) { gone++; allgone++; if ((pid in born) && t - born[pid] < 60) brief++; delete born[pid] }
       (getline x < stop) >= 0 { exit }
@@ -50,6 +62,7 @@ if [ "$1" = starts ]; then
       / am_proc_start *: \[/ {
         sub(/^[^[]*\[/, ""); split($0, f, ",")
         up++; all++; born[f[2]] = t; delete dying[f[2]]
+        if (match($0, /callingPackage = [A-Za-z0-9_.]+/)) who[substr($0, RSTART + 17, RLENGTH - 17)]++
         if (up <= 10) names = names (up > 1 ? " " : "") f[4]
         if (f[5] == "broadcast") { if ($0 ~ /callingAction = [A-Za-z0-9_.]*BOOT_COMPLETED/) boot++; else cast++ }
         else if (f[5] == "service") serv++

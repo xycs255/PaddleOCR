@@ -1108,6 +1108,7 @@ public final class VmEngine {
     if (c != null) cs = romLog.why(c) + cs;
     RomAdapt ad = c != null ? adaptOf(c) : null;
     if (ad != null && !ad.line().isEmpty()) cs = "==自己试==\n" + ad.line() + "\n" + cs;
+    if (c != null) cs = crashSection(c) + cs;
     // 同址逐项测试（它有自己的日志，不在 last.log 里）和同址保护的说明；别的段多时逐项测试少放一点
     CohostCheck.Report cor = c != null ? cohostCheckReport(c) : null;
     CohostGuard.Note gn = guardNote();
@@ -2262,6 +2263,7 @@ public final class VmEngine {
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
+      crashEnd();
       if (romLogs) romLog.settle(store);
       // 严格模式没开成的那次不看：崩的多半是它弄的
       if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !wifiBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
@@ -4003,7 +4005,8 @@ public final class VmEngine {
   /** 界面上的一条改动 */
   public static final class AdaptRow {
     public final String id, title, why, effect;
-    public final boolean on, byUser;
+    /** auto = 到桌面以后看着反复崩，自动停的 */
+    public final boolean on, byUser, auto;
     public final RomAdapt.State state;
 
     AdaptRow(RomAdapt.Item i) {
@@ -4013,12 +4016,13 @@ public final class VmEngine {
       effect = i.effect();
       on = i.state == RomAdapt.State.ON || i.state == RomAdapt.State.TRYING;
       byUser = i.byUser;
+      auto = i.auto;
       state = i.state;
     }
 
     @Override
     public String toString() {
-      return id + "\n" + title + "\n" + why + "\n" + effect + "\n" + on + "\n" + state;
+      return id + "\n" + title + "\n" + why + "\n" + effect + "\n" + on + auto + "\n" + state;
     }
   }
 
@@ -4106,6 +4110,10 @@ public final class VmEngine {
     boolean fix = a != null && romFixes(c).stream().anyMatch(x -> x.canTurnOff() && x.id().equals(id));
     if (fix) a.fix(id, on);
     else if (a == null || !a.set(id, on)) return "没有这一条了";
+    if (!fix && a.unstop(id) != null && isRunning(c) && stage >= DONE && !trialBoot)  // 开着的时候停的，现在就能放回来
+      new Thread(() -> {
+        if (CrashWatch.clean(a, s -> guest.run(s, 30_000))) adaptSave(c, a);
+      }, "crash-back").start();
     if (!adaptSave(c, a)) return "手机存不进去，这次开着 App 时算数，重开 App 就没了";
     changed();
     return null;
@@ -4404,6 +4412,98 @@ public final class VmEngine {
     if (!a.stale()) adaptSave(c, a);
     if (s != null) note(RomTrial.TAG + s);
     return s == null ? "" : s + "。";
+  }
+
+  // 到桌面以后看着反复崩的（CrashWatch）
+
+  private volatile CrashWatch crashWatch;
+  private volatile String crashWatchVm;
+  private static final String CRASH_TOLD = "crashTold.";
+
+  /** 刚到桌面，{@link #adaptBooted} 以前。自己试的那几次不看：那边有自己的规矩；测试用的开机也不看，免得多一样变数 */
+  private void crashBegin(VmConfig c) {
+    if (trialBoot || labBoot || !store.prefs().getBoolean(CrashWatch.PREF, true)) return;
+    RomAdapt a = romLogs ? adaptOf(c) : null;
+    Process p = vm;
+    CrashWatch w = new CrashWatch(shareDir(), new CrashWatch.Io() {
+      @Override
+      public GuestShell.Res run(String script) throws IOException {
+        return guest.run(script, 30_000);
+      }
+
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+
+      @Override
+      public RomTrial.Known known() {
+        RomTrial.Known k = VmEngine.this.known(c);
+        VmEngine.this.known(k);
+        return k;
+      }
+
+      @Override
+      public List<String> head() {
+        return romLog.head();
+      }
+
+      @Override
+      public boolean save(RomAdapt x) {
+        changed();
+        return adaptSave(c, x);
+      }
+
+      @Override
+      public void note(String msg) {
+        VmEngine.this.note(msg);
+      }
+
+      @Override
+      public void tell(String title, String text) {
+        VmService.notifyCrash(ctx, c, title, text);
+      }
+
+      @Override
+      public boolean first(String proc) {
+        java.util.Set<String> s = new java.util.HashSet<>(store.prefs().getStringSet(CRASH_TOLD + c.id, new java.util.HashSet<>()));
+        if (s.size() >= 200 || !s.add(proc)) return false;
+        store.prefs().edit().putStringSet(CRASH_TOLD + c.id, s).apply();
+        return true;
+      }
+    }, a, a == null ? new ArrayList<>() : a.fresh());
+    if (!w.begin()) return;
+    crashWatch = w;
+    crashWatchVm = c.id;
+    ui.postDelayed(() -> {
+      if (vm != p || p == null || stopping || shuttingDown) return;
+      send(CrashWatch.command());
+      crashTick(w, p);
+    }, CrashWatch.START_MS);
+  }
+
+  /** 每 10 秒看一眼文件长没长；上一眼做完才排下一眼 */
+  private void crashTick(CrashWatch w, Process p) {
+    ui.postDelayed(() -> new Thread(() -> {
+      if (vm != p || crashWatch != w || stopping || shuttingDown) return;
+      try {
+        w.step();
+      } catch (RuntimeException x) {  // 日志是虚拟机写的，再怪也不能让 App 跟着没了
+        note("反复崩：看不下去了，这次不再看（" + x + "）");
+        return;
+      }
+      ui.post(() -> crashTick(w, p));
+    }, "crash-watch").start(), CrashWatch.TICK_MS);
+  }
+
+  private void crashEnd() {
+    CrashWatch w = crashWatch;
+    if (w != null) w.end();
+  }
+
+  private String crashSection(VmConfig c) {
+    CrashWatch w = crashWatch;
+    return w == null || !c.id.equals(crashWatchVm) ? "" : "==反复崩==\n" + w.line() + "\n";
   }
 
   /** 平常开机停了以后看一眼日志：带着的改动还有没有用，有没有新的可以建议。什么都不自动打开 */
@@ -4925,6 +5025,7 @@ public final class VmEngine {
           if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
         }
         doctorBooted(c);
+        crashBegin(c);
         adaptBooted(c, true, false);
         c.bootSec = (int) sec;
         c.save();
@@ -4963,26 +5064,36 @@ public final class VmEngine {
             if (vm == bootedVm && bootedVm != null && !stopping && k != null) new Thread(() -> known(k), "rom-known").start();
           }, KNOWN_MS);
         }
-        ui.postDelayed(this::autoDiagnose, 5000);
+        // 厂商系统刚到桌面的半分钟最挤，我们自己的诊断让出来：头一次、第二次、网络诊断和两份摘要一起往后
+        long late = diagLate();
+        boolean[] missed = {false};
+        if (late > 0) note("自动诊断推后 " + late / 1000 + " 秒：刚到桌面，把处理器让给系统");
+        ui.postDelayed(() -> {
+          if (late == 0) autoDiagnose();
+          else whenIdle(() -> {
+            if (diagFree(bootedVm)) autoDiagnose();
+            else missed[0] = true;  // 晚了就可能赶上用户已经在测什么：第二次时补做全的
+          });
+        }, 5000 + late);
         // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
         ui.postDelayed(() -> whenIdle(() -> {
-          if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy && !checkBusy) autoDiagnose(false);
+          if (diagFree(bootedVm)) autoDiagnose(missed[0]);
           ui.postDelayed(() -> {  // 收它的结果，它让了多久这里就晚多久
             if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
             new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
           }, 45000);
-        }), 55000);
+        }), 55000 + late);
         ui.postDelayed(() -> whenIdle(() -> {
           // 让过以后可能正赶上别的测试：不是用户点的，不做也不弹提示
           if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !smoothBusy && (!checkBusy || checkSettling)) netDiagnose();
-        }), 30000);
+        }), 30000 + late);
         planBooted();
         // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」；第二次自动诊断（+55 秒）收完后再存一次换掉它，
         // 这样历史里那份带着完整的「现场」（VINTF 原因、焦点），而不是只有第一次没收完的
         ui.postDelayed(() -> {
           if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
           new Thread(() -> saveBootDigest(c, bootedVm, false), "boot-digest").start();
-        }, 20000);
+        }, 20000 + late);
       } else if (!loopShown()) {
         setStatus("启动中", WORK);
       }
@@ -5015,6 +5126,22 @@ public final class VmEngine {
   /** 这次平常开机，停了以后拿来看有没有建议的；到桌面以后这么久才问虚拟机里装了什么，等开机那一阵过去 */
   private volatile RomTrial.Known adaptKnown;
   private static final long KNOWN_MS = 75_000;
+
+  /**
+   * 刚到桌面，厂商系统正一下拉起几十个进程，我们自己的诊断（十来遍 logcat、dumpsys）不去凑那个热闹。默认开：诊断晚半分钟看到的一样多，
+   * 推后的只有 App 自己的事，系统和应用一个也没推。自己试、测试用的开机照旧，它们按原来的时间量
+   */
+  static final String LATE_PREF = "diagLate", LATE_TITLE = "厂商系统：自动诊断晚点做";
+  private static final long LATE_MS = 35_000;
+
+  /** 还开着，也没有别的操作在跑 */
+  private boolean diagFree(Process p) {
+    return vm == p && p != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy && !checkBusy;
+  }
+
+  private long diagLate() {
+    return romLogs && !trialBoot && !labBoot && store.prefs().getBoolean(LATE_PREF, true) ? LATE_MS : 0;
+  }
 
   /** 几分钟到不了桌面：看几眼卡在哪，写进共享目录，不打扰控制台 */
   private void romWatch(Process p) {

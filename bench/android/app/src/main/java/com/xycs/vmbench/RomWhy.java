@@ -223,11 +223,22 @@ final class RomWhy {
     return read(logs, false).look();
   }
 
+  /** 同上，先看另外给的几行 */
+  static RomTrial.Boot look(List<String> head, List<File> logs) {
+    RomWhy w = new RomWhy();
+    for (String l : head) w.line(l);
+    return read(w, logs).look();
+  }
+
   private final LogFlood flood = new LogFlood();
 
   private static RomWhy read(List<File> logs, boolean count) {
     RomWhy w = new RomWhy();
     w.count = count;
+    return read(w, logs);
+  }
+
+  private static RomWhy read(RomWhy w, List<File> logs) {
     for (File f : logs) {
       try (Reader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8), 1 << 16)) {
         StringBuilder b = new StringBuilder();

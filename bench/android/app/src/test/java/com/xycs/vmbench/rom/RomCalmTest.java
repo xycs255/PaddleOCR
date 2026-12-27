@@ -132,18 +132,33 @@ public class RomCalmTest {
       + "108 秒：android.intent.action.BOOT_COMPLETED 发完，202 个接收者用了 48.1 秒；开机到这时一共拉起 7，没了 4\n"
       + "120-130 秒：拉起 1（服务 1），没了 0：com.late\n";
 
+  /** 一下拉起很多：写最多的三个是谁要的，只要过一个的不写；下一个 10 秒从头数 */
+  @Test
+  public void saysWhoAskedForThem() throws Exception {
+    String[] who = {"android", "com.b", "com.b", "com.b", "android", "com.c", "com.c", "com.d", "com.d", "com.e", "com.b"}, l = new String[12];
+    for (int i = 0; i < who.length; i++) l[i] = ev(21 + i * 0.1, "am_proc_start", "[0," + (500 + i) + ",10001,com.p" + i + ",service,{x/y},{ callingPackage = " + who[i] + ", serviceType = bindService }]");
+    l[11] = ev(31, "am_proc_start", "[0,600,10001,com.q,service,{x/y},{ callingPackage = android, serviceType = bindService }]");
+    String s = starts("", "", l);
+    assertTrue(s, s.contains("20-30 秒：拉起 11（服务 11），没了 0：com.p0 com.p1 com.p2 com.p3 com.p4 com.p5 com.p6 com.p7 com.p8 com.p9 等；谁要的：com.b 4、android 2、com.c 2\n"));
+    assertTrue(s, s.contains("30-40 秒：拉起 1（服务 1），没了 0：com.q\n"));
+  }
+
   private int runs;
 
   /** logd 中途断过一次：第二回从头给出全部，数过的不能再数一遍 */
   private String starts(String from, String to) throws Exception {
+    return starts(from, to, EVENTS);
+  }
+
+  private String starts(String from, String to, String[] events) throws Exception {
     File b = dir.newFolder("run" + runs++), bin = new File(b, "bin"), d = new File(b, "d");
     assertTrue(bin.mkdirs() && d.mkdirs());
     String sh = new String(Files.readAllBytes(new File("src/main/assets/romlog.sh").toPath()), StandardCharsets.UTF_8);
     assertTrue("要改坏的地方没有：" + from, sh.contains(from));
     put(new File(b, "r.sh"), sh.replace(from, to).replace("D=/mnt/vendor/vmlog/romlog\n", "D=" + d + "\n").replace("/proc/uptime", b + "/up").replace("/mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml", b + "/boot.xml"));
     put(new File(b, "up"), "7.93 3.00\n");
-    put(new File(b, "all"), String.join("\n", EVENTS) + "\n");
-    put(new File(b, "part"), String.join("\n", Arrays.copyOf(EVENTS, 9)) + "\n");
+    put(new File(b, "all"), String.join("\n", events) + "\n");
+    put(new File(b, "part"), String.join("\n", Arrays.copyOf(events, events == EVENTS ? 9 : events.length)) + "\n");
     StringBuilder plan = new StringBuilder();
     RomCalm.plan(plan, true, true);
     put(new File(b, "boot.xml"), plan.substring(plan.indexOf("<config>")));
