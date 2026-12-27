@@ -1,0 +1,116 @@
+Subject: [PATCH] um/goldfish_pipe: um_gfas_dirty=1: graphics buffers are writable as soon as they are mapped
+
+A buffer of /dev/goldfish_address_space that a guest program maps to write had two host
+mmap()s and a fault for each page: remap_vmalloc_range() makes its PTEs young, writable and
+clean, a sync maps a clean page read-only, and the first write to it faults and maps it
+again. The neighbours are no help, around_want() makes no page dirty.
+
+On the phone, half a minute with a video that a software codec decodes had 480 thousand such
+faults ("ref", one page each) and 894 thousand host mmap()s, one of a minute 992 thousand and
+1.57 million; each fault is 6 to 8 us. That they are of these buffers is a guess, the
+numbers fit: the graphics HALs of Android 14 to 17 all map a buffer with mmap(PROT_WRITE,
+MAP_SHARED), and a frame of 1080p is 760 pages.
+
+So gfas_mmap() makes the PTEs of a shared writable mapping dirty from the start. No page
+of a block is written back anywhere, nor does anybody ask whether one was written. The
+rights are the same, the host has them earlier.
+
+um_gfas_dirty=0 is as before, at run time too (/sys/module/kernel/parameters), for the
+mappings made from then on.
+
+/proc/gfpipe_stats counts the shared writable mappings, their pages, and those that were
+dirty from the start.
+
+Not tried on a phone. bench/uml/tests/asblock (check-gfxdirty.sh) has the test.
+
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+index 8f85649c2..c87d84d6d 100644
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -251,6 +251,10 @@ static void gf_rx_free(struct list_head *pieces)
+ }
+ static atomic64_t gf_eagain;
+ static atomic64_t gf_fetches, gf_fetch_bytes, gf_fetch_bad;
++/* gfas_mmap(): shared writable mappings, their pages, and how many of those began dirty */
++enum { GF_MAPS, GF_MAP_PAGES, GF_MAP_DIRTY, GF_MAP_CNTS };
++static atomic64_t gf_maps[GF_MAP_CNTS];		/* these only grow */
++static s64 gf_maps_from[GF_MAP_CNTS];		/* at the last write to gfpipe_stats */
+ core_param(gfpipe_rt, gf_rt, bool, 0444);
+ 
+ static const char *const gf_fine_names[6] = { "<0.1ms", "<0.3ms", "<1ms", "<3ms", "<10ms", ">=10ms" };
+@@ -284,6 +288,10 @@ static int gf_stats_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "blocks fetched by the host: %lld, %lld KiB, refused: %lld\n",
+ 		   atomic64_read(&gf_fetches), atomic64_read(&gf_fetch_bytes) >> 10,
+ 		   atomic64_read(&gf_fetch_bad));
++	seq_printf(m, "blocks mapped writable: %lld, %lld pages, dirty from the start: %lld\n",
++		   atomic64_read(&gf_maps[GF_MAPS]) - READ_ONCE(gf_maps_from[GF_MAPS]),
++		   atomic64_read(&gf_maps[GF_MAP_PAGES]) - READ_ONCE(gf_maps_from[GF_MAP_PAGES]),
++		   atomic64_read(&gf_maps[GF_MAP_DIRTY]) - READ_ONCE(gf_maps_from[GF_MAP_DIRTY]));
+ 	return 0;
+ }
+ 
+@@ -300,6 +308,8 @@ static ssize_t gf_stats_write(struct file *file, const char __user *buf, size_t
+ 	atomic64_set(&gf_fetches, 0);
+ 	atomic64_set(&gf_fetch_bytes, 0);
+ 	atomic64_set(&gf_fetch_bad, 0);
++	for (i = 0; i < GF_MAP_CNTS; i++)
++		WRITE_ONCE(gf_maps_from[i], atomic64_read(&gf_maps[i]));
+ 	for (i = 0; i < 4; i++) {
+ 		atomic64_set(&gf_hists[i]->n, 0);
+ 		atomic64_set(&gf_hists[i]->sum, 0);
+@@ -1414,8 +1424,32 @@ static long gfas_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	}
+ }
+ 
++/*
++ * um_gfas_dirty=1 (the default; at run time as well, for mappings made from then
++ * on): the PTEs of a shared writable mapping are dirty from the start.
++ *
++ * remap_vmalloc_range() makes them young, writable and clean, and a clean page is
++ * mapped read-only in the host: that is how UML sees the first write to a page. So
++ * a buffer that is mapped and filled by the CPU, each frame of a software video
++ * decoder for one, had two host mmap()s and a fault for each page. Nobody asks
++ * whether a page of a block was written: it has no file to be written back to, is
++ * on no LRU list, and what the host is to see of it the guest tells the renderer.
++ * Nor is anything allowed that was not: the first write to such a page has nothing
++ * to ask the VMA, it sets the bit. Unmapping such a page sets PG_dirty, which it did
++ * for a page that was written, and which the page allocator clears.
++ *
++ * Not for a private mapping, whose first write to a page makes a copy of it, nor a
++ * read-only one. One that mprotect() makes writable later, and what fork() copies
++ * (clean, as ever), have their faults as before.
++ */
++static int um_gfas_dirty = 1;
++core_param(um_gfas_dirty, um_gfas_dirty, int, 0644);
++
+ static int gfas_mmap(struct file *file, struct vm_area_struct *vma)
+ {
++	bool writable = (vma->vm_flags & (VM_SHARED | VM_WRITE)) == (VM_SHARED | VM_WRITE);
++	bool dirty = writable && READ_ONCE(um_gfas_dirty);
++	pgprot_t prot = vma->vm_page_prot;
+ 	struct gf_as_file *f = file->private_data;
+ 	u64 offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+ 	u64 len = vma->vm_end - vma->vm_start;
+@@ -1425,12 +1459,22 @@ static int gfas_mmap(struct file *file, struct vm_area_struct *vma)
+ 	mutex_lock(&f->lock);
+ 	list_for_each_entry(b, &f->blocks, link) {
+ 		if (offset >= b->offset && offset + len <= b->offset + b->size) {
++			/* for these PTEs only: the VMA is not in the tree yet, nobody else looks */
++			if (dirty)
++				vma->vm_page_prot = __pgprot(pgprot_val(prot) | _PAGE_DIRTY);
+ 			err = remap_vmalloc_range(vma, b->vaddr,
+ 						  (offset - b->offset) >> PAGE_SHIFT);
++			vma->vm_page_prot = prot;
+ 			break;
+ 		}
+ 	}
+ 	mutex_unlock(&f->lock);
++	if (!err && writable) {
++		atomic64_inc(&gf_maps[GF_MAPS]);
++		atomic64_add(len >> PAGE_SHIFT, &gf_maps[GF_MAP_PAGES]);
++		if (dirty)
++			atomic64_add(len >> PAGE_SHIFT, &gf_maps[GF_MAP_DIRTY]);
++	}
+ 	return err;
+ }
+ 
