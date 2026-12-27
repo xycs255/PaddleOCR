@@ -106,7 +106,7 @@ public class VmBackupTest {
     // 序列号还是和这台重着，算同一部的复制品，也换新的
     assertNotEquals("我家 5G", n.wifi.ssid);
     st.delete(n);
-    c.ident = st.renumber(c.ident);
+    c.ident = st.renumber(c.ident.copy());
     n = imp(z);
     assertEquals("我家 5G" + WifiSet.YES + 0, n.wifi.ssid + n.wifi.meter + n.wifi.fails);
     st.delete(n);
