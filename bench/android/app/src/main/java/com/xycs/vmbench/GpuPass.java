@@ -53,6 +53,24 @@ final class GpuPass {
     return t.matches("[a-z0-9_,]{0,80}") ? t : null;
   }
 
+  /**
+   * 填的词里和分块渲染（驱动补丁 0004、0008、0009，android/gpu/turnip/README.md）有关的，说清是什么意思；没有是空串。只说明，不改填的字。
+   * v171 起 Adreno 830 默认就是 gmem 加 resolvecntl 那个写，以前填着这两个词的照样能用
+   */
+  static String debugNote(String s) {
+    List<String> w = Arrays.asList(s.split(","));
+    if (w.contains("sysmem")) return "不分块，直接画到内存，和 v170 的默认一样";
+    if (w.contains("resolvefull") && !w.contains("resolvecntl")) return "故意画坏，只给测试用";
+    if (w.contains("noresolvecntl")) return "分块时不写那个寄存器，只用来对照，画面可能错位";
+    return s.equals("gmem") || s.equals("gmem,resolvecntl") || s.equals("resolvecntl,gmem") ? "分块渲染；Adreno 830 从 v171 起默认就这样，可以清空" : "";
+  }
+
+  /** 日志和摘要里写的：填的词，后面括号里是说明 */
+  static String debugShown(String s) {
+    String n = debugNote(s);
+    return n.isEmpty() ? s : s + "（" + n + "）";
+  }
+
   static boolean hasFeature(String features) {
     return features != null && Arrays.asList(features.split(",")).contains(FEATURE);
   }

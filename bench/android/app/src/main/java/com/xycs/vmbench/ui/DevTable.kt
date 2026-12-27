@@ -201,7 +201,7 @@ internal val DEV: List<DevSection> = listOf(
   DevSection(DevPart.Graphics, "gfx", null, listOf(
     DevPick("gfxMode", "渲染方式", "gfx 画面 花屏 异步 同步", VmEngine.GFX_MODE_NAME, { engine.gfxMode }, { engine.setGfxMode(it) },
       { VmEngine.GFX_MODE_DESC[engine.gfxMode] + if (engine.gfxModeStale()) "（重开 App 后生效）" else "" }),
-    DevText("gpuDebug", "GPU 直通驱动的调试选项", "tu_debug turnip 花屏 驱动", { engine.gpuDebug() }, { engine.setGpuDebug(it) }, "只在画面不对时按要求填", ::askGpuDebug),
+    DevText("gpuDebug", "GPU 直通驱动的调试选项", "tu_debug turnip 花屏 错位 分块 gmem sysmem 驱动", { engine.gpuDebug() }, { engine.setGpuDebug(it) }, "只在画面不对时按要求填", ::askGpuDebug),
   )),
   DevSection(DevPart.Graphics, "draw", "画面和触摸", listOf(
     toggle(VmScreen.TOUCH_NOW_PREF, "触摸不攒批", true, "跟手 拖动 延迟", trial = true) { "手指的位置一到就送进虚拟机，可能更跟手，按着时多耗一点电。拖动变卡就关掉，马上生效" },

@@ -151,6 +151,20 @@ public class GpuEngineTest {
   }
 
   /** 默认关：命令行、initrd、渲染器特性、摘要里都没有它的影子 */
+  /** v169、v170 时存着的 gmem,resolvecntl：升级后原样带给驱动，日志和摘要里说清现在可以清空；sysmem 是退路 */
+  @Test public void theOldDebugSettingStillWorks() throws Exception {
+    kernelIs("echo '" + BOOT + "'; exit 0", "echo '" + BOOT + "'; exit 0");
+    store.prefs().edit().putString(GpuPass.DEBUG_PREF, "gmem,resolvecntl").apply();
+    boot();
+    assertTrue(boots()[0], Arrays.asList(boots()[0].split(" ")).contains("vm.prop.debug.mesa.tu.debug=gmem,resolvecntl"));
+    assertTrue(log(), log().contains("驱动调试选项 gmem,resolvecntl（分块渲染；Adreno 830 从 v171 起默认就这样"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("驱动调试选项：gmem,resolvecntl（分块渲染"));
+    e.setGpuDebug("sysmem");
+    boot();
+    assertTrue(boots()[1], Arrays.asList(boots()[1].split(" ")).contains("vm.prop.debug.mesa.tu.debug=sysmem"));
+    assertTrue(log(), log().contains("驱动调试选项 sysmem（不分块"));
+  }
+
   @Test public void offIsReallyOff() throws Exception {
     kernelIs("exit 1", "echo '" + BOOT + "'; exit 0");
     e.setGpuMode(c, GpuPass.STD);

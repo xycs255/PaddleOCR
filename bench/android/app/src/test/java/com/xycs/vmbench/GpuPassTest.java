@@ -55,8 +55,23 @@ public class GpuPassTest {
     assertNull(GpuPass.debug("nobin;reboot"));
     assertNull(GpuPass.debug("a=b"));
     assertNull(GpuPass.debug(new String(new char[90]).replace('\0', 'a')));
+    // 查分块渲染时一次填全的那一串，换成对照用的那个词也放得下
+    String all = "gmem,noresolvecntl,resolvedim,foveat0,rewindow,storesync,plainstore,rpnote";
+    assertEquals(all, GpuPass.debug(all));
     assertEquals(GpuPass.STD, GpuPass.mode("venus"));
     assertEquals(GpuPass.TURNIP, GpuPass.mode("turnip"));
+  }
+
+  /** v169、v170 时填的 gmem,resolvecntl 升级后原样传给驱动；说明只加在后面 */
+  @Test public void debugWordsAboutGmem() {
+    assertEquals("gmem,resolvecntl", GpuPass.debug("gmem,resolvecntl"));
+    for (String same : new String[] {"gmem", "gmem,resolvecntl", "resolvecntl,gmem"})
+      assertTrue(same, GpuPass.debugShown(same).startsWith(same + "（分块渲染；Adreno 830 从 v171 起默认就这样"));
+    assertTrue(GpuPass.debugShown("sysmem").contains("和 v170 的默认一样"));
+    assertTrue("sysmem 比 gmem 优先", GpuPass.debugShown("gmem,resolvecntl,sysmem").contains("不分块"));
+    assertTrue(GpuPass.debugShown("noresolvecntl").contains("对照"));
+    assertTrue(GpuPass.debugShown("gmem,resolvefull").contains("故意画坏"));
+    for (String other : new String[] {"", "nobin", "nobin,noubwc", "gmem,resolvecntl,rpnote", "log_skip_gmem_ops"}) assertEquals(other, GpuPass.debugShown(other));
   }
 
   @Test public void whyNot() {
@@ -356,18 +371,18 @@ public class GpuPassTest {
   private static List<String> matrix(String sum) {
     String w = "bins=1x2 sig=store0 bad=2477760 rows=0-2375 move=+32:+1216 n=816640 blank=1252800 frames=1 ms=31";
     List<String> l = new ArrayList<>(Arrays.asList("GPU tiles.gmem PASS info=clean size=1080x2400 stride=4352 frames=4 ms=5.55", "GPU tiles.proof PASS info=clean bins=1x2 store=skipped ms=26"));
-    for (String c : "base mixed tall load dontcare clearatt burst s8 s8keep d24s8 msaa blend".split(" ")) l.add("GPU tiles." + c + " SKIP info=corrupt " + w);
-    for (String c : "tex pre second twin other".split(" ")) l.add("GPU tiles." + c + " SKIP info=skip reason=time");
+    for (String c : "base mixed default ui part ubwc tall load dontcare clearatt burst s8".split(" ")) l.add("GPU tiles." + c + " SKIP info=corrupt " + w);
+    for (String c : "s8keep d24s8 msaa blend tex pre second twin other".split(" ")) l.add("GPU tiles." + c + " SKIP info=skip reason=time");
     l.add("GPU tiles.again SKIP info=corrupt cell=base " + w);
     l.add("GPU tiles.fix.resolvecntl PASS info=clean cell=base after=corrupt bins=1x2 frames=3 ms=100");
     for (String c : "plainstore storesync rewindow unaligned foveat0 resolvedim".split(" ")) l.add("GPU tiles.fix." + c + " SKIP info=corrupt cell=base " + w);
-    l.addAll(Arrays.asList("GPU tiles.fix.all SKIP info=skip cell=base reason=time", "GPU tiles.full SKIP info=corrupt " + w, sum));
+    l.addAll(Arrays.asList("GPU tiles.fix.all SKIP info=skip cell=base reason=time", "GPU tiles.old SKIP info=corrupt " + w, "GPU tiles.full SKIP info=corrupt " + w, sum));
     return l;
   }
 
   /** 分块对照表（gpu-hello 的 matrix.h）全画错了：不算没过，项数不虚高；内核的计数也在、字数不够时，先保住结论、有用的修法，再是画错的格 */
   @Test public void tileMatrixOnlyInforms() {
-    String sum = "GPU tiles.matrix SKIP info=corrupt mode=gmem ok=1/13 ms=4127 full=store0 again=corrupt sig=store0 bad=base/mixed/tall/load/+8 left=tex/pre/second/+2 fix=resolvecntl untried=all";
+    String sum = "GPU tiles.matrix SKIP info=corrupt mode=gmem ok=1/13 ms=4127 def=corrupt old=store0 full=store0 again=corrupt sig=store0 bad=base/mixed/default/+9 left=s8keep/d24s8/+7 fix=resolvecntl untried=all";
     List<String> phone = new ArrayList<>(Arrays.asList("GPU load PASS entry=HMI ms=23.3")), vm = new ArrayList<>(Arrays.asList(
         "Unknown kernel command line parameters \"reboot_exit cohost_layout=1\", will be passed to user space.", "cohost: policy all, spawner tid 27118",
         "kgslpt: /dev/kgsl-3d0 -> host, 19 rules, cohost only, limits 256 open / 16 per process, 2048 MiB",
@@ -377,7 +392,7 @@ public class GpuPassTest {
     List<String> m = matrix(sum);
     for (List<String> l : Arrays.asList(phone, vm)) {
       l.addAll(m);
-      l.add("GPU done pass=5 fail=0 skip=27");
+      l.add("GPU done pass=5 fail=0 skip=32");
     }
     vm.add("vinit: gpu-hello exit 0");
     vm.addAll(Arrays.asList(KERNEL));
