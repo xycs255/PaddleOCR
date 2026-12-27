@@ -6,7 +6,7 @@ import androidx.compose.runtime.remember
 
 /**
  * 路由表：栈顶的 Route → 那一页的入口。各页的入口签名是固定的，页面自己的文件里只改入口里面的内容。
- * 只组合这一页（见 Shell.kt 的 Pages）。
+ * 平时只组合栈顶这一页，换页时两页（见 PageMove.kt 的 Pages）。
  */
 @Composable
 fun RouteHost(r: Route) {
@@ -18,7 +18,7 @@ fun RouteHost(r: Route) {
     Route.Welcome -> WelcomeScreen()
     Route.Preparing -> CreatingScreen()
     Route.NewSystem -> NewVmScreen()
-    Route.NewHardware -> NewVmHardwareScreen()
+    Route.NewHardware, Route.NewMore -> NewVmHardwareScreen()
     is Route.Detail -> withVm(r.id) { DetailScreen(it) }
     is Route.Screen -> withVm(r.id) { c ->
       // 正在自己试的随时会自己重启，进去做的事会丢：从哪儿来的都送回它的页面看进度
@@ -43,15 +43,16 @@ fun RouteHost(r: Route) {
     is Route.DiskCheck -> withVm(r.id) { DiskCheckScreen(it) }
     is Route.Floating -> withVm(r.id) { FloatingScreen(it) }
     is Route.Log -> withVm(r.id) { LogsScreen(it) }
+    is Route.Trouble -> withVm(r.id) { LogsScreen(it) }
     is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }
-    Route.ImportGsi -> ImportGsiScreen()
+    Route.ImportGsi, Route.Import -> ImportGsiScreen()
     Route.DownloadSystem -> DownloadSystemScreen()
     is Route.SystemInfo -> SystemInfoScreen(r.id)
     Route.RomCheck -> RomCheckScreen()
     Route.ImportBackup -> ImportBackupScreen()
     Route.Kernel -> KernelScreen()
     Route.Storage -> StorageScreen()
-    Route.Developer -> DeveloperScreen()
+    Route.Developer, is Route.DevGroup -> DeveloperScreen()
     Route.Bench -> BenchScreen()
     Route.KPerf -> KPerfScreen()
     Route.Gap -> GapScreen()

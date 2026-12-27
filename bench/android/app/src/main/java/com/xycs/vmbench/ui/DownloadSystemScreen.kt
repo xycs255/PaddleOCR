@@ -150,7 +150,7 @@ private fun gsiSub(g: GsiDownloads): String = when {
   g.cancelling() -> "正在取消…"
   g.active && g.what == GsiDownloads.WAIT -> "已经下好，准备导入"
   g.active && g.what != GsiDownloads.GET -> "正在${g.what} ${if (g.total > 0) g.done * 100 / g.total else 0}%"
-  g.done > 0 -> haveText(g.done, g.total)
+  g.done > 0 -> downloadLine(if (g.active) "正在下载" else if (g.error == null || g.error == DownloadRetry.PAUSED) "暂停了" else "停住了", g.done, g.total)
   else -> "${kindOf(g.entry!!)} · ${VmStore.sizeText(g.entry!!.size)}"
 }
 
@@ -165,11 +165,11 @@ internal fun GsiNowCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = 
     val paused = g.error == DownloadRetry.PAUSED
     DownloadCard(
       x.android, x.title(), gsiSub(g), if (g.total > 0) (g.done.toFloat() / g.total).coerceIn(0f, 1f) else if (g.active) null else 0f,
-      if (g.cancelling()) null else if (g.active) g.note else if (paused) "暂停了" else g.error, bad = !g.active && g.error != null && !paused,
+      if (g.cancelling()) null else if (g.active) g.note else if (paused) null else g.error, bad = !g.active && g.error != null && !paused,
       acts = if (g.cancelling()) emptyList() else listOfNotNull(
+        Act("取消", "取消下载 ${x.title()}") { cancelGsi(x) },
         if (g.canPause()) Act("暂停", "暂停下载 ${x.title()}") { g.pause() }
         else if (!g.active) Act(if (paused || g.error == null) "继续" else "重试", "接着下载 ${x.title()}") { startGsi(x) } else null,
-        Act("取消", "取消下载 ${x.title()}") { cancelGsi(x) },
       ),
       modifier = modifier, onClick = onClick,
     )

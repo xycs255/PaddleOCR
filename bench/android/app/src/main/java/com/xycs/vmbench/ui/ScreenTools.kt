@@ -124,9 +124,9 @@ fun enterPipNow() {
   when {
     why != null -> host.toast(why)
     v == null -> host.toast("现在没有画面，开不了小窗")
-    // 晚几帧：等工具面板收起来，缩小动画里就不带着它
+    // 等工具面板收完，缩小动画里就不带着它
     else -> v.postDelayed({
       if (!host.enterPip(v.shownWidth(), v.shownHeight())) host.toast("小窗没开成：到手机的应用设置里看看，给这个 App 打开「画中画」")
-    }, 60)
+    }, Motion.SHEET_OUT + 60L)
   }
 }

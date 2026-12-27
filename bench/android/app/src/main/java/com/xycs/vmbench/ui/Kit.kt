@@ -1,5 +1,13 @@
 package com.xycs.vmbench
 
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -54,6 +62,30 @@ internal fun lineHeight(ts: Ts, min: Dp = Dim.IconRow): Dp = (with(LocalDensity.
 /** 选项组里的一项：名字 + 一句说明。enabled = false 点不动（说明里写原因，比如「系统没给」） */
 class Option(val name: String, val sub: String? = null, val enabled: Boolean = true)
 
+/** 横排选项的选中框：只有一个，换一项时 160 毫秒滑过去；-1（都没选）不画，从 -1 选上时直接出现 */
+@Composable
+private fun Modifier.slidingBox(selected: Int, count: Int, enabled: Boolean): Modifier {
+  val p = LocalPal.current
+  val still = rememberReduceMotion()
+  val at = remember { Animatable(selected.toFloat()) }
+  LaunchedEffect(selected, still) {
+    if (selected < 0) return@LaunchedEffect
+    if (still || at.value < 0f) at.snapTo(selected.toFloat()) else at.animateTo(selected.toFloat(), tween(Motion.OPTION, easing = Motion.Ease))
+  }
+  if (selected < 0) {
+    LaunchedEffect(Unit) { at.snapTo(-1f) }
+    return this
+  }
+  return drawBehind {
+    val w = size.width / count
+    val x = (if (still || at.value < 0f) selected.toFloat() else at.value) * w
+    val r = CornerRadius(Dim.ROption.toPx())
+    val b = 2.dp.toPx()
+    drawRoundRect(p.selected, Offset(x, 0f), Size(w, size.height), r)
+    drawRoundRect(if (enabled) p.violet else p.edge, Offset(x + b / 2, b / 2), Size(w - b, size.height - b), CornerRadius(r.x - b / 2), style = Stroke(b))
+  }
+}
+
 /**
  * 选项组（定位、相机、处理器、内存、深浅）：灰底上几个等宽的选项，单选。有说明的每项高 64，没有的高 44。
  * 一行放不下（选项多、字调大了）自动变成竖着的列表；vertical = true 直接竖着（系统这种名字长的）。label 是读屏念的组名。
@@ -80,7 +112,7 @@ fun OptionGroup(
       val room = w / options.size - with(d) { 8.dp.roundToPx() }
       options.indices.all { i -> options[i].fits(tm, room - if (i in badges) with(d) { 28.dp.roundToPx() } else 0) }
     }
-    if (fits) Row {
+    if (fits) Row(Modifier.slidingBox(selected, options.size, options.getOrNull(selected)?.let { enabled && it.enabled } ?: true)) {
       options.forEachIndexed { i, o -> OptionCell(o, i == selected, enabled && o.enabled, badges[i], Modifier.weight(1f)) { onSelect(i) } }
     } else Column { options.forEachIndexed { i, o -> OptionRow(o, i == selected, enabled && o.enabled, badges[i]) { onSelect(i) } } }
   }
@@ -91,12 +123,14 @@ private fun Option.fits(tm: TextMeasurer, room: Int): Boolean =
     (sub == null || tm.measure(sub, Ty.Tiny.style(Color.Black), maxLines = 1, softWrap = false).size.width <= room)
 
 @Composable
-private fun Modifier.option(on: Boolean, enabled: Boolean, onClick: () -> Unit): Modifier {
+private fun Modifier.option(on: Boolean, enabled: Boolean, box: Boolean, onClick: () -> Unit): Modifier {
   val p = LocalPal.current
   val src = remember { MutableInteractionSource() }
   val shape = RoundedCornerShape(Dim.ROption)
-  return feel(src, enabled, Dim.ROption, area = !on).clip(shape).background(if (on) p.selected else Color.Transparent)
-    .border(2.dp, if (!on) Color.Transparent else if (enabled) p.violet else p.edge, shape)
+  // 没选中的颜色只把透明度去掉，淡过去时不发黑
+  val m = if (!box) Modifier else Modifier.background(shade(if (on) p.selected else p.selected.copy(alpha = 0f)))
+    .border(2.dp, shade(if (!on) p.violet.copy(alpha = 0f) else if (enabled) p.violet else p.edge), shape)
+  return feel(src, enabled, Dim.ROption, area = !on).clip(shape).then(m)
     .selectable(on, src, null, enabled, Role.RadioButton) { if (!on) onClick() }
 }
 
@@ -104,17 +138,17 @@ private fun Modifier.option(on: Boolean, enabled: Boolean, onClick: () -> Unit):
 private fun OptionCell(o: Option, on: Boolean, enabled: Boolean, badge: (@Composable () -> Unit)?, modifier: Modifier, onClick: () -> Unit) {
   val p = LocalPal.current
   Column(
-    modifier.option(on, enabled, onClick).heightIn(min = if (o.sub != null) 64.dp else Dim.Touch).padding(4.dp),
+    modifier.option(on, enabled, false, onClick).heightIn(min = if (o.sub != null) 64.dp else Dim.Touch).padding(4.dp),
     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt(o.name, if (on) Ty.Button else Ty.Option, if (!enabled) p.grey else if (on) p.violetText else p.ink, maxLines = 1)
+      Txt(o.name, if (on) Ty.Button else Ty.Option, shade(if (!enabled) p.grey else if (on) p.violetText else p.ink), maxLines = 1)
       if (badge != null) {
         Spacer(Modifier.width(6.dp))
         badge()
       }
     }
-    if (o.sub != null) Txt(o.sub, Ty.Tiny, if (on) p.ink else p.grey, maxLines = 1, align = TextAlign.Center)
+    if (o.sub != null) Txt(o.sub, Ty.Tiny, shade(if (on) p.ink else p.grey), maxLines = 1, align = TextAlign.Center)
   }
 }
 
@@ -122,18 +156,18 @@ private fun OptionCell(o: Option, on: Boolean, enabled: Boolean, badge: (@Compos
 private fun OptionRow(o: Option, on: Boolean, enabled: Boolean, badge: (@Composable () -> Unit)?, onClick: () -> Unit) {
   val p = LocalPal.current
   Row(
-    Modifier.fillMaxWidth().option(on, enabled, onClick).heightIn(min = if (o.sub != null) 64.dp else 48.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+    Modifier.fillMaxWidth().option(on, enabled, true, onClick).heightIn(min = if (o.sub != null) 64.dp else 48.dp).padding(horizontal = 14.dp, vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Column(Modifier.weight(1f)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(o.name, if (on) Ty.Note else Ty.Row, if (!enabled) p.grey else if (on) p.violetText else p.ink, Modifier.weight(1f, fill = false))
+        Txt(o.name, if (on) Ty.Note else Ty.Row, shade(if (!enabled) p.grey else if (on) p.violetText else p.ink), Modifier.weight(1f, fill = false))
         if (badge != null) {
           Spacer(Modifier.width(8.dp))
           badge()
         }
       }
-      if (o.sub != null) Txt(o.sub, Ty.Sub, if (on) p.ink else p.grey)
+      if (o.sub != null) Txt(o.sub, Ty.Sub, shade(if (on) p.ink else p.grey))
     }
     if (on) {
       Spacer(Modifier.width(12.dp))
@@ -249,9 +283,9 @@ fun Disc(icon: ImageVector, inUse: Boolean = false) {
 
 /** 权限项（首页手机图旁边）：圆图标 + 「定位 · 使用中」 + 「大概」 */
 @Composable
-fun PermItem(icon: ImageVector, label: String, value: String, inUse: Boolean = false) {
+fun PermItem(icon: ImageVector, label: String, value: String, inUse: Boolean = false, onClick: (() -> Unit)? = null) {
   val p = LocalPal.current
-  Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+  Row(Modifier.tap(onClick, area = true).semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
     Disc(icon, inUse)
     Spacer(Modifier.width(12.dp))
     Column(Modifier.weight(1f)) {
@@ -261,11 +295,11 @@ fun PermItem(icon: ImageVector, label: String, value: String, inUse: Boolean = f
   }
 }
 
-/** 另一台的卡片：小手机图 + 名字（点了进这台的页面）+ 一行状态 + 描边按钮（「换到这台」「开机」）。action = null 不放按钮。左右不留边 */
+/** 另一台的卡片（id 给了，点进去时手机图和名字会长过去）：小手机图 + 名字（点了进这台的页面）+ 一行状态 + 描边按钮（「换到这台」「开机」）。action = null 不放按钮。左右不留边 */
 @Composable
 fun VmCard(
   name: String, sub: String, face: PhoneFace, onOpen: () -> Unit, action: String?, onAction: () -> Unit,
-  actionDesc: String? = null, enabled: Boolean = true, subColor: Color? = null, step: Int = 0, modifier: Modifier = Modifier,
+  actionDesc: String? = null, enabled: Boolean = true, subColor: Color? = null, step: Int = 0, modifier: Modifier = Modifier, id: String? = null,
 ) {
   val p = LocalPal.current
   val stack = bigText()
@@ -274,13 +308,13 @@ fun VmCard(
     verticalArrangement = Arrangement.Center,
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      PhonePicture(face, 28.dp, step = step)
+      PhonePicture(face, 28.dp, if (id == null) Modifier else Modifier.sharedPhone(id, 28.dp, face, step = step), step = step)
       Spacer(Modifier.width(14.dp))
       Column(
         Modifier.weight(1f).heightIn(min = 48.dp).tap(onOpen, label = "管理$name", area = true), verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
       ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-          Txt(name, Ty.Section, modifier = Modifier.weight(1f, fill = false), maxLines = 2)
+          Txt(name, Ty.Section, modifier = Modifier.weight(1f, fill = false).then(if (id == null) Modifier else Modifier.sharedName(id, name, Ty.Section)), maxLines = 2)
           Spacer(Modifier.width(2.dp))
           AppIcon(Ic.Chevron, null, p.grey, Dim.IconLink)
         }

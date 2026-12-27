@@ -83,6 +83,8 @@ private fun CreateDriver() {
 }
 
 private fun drive(ready: Boolean, busy: Boolean) {
+  // 取消了下载、点了返回：这一页还在退出去的那一会儿，别又下起来
+  if (AppState.top != Route.Preparing) return
   val e = engine
   if (Setup.downloadOnly) {
     if (Setup.downloadDone()) {

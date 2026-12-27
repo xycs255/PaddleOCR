@@ -1,9 +1,21 @@
 package com.xycs.vmbench
 
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -130,7 +142,7 @@ fun AppTheme(dark: Boolean, content: @Composable () -> Unit) {
     )
   }
   MiuixTheme(colors = colors) {
-    CompositionLocalProvider(LocalPal provides pal) { content() }
+    CompositionLocalProvider(LocalPal provides pal, LocalStill provides systemStill()) { content() }
   }
 }
 
@@ -221,15 +233,81 @@ fun Tone.bg(p: Pal): Color = when (this) {
   Tone.Danger -> p.tonal
 }
 
-/** 系统「移除动画」打开（动画时长倍率 0）时，脉冲 / 闪烁都改成静态 */
+// ---------------- 动效 ----------------
+
+/** 动效的时长（毫秒）和曲线都在这里，页面里不要再写数字。系统关了动画时全部直接到终点（[spec] 给 snap） */
+object Motion {
+  /** 往里推一页 / 退回来 / 底栏切换和淡入淡出 */
+  const val PUSH = 280
+  const val POP = 240
+  const val FADE = 120
+  /** 首页的手机图长成这台的页面里那张；同一段时间里旧页淡掉、新页淡进来的两个分界（占全程的几分之几） */
+  const val SHARED = 300
+  const val SHARED_OUT = 80f / 300
+  const val SHARED_IN = 0.8f
+  /** 手机图放大成整屏画面 / 收回来；真画面接上后静态图淡掉 */
+  const val ZOOM = 320
+  const val UNZOOM = 280
+  const val HANDOVER = 150
+  /** 返回手势松手以后：推出去 / 弹回来 */
+  const val GESTURE = 200
+  /** 弹窗、面板、底部滑出条的进和出 */
+  const val DIALOG_IN = 200
+  const val DIALOG_OUT = 140
+  const val SHEET_IN = 240
+  const val SHEET_OUT = 180
+  const val BAR = 180
+  /** 展开收起 / 列表里多一行少一行 / 选中框滑过去 / 颜色换过去 */
+  const val EXPAND = 180
+  const val LIST = 220
+  const val OPTION = 160
+  const val COLOR = 140
+  /** 六步圆环画一格 / 图、圆环、图标之间换样子 / 进度条走到新位置 */
+  const val RING = 200
+  const val RING_SWAP = 240
+  const val PROGRESS = 300
+  /** 点了跳过去以后那一行闪多久；关了动画时底色停多久再去掉 */
+  const val FLASH = 1600
+  const val FLASH_STILL = 1700
+
+  /** 几乎所有东西用的：一下冲过去、慢慢停。[Leave] 给面板往下收 */
+  val Ease: Easing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
+  val Leave: Easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.4f)
+
+  /** still = 系统关了动画（[rememberReduceMotion]） */
+  fun <T> spec(ms: Int, still: Boolean, easing: Easing = Ease): FiniteAnimationSpec<T> = if (still) snap() else tween(ms, easing = easing)
+}
+
+/** AppTheme 里给的；没有（单独画一个组件）就自己去读 */
+private val LocalStill = compositionLocalOf<Boolean?> { null }
+
+/** 系统「移除动画」打开（动画时长倍率 0）时，过渡直接到终点，脉冲 / 闪烁都改成静态。在系统里改了马上跟着变 */
 @Composable
-fun rememberReduceMotion(): Boolean {
+fun rememberReduceMotion(): Boolean = LocalStill.current ?: systemStill()
+
+private fun stillNow(ctx: android.content.Context): Boolean = try {
+  Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+} catch (e: Exception) {  // 读不到就当没关动画
+  false
+}
+
+@Composable
+private fun systemStill(): Boolean {
   val ctx = LocalContext.current
-  return remember(ctx) {
-    try {
-      android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-    } catch (e: Exception) {  // 读不到就当没关动画
+  var still by remember(ctx) { mutableStateOf(stillNow(ctx)) }
+  DisposableEffect(ctx) {
+    val o = object : ContentObserver(Handler(Looper.getMainLooper())) {
+      override fun onChange(self: Boolean) {
+        still = stillNow(ctx)
+      }
+    }
+    val on = try {
+      ctx.contentResolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, o)
+      true
+    } catch (e: Exception) {  // 不让看就只认打开时那一次
       false
     }
+    onDispose { if (on) ctx.contentResolver.unregisterContentObserver(o) }
   }
+  return still
 }

@@ -115,7 +115,7 @@ private fun FailedTop(c: VmConfig, f: FailFacts?, fact: State<VmFact>) {
   }) { m ->
     Column(m, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)) {
       StatusPill(PillKind2.Failed, failWord(f?.stage))
-      Txt(name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
+      Txt(name, Ty.PhoneName, modifier = Modifier.sharedName(c.id, name, Ty.PhoneName).semantics { heading() }, maxLines = 3)
       if (fact.value.system.isNotEmpty()) Txt(fact.value.system, Ty.Value, p.grey)
       Txt((if (c.lastRun > 0) relTime(c.lastRun) + " 开的，" else "") + mode, Ty.Value, p.grey)
     }

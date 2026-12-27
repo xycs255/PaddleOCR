@@ -161,27 +161,31 @@ private fun DownloadsNow(d: LibData?) {
   }
 }
 
-/** 系统镜像（Android 14 原版）正在下 / 停在半路的那张卡；没在下就不画。ready = 旧的还在用 */
+/**
+ * 系统镜像（Android 14 原版）正在下 / 停在半路的那张卡；没在下就不画（always = 还没开始也画，新建走到一半时）。ready = 旧的还在用。
+ * note 是没出错、没在等网络时写的那句；onCancel 在开始取消以后叫
+ */
 @Composable
-private fun ImageNowCard(ready: Boolean, modifier: Modifier) {
+internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = false, note: String? = null, onClick: (() -> Unit)? = null, onCancel: () -> Unit = {}) {
   val e = engine
   val err = e.dlError
-  if (!e.downloading && err == null && e.dlDone <= 0) return
+  if (!always && !e.downloading && err == null && e.dlDone <= 0) return
   val total = if (e.dlTotal > 0) e.dlTotal else AndroidImage.ZIP_SIZE
-  val paused = err == DownloadRetry.PAUSED
-  val cancel = Act("取消", "取消下载 Android 14 原版", ::cancelImageConfirm)
+  val calm = err == null || err == DownloadRetry.PAUSED
   DownloadCard(
     "14", "Android 14 原版",
-    if (e.downloading && !e.canPause()) "正在${e.dlWhat} ${if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0}%" else haveText(e.dlDone, total),
+    if (e.downloading && !e.canPause()) "正在${e.dlWhat} ${if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0}%"
+    else if (!e.downloading && calm && e.dlDone <= 0) "还没开始下载 · ${VmStore.sizeText(total)}"
+    else downloadLine(if (e.downloading) "正在下载" else if (calm) "暂停了" else "停住了", e.dlDone, total),
     if (e.downloading && e.dlTotal <= 0) null else (e.dlDone.toFloat() / total).coerceIn(0f, 1f),
-    if (e.downloading) e.dlNote else if (paused || err == null) (if (ready) "暂停了，现在用的还是旧的" else "暂停了") else err,
-    bad = !e.downloading && err != null && !paused,
+    if (e.downloading && e.dlNote != null) e.dlNote else if (!e.downloading && !calm) err else note ?: if (ready) "现在用的还是旧的" else null,
+    bad = !e.downloading && !calm,
     acts = listOfNotNull(
+      Act("取消", "取消下载 Android 14 原版") { cancelImageConfirm(onCancel) },
       if (e.canPause()) Act("暂停", "暂停下载 Android 14 原版") { e.pauseDownload() }
-      else if (!e.downloading) Act(if (paused || err == null) "继续" else "重试", "接着下载 Android 14 原版") { e.install() } else null,
-      cancel,
+      else if (!e.downloading) Act(if (calm) "继续" else "重试", "接着下载 Android 14 原版") { e.install() } else null,
     ),
-    modifier = modifier,
+    modifier = modifier, onClick = onClick,
   )
 }
 
@@ -197,49 +201,12 @@ internal fun cancelImageConfirm(after: () -> Unit) {
   )
 }
 
-private fun cancelImageConfirm() = cancelImageConfirm {}
-
 /** 「已下 362 / 863 MB」 */
 internal fun haveText(done: Long, total: Long): String {
   if (total <= 0) return "已下 ${VmStore.sizeText(done)}"
   val (a, u) = sizeParts(done)
   val (b, v) = sizeParts(total)
   return if (u == v) "已下 $a / $b $u" else "已下 $a $u / $b $v"
-}
-
-/** 下载卡上的一个按钮：字、读屏念的名字、点了做什么 */
-internal class Act(val text: String, val desc: String, val onClick: () -> Unit)
-
-/**
- * 正在下载的卡：版本号 + 名字 + 下了多少 + 按钮，下面是进度条，再下面是等网络 / 出错的那句（bad = 红字）。
- * fraction = null 是不知道总量（来回扫）。系统字号大时按钮挪到下面
- */
-@Composable
-internal fun DownloadCard(
-  version: String?, title: String, sub: String, fraction: Float?, note: String?, bad: Boolean, acts: List<Act>, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null,
-) {
-  val p = LocalPal.current
-  val stack = bigText()
-  AppCard(modifier, onClick = onClick) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      VersionDisc(version)
-      Spacer(Modifier.width(14.dp))
-      Column(Modifier.weight(1f)) {
-        Txt(title, Ty.Note)
-        Txt(sub, Ty.Sub, p.grey)
-      }
-      if (!stack) for (a in acts) {
-        Spacer(Modifier.width(8.dp))
-        PillButton(a.text, a.onClick, kind = PillKind.Outline, desc = a.desc, pad = 14.dp)  // 名字也在这一行
-      }
-    }
-    Spacer(Modifier.height(12.dp))
-    ProgressBar(fraction, desc = "${title}下载进度")
-    if (note != null) Txt(note, Ty.Small, if (bad) p.red else p.grey, Modifier.padding(top = 10.dp))
-    if (stack && acts.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      for (a in acts) PillButton(a.text, a.onClick, Modifier.weight(1f), PillKind.Outline, desc = a.desc)
-    }
-  }
 }
 
 // ---------------- 可以下载 ----------------
@@ -294,19 +261,6 @@ internal fun importLabel(): String {
 }
 
 // ---------------- 一行系统 ----------------
-
-/** 36 的灰圆里写安卓版本；说不准版本的放系统图标 */
-@Composable
-internal fun VersionDisc(version: String?) {
-  val p = LocalPal.current
-  // 圆都一样大，后面的名字才对得齐；字最多放大两成，「12L」再大就出圆了（名字里也写着版本）
-  val d = LocalDensity.current
-  Box(Modifier.size(36.dp).clip(CircleShape).background(p.tonal).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-    if (version == null) AppIcon(Ic.Layers, null, p.ink, Dim.IconDisc) else CompositionLocalProvider(LocalDensity provides Density(d.density, minOf(d.fontScale, 1.2f))) {
-      Txt(version, Ts(15, 22, FontWeight.SemiBold), maxLines = 1)
-    }
-  }
-}
 
 /** 一个系统：圆里的版本号 + 名字、说明 + 右边的字 + 箭头，高 64；分隔线从文字开始 */
 @Composable

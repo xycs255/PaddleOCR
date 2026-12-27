@@ -122,9 +122,10 @@ private fun AskParts(c: VmConfig, back: Int) {
   }
   // c 还是同一个对象，光传它会被跳过、停在旧样子：要写的都从 n 里拿
   Column(Modifier.padding(top = 6.dp)) {
-    LocationPart(c, n, f)
-    CameraPart(c, n, f)
-    SensorPart(c, n, f)
+    // 首页点哪一项就跳到哪一段（AppState.jump）
+    Column(Modifier.flash("ask/location")) { LocationPart(c, n, f) }
+    Column(Modifier.flash("ask/camera")) { CameraPart(c, n, f) }
+    Column(Modifier.flash("ask/sensors")) { SensorPart(c, n, f) }
   }
 }
 

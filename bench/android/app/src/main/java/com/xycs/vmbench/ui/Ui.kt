@@ -9,6 +9,11 @@ import androidx.compose.runtime.setValue
 
 // ---------------- 页面和导航 ----------------
 
+/** 某一台的页面，id 是哪台 */
+sealed interface VmRoute : Route {
+  val id: String
+}
+
 sealed interface Route {
   /** 四个底部导航页（设备 / 系统库 / 实验室 / 设置）：栈里只有 Home + 这一页 */
   data object Home : Route
@@ -23,36 +28,42 @@ sealed interface Route {
   data object NewSystem : Route
   /** 新建时「调整」硬件（草稿） */
   data object NewHardware : Route
+  /** 新建 → 更多设置（Root、屏幕、机型、运行方式）。现在先指到「调整硬件」 */
+  data object NewMore : Route
   /** 详情：运行中 / 已关机 / 开机中 / 开机失败，页面里按状态分 */
-  data class Detail(val id: String) : Route
-  data class Screen(val id: String) : Route
-  data class VmSettings(val id: String) : Route
+  data class Detail(override val id: String) : VmRoute
+  data class Screen(override val id: String) : VmRoute
+  data class VmSettings(override val id: String) : VmRoute
   /** 手机信息：型号、序列号、网卡地址…… */
-  data class DeviceInfo(val id: String) : Route
-  data class Engine(val id: String) : Route
+  data class DeviceInfo(override val id: String) : VmRoute
+  data class Engine(override val id: String) : VmRoute
   /** 隐私权限：传感器、定位…… */
-  data class Privacy(val id: String) : Route
-  data class Ksu(val id: String) : Route
-  data class Snapshots(val id: String) : Route
+  data class Privacy(override val id: String) : VmRoute
+  data class Ksu(override val id: String) : VmRoute
+  data class Snapshots(override val id: String) : VmRoute
   /** 厂商系统：App 自己改的地方，每处一个开关 */
-  data class Adapt(val id: String) : Route
-  data class Transfer(val id: String) : Route
+  data class Adapt(override val id: String) : VmRoute
+  data class Transfer(override val id: String) : VmRoute
   /** 从虚拟机取回文件：看虚拟机里的目录、多选 */
-  data class GuestFiles(val id: String) : Route
+  data class GuestFiles(override val id: String) : VmRoute
   /** 自检 */
-  data class SelfCheck(val id: String) : Route
+  data class SelfCheck(override val id: String) : VmRoute
   /** 开发者选项 → 同址逐项测试 */
-  data class CohostCheck(val id: String) : Route
+  data class CohostCheck(override val id: String) : VmRoute
   /** 开发者选项 → GPU 直通测试 */
-  data class GpuCheck(val id: String) : Route
+  data class GpuCheck(override val id: String) : VmRoute
   /** 开发者选项 → 内核能力 */
-  data class KernelCheck(val id: String) : Route
+  data class KernelCheck(override val id: String) : VmRoute
   /** 开发者选项 → 磁盘加密测速 */
-  data class DiskCheck(val id: String) : Route
-  data class Floating(val id: String) : Route
-  data class Log(val id: String) : Route
-  data class LogFile(val id: String, val path: String) : Route
+  data class DiskCheck(override val id: String) : VmRoute
+  data class Floating(override val id: String) : VmRoute
+  /** 出问题了：分享、看日志、自检放一起。现在先指到日志 */
+  data class Trouble(override val id: String) : VmRoute
+  data class Log(override val id: String) : VmRoute
+  data class LogFile(override val id: String, val path: String) : VmRoute
   data object ImportGsi : Route
+  /** 导入（系统文件、压缩包、刷机包、备份一个入口）。现在先指到「导入系统文件」 */
+  data object Import : Route
   /** 下载系统：官方 GSI 的清单 */
   data object DownloadSystem : Route
   /** 清单里一份系统的说明，id 是 GsiCatalog 的 */
@@ -63,6 +74,8 @@ sealed interface Route {
   data object Kernel : Route
   data object Storage : Route
   data object Developer : Route
+  /** 开发与测试里的一组。现在先指到整页的开发者选项 */
+  data class DevGroup(val part: DevPart) : Route
   data object Bench : Route
   /** 开发者选项 → 性能探针 */
   data object KPerf : Route
@@ -80,6 +93,9 @@ sealed interface Route {
   /** 远程测试 → 令牌与密钥 */
   data object RemoteLabSecrets : Route
 }
+
+/** 开发与测试分成的几组 */
+enum class DevPart(val title: String) { Boot("内核与启动"), Accel("加速"), Memory("内存"), Graphics("图形"), Test("测试") }
 
 /** 手机这边的事（选文件、分享、重开 App……），VmActivity 实现 */
 interface Host {
@@ -143,6 +159,12 @@ object AppState {
   var tick by mutableIntStateOf(0)
   val stack = mutableStateListOf<Route>(Route.Home)
   var dialog by mutableStateOf<DialogSpec?>(null)
+
+  /** 从下面升起的面板（[SheetHost] 画）；设成 null 就收下去，换页时自己收 */
+  var sheet by mutableStateOf<SheetSpec?>(null)
+
+  /** 正要跳过去闪一下的地方，[jump] 设、那一行闪了以后自己清 */
+  internal var jumpTo by mutableStateOf<JumpTo?>(null)
   lateinit var host: Host
   val draft = Draft()
 
@@ -165,8 +187,27 @@ object AppState {
     stack.add(r)
   }
 
+  /** 打开 r（已经在那就不再开一层），滚到 at 那一行闪一下。at = 那一项的 key 或「项 key/行名」，和那边写的 `Modifier.flash(at)` 一样 */
+  fun jump(r: Route, at: String) {
+    jumpTo = JumpTo(r, at)
+    if (top == r) return
+    if (r in tabs) selectTab(r) else go(r)
+  }
+
   fun back() {
     if (stack.size > 1) stack.removeAt(stack.lastIndex)
+  }
+
+  /** 页面里自己等到了什么、要退回去时用它：r 已经不在最上面了（正在退、又开了别的）就什么也不做，不会多退一层 */
+  fun backFrom(r: Route) {
+    if (top == r) back()
+  }
+
+  /** 系统的返回（返回键、边上滑）会露出栈里第几页；-1 = 没有了，交给系统。正在创建页回首页，和它左上角的返回一样 */
+  internal fun sysBackIndex(): Int = if (stack.size > 1 && top == Route.Preparing) 0 else stack.size - 2
+
+  internal fun sysBack() {
+    if (top == Route.Preparing) reset() else back()
   }
 
   /** 回到首页，再打开 r（比如新建完进详情） */
@@ -207,6 +248,7 @@ object AppState {
     tick++
     Readings.sample()
     PhoneStill.keep(stillKey(engine.current))
+    LastFrame.keep()
   }
 
   fun confirm(title: String, message: String?, confirm: String = "确定", danger: Boolean = false, onYes: () -> Unit) {

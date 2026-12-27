@@ -161,6 +161,7 @@ fun HomeScreen() {
       })
     }
   }
+  val still = rememberReduceMotion()
   AppPage(header = { HomeBar { newVm() } }, reserveNav = true) {
     val say = m.say
     val main = m.main
@@ -172,7 +173,8 @@ fun HomeScreen() {
       VmCard(
         o.name, o.sub, if (o.failed) PhoneFace.Failed else PhoneFace.Off, { AppState.go(Route.Detail(o.id)) }, o.action,
         { store.find(o.id)?.let { if (o.action == "看原因") AppState.go(Route.Detail(it.id)) else startVm(it) } },
-        o.desc, o.enabled, if (o.failed) LocalPal.current.red else null, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp),
+        o.desc, o.enabled, if (o.failed) LocalPal.current.red else null, modifier = Modifier.animateItem(fadeInSpec = Motion.spec(Motion.LIST, still), placementSpec = Motion.spec(Motion.LIST, still), fadeOutSpec = Motion.spec(Motion.LIST, still))
+          .padding(horizontal = Dim.Edge).padding(top = 12.dp), id = o.id,
       )
     }
   }
@@ -218,9 +220,10 @@ private fun HomeMainBlock(m: HomeMain) {
         Column(Modifier.weight(1f).heightIn(min = pw * 446 / 216).padding(top = 6.dp, bottom = 4.dp), verticalArrangement = Arrangement.SpaceBetween) {
           HomeTitle(m, detail)
           Column(Modifier.padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            PermItem(Ic.Location, m.loc.label, m.loc.value, m.loc.inUse)
-            PermItem(Ic.Camera, m.cam.label, m.cam.value, m.cam.inUse)
-            PermItem(Ic.Sensors, m.sen.label, m.sen.value, m.sen.inUse)
+            val to = { at: String -> AppState.jump(Route.Privacy(m.id), "ask/$at") }
+            PermItem(Ic.Location, m.loc.label, m.loc.value, m.loc.inUse) { to("location") }
+            PermItem(Ic.Camera, m.cam.label, m.cam.value, m.cam.inUse) { to("camera") }
+            PermItem(Ic.Sensors, m.sen.label, m.sen.value, m.sen.inUse) { to("sensors") }
             LinkButton("改权限", { AppState.go(Route.Privacy(m.id)) }, arrow = true, pad = 0.dp)
           }
         }
@@ -242,7 +245,7 @@ private fun HomeTitle(m: HomeMain, onOpen: () -> Unit) {
       else -> StatusPill(PillKind2.Stopped, "已关机")
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt(m.name, Ty.HomeName, modifier = Modifier.weight(1f, fill = false).semantics { heading() }, maxLines = 2)
+      Txt(m.name, Ty.HomeName, modifier = Modifier.weight(1f, fill = false).sharedName(m.id, m.name, Ty.HomeName).semantics { heading() }, maxLines = 2)
       Spacer(Modifier.width(4.dp))
       AppIcon(Ic.Chevron, null, p.grey, 20.dp)
     }
@@ -254,15 +257,16 @@ private fun HomeTitle(m: HomeMain, onOpen: () -> Unit) {
 private fun HomePicture(m: HomeMain, width: androidx.compose.ui.unit.Dp) {
   val on = m.run == SayRun.On || m.run == SayRun.Stopping
   val still = rememberStill(m.still, m.run == SayRun.On, m.ratio, width)
+  val face = when {
+    m.failed -> PhoneFace.Failed
+    m.run == SayRun.Booting -> PhoneFace.Booting
+    on && m.locked -> PhoneFace.Locked
+    m.run == SayRun.On || on && still != null -> PhoneFace.On  // 正在关机：留着最后那一张，没有就当关着
+    else -> PhoneFace.Off
+  }
   PhonePicture(
-    when {
-      m.failed -> PhoneFace.Failed
-      m.run == SayRun.Booting -> PhoneFace.Booting
-      on && m.locked -> PhoneFace.Locked
-      m.run == SayRun.On || on && still != null -> PhoneFace.On  // 正在关机：留着最后那一张，没有就当关着
-      else -> PhoneFace.Off
-    }, width,
-    Modifier.tap({ AppState.go(if (m.run == SayRun.On) Route.Screen(m.id) else Route.Detail(m.id)) }, ring = width / 6)
+    face, width,
+    Modifier.sharedPhone(m.id, width, face, still, m.step).tap({ AppState.go(if (m.run == SayRun.On) Route.Screen(m.id) else Route.Detail(m.id)) }, ring = width / 6)
       .semantics { contentDescription = if (m.run == SayRun.On) "进入${m.name}" else if (m.run == SayRun.Booting) "看${m.name}的开机进度" else "管理${m.name}" },
     still, m.step,
   )
@@ -345,24 +349,17 @@ private fun HomeResume() {
   }
 }
 
+/** 系统镜像在下 / 暂停着（和系统库里是同一张卡）；点卡片去看步骤 */
 @Composable
 private fun HomeDownload(creating: Boolean, ready: Boolean) {
   AppState.tick
-  val p = LocalPal.current
-  val e = engine
-  AppCard(Modifier.padding(top = 12.dp), onClick = {
-    if (creating) Setup.resume() else {
-      Setup.beginDownloadOnly()
-      AppState.go(Route.Preparing)
-    }
-  }) {
-    Txt(if (creating) "系统镜像 · 下好后创建「${Setup.pendingName}」" else if (ready) "重新下载系统镜像" else "系统镜像", Ty.Note)
-    Spacer(Modifier.height(10.dp))
-    ProgressBar(if (e.dlTotal > 0) e.dlDone.toFloat() / e.dlTotal else null)
-    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-      Txt(if (e.downloading) dlText() else pausedText(), Ty.Small, p.grey, Modifier.weight(1f))
-      Spacer(Modifier.width(12.dp))
-      if (e.canPause()) ChipButton("暂停", { e.pauseDownload() }) else if (!e.downloading) ChipButton("继续", { e.install() })
-    }
-  }
+  ImageNowCard(
+    ready, Modifier.padding(top = 12.dp), always = true, note = if (creating) "下好后点「继续创建」就建「${Setup.pendingName}」" else null,
+    onClick = {
+      if (creating) Setup.resume() else {
+        Setup.beginDownloadOnly()
+        AppState.go(Route.Preparing)
+      }
+    },
+  ) { if (creating) Setup.clearPending() }
 }

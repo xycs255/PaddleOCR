@@ -196,7 +196,7 @@ private fun PhoneTopBlock(c: VmConfig, t: PhoneTop, fact: State<VmFact>) {
             t.on -> StatusPill(PillKind2.Running, "运行中")
             else -> StatusPill(PillKind2.Stopped, "已关机")
           }
-          Txt(t.name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
+          Txt(t.name, Ty.PhoneName, modifier = Modifier.sharedName(c.id, t.name, Ty.PhoneName).semantics { heading() }, maxLines = 3)
           if (t.on) Uptime() else Txt(if (t.lastRun > 0) "上次开机 " + relTime(t.lastRun) else "还没开过机", Ty.Value, p.grey)
         }
         if (!stack) PhoneButtons(c, t, why == null)

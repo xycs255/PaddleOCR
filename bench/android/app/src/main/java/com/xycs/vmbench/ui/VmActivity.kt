@@ -15,13 +15,15 @@ import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 
 /**
  * 虚拟机管理器（v83 起的唯一入口）：虚拟手机列表、新建、详情、画面、设置。界面是 Compose（新样稿），
@@ -167,8 +169,9 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     AppTheme(dark) {
       // 外面这层 miuix 的 Scaffold 只给还没换掉的旧页面（下拉、弹出层要有它）；新页面和弹窗都不用，旧页面全换掉后可以去掉
       top.yukonga.miuix.kmp.basic.Scaffold(containerColor = LocalPal.current.bg) {
-        BackHandler(enabled = AppState.stack.size > 1) { AppState.back() }
-        Pages()
+        // 面板开着时，下面的页面读屏读不到
+        Box(if (AppState.sheet == null) Modifier else Modifier.clearAndSetSemantics { }) { Pages() }
+        SheetHost()
         DialogHost()
       }
     }

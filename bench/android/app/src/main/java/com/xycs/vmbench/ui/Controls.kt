@@ -12,6 +12,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import android.view.WindowManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
@@ -383,7 +387,12 @@ fun AppTextField(
  */
 @Composable
 fun DialogHost() {
-  val d = AppState.dialog ?: return
+  val still = rememberReduceMotion()
+  val now = AppState.dialog
+  // 关了以后先淡掉再真的没有，淡的时候还画刚才那个；接着弹下一个时遮罩不闪
+  var last by remember { mutableStateOf<DialogSpec?>(null) }
+  if (now != null) last = now else if (still) last = null
+  val d = now ?: last ?: return
   var input by remember(d) { mutableStateOf(d.input ?: "") }
   val focus = remember(d) { FocusRequester() }
   LaunchedEffect(d) {
@@ -392,12 +401,24 @@ fun DialogHost() {
     } catch (e: Exception) {  // 窗口还没准备好，或者没有能拿焦点的，就不聚焦
     }
   }
-  val dismiss = { AppState.dialog = null }
+  val dismiss = { if (AppState.dialog === d) AppState.dialog = null }
   val onScreenPage = AppState.top is Route.Screen
   Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
     val dw = (LocalView.current.parent as? DialogWindowProvider)?.window
+    val a = remember { Animatable(if (still) 1f else 0f) }
+    LaunchedEffect(now == null, still) {
+      if (now != null) a.animateTo(1f, Motion.spec(Motion.DIALOG_IN, still)) { dw?.setDimAmount(SCRIM * value) }
+      else {
+        a.animateTo(0f, Motion.spec(Motion.DIALOG_OUT, still, LinearEasing)) { dw?.setDimAmount(SCRIM * value) }
+        if (AppState.dialog == null) last = null
+      }
+    }
     if (dw != null) SideEffect {
-      dw.setDimAmount(0.5f)
+      dw.setWindowAnimations(0)  // 进出自己画，不要系统主题里的那一套
+      dw.setDimAmount(SCRIM * a.value)
+      // 正在淡掉：手指和按键都给下面的页面
+      val off = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+      if (now == null) dw.addFlags(off) else dw.clearFlags(off)
       // 画面页是沉浸全屏：弹窗是另一个窗口，拿到焦点时系统栏会跟着露出来，所以弹窗窗口也把系统栏藏起来（从边上滑仍可临时露出）
       if (onScreenPage) {
         val ic = WindowCompat.getInsetsController(dw, dw.decorView)
@@ -405,9 +426,18 @@ fun DialogHost() {
         ic.hide(WindowInsetsCompat.Type.systemBars())
       }
     }
-    DialogCard(d, input, { input = it }, focus, dismiss)
+    Box(Modifier.graphicsLayer {
+      alpha = a.value
+      // 关的时候只淡，不缩
+      val s = if (now == null) 1f else 0.96f + 0.04f * a.value
+      scaleX = s
+      scaleY = s
+    }) { DialogCard(d, input, { input = it }, focus, dismiss) }
   }
 }
+
+/** 弹窗后面压暗多少 */
+private const val SCRIM = 0.5f
 
 /** 弹窗里那张卡（截图测试也直接画它） */
 @Composable

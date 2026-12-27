@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.res.Configuration
 import android.os.Build
 import android.view.WindowManager
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -124,10 +123,10 @@ fun VmScreenRoute(c: VmConfig) {
     }
   }
   // 手机的返回 = 虚拟机的返回；退出画面用「收起」
-  BackHandler { VmScreen.pressKey(VmScreen.KEY_BACK) }
+  PageBack { VmScreen.pressKey(VmScreen.KEY_BACK) }
   // 虚拟机关了就回详情
   if (!engine.isRunning(c)) {
-    LaunchedEffect(Unit) { AppState.back() }
+    LaunchedEffect(Unit) { AppState.backFrom(Route.Screen(c.id)) }
     return
   }
   RunningGuard(c)
@@ -141,7 +140,7 @@ fun VmScreenRoute(c: VmConfig) {
     }
   }
   val r = engine.screenSize(c)
-  val exit = { AppState.back() }
+  val exit = { AppState.backFrom(Route.Screen(c.id)) }
   val openTools = {
     rail.value = false
     sheet.value = true
@@ -157,6 +156,7 @@ fun VmScreenRoute(c: VmConfig) {
       contentAlignment = Alignment.Center,
     ) {
       AndroidView(factory = { VmScreen(it, r[0], r[1], true).also { v -> liveScreen = WeakReference(v) } })
+      Handover(remember { LastFrame.of(c) }, r[1].toFloat() / r[0])
     }
     ScreenOverlays {
       EdgeRail(
@@ -264,7 +264,7 @@ private fun CamWhy(modifier: Modifier) {
 @Composable
 private fun RunningGuard(c: VmConfig) {
   AppState.tick
-  if (!engine.isRunning(c)) LaunchedEffect(Unit) { AppState.back() }
+  if (!engine.isRunning(c)) LaunchedEffect(Unit) { AppState.backFrom(Route.Screen(c.id)) }
 }
 
 // ---------------- 按键 ----------------

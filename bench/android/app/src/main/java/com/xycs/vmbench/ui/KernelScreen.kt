@@ -27,7 +27,9 @@ internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ")
 /** 启动参数写进 prefs 的 extraArgs（和开发者选项同一个，引擎开机时读它）；没变就不写 */
 private fun saveExtraArgs(text: String) {
   val v = text.trim()
-  if (v != engine.extraArgs()) store.prefs().edit().putString("extraArgs", v).apply()
+  if (v == engine.extraArgs()) return
+  store.prefs().edit().putString("extraArgs", v).apply()
+  AppState.refresh()  // 离开这一页时才存的，退回去的那页已经画好了
 }
 
 @Composable
