@@ -48,6 +48,16 @@ public class RomWhyTest {
         + RomWhy.WAITS + "\n主线程等了 1.0 秒，1 回，最长 1.0 秒，14:56:08 起，pid 552：activity。系统服务还没起来，或者死了\n", t);
   }
 
+  /** 一个应用一秒刷几百行同样的话：点它的名 */
+  @Test public void whoSpins() throws Exception {
+    List<String> l = new ArrayList<>();
+    l.add(l(1, 800, "I am_proc_start: [0,5762,10228,com.heytap.browser,broadcast,{com.heytap.browser/x}]"));
+    for (int i = 0; i < 700; i++) l.add(l(25, 5762, "I TapHttp.:  RetryAndFollowUpInterceptor isEventListenerStub:true"));
+    String t = why(l.toArray(new String[0]));
+    assertTrue(t, t.contains(RomWhy.SPIN + "\ncom.heytap.browser（进程 5762） 的线程 5762：14:56:25 起有 1 秒在空转，最多一秒 700 行，一共 700 行，占收到的系统日志 99%：I TapHttp."));
+    assertFalse(why(l.subList(0, 400).toArray(new String[0])).contains("空转"));
+  }
+
   /** Java 的：系统进程的排在应用前面，带最里面那个原因 */
   @Test public void javaCrashesKeepTheInnermostCause() throws Exception {
     String t = why(

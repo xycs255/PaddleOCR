@@ -73,7 +73,7 @@ public class CrowdedDigestTest {
           assertTrue("最后几行 " + who, size(s, "==最后 ", "==出错行==") >= 800);
           assertTrue("出错行 " + who, size(s, "==出错行==", null) >= 800);
           assertTrue("崩溃线索 " + who, size(s, "==崩溃线索==", "==时间空档==") >= 700);
-          for (String t : new String[] {"滑动", "虚拟机整台停住", "手机网络解析不了的域名", "手机的网络", "手机内存", "里程碑", maker ? LogDigest.PERF_NAME : "滑动"}) assertTrue(t + " " + who, s.contains("\n==" + t + "==\n"));
+          for (String t : new String[] {"滑动", "虚拟机有核停住", "手机网络解析不了的域名", "手机的网络", "手机内存", "里程碑", maker ? LogDigest.PERF_NAME : "滑动"}) assertTrue(t + " " + who, s.contains("\n==" + t + "==\n"));
         }
       }
     }

@@ -794,4 +794,15 @@ public class RomImportTest {
     assertEquals(w.substring(0, (int) RomLog.HEAD), t.substring(at, cut));
     assertEquals(w.substring(w.length() - (int) RomLog.TAIL), t.substring(on));
   }
+
+  /** 一个线程刷了八兆：先去掉刷屏的再量长短，前后两头的都还在，不用从中间切 */
+  @Test public void aFloodDoesNotPushTheRestOut() throws Exception {
+    VmConfig a = e.store.create("甲");
+    StringBuilder b = new StringBuilder("12-27 16:55:24.000   829  1501 I Wifi: BEFORE\n");
+    while (b.length() < RomLog.HEAD + RomLog.TAIL + (2 << 20)) b.append("12-27 16:55:25.123  5762  7471 I TapHttp.:  RetryAndFollowUpInterceptor isEventListenerStub:true\n");
+    put(new File(RomLog.kept(a.dir), "boot.txt"), b + "12-27 16:55:26.000   829  1501 I Wifi: AFTER\n");
+    String t = shared(a);
+    assertTrue(t.substring(0, 300), t.contains("，同一个线程一秒里重复 50 遍以上的略去 ") && t.contains("BEFORE") && t.contains("AFTER") && !t.contains("中间略去"));
+    assertTrue("" + t.length(), t.length() < 10_000);
+  }
 }

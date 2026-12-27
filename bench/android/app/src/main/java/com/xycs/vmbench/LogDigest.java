@@ -146,7 +146,7 @@ public final class LogDigest {
    * 「最后」「出错行」「崩溃线索」不在里面：它们最要紧，又都排在后面，别的不让的话先被截掉的就是它们。加新的节要写进来
    */
   private static String squeeze(String d, int max) {
-    Object[][] yield = {{"重复最多的行", 100}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
+    Object[][] yield = {{"重复最多的行", 100}, {WifiDrops.TITLE, 120}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
         {PHONE_NET, 250}, {"手机内存", 300}, {"滑动", 500}, {STALL_NAME, 100}};
     for (Object[] y : yield) {
       int over = d.length() - max;
@@ -383,7 +383,7 @@ public final class LogDigest {
   /** 运行模式和附加内核参数放在最前面；每一项都取最后一次出现的（中途重启换了模式，说的是最后一次开机） */
   /** {@link MakerBoost} 写的一行：带着哪一档，或者为什么自动关掉了 */
   static final String BOOST = "厂商新加速：";
-  private static final String UM_WIFI = "um_wifi: ";
+  private static final String UM_WIFI = WifiDrops.KERNEL;
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
     "同址加速：", BOOST, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, UM_WIFI, "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
@@ -622,6 +622,7 @@ public final class LogDigest {
     private final Mem mem = new Mem();
     private final SlideLog slides = new SlideLog();
     private final KernelStalls stalls = new KernelStalls();
+    private final WifiDrops drops = new WifiDrops();
     private final NetSteps.Say net = new NetSteps.Say();
 
     private final Names names = new Names();
@@ -656,6 +657,7 @@ public final class LogDigest {
         stalls.add(raw.substring(body), ts);
         return;
       }
+      if (raw.startsWith(UM_WIFI, body)) drops.add(raw.substring(body), ts);
       if (body == 0) net.add(raw);
 
       if (raw.startsWith(Names.PREFIX, body)) names.add(raw);
@@ -687,6 +689,7 @@ public final class LogDigest {
           loops.newBoot();
           mem.newBoot();
           stalls.newBoot();
+          drops.newBoot();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
           addGap(prevTs, ts, line);
@@ -895,6 +898,7 @@ public final class LogDigest {
       before = out.length();
       section(out, "滑动", slides.lines(), SlideLog.MAX);
       section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
+      section(out, WifiDrops.TITLE, drops.lines(), WifiDrops.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
       if (small) cap += out.length() - before;  // 地方够时由「最后」那一节让，总长不变；不够时那里也没什么可让的了
       section(out, NAMES, names.lines(), Names.MAX);
@@ -3821,7 +3825,7 @@ public final class LogDigest {
     return title + cut(cause.replace('\n', ' '), 400) + "\n" + digest.substring(title.length());
   }
 
-  private static final String STALL_NAME = "虚拟机整台停住", NAMES = "手机网络解析不了的域名", PHONE_NET = "手机的网络";
+  private static final String STALL_NAME = "虚拟机有核停住", NAMES = "手机网络解析不了的域名", PHONE_NET = "手机的网络";
 
   /** 看卡顿最先要看的几节，按这个先后放在最前面：摘要从后面截，截不到它们 */
   static final String[] FIRST = {"滑动", STALL_NAME, "手机内存", PERF_NAME, "图形上下文"};

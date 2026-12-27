@@ -1259,6 +1259,7 @@ public final class VmEngine {
     } else if (mine) {
       for (String l : lines()) out.write((l + "\n").getBytes(StandardCharsets.UTF_8));
     }
+    if (c != null) WifiDrops.write(new File(c.logs(), WifiDrops.FILE), out);
     if (c != null) romLog.write(c, out);
     File gfx = new File(ctx.getFilesDir(), "vmgfx.log");
     if (mine && gfx.length() > 0) {
@@ -4766,6 +4767,7 @@ public final class VmEngine {
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    if (line.startsWith(WifiDrops.DOWN)) wifiDropped(c);
     String vs = phoneVsync.line(line);
     if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
     if (line.contains(INPUT_AGES)) VmScreen.kernelTakesAges = true;
@@ -4908,13 +4910,14 @@ public final class VmEngine {
 
   /** 我们自己到点要跑的诊断：正在滑就往后让一让，免得算进卡顿里。最多让 {@link SlideWatch#WAIT_PREF} 秒，到时候照跑。界面线程 */
   void whenIdle(Runnable r) {
-    whenIdle(r, SystemClock.elapsedRealtime());
+    whenIdle(r, SystemClock.elapsedRealtime(), Long.MAX_VALUE);
   }
 
-  private void whenIdle(Runnable r, long since) {
-    long w = slideWait(SystemClock.elapsedRealtime(), since);
+  /** most = 最多让多久（毫秒），设置里写得更短的听设置的 */
+  private void whenIdle(Runnable r, long since, long most) {
+    long now = SystemClock.elapsedRealtime(), w = Math.min(slideWait(now, since), since + Math.min(most, Integer.MAX_VALUE) - now);
     if (w <= 0) r.run();
-    else ui.postDelayed(() -> whenIdle(r, since), w);
+    else ui.postDelayed(() -> whenIdle(r, since, most), w);
   }
 
   private long slideWait(long now, long since) {
@@ -5336,6 +5339,7 @@ public final class VmEngine {
 
   private void wifiStart(VmConfig c, WifiSet w) {
     netLeased = false;
+    wifiDrops.begin(new File(c.logs(), WifiDrops.FILE));
     if (w == null) {
       wifi = null;
       return;
@@ -5430,6 +5434,31 @@ public final class VmEngine {
     }, "vm-wifi");
     t.setDaemon(true);
     t.start();
+  }
+
+  private final WifiDrops wifiDrops = new WifiDrops();
+
+  /** 模拟 Wi-Fi 断了（不是在关机、重启）：过几秒存一小段和它有关的系统日志，分享完整日志时带上。等到那时再取早被别的冲掉了 */
+  private void wifiDropped(VmConfig c) {
+    GuestWifi w = wifi;
+    long at = SystemClock.elapsedRealtime();
+    if (w == null || stage < DONE || stopping || shuttingDown || rebootReqAt != 0 || !wifiDrops.take(at)) return;
+    ui.postDelayed(() -> whenIdle(() -> new Thread(() -> {
+      if (wifi != w || stopping || shuttingDown || rebootReqAt != 0) return;
+      long ago = (SystemClock.elapsedRealtime() - at) / 1000;
+      String t;
+      try {
+        t = guest.run(GuestShell.raw(WifiDrops.script(ago + 5)), 30_000).outText();
+      } catch (IOException e) {
+        t = "没取到：" + e.getMessage();
+      }
+      if (wifi != w) return;  // 已经是下一次开机了
+      try {
+        WifiDrops.save(new File(c.logs(), WifiDrops.FILE), "—— 约 " + ago + " 秒前断开，从断开前 5 秒看起 ——", maskOf(c).hide(t));
+      } catch (IOException ignored) {
+        // 手机没空间：少一份日志，不影响别的
+      }
+    }, "vm-wifi-drop").start(), at + WifiDrops.AFTER, WifiDrops.YIELD), WifiDrops.AFTER);
   }
 
   /** 内核进程结束了：连的那条线程停下，怪不怪它由 {@link #guardEnded} 看 */

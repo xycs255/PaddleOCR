@@ -36,6 +36,7 @@ final class RomWhy {
   static final String TITLE = "==厂商系统：为什么退出==";
   static final String WAITS = "==厂商系统：在等什么==";
   static final String GAPS = "==厂商系统：我们缺的==";
+  static final String SPIN = "==厂商系统：谁在空转==";
   static final int MAX = 4000, WAITS_MAX = 1800, GAPS_MAX = 1500, GAPS_ROWS = 12;
   /** 一条最多几行（第一行是什么事，后面是调用栈的头几帧） */
   private static final int LINES = 6;
@@ -222,6 +223,8 @@ final class RomWhy {
     return read(logs, false).look();
   }
 
+  private final LogFlood flood = new LogFlood();
+
   private static RomWhy read(List<File> logs, boolean count) {
     RomWhy w = new RomWhy();
     w.count = count;
@@ -243,6 +246,7 @@ final class RomWhy {
   }
 
   void line(String l) {
+    if (count) flood.add(l);
     Matcher m = LINE.matcher(l);
     if (!m.matches()) return;
     String at = m.group(1), pid = m.group(3), tid = m.group(4), tag = m.group(6).trim(), msg = m.group(7), key = pid + "/" + tid + "/" + tag;
@@ -791,6 +795,8 @@ final class RomWhy {
     }
     String w = waits();
     w += gaps(!w.isEmpty());
+    List<String> spins = flood.spins(names);
+    if (!spins.isEmpty()) w += SPIN + "\n" + String.join("\n", spins) + "\n";
     if (b.length() == 0) return w;
     return TITLE + "\n" + b + (left > 0 ? "（还有 " + left + " 种没放，在完整日志里）\n" : "") + (downDied > 0 ? "（关机以后又死了 " + downDied + " 个，不算）\n" : "") + w;
   }

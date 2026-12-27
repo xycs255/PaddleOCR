@@ -150,6 +150,63 @@ public class WifiEngineTest {
     assertEquals("你关的不算没连上", 0, disk().fails);
   }
 
+  /** 断开三秒后存一段系统日志：遮过名字，进完整日志；没到桌面的、下次开机以后的都不要 */
+  @Test public void aDropKeepsABitOfTheLog() throws Exception {
+    File lib = this.lib, f = new File(c.logs(), WifiDrops.FILE);
+    kernelIs("echo 'um_wifi: disconnected, reason 3, by init/1'\necho sys.boot_completed=1\nwhile [ ! -f " + lib + "/drop ]; do sleep 0.05; done\necho 'um_wifi: disconnected, reason 3, by kworker/u16:3/77'\n"
+        + "while [ ! -f " + lib + "/go ]; do sleep 0.05; done\nexit 0");
+    new File(lib, "drop").delete();
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    java.util.concurrent.atomic.AtomicBoolean end = new java.util.concurrent.atomic.AtomicBoolean();
+    List<String> cmds = java.util.Collections.synchronizedList(new ArrayList<>());
+    Thread guest = new Thread(() -> {  // 虚拟机那一头：看到脚本就当跑完了
+      while (!end.get()) {
+        File[] ds = new File(e.shareDir(), ".run").listFiles();
+        if (ds != null) for (File d : ds) try {
+          File cmd = new File(d, "cmd"), rc = new File(d, "rc");
+          if (rc.exists() || !new File(d, "go.sh").exists()) continue;
+          Thread.sleep(20);
+          String s = new String(Files.readAllBytes(cmd.toPath()), StandardCharsets.UTF_8);
+          cmds.add(s);
+          Files.write(new File(d, "out").toPath(), (s.startsWith("logcat ") ? "wpa_supplicant: \"" + c.wifi.ssid + "\" gone" : "").getBytes(StandardCharsets.UTF_8));
+          Files.write(new File(d, "pid").toPath(), "9".getBytes());
+          Files.write(rc.toPath(), "0".getBytes());
+        } catch (Exception x) {
+          // 那次已经收拾掉了
+        }
+        try {
+          Thread.sleep(20);
+        } catch (InterruptedException x) {
+          return;
+        }
+      }
+    });
+    guest.start();
+    try {
+      assertTrue(new File(lib, "drop").createNewFile());
+      until("看到断了", () -> e.lines().toString().contains("by kworker/u16:3/77"));
+      assertFalse(f.exists());
+      shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(WifiDrops.AFTER + 100));
+      until("存了", () -> f.length() > 0);
+      Thread.sleep(50);
+      String t = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+      assertTrue(t, t.contains("wpa_supplicant: \"" + Identity.HIDDEN + "\" gone\n") && t.split("——").length == 3);
+      assertEquals("到桌面以前那次不存", 1, cmds.stream().filter(s -> s.startsWith("logcat ")).count());
+      ByteArrayOutputStream o = new ByteArrayOutputStream();
+      e.writeFullLog(c, o);
+      assertTrue(o.toString("UTF-8").contains("\n==Wi-Fi 断开时的系统日志==\n—— 约 "));
+    } finally {
+      end.set(true);
+      assertTrue(new File(lib, "go").createNewFile());
+      guest.join(2000);
+    }
+    until("停下", () -> !e.busy && !e.running());
+    kernelIs("exit 0");
+    boot();
+    assertFalse("上次开机的不留", f.exists());
+  }
+
   /** 带着 Wi-Fi 死在桌面之前：下一次先不带；再一次还这样，以后就用以太网 */
   @Test public void dyingBeforeTheDesktopLeavesItOutNextTime() throws Exception {
     kernelIs("echo '[    1.0] init: init first stage started!'\n[ $n = 1 ] && exit 1\necho sys.boot_completed=1\nexit 0");

@@ -154,17 +154,52 @@ final class RomLog {
     long all = 0;
     for (File f : l) all += f.length();
     if (all == 0) return;
-    say(out, "\n==厂商系统：系统日志（共 " + VmStore.sizeText(all) + "）==\n");
-    long cut = all > HEAD + TAIL ? all - HEAD - TAIL : 0, at = 0;
-    for (File f : l) {
-      long n = f.length(), a = Math.min(n, Math.max(0, HEAD - at)), b = Math.min(n, Math.max(0, HEAD + cut - at));
-      if (cut == 0) copy(f, 0, n, out);
-      else {
-        copy(f, 0, a, out);
-        if (at + n > HEAD && at <= HEAD) say(out, "\n……中间略去 " + VmStore.sizeText(cut) + "……\n");
-        copy(f, Math.max(a, b), n, out);
-      }
+    // 读两遍：先去掉刷屏的数一数还有多长，再按那个长度留开头和最后
+    long[] size = new long[l.size()];
+    for (int i = 0; i < size.length; i++) size[i] = l.get(i).length();
+    Ends count = new Ends(null, 0);
+    LogFlood flood = new LogFlood();
+    thin(l, size, flood, count);
+    long cut = Math.max(0, count.at - HEAD - TAIL);
+    say(out, "\n==厂商系统：系统日志（共 " + VmStore.sizeText(all) + (flood.dropped > 0 ? "，同一个线程一秒里重复 " + LogFlood.KEEP + " 遍以上的略去 " + flood.dropped + " 行" : "") + "）==\n");
+    thin(l, size, new LogFlood(), new Ends(out, cut));
+  }
+
+  private static void thin(List<File> l, long[] size, LogFlood flood, OutputStream to) throws IOException {
+    try (OutputStream o = flood.to(to)) {
+      for (int i = 0; i < size.length; i++) copy(l.get(i), 0, size[i], o);
+    }
+  }
+
+  /** 从 {@link #HEAD} 起去掉 cut 字节，换成一行说明；out 是 null 就只数一共多长 */
+  private static final class Ends extends OutputStream {
+    private final OutputStream out;
+    private final long cut;
+    long at;
+
+    Ends(OutputStream out, long cut) {
+      this.out = out;
+      this.cut = cut;
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      write(new byte[] {(byte) b}, 0, 1);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int n) throws IOException {
+      long from = at;
       at += n;
+      if (out == null) return;
+      if (cut == 0) {
+        out.write(b, off, n);
+        return;
+      }
+      int head = (int) Math.max(0, Math.min(n, HEAD - from)), tail = (int) Math.max(0, Math.min(n, HEAD + cut - from));
+      out.write(b, off, head);
+      if (from <= HEAD && at > HEAD) say(out, "\n……中间略去 " + VmStore.sizeText(cut) + "……\n");
+      out.write(b, off + tail, n - tail);
     }
   }
 

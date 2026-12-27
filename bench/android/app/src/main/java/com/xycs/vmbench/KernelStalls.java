@@ -7,7 +7,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 内核记的整台停顿，一次一行（arch/um/kernel/cohost_prof.c，参数 cohost_stall_log）：
+ * 内核记的停顿，一次一行、说的是一个核（别的核照走，整台停住的少见）（arch/um/kernel/cohost_prof.c，参数 cohost_stall_log）：
  * {@code cohost: stall ms=<整数> cpu=<n> at=<函数或阶段> steal=<ms> irqs_off=<0|1>}。那边改了写法，这里一起改。诊断摘要里只列最长的几次。
  */
 final class KernelStalls {
@@ -56,7 +56,7 @@ final class KernelStalls {
   List<String> lines() {
     List<String> l = new ArrayList<>();
     if (n == 0) return l;
-    l.add("内核记下 " + n + " 次，加起来 " + sum + " 毫秒，最长 " + max + " 毫秒（太密的时候不会全记）" + (n > SHOW ? "。最长的 " + SHOW + " 次：" : "："));
+    l.add("一次说的是一个核，别的核照走。内核记下 " + n + " 次，加起来 " + sum + " 毫秒，最长 " + max + " 毫秒（太密的时候不会全记）" + (n > SHOW ? "。最长的 " + SHOW + " 次：" : "："));
     for (One o : top)
       l.add((Double.isNaN(o.at) ? "" : String.format(Locale.ROOT, "%.1f 秒：", o.at)) + "停 " + o.ms + " 毫秒，核 " + o.cpu + "，在 " + (o.where.isEmpty() ? "?" : LogDigest.cut(o.where, 60))
           + "，手机没让它跑的有 " + o.steal + " 毫秒" + (o.off ? "，关着中断" : ""));
