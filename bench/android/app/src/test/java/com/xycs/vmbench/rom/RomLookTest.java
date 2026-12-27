@@ -76,8 +76,11 @@ public class RomLookTest {
     RomLook l = at("相册.zip", zip("DCIM/1.jpg", "DCIM/2.jpg"));
     assertEquals(RomLook.Kind.NOTHING, l.kind);
     assertEquals(java.util.Arrays.asList("DCIM/1.jpg", "DCIM/2.jpg"), l.names);
-    // 从头读的说不准后面还有什么：交给导入
-    assertEquals(RomLook.Kind.SYSTEM, RomLook.head(new ByteArrayInputStream(zip("DCIM/1.jpg")), "相册.zip", SYS).kind);
+    // 从头读、整包都看完了的也说得清；一项都没读出来的交给导入
+    l = RomLook.head(new ByteArrayInputStream(zip("DCIM/1.jpg", "DCIM/2.jpg")), "相册.zip", SYS);
+    assertEquals(RomLook.Kind.NOTHING, l.kind);
+    assertEquals(java.util.Arrays.asList("DCIM/1.jpg", "DCIM/2.jpg"), l.names);
+    assertEquals(RomLook.Kind.SYSTEM, RomLook.head(new ByteArrayInputStream(RomKit.b("PK\5\6\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")), "空的.zip", SYS).kind);
   }
 
   /** 只能从头读的：不会为了认它把几个 GB 读一遍 */

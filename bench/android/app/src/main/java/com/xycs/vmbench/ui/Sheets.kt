@@ -67,6 +67,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 // 从下面升起、能拖着关的面板。画面里的「工具」用 DragSheet；别的页面把要放的东西给 AppState.sheet，由根上的 SheetHost 画。
@@ -107,36 +110,44 @@ fun DragSheet(
   val up = remember { Animatable(if (still) 1f else 0f) }
   LaunchedEffect(open) {
     if (open) up.animateTo(1f, Motion.spec(Motion.SHEET_IN, still)) else {
-      up.animateTo(0f, Motion.spec(Motion.SHEET_OUT, still, Motion.Leave))
+      // 被手指那边的动画顶掉了也要收到底，不然面板停在半路、吃掉整屏的触摸
+      while (up.value > 0f) try {
+        up.animateTo(0f, Motion.spec(Motion.SHEET_OUT, still, Motion.Leave))
+      } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive()  // 又打开了，或者整块没了
+      }
       on = false
       gone()
     }
   }
   var height by remember { mutableIntStateOf(1) }
   val fast = with(LocalDensity.current) { CLOSE_FLING.dp.toPx() }
-  val pull = { d: Float -> scope.launch { up.snapTo((up.value - d / height).coerceIn(0f, 1f)) } }
+  // 手指还按着就被别的原因关了（换页、另一根手指点了关闭）：开始收了，手指说了不算
+  val live by rememberUpdatedState(open)
+  val pull = { d: Float -> if (live) scope.launch { if (live) up.snapTo((up.value - d / height).coerceIn(0f, 1f)) } }
   val drop = { v: Float ->
-    if (v > fast || v > -fast && up.value < 1f - CLOSE_AT) close()
-    else scope.launch { up.animateTo(1f, Motion.spec(Motion.GESTURE, still)) }
+    if (!live) Unit
+    else if (v > fast || v > -fast && up.value < 1f - CLOSE_AT) close()
+    else scope.launch { if (live) up.animateTo(1f, Motion.spec(Motion.GESTURE, still)) }
   }
   val nested = remember(still) {
     object : NestedScrollConnection {
       override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
         // 已经拖下来一点了，又往上推：先把面板推回去
-        if (available.y >= 0 || up.value >= 1f || source != NestedScrollSource.UserInput) return Offset.Zero
+        if (!live || available.y >= 0 || up.value >= 1f || source != NestedScrollSource.UserInput) return Offset.Zero
         val take = maxOf(available.y, (up.value - 1f) * height)
         pull(take)
         return Offset(0f, take)
       }
 
       override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-        if (available.y <= 0 || source != NestedScrollSource.UserInput) return Offset.Zero
+        if (!live || available.y <= 0 || source != NestedScrollSource.UserInput) return Offset.Zero
         pull(available.y)
         return Offset(0f, available.y)
       }
 
       override suspend fun onPreFling(available: Velocity): Velocity {
-        if (up.value >= 1f) return Velocity.Zero
+        if (!live || up.value >= 1f) return Velocity.Zero
         drop(available.y)
         return available
       }

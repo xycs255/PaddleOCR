@@ -31,6 +31,9 @@ object Setup {
   /** 有没做完的创建（系统还没下好，或者下好了还没建） */
   val pending: Boolean get() = plan != null
 
+  /** 排着的那台正等着 Android 14 原版下好（不等它的不算） */
+  fun waitsForImage(): Boolean = pending && !store.image.ready() && store.needsStock(system())
+
   /** 没做完的那台的名字 */
   val pendingName: String get() = plan?.let { runCatching { JSONObject(it).getString("name") }.getOrNull() } ?: ""
 

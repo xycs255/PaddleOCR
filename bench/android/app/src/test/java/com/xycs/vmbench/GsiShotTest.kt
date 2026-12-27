@@ -288,7 +288,94 @@ class GsiShotTest {
     }
   }
 
-  /** 从新建页选一个通用系统：认出来直接导入，导好了草稿已经选上它，别的填过的都在；系统自己的那条路，不另外说检查 */
+  /** 点页面上的一个按钮 */
+  private fun tap(s: String) {
+    fun words(n: androidx.compose.ui.semantics.SemanticsNode): List<String> =
+      (n.config.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.Text) { emptyList() }.map { it.text }) + n.children.flatMap(::words)
+    var hit: androidx.compose.ui.semantics.SemanticsNode? = null
+    fun walk(n: androidx.compose.ui.semantics.SemanticsNode) {
+      if (n.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick) && s in words(n)) hit = n
+      n.children.forEach(::walk)
+    }
+    fun views(v: View) {
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
+      if (v is android.view.ViewGroup) for (i in 0 until v.childCount) views(v.getChildAt(i))
+    }
+    labels()
+    views(root)
+    hit!!.config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!()
+  }
+
+  /** 从 A 的设置选的包还在认，又从 B 的设置点进来：导好了换的是 B，确认框写着 B；A 一动不动。从别处来的不给「换」 */
+  @Test fun theSystemGoesToTheRightPhone() {
+    val (_, zip) = small()
+    stock()
+    val x = store.create("甲机")
+    val y = store.create("乙机")
+    val uri = android.net.Uri.parse("content://x/gsi")
+    shadowOf(RuntimeEnvironment.getApplication().contentResolver).registerInputStreamSupplier(uri) { java.io.ByteArrayInputStream(zip) }
+    val h = AppState.host
+    var picks = 0
+    AppState.host = object : Host by h {
+      override fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit) { picks++; cb(uri) }
+    }
+    val real = engine.rom.files
+    var gate = java.util.concurrent.CountDownLatch(1)
+    engine.rom.files = object : RomScan.Files by real {
+      override fun name(u: android.net.Uri, c: android.os.CancellationSignal): String { gate.await(); return "gsi.zip" }
+    }
+    fun from(c: VmConfig) {
+      AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
+      chooseSystem(c) {}
+      AppState.dialog!!.let { d -> AppState.dialog = null; d.onPick(d.items!!.lastIndex) }
+    }
+    try {
+      from(x)
+      assertEquals(ImportStep.LOOK, Importing.step())
+      from(y)
+      assertEquals("正在认，只是去看它，不再选一次文件", 1, picks)
+      assertEquals(Route.Import, AppState.top)
+      gate.countDown()
+      pump { Importing.gsiId != null }
+      val id = VmConfig.gsi(Importing.gsiId!!)
+      tap("换成这个系统")
+      assertEquals(Route.VmSettings(y.id), AppState.top)
+      val d = AppState.dialog!!
+      assertEquals("给「乙机」换系统？", d.title)
+      AppState.dialog = null
+      d.onConfirm("")
+      pump { engine.job == null && y.system == id }
+      assertEquals("甲机不该动", VmConfig.STOCK, x.system)
+
+      // 反过来：先从系统页开始，又从甲的设置点进来，要有「换成这个系统」
+      gate = java.util.concurrent.CountDownLatch(1)
+      AppState.reset(Route.Library)
+      importFile()
+      from(x)
+      gate.countDown()
+      pump { Importing.gsiId != null }
+      labels().let { assertTrue(it, it.contains("换成这个系统")) }
+      // 从甲来的，可是人是从乙那边、从系统页看到结果的：不给换
+      for (r in listOf(arrayOf(Route.Detail(y.id), Route.VmSettings(y.id), Route.Import), arrayOf(Route.Library, Route.Import))) {
+        AppState.reset(*r)
+        labels().let { assertTrue(it, !it.contains("换成这个系统") && it.contains("用它新建虚拟手机")) }
+      }
+      // 在「从备份导入」里看到：只是回去选备份，不问甲换不换
+      AppState.reset(Route.ImportBackup, Route.Import)
+      tap("回去选备份")
+      assertEquals(Route.ImportBackup, AppState.top)
+      assertNull(AppState.dialog)
+      assertEquals(VmConfig.STOCK, x.system)
+    } finally {
+      gate.countDown()
+      AppState.host = h
+      engine.rom.files = real
+      AppState.dialog = null
+      Importing.clear()
+    }
+  }
+
+  /** 从新建页选一个通用系统：认出来直接导入，点了「用它」草稿才换，别的填过的都在；回去填表了的导好就选上。系统自己的那条路，不另外说检查 */
   @Test fun importFromTheNewPage() {
     val (_, zip) = small()
     stock()
@@ -309,8 +396,21 @@ class GsiShotTest {
       pump { Importing.gsiId != null || engine.sysError != null }
       assertNull(engine.sysError)
       labels().let { assertTrue(it, it.contains("认出来了：通用系统") && it.contains("导入好了") && it.contains("用它，回去接着建") && !it.contains("检查缺不缺") && !it.contains("第一次开机前会问")) }
-      val id = Importing.gsiId!!
-      assertEquals(VmConfig.gsi(id), AppState.draft.system)
+      assertEquals("还没点「用它」", VmConfig.STOCK, AppState.draft.system)
+      tap("先不建")
+      assertEquals(Route.NewSystem, AppState.top)
+      assertEquals("说了先不建，草稿不换", VmConfig.STOCK, AppState.draft.system)
+      importFile()
+      AppState.back()  // 不等它，回去接着填
+      pump { AppState.draft.system != VmConfig.STOCK || engine.sysError != null }
+      assertTrue(store.gsis().any { VmConfig.gsi(it.id()) == AppState.draft.system })
+      assertNull("已经选上了，系统页不用再提", Importing.unseen())
+      AppState.draft.system = VmConfig.STOCK
+      importFile()
+      pump { Importing.gsiId != null }
+      val again = Importing.gsiId!!
+      tap("用它，回去接着建")
+      assertEquals(VmConfig.gsi(again), AppState.draft.system)
       assertEquals("我的", AppState.draft.name)
       assertEquals(3, AppState.draft.cpus)
       // 从系统页选的：不动别处填着的草稿，也不自己新建

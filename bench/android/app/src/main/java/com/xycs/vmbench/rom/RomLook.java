@@ -111,7 +111,7 @@ public final class RomLook {
   /** 顺着读最多看这么多：再往后都是网络流量 */
   private static final long HEAD = 64L << 20;
 
-  /** 只能从头读的（多半在网盘里）：看开头，zip 就看前面几项。看不出来的当成系统文件，导入时会说清楚 */
+  /** 只能从头读的（多半在网盘里）：看开头，zip 就看前面几项。整包看完一样也没有的是 NOTHING；没看完、看不出来的当成系统文件，导入时会说清楚 */
   public static RomLook head(InputStream raw, String name, IsSystem sys) throws IOException {
     BufferedInputStream in = new BufferedInputStream(raw, 1 << 16);
     String low = name.toLowerCase(Locale.ROOT);
@@ -125,16 +125,18 @@ public final class RomLook {
     if (!s.startsWith("PK")) return of(Kind.SYSTEM);
     byte[] skip = new byte[1 << 16];
     long got = 0;
+    List<String> names = new ArrayList<>();
     ZipInputStream z = new ZipInputStream(in);  // 不关：外面的流归调用的人
     try {
       for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
         Kind k = e.isDirectory() ? Kind.NOTHING : entry(e.getName(), e.getSize(), sys);
         if (k != Kind.NOTHING) return of(k);
+        names.add(e.getName());
         for (int r; (r = z.read(skip)) > 0; ) if ((got += r) > HEAD) return of(Kind.SYSTEM);
       }
     } catch (java.util.zip.ZipException | IllegalArgumentException e) {  // 顺着读不了的 zip
       return of(Kind.SYSTEM);
     }
-    return of(Kind.SYSTEM);
+    return names.isEmpty() ? of(Kind.SYSTEM) : new RomLook(Kind.NOTHING, names);
   }
 }

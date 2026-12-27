@@ -83,8 +83,19 @@ class ImportNarrowTest {
     }
     lay(h + 2)
     lay(h)
+    // 列表里挪了位置的那几行，要再过一帧才到新地方
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+    lay(h)
     val b = Bitmap.createBitmap(720, h, Bitmap.Config.ARGB_8888)
-    root.draw(Canvas(b))
+    val k = Canvas(b)
+    root.draw(k)
+    if (AppState.dialog != null) org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView.let { v ->
+      v.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.AT_MOST))
+      v.layout(0, 0, 720, v.measuredHeight)
+      k.drawColor(0x800B0C0F.toInt())
+      k.translate(0f, (h - v.height) / 2f)
+      v.draw(k)
+    }
     File("build/ui-shots").mkdirs()
     FileOutputStream(File("build/ui-shots", "nar-$name.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
   }
@@ -152,6 +163,24 @@ class ImportNarrowTest {
     Make.set(x.id)
     AppState.reset()
     shot("$tag-12-make-home", h)
+    // 换系统前写明是哪一台；取消下载原版时写明排着的那台也不建了
+    Make.set(null)
+    engine.gsi.entry = null
+    switchSystemConfirm(store.create("名字很长很长的那一台备用工作机"), VmConfig.gsi(g.id()))
+    shot("$tag-13-switch", h)
+    AppState.dialog = null
+    File(RuntimeEnvironment.getApplication().filesDir, "android14/READY").delete()
+    AppState.draft.reset(store)
+    AppState.draft.name = "工作机"
+    engine.store.image.net = AndroidImage.Net { FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(it) }
+    Setup.begin(false)
+    AppState.reset()
+    engine.dlDone = 312L shl 20
+    cancelImageConfirm()
+    shot("$tag-14-cancel-image", h)
+    AppState.dialog = null
+    Setup.clearPending()
+    engine.dlDone = 0
   }
 
   @Test fun light() = shots("light", 780)

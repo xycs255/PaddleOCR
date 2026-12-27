@@ -60,6 +60,9 @@ internal enum class ImportStep {
   BAD
 }
 
+/** 从哪台的设置点进来的：导好了问它换不换。vm 是那台的编号，换谁只看它 */
+internal class SwitchTo(val vm: String, val done: (String) -> Unit)
+
 /** 放在页面外面：做的事在后台，离开再回来接着看。同一时间只有一个 */
 internal object Importing {
   private var uri: Uri? = null
@@ -82,13 +85,13 @@ internal object Importing {
   var began by mutableStateOf(false)
   var gsiId by mutableStateOf<String?>(null)
 
-  /** 从别处来的，导入好了要交给它（换系统、恢复备份）。从新建来的不用它，直接替草稿选上 */
-  var then by mutableStateOf<((String) -> Unit)?>(null)
+  /** 导好了要给哪台换系统；从别处来的是 null。正在做的时候又从另一台点进来，换成那一台 */
+  var to by mutableStateOf<SwitchTo?>(null)
 
   /** 结果已经用掉了、不要了：下次进来从头选。现在不清，不然正退出去的那一页会变样 */
   private var used = false
 
-  /** 从新建页选的：通用系统导好了替草稿选上 */
+  /** 从新建页选的：通用系统导好时人在新建页上，就替草稿选上 */
   private var forDraft = false
 
   /** 走到头的那一步在这一页上看到过没有；没看过的，系统页上提一句 */
@@ -114,7 +117,7 @@ internal object Importing {
     cancelled = false
     began = false
     gsiId = null
-    then = null
+    to = null
     used = false
     forDraft = false
     seen = null
@@ -201,9 +204,9 @@ internal object Importing {
 
   // ---- 认文件 ----
 
-  fun start(u: Uri, done: ((String) -> Unit)?) {
+  fun start(u: Uri, switch: SwitchTo?) {
     clear()
-    then = done
+    to = switch
     forDraft = Route.NewSystem in AppState.stack
     uri = u
     looking = true
@@ -299,8 +302,13 @@ internal object Importing {
     engine.importSystem(u) { id ->
       if (turn != me) return@importSystem
       gsiId = id
-      if (forDraft && Route.NewSystem in AppState.stack) pickFor(id)
-      if (!onPage()) AppState.host.toast("系统导入好了")
+      // 在这一页上看着的：有按钮，点了才换。回去填表了的：直接选上，这次就算用掉了
+      val pick = forDraft && AppState.top == Route.NewSystem
+      if (pick) {
+        pickFor(id)
+        drop()
+      }
+      if (!onPage()) AppState.host.toast(if (pick) "系统导入好了，已经选上" else "系统导入好了")
     }
     if (!engine.importingSys && engine.sysError == null) {  // 引擎没肯开始
       began = false
@@ -331,13 +339,18 @@ private fun pickFor(id: String) {
   AppState.draft.use(VmConfig.gsi(id), store)
 }
 
-/** 选一个文件来导入；正在导的，去看它。done = 导好以后交给谁（换系统、恢复备份）；从新建来的不用给 */
-internal fun importFile(done: ((String) -> Unit)?) {
+/** 选一个文件来导入；正在导的，去看它。switch = 导好以后给哪台换系统，别处来的不用给 */
+internal fun importFile(switch: SwitchTo?) {
   AppState.sheet = null
-  if (Importing.busy()) return toImport()
+  // 正在做的是从别的手机点进来的：现在从这台来，导好了就问这台。只是来看看的不动它
+  val look = {
+    if (switch != null) Importing.to = switch
+    toImport()
+  }
+  if (Importing.busy()) return look()
   AppState.host.pick(arrayOf("*/*")) { uri ->
-    if (Importing.busy()) return@pick toImport()
-    Importing.start(uri, done)
+    if (Importing.busy()) return@pick look()
+    Importing.start(uri, switch)
     toImport()
   }
 }
@@ -426,7 +439,7 @@ private fun NonePart() {
       Txt("选一个文件", Ty.Section, modifier = Modifier.semantics { heading() })
       Txt(IMPORT_ABOUT, Ty.Body, p.grey, Modifier.padding(top = 4.dp))
       Txt("通用系统选 system.img，压缩包（.zip / .7z / .tar / .gz / .xz / .lz4 / .bz2）也行。文件要你自己准备。", Ty.Body, p.grey, Modifier.padding(top = 8.dp))
-      PillButton("选一个文件", { importFile(Importing.then) }, Modifier.fillMaxWidth().padding(top = 14.dp), icon = Ic.Document)
+      PillButton("选一个文件", { importFile(Importing.to) }, Modifier.fillMaxWidth().padding(top = 14.dp), icon = Ic.Document)
       val e = engine
       val stay = rememberOff(true, Unit) { store.prefs().getBoolean("fgService", true) }
       val note = (if (e.running() || e.busy) "虚拟机开着也能选、能查，两边都会慢一点。" else "") + if (stay) "" else "「留在后台」关着，做的时候别切到别的 App，不然可能会停。"
@@ -437,10 +450,7 @@ private fun NonePart() {
 }
 
 /** 去清单页；本来就是从那里来的就回去 */
-private fun goDownload() {
-  val i = AppState.stack.lastIndexOf(Route.DownloadSystem)
-  if (i >= 0) while (AppState.stack.lastIndex > i) AppState.back() else AppState.go(Route.DownloadSystem)
-}
+private fun goDownload() = AppState.goBackTo(Route.DownloadSystem)
 
 @Composable
 private fun FileLine() {
@@ -588,19 +598,22 @@ private fun DoneCard() {
 /** 从哪来的，导好以后回哪去 */
 private enum class Back { NEW, SWITCH, BACKUP, NONE }
 
+/** 退回去就是要换系统的那一台，才给「换成这个系统」 */
 private fun back(): Back = AppState.stack.let {
-  if (Route.ImportBackup in it) Back.BACKUP else if (Route.NewSystem in it) Back.NEW else if (Importing.then != null && it.any { r -> r is VmRoute }) Back.SWITCH else Back.NONE
+  val vm = Importing.to?.vm
+  if (Route.ImportBackup in it) Back.BACKUP else if (Route.NewSystem in it) Back.NEW else if (vm != null && it.any { r -> r is VmRoute && r.id == vm }) Back.SWITCH else Back.NONE
 }
 
 private fun useIt(id: String) {
   val to = back()
-  val done = Importing.then
+  val switch = Importing.to
   Importing.drop()
   when (to) {
     Back.NEW -> newVmWith(id)
-    Back.BACKUP, Back.SWITCH -> {
+    Back.BACKUP -> AppState.back()
+    Back.SWITCH -> {
       AppState.back()
-      done?.invoke(id)
+      switch?.done?.invoke(id)
     }
     Back.NONE -> {  // 导入这一页不留在下面：从新建退回来不该再看到它
       AppState.back()
@@ -637,7 +650,7 @@ private fun BadCard() {
 
 @Composable
 private fun BadButtons() = Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-  PillButton("换一个文件", { importFile(Importing.then) }, Modifier.fillMaxWidth())
+  PillButton("换一个文件", { importFile(Importing.to) }, Modifier.fillMaxWidth())
   PillButton("去下载系统", ::goDownload, Modifier.fillMaxWidth(), PillKind.Secondary)
 }
 
@@ -704,7 +717,7 @@ private fun ImportBar() {
         PillButton(if (rom) "开始检查" else "开始导入", { Importing.go() }, w, enabled = why == null)
         PillButton("先不导入", { AppState.back() }, w, PillKind.Secondary)
       }
-      ImportStep.COPY -> PillButton("换一个文件", { importFile(Importing.then) }, w)
+      ImportStep.COPY -> PillButton("换一个文件", { importFile(Importing.to) }, w)
       ImportStep.CHECK -> PillButton("取消", { e.rom.cancel() }, w, PillKind.Quit, height = Dim.ButtonBig, busy = if (e.rom.stopping) "正在停下…" else null)
       ImportStep.READY -> ReadyBar(w)
       ImportStep.IMPORT -> PillButton("取消", ::cancelImport, w, PillKind.Quit, height = Dim.ButtonBig, enabled = e.importingSys, busy = if (e.romImport.stopping) "正在停下…" else null)
@@ -753,6 +766,15 @@ private fun ReadyBar(w: Modifier) {
     if (why != null) Txt(why.trimEnd('。') + "。", Ty.Body)
     PillButton(if (err != null) "再试一次" else "导入，占 " + VmStore.sizeText(r.slot().bytes()), { m.start(r)?.let { AppState.alert("现在不能导入", it) } }, w, enabled = why == null)
   }
-  if (e.rom.copied) PillButton("换一个文件", { importFile(Importing.then) }, w, PillKind.Secondary)
-  else PillButton("先不导入", { AppState.back() }, w, PillKind.Secondary)
+  // 选错了包：当场就能换。复制过来查的本来就不能导入，不用「先不导入」
+  val other = @Composable { m: Modifier -> PillButton("换一个文件", { importFile(Importing.to) }, m, PillKind.Secondary) }
+  val later = @Composable { m: Modifier -> PillButton("先不导入", { AppState.back() }, m, PillKind.Secondary) }
+  if (e.rom.copied) other(w)
+  else if (bigText()) {
+    other(w)
+    later(w)
+  } else Row(w, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    other(Modifier.weight(1f))
+    later(Modifier.weight(1f))
+  }
 }

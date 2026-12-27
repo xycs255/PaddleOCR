@@ -208,10 +208,19 @@ internal fun HomeSentence(s: Say, modifier: Modifier = Modifier) {
 /** 手机图 + 状态、名字、三项权限 + 主按钮 */
 @Composable
 private fun HomeMainBlock(m: HomeMain) {
-  val p = LocalPal.current
   val detail = { AppState.go(Route.Detail(m.id)) }
   val fs = LocalDensity.current.fontScale
   Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 20.dp, bottom = 8.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+    if (bigText()) {
+      // 字很大：主按钮挪到权限上面，不用往下翻就按得到
+      Row(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalAlignment = Alignment.CenterVertically) {
+        HomePicture(m, 96.dp)
+        Column(Modifier.weight(1f)) { HomeTitle(m, detail) }
+      }
+      HomeActions(m, detail)
+      HomePerms(m)
+      return@Column
+    }
     BoxWithConstraints {
       // 右边留够「传感器 · 使用中」；窄屏、大字时手机图跟着缩
       val pw = (maxWidth - 22.dp - 48.dp - 92.dp * fs).coerceIn(96.dp, 188.dp)
@@ -219,18 +228,22 @@ private fun HomeMainBlock(m: HomeMain) {
         HomePicture(m, pw)
         Column(Modifier.weight(1f).heightIn(min = pw * 446 / 216).padding(top = 6.dp, bottom = 4.dp), verticalArrangement = Arrangement.SpaceBetween) {
           HomeTitle(m, detail)
-          Column(Modifier.padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            val to = { at: String -> AppState.jump(Route.Privacy(m.id), "ask/$at") }
-            PermItem(Ic.Location, m.loc.label, m.loc.value, m.loc.inUse) { to("location") }
-            PermItem(Ic.Camera, m.cam.label, m.cam.value, m.cam.inUse) { to("camera") }
-            PermItem(Ic.Sensors, m.sen.label, m.sen.value, m.sen.inUse) { to("sensors") }
-            LinkButton("改权限", { AppState.go(Route.Privacy(m.id)) }, arrow = true, pad = 0.dp)
-          }
+          HomePerms(m, Modifier.padding(top = 14.dp))
         }
       }
     }
     HomeActions(m, detail)
   }
+}
+
+/** 三项权限，点了去改那一项 */
+@Composable
+private fun HomePerms(m: HomeMain, modifier: Modifier = Modifier) = Column(modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+  val to = { at: String -> AppState.jump(Route.Privacy(m.id), "ask/$at") }
+  PermItem(Ic.Location, m.loc.label, m.loc.value, m.loc.inUse) { to("location") }
+  PermItem(Ic.Camera, m.cam.label, m.cam.value, m.cam.inUse) { to("camera") }
+  PermItem(Ic.Sensors, m.sen.label, m.sen.value, m.sen.inUse) { to("sensors") }
+  LinkButton("改权限", { AppState.go(Route.Privacy(m.id)) }, arrow = true, pad = 0.dp)
 }
 
 @Composable
@@ -361,5 +374,5 @@ private fun HomeDownload(creating: Boolean, ready: Boolean) {
         AppState.go(Route.Preparing)
       }
     },
-  ) { if (creating) Setup.clearPending() }
+  )
 }

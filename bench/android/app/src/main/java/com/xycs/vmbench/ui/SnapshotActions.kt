@@ -96,8 +96,13 @@ fun takeSnapshot(c: VmConfig) {
       if (!refuseModify(c)) engine.runJob("拍快照", true, { SnapshotStore.take(store, c, name, jobStep) }, {
         snapRev++
         // 拍的时候开了别的、或者现在开不了：只说拍好了
-        if (start && !engine.busy && engine.cannotStart(c) == null) startVm(c, openDetail = false)
-        AppState.host.toast("快照拍好了" + if (start && engine.active()?.id == c.id) "，正在开机" else "")
+        val go = start && !engine.busy && engine.cannotStart(c) == null && otherRunning(c) == null
+        val again = go && (engine.needsRelaunch(c) || engine.gfxModeStale())
+        // 开着时改过画面大小、图形方式：要重开 App 才开得了。拍的时候已经答应自动开机了，不再弹窗等人点；会打断下载的才问
+        val straight = again && relaunchBusy() == null && relaunchNote().isEmpty()
+        if (go && !straight) startVm(c, openDetail = false)
+        AppState.host.toast("快照拍好了" + if (straight) "，重开 App 后自动开机" else if (again) "，开机要先重开 App" else if (start && engine.active()?.id == c.id) "，正在开机" else "")
+        if (straight) AppState.host.relaunch(c.id)
       }, jobFailed("快照没拍成"))
     }
   })

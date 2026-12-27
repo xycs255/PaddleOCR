@@ -39,6 +39,9 @@ object PhoneStill {
   const val QUICK = 3
   const val QUICK_MS = 3000L
 
+  /** 去哪取；单测换掉 */
+  internal var from: (Int, Int, Boolean) -> Bitmap? = ::grab
+
   fun of(key: String): ImageBitmap? = shot?.takeIf { it.key == key }?.bmp
 
   internal fun put(key: String, b: ImageBitmap) {
@@ -55,7 +58,7 @@ object PhoneStill {
   }
 
   /**
-   * 一直取，取消了才停。还没有画面时先快取 [QUICK] 次；最后那次还是黑的，就是它真的黑着（息屏、应用是黑底），黑的也要。
+   * 一直取，取消了才停。取不到（真画面还占着、还没有画面）时先快取 [QUICK] 次；最后那次还是黑的，就是它真的黑着（息屏、应用是黑底），黑的也要。
    * 之后不管取没取到都每 [EVERY_MS] 一次
    */
   internal suspend fun follow(key: String, grab: suspend (dark: Boolean) -> ImageBitmap?) {
@@ -64,7 +67,7 @@ object PhoneStill {
       n++
       val b = grab(n >= QUICK || of(key) != null)
       if (b != null) put(key, b)
-      delay(if (of(key) == null && n < QUICK) QUICK_MS else EVERY_MS)
+      delay(if (b == null && n < QUICK) QUICK_MS else EVERY_MS)
     }
   }
 
@@ -144,17 +147,18 @@ internal fun stillKey(c: VmConfig?): String = if (c != null && engine.isRunning(
 
 /**
  * 这台现在的静态画面；没有就是 null。key 见 [stillKey]，空的 = 不取。live = false（正在关机）留着最后那一张，不再取新的。
- * 进这一页时取一次，之后每 20 秒一次；App 不在前面、离开这一页就停。
+ * 进这一页、等换页停下来（真画面这时才让出来）取一次，之后每 20 秒一次；App 不在前面、离开这一页就停。
  */
 @Composable
 fun rememberStill(key: String, live: Boolean, ratio: Float, width: Dp): ImageBitmap? {
   val px = with(LocalDensity.current) { width.roundToPx() }
   val life = LocalLifecycleOwner.current.lifecycle
-  LaunchedEffect(key, live, px) {
+  val moving = LocalPage.current?.moving == true
+  LaunchedEffect(key, live, px, moving) {
     PhoneStill.keep(key)
-    if (key.isEmpty() || !live) return@LaunchedEffect
+    if (key.isEmpty() || !live || moving) return@LaunchedEffect
     life.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-      PhoneStill.follow(key) { dark -> withContext(Dispatchers.IO) { PhoneStill.grab(px, (px * ratio).toInt(), dark) }?.asImageBitmap() }
+      PhoneStill.follow(key) { dark -> withContext(Dispatchers.IO) { PhoneStill.from(px, (px * ratio).toInt(), dark) }?.asImageBitmap() }
     }
   }
   return if (key.isEmpty()) null else PhoneStill.of(key)

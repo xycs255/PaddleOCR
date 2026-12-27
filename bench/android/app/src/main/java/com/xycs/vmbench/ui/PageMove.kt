@@ -3,6 +3,7 @@ package com.xycs.vmbench
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.view.PixelCopy
 import androidx.activity.BackEventCompat
@@ -63,13 +64,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import kotlin.coroutines.resume
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 // 换页：从 AppState.stack 的变化认出是往里推、退回来、切底栏、手机图长大还是放大进画面，只在动的那一小会儿同时组合两页。
@@ -173,8 +174,12 @@ internal object LastFrame {
     id = c.id
     bmp = b
     val k = stillKey(c)
-    if (k.isNotEmpty()) PhoneStill.put(k, b)
+    // 横着时取的不给手机图：手机图是竖的，只看得到中间一条
+    if (k.isNotEmpty() && fits(c, b)) PhoneStill.put(k, b)
   }
+
+  /** 这一帧的高宽比和手机图里的一样吗 */
+  fun fits(c: VmConfig, b: ImageBitmap): Boolean = engine.screenSize(c).let { Math.abs(b.height.toFloat() / b.width - it[1].toFloat() / it[0]) < 0.15f }
 
   fun keep() {
     val c = engine.current
@@ -193,22 +198,43 @@ internal object LastFrame {
   suspend fun grab() {
     val c = engine.current ?: return
     if (!can()) return
-    val b = withTimeoutOrNull(WAIT_MS) { copy() } ?: return
-    if (!PhoneStill.black(b)) put(c, b.asImageBitmap())
+    val v = liveView() ?: return
+    if (v.width > 0 && v.height > 0) take(c) { back -> copy(v, v.width, v.height, back) }
   }
 
-  private suspend fun copy(): Bitmap? = suspendCancellableCoroutine { k ->
-    val v = liveView()
-    if (v == null || v.width <= 0 || v.height <= 0 || Build.VERSION.SDK_INT < 24) k.resume(null)
-    else try {
-      val w = minOf(v.width, MAX_W)
-      val b = Bitmap.createBitmap(w, (v.height.toLong() * w / v.width).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+  /**
+   * shot 在后台那条线程上跑（渲染器忙的时候会卡住，旧安卓上要等到拷完），拿到了从哪条线程交回来都行。
+   * 来晚了的换页已经不等它，只留着给接上真画面那一下和首页的小图用；这时关了机、换了一台、打开了防截屏就不要
+   */
+  internal suspend fun take(c: VmConfig, shot: (back: (Bitmap?) -> Unit) -> Unit) {
+    val at = engine.startedAt
+    val done = CompletableDeferred<Unit>()
+    val back = { b: Bitmap? ->
+      val good = b?.takeIf { !PhoneStill.black(it) }?.asImageBitmap()
+      ui.post {
+        if (good != null && engine.isRunning(c) && engine.startedAt == at && !c.noCapture) put(c, good)
+        done.complete(Unit)
+      }
+      Unit
+    }
+    worker.post { shot(back) }
+    withTimeoutOrNull(WAIT_MS) { done.await() }
+  }
+
+  private val ui = Handler(Looper.getMainLooper())
+  private val worker by lazy { Handler(HandlerThread("last-frame").apply { start() }.looper) }
+
+  private fun copy(v: VmScreen, vw: Int, vh: Int, back: (Bitmap?) -> Unit) {
+    if (Build.VERSION.SDK_INT < 24) return back(null)
+    try {
+      val w = minOf(vw, MAX_W)
+      val b = Bitmap.createBitmap(w, (vh.toLong() * w / vw).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
       VmGfx.paintWindow()
-      PixelCopy.request(v, b, { r -> if (k.isActive) k.resume(if (r == PixelCopy.SUCCESS) b else null) }, Handler(Looper.getMainLooper()))
-    } catch (e: IllegalArgumentException) {  // surface 刚好没了
-      if (k.isActive) k.resume(null)
+      PixelCopy.request(v, b, { r -> back(if (r == PixelCopy.SUCCESS) b else null) }, worker)
+    } catch (e: RuntimeException) {  // surface 刚好没了
+      back(null)
     } catch (e: OutOfMemoryError) {
-      if (k.isActive) k.resume(null)
+      back(null)
     }
   }
 }
@@ -316,7 +342,7 @@ internal class PageMoves {
   var scope: CoroutineScope? = null
 
   init {
-    forTest = this
+    last = WeakReference(this)
     // 窗口重建（换语言、字号）：页面还是那些，用原来的 id 才接得上存着的滚动位置
     list = saved.map { (id, r) -> if (id.startsWith(TAB)) tab(r) else PageEntry(id, r) }
   }
@@ -353,7 +379,10 @@ internal class PageMoves {
     dropPeek()
     if (still || from == null || from.lost()) {
       jump()
-    } else if (m != null && top === m.from && (m.kind == MoveKind.Push || m.kind == MoveKind.Zoom) && !m.hold) {
+    } else if (m != null && top === m.from && m.hold) {
+      // 还在取静态图、什么都没动过就反悔：留在原来那页，不把新的那页再摆出来一次
+      jump()
+    } else if (m != null && top === m.from && (m.kind == MoveKind.Push || m.kind == MoveKind.Zoom)) {
       // 还没走完就反悔：从现在的地方退回去
       begin(Move(m.front, m.back, !m.forward, m.kind, false, m.at.value).also {
         it.img = m.img
@@ -448,9 +477,15 @@ internal class PageMoves {
   fun shown(top: PageEntry): List<PageEntry> {
     val m = move
     val k = peek
-    return if (k != null) listOf(k.back, k.front) else if (m == null) listOf(top)
-    // 画面页动的时候不组合（真画面不能动），只在取静态图那一下还留着旧的
+    // 画面页动的时候不组合（真画面不能动，进去、出来还会藏系统栏），下面垫 Under；只在取静态图那一下、拖把手时还留着旧的
+    return if (k != null) listOf(k.back, k.front).filter { it.route !is Route.Screen || k.hand && it === k.front } else if (m == null) listOf(top)
     else listOf(m.back, m.front).filter { it.route !is Route.Screen || it === m.from && m.hold }
+  }
+
+  /** 返回手势从画面页上叠着的那页滑出来时，下面露出的那台画面：这时用静态图，停下来才挂真的 */
+  fun under(): String? {
+    val e = peek?.let { if (it.hand) null else it.back } ?: move?.let { if (it.kind == MoveKind.Slide) it.back else null }
+    return (e?.route as? Route.Screen)?.id
   }
 
   suspend fun run(m: Move, density: Float) {
@@ -508,7 +543,7 @@ internal class PageMoves {
     val img = LastFrame.of(c) ?: return null
     val size = engine.screenSize(c)
     val ratio = size[1].toFloat() / size[0]
-    if (c.noCapture || h.size.height <= h.size.width || Math.abs(img.height.toFloat() / img.width - ratio) >= 0.15f || !seen(back.phones[vm], density)) return null
+    if (c.noCapture || h.size.height <= h.size.width || !LastFrame.fits(c, img) || !seen(back.phones[vm], density)) return null
     return img to ratio
   }
 
@@ -612,7 +647,8 @@ internal class PageMoves {
 
   companion object {
     /** 测试看动到哪了用 */
-    internal var forTest: PageMoves? = null
+    internal val forTest: PageMoves? get() = last?.get()
+    private var last: WeakReference<PageMoves>? = null
     private const val TAB = "tab:"
     /** 进程重开以后 id 不能和上次存着的撞上 */
     private val RUN = java.lang.Long.toString(System.nanoTime(), 36)
@@ -652,6 +688,7 @@ fun Pages() {
         CompositionLocalProvider(LocalPage provides e, LocalMoves provides pages) { PageWithNav(e.route, how) }
       }
     }
+    pages.under()?.let { Under(it) }
     if (m != null && !m.hold) {
       if (m.flying) Flying(pages, m)
       else if (m.kind == MoveKind.Zoom || m.kind == MoveKind.Black) ScreenCover(pages, m.back, m.vm, m.img, m.ratio) { m.at.value }
@@ -660,12 +697,22 @@ fun Pages() {
   }
 }
 
+/** 顶替画面页的那一层：黑底、静态图，和 [Handover] 摆的地方一样，停下来换成真的看不出来 */
+@Composable
+private fun BoxScope.Under(vm: String) {
+  val img = remember(vm) { store.find(vm)?.let { c -> LastFrame.of(c)?.let { it to engine.screenSize(c) } } }
+  Canvas(Modifier.matchParentSize()) {
+    drawRect(Color.Black)
+    img?.let { (b, s) -> cover(b, fitted(s[1].toFloat() / s[0])) }
+  }
+}
+
 /** 正在离开的那一页：手指按上去没反应，读屏读不到 */
 internal val Gone = Modifier.pointerInput(Unit) {
   awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
 }.clearAndSetSemantics { }
 
-/** 一页；四个导航页下面是它自己的底部导航。导航先量，剩下的给页面 */
+/** 一页；三个导航页下面是它自己的底部导航。导航先量，剩下的给页面 */
 @Composable
 private fun PageWithNav(r: Route, modifier: Modifier) {
   val isTab = r in AppState.tabs

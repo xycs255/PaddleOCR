@@ -165,10 +165,10 @@ private fun DownloadsNow(d: LibData?) {
 
 /**
  * 系统镜像（Android 14 原版）正在下 / 停在半路的那张卡；没在下就不画（always = 还没开始也画，新建走到一半时）。ready = 旧的还在用。
- * note 是没出错、没在等网络时写的那句；onCancel 在开始取消以后叫
+ * note 是没出错、没在等网络时写的那句
  */
 @Composable
-internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = false, note: String? = null, onClick: (() -> Unit)? = null, onCancel: () -> Unit = {}) {
+internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = false, note: String? = null, onClick: (() -> Unit)? = null) {
   val e = engine
   val err = e.dlError
   if (!always && !e.downloading && err == null && e.dlDone <= 0) return
@@ -183,7 +183,7 @@ internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = 
     if (e.downloading && e.dlNote != null) e.dlNote else if (!e.downloading && !calm) err else note ?: Make.stockNote() ?: if (ready) "现在用的还是旧的" else null,
     bad = !e.downloading && !calm,
     acts = listOfNotNull(
-      Act("取消", "取消下载 Android 14 原版") { cancelImageConfirm(onCancel) },
+      Act("取消", "取消下载 Android 14 原版") { cancelImageConfirm() },
       if (e.canPause()) Act("暂停", "暂停下载 Android 14 原版") { e.pauseDownload() }
       else if (!e.downloading) Act(if (calm) "继续" else "重试", "接着下载 Android 14 原版") { e.install() } else null,
     ),
@@ -191,13 +191,15 @@ internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = 
   )
 }
 
-/** 取消下载系统镜像（系统页、正在创建页）：下了一半的删掉。after 在开始取消以后调 */
-internal fun cancelImageConfirm(after: () -> Unit) {
+/** 取消下载系统镜像（首页、系统页、正在创建页都是它）：下了一半的删掉；有一台排着等它的，也不建了，先说清楚。after 在开始取消以后调 */
+internal fun cancelImageConfirm(after: () -> Unit = {}) {
+  val also = if (Setup.waitsForImage()) "排着要建的「${Setup.pendingName}」也不建了。" else ""
   AppState.dialog = DialogSpec(
-    "取消下载？", if (store.image.ready()) "已经下载的部分会删掉，现在的系统不受影响。" else "已经下载的部分会删掉，要用时得重新下。",
+    "取消下载？", if (store.image.ready()) "已经下载的部分会删掉，现在的系统不受影响。" else "已经下载的部分会删掉，要用时得重新下。$also",
     "取消下载", danger = true, cancel = "接着下",
     onConfirm = {
       engine.cancelDownload()
+      if (also.isNotEmpty()) Setup.clearPending()
       after()
     },
   )

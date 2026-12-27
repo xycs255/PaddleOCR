@@ -460,6 +460,32 @@ class LibraryShotTest {
     assertEquals(Route.SystemInfo("google-BP1A.250405.005.C1-aosp"), AppState.top)
   }
 
+  /** 首页、系统页取消下载原版：有一台排着等它的，说清楚也不建了，真的不排了；不等它的不动 */
+  @Test fun cancellingTheImageSaysWhatElseGoes() {
+    open(false)
+    for (r in listOf(null, Route.Library)) {
+      AppState.draft.reset(store)
+      AppState.draft.name = "工作机"
+      Setup.begin(false)
+      if (r == null) AppState.reset() else AppState.reset(r)
+      engine.downloading = true
+      engine.dlDone = 312L shl 20
+      page()
+      tap("取消下载 Android 14 原版")
+      val d = AppState.dialog!!
+      has(d.message!!, "排着要建的「工作机」也不建了")
+      AppState.dialog = null
+      assertTrue(Setup.pending)
+      d.onConfirm("")
+      assertFalse(Setup.pending)
+    }
+    engine.downloading = true
+    page()
+    tap("取消下载 Android 14 原版")
+    assertFalse(AppState.dialog!!.message!!.contains("不建"))
+    AppState.dialog = null
+  }
+
   /** 面板里：没同意不能点；点「下载并新建」去首页，卡上写着下好会怎样；从新建来的只有「下载」 */
   @Test fun getPanel() {
     open()

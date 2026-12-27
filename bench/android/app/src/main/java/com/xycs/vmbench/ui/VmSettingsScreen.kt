@@ -207,7 +207,8 @@ internal fun chooseSystem(c: VmConfig, onDone: () -> Unit) {
     "系统", "换系统会清空应用和文件，快照不删。", "取消", cancel = null, items = names, selected = if (gone) -1 else keys.indexOf(c.system),
     onPick = { i ->
       if (i < keys.size) switchSystemConfirm(c, keys[i], onDone)
-      else if (!engine.importingSys) importGsi { switchSystemConfirm(c, VmConfig.gsi(it), onDone) }
+      else if (engine.importingSys && !Importing.busy()) AppState.host.toast("正在导入下载好的系统，等它做完")
+      else importFile(SwitchTo(c.id) { switchSystemConfirm(c, VmConfig.gsi(it), onDone) })
     },
   )
 }

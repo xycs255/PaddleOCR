@@ -348,7 +348,7 @@ class RomCheckShotTest {
     }
     show(RomSamples.oplusReport(ota))
     set(s, "uri", uri)
-    page().let { assertTrue(it, it.contains("可以导入") && it.contains("解开后占") && it.contains("还没在这个机型上开成过，不保证能到桌面") && it.contains("先不导入")) }
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("解开后占") && it.contains("还没在这个机型上开成过，不保证能到桌面") && it.contains("先不导入") && it.contains("换一个文件")) }
     shot("11-import", 1100)
     tap(go())
     assertTrue(engine.romImport.active)

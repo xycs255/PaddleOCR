@@ -192,6 +192,12 @@ object AppState {
     if (r in tabs) selectTab(r) else go(r)
   }
 
+  /** 去 r：下面已经有它就退到那一层，没有才推一层。能绕回来的入口（画面 → 工具 → 设置 → Root → 画面）用它，不然越叠越多 */
+  fun goBackTo(r: Route) {
+    val i = stack.lastIndexOf(r)
+    if (i >= 0) while (stack.lastIndex > i) back() else go(r)
+  }
+
   fun back() {
     if (stack.size > 1) stack.removeAt(stack.lastIndex)
   }

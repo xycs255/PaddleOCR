@@ -276,6 +276,42 @@ class MotionTest {
     assertTrue(words().contains("设置"))
   }
 
+  /** 还在取静态图（旧的那页原样放着）就反悔：直接留在原来那页，不再动一次 */
+  @Test fun regretWhileHolding() {
+    open()
+    run()
+    AppState.go(Route.Screen(c.id))
+    step(16)
+    pages.move!!.hold = true
+    AppState.back()
+    step(16)
+    assertNull(pages.move)
+    assertEquals(0, surfaces())
+    step(600)
+    assertEquals(Route.Home, AppState.top)
+    assertTrue(words().contains("进入手机"))
+  }
+
+  /** 画面 → 工具 → 设置 → Root →「打开管理器」：退回原来那层画面，不越叠越多 */
+  @Test fun theStackDoesNotGrow() {
+    open()
+    run()
+    val s = Route.Screen(c.id)
+    AppState.reset(Route.Detail(c.id), s)
+    repeat(3) {
+      AppState.go(Route.VmSettings(c.id))
+      AppState.go(Route.Ksu(c.id))
+      step(600)
+      AppState.goBackTo(s)
+      step(600)
+      assertEquals(listOf(Route.Home, Route.Detail(c.id), s), AppState.stack.toList())
+      assertEquals(1, surfaces())
+    }
+    AppState.reset(Route.Ksu(c.id))
+    AppState.goBackTo(s)
+    assertEquals(listOf(Route.Home, Route.Ksu(c.id), s), AppState.stack.toList())
+  }
+
   /** 正在动的时候这台被删了 */
   @Test fun deletedOnTheWay() {
     open()
@@ -421,6 +457,123 @@ class MotionTest {
     assertEquals(listOf<Route>(Route.Home), AppState.stack.toList())
   }
 
+  /** 从画面页上叠着的设置里滑返回：露出来的是黑底和静态图，真画面停下来才挂；反悔时画面页一直没进来过 */
+  @Test fun backGestureOverTheScreen() {
+    open()
+    run()
+    AppState.go(Route.Screen(c.id))
+    step(600)
+    assertEquals(1, surfaces())
+    AppState.go(Route.VmSettings(c.id))
+    step(600)
+    assertEquals(0, surfaces())
+    val bars = androidx.core.view.WindowCompat.getInsetsController(a.window, root)
+    val was = bars.systemBarsBehavior
+    val d = a.onBackPressedDispatcher
+    fun calm(ms: Int) {
+      for (i in 0 until ms / 16) {
+        step(16)
+        if (pages.move == null && pages.peek == null) return
+        assertEquals("真画面进来了", 0, surfaces())
+        assertEquals("系统栏动了", was, bars.systemBarsBehavior)
+      }
+    }
+    for (go in listOf(false, true)) {
+      d.dispatchOnBackStarted(touch(0f))
+      calm(32)
+      d.dispatchOnBackProgressed(touch(0.9f))
+      calm(64)
+      assertNotNull(pages.peek)
+      // 左上角露出来的那条：黑底，不是浅灰的页面底色
+      shot("gesture-screen").let { assertTrue(Integer.toHexString(it.getPixel(4, 4)), it.getPixel(4, 4) and 0xffffff < 0x303030 || it.getPixel(4, 4) == 0xFF1B5560.toInt()) }
+      if (!go) {
+        d.dispatchOnBackCancelled()
+        calm(600)
+        assertNull(pages.peek)
+        assertEquals(Route.VmSettings(c.id), AppState.top)
+        assertEquals(0, surfaces())
+      } else {
+        d.onBackPressed()
+        calm(100)
+        assertEquals(MoveKind.Slide, pages.move!!.kind)
+        shot("gesture-screen-go").let {
+          assertEquals("中间是静态图", 0xFF1B5560.toInt(), it.getPixel(40, 1200))
+        }
+        calm(600)
+        step(32)
+      }
+    }
+    assertEquals(Route.Screen(c.id), AppState.top)
+    assertNull(pages.move)
+    assertEquals(1, surfaces())
+  }
+
+  /** 取一帧慢了：最多等 80 毫秒就走，不占着界面线程；来晚的那张留着给后面用，横着的不给手机图 */
+  @Test fun aSlowFrameDoesNotHoldTheUi() {
+    open()
+    run()
+    val r = engine.screenSize(c)
+    fun pic(w: Int, h: Int) = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFFCC3311.toInt()) }
+    val before = PhoneStill.of(stillKey(c))
+    var where: Thread? = null
+    val t0 = System.nanoTime()
+    kotlinx.coroutines.runBlocking {
+      LastFrame.take(c) { back ->
+        where = Thread.currentThread()
+        Thread.sleep(700)
+        back(pic(r[0] / 2, r[1] / 2))
+      }
+    }
+    assertTrue("等太久了", (System.nanoTime() - t0) / 1_000_000 < 500)
+    assertTrue(before === PhoneStill.of(stillKey(c)))
+    Thread.sleep(900)
+    step(16)
+    assertTrue(where != null && where !== Thread.currentThread())
+    val late = PhoneStill.of(stillKey(c))
+    assertTrue("来晚的也要留着", late != null && late !== before && LastFrame.of(c) === late)
+    // 横着的一帧
+    fun soon(b: Bitmap) {
+      kotlinx.coroutines.runBlocking { LastFrame.take(c) { it(b) } }
+      Thread.sleep(100)
+      step(16)
+    }
+    soon(pic(r[1] / 2, r[0] / 2))
+    assertTrue(PhoneStill.of(stillKey(c)) === late)
+    // 等的时候关了机：不要了
+    kotlinx.coroutines.runBlocking { LastFrame.take(c) { back -> Thread.sleep(200); back(pic(r[0] / 2, r[1] / 2)) } }
+    VmEngine::class.java.getDeclaredField("vm").apply { isAccessible = true }.set(engine, null)
+    AppState.refresh()
+    Thread.sleep(300)
+    step(16)
+    assertNull(LastFrame.of(c))
+  }
+
+  /** 首页的小图：换页停下来才去取（真画面那时才让出来）；取不到的过 3 秒再来，不等 20 秒 */
+  @Test fun theStillWaitsForTheMove() {
+    open()
+    run()
+    val asked = java.util.Collections.synchronizedList(ArrayList<Boolean>())
+    val real = PhoneStill.from
+    PhoneStill.from = { _, _, _ -> asked += pages.move != null; null }
+    try {
+      AppState.go(Route.Screen(c.id))
+      step(600)
+      asked.clear()
+      AppState.back()
+      step(48)
+      assertNotNull(pages.move)
+      real(100)
+      assertTrue("还在动就去取了", asked.isEmpty())
+      step(600)
+      real(200)
+      assertEquals(listOf(false), asked.toList())
+      real(3300)
+      assertTrue("有旧图也该早点再取", asked.size >= 2)
+    } finally {
+      PhoneStill.from = real
+    }
+  }
+
   /** 正在创建页按系统返回：回首页，不回到填过的那张表 */
   @Test fun backFromCreating() {
     open(0f)
@@ -445,7 +598,7 @@ class MotionTest {
     AppState.dialog = null
     step(64)
     assertTrue("该还在淡", w.isShowing)
-    assertTrue(w.window!!.attributes.dimAmount < 0.5f)
+    assertEquals("压暗只设一次，不一帧一帧改窗口属性", 0.5f, w.window!!.attributes.dimAmount, 0.01f)
     assertTrue("淡的时候不接手指", w.window!!.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
     step(300)
     assertFalse(w.isShowing)
@@ -513,6 +666,43 @@ class MotionTest {
     AppState.go(Route.Developer)
     step(600)
     assertNull(AppState.sheet)
+  }
+
+  /** 手指按着标题往下拖、还没松，面板被别的原因关了：照样收到底，不卡在屏幕上吃触摸 */
+  @Test fun sheetClosedWhileDragged() {
+    open()
+    fun up(): Float {
+      AppState.sheet = SheetSpec("选一张快照") { for (i in 1..5) ListRow("第 $i 行") }
+      step(400)
+      return nodes().first { it.config.getOrNull(SemanticsProperties.PaneTitle) == "选一张快照" }.boundsInWindow.top
+    }
+    // 拖着时关掉，松手、接着往回推都不算数
+    for (more in listOf(0f, -40f, 60f)) {
+      val top = up()
+      val t0 = android.os.SystemClock.uptimeMillis()
+      fun send(act: Int, y: Float) {
+        val e = android.view.MotionEvent.obtain(t0, android.os.SystemClock.uptimeMillis(), act, 360f, y, 0)
+        root.dispatchTouchEvent(e)
+        e.recycle()
+      }
+      send(0, top + 60)
+      for (i in 1..6) { step(16); send(2, top + 60 + i * 10) }
+      AppState.sheet = null
+      send(2, top + 122 + more)
+      step(32)
+      send(2, top + 124 + more)
+      send(1, top + 124 + more)
+      step(800)
+      assertFalse("面板还在", nodes().any { it.config.getOrNull(SemanticsProperties.PaneTitle) == "选一张快照" })
+      assertTrue(words().contains("新建虚拟手机"))
+    }
+    // 收到一半又打开：停在全开
+    up()
+    AppState.sheet = null
+    step(48)
+    up()
+    assertNotNull(AppState.sheet)
+    assertTrue(words().contains("第 1 行"))
   }
 
   // ---- 跳过去闪一下 ----
@@ -648,6 +838,20 @@ class MotionTest {
   @Test @Config(qualifiers = "+night") fun kitDark() = kit("dark")
 
   @Test @Config(fontScale = 1.6f) fun kitBig() = kit("big")
+
+  /** 字号 1.6 倍：首页的主按钮和电源按钮整个露在底栏上面 */
+  @Test @Config(fontScale = 1.6f) fun bigHomeShowsItsButtons() {
+    open(0f)
+    run()
+    step(200)
+    shot("home-big-on")
+    fun box(s: String) = nodes(true).first { n ->
+      n.config.contains(SemanticsActions.OnClick) && ((n.config.getOrNull(SemanticsProperties.Text)?.map { it.text } ?: emptyList()) + (n.config.getOrNull(SemanticsProperties.ContentDescription) ?: emptyList())).contains(s)
+    }.boundsInWindow
+    val nav = box("系统").top
+    assertTrue("${box("进入手机")} $nav", box("进入手机").bottom < nav && box("重启或关机").bottom < nav)
+    assertTrue(words().contains("传感器") && words().contains("改权限"))
+  }
 
   /** 开着动画：滑出条带着最后那句滑下去；选中框滑过去；圆环一格一格画 */
   @Test fun smallMotions() {

@@ -133,8 +133,8 @@
   - 开关点了要马上变：改完调 `AppState.refresh()`，那一块放在 `LiveTick` 里（参数没变的组件会被 Compose 跳过，停在旧样子）。选一项的行，标题加进 `SwitchRedrawTest`。
   - 开发用的开关、测试入口只写在 `ui/DevTable.kt` 那一张表里：分组页、「改动过的」、「全部改回」、搜索都从它来，不要在页面里另写一行。别的页的搜索词写在 `ui/SettingsSearch.kt`；跳过去用 `AppState.jump(路由, "项 key/行名")`，那一行带同名的 `Modifier.flash`。改了一页的排法，这两处一起改，`DevTableTest` 会查位置在不在。
   - 开着时改、要重启才生效的，走 `setNext(c, VmPending.X, 值)`，存在 `pending.json`，下次开机前才合进 `config`。正在用的看 `c`，改过以后的看 `c.after()`；不要直接写 `c.memMb` 这些再 `save()`。加一项要改 `VmPending`、`waiting()`（底部那条的字）和 `rememberWaitTag` 用到的地方。
-  - 换页用自己的 `AppState.go / back / jump` 和 `PageMove.kt`。页面里拦返回键用 `PageBack`，不用 `BackHandler`；等到了什么再退回去用 `AppState.backFrom(自己的路由)`，不然会多退一层。底部面板用 `SheetSpec`，底部滑出条用 `SlideBar`。
-  - 重启、关机前的那句话只在 `powerNote` 里写。`JourneyWalkTest` 从第一次打开点到搜索跳转，图在 `app/build/ui-shots/walk-*`；改了流程先跑它。截图测试里动效是关着的，动起来的样子只能在手机上看。
+  - 换页用自己的 `AppState.go / back / jump` 和 `PageMove.kt`。页面里拦返回键用 `PageBack`，不用 `BackHandler`；等到了什么再退回去用 `AppState.backFrom(自己的路由)`，不然会多退一层；能绕回来的入口（画面 → 工具 → 设置 → Root → 画面）用 `AppState.goBackTo`，不然栈越叠越高。画面页（`Route.Screen`）只在停下来时组合，换页、返回手势途中露出来的是静态图。底部面板用 `SheetSpec`，底部滑出条用 `SlideBar`。
+  - 重启、关机前的那句话只在 `powerNote` 里写。`JourneyWalkTest` 从第一次打开点到搜索跳转，图在 `app/build/ui-shots/walk-*`；改了流程先跑它。导入好的系统给哪台换，只看 `Importing.to`（从哪台的设置点进来的）。截图测试里动效是关着的，动起来的样子只能在手机上看。
   - 读文件、问系统的放 `rememberOff`；跟着引擎走的值用 `derivedStateOf`，算出来一样就不重画。
   - 首页小图（`PhoneStill`）借渲染器的显示窗口取一帧：`VmGfx.hasSurface()` 不算它，摘要的「画面窗口」也跳过它（`VmEngine.realWindows`）。改 `vmgfx.cpp` 里「显示窗口」那两行日志时这里要一起改。
 - **信号栈不够**（补丁 0139，v148，待真机验证）：v147 关机最后一刻内核停了，「faults in the fault handler, its stack is full」。每个核 16 KB 的信号栈放不下第三层信号现场（一层约 4.7 KB）。`/proc/cohost` 的 `irqstack used` 是用过的最大值，接近 65536 就要再查。在信号处理路径上（`ipi_sig_handler`、`segv`、`um_tlb_sync`）加栈上的大变量前先看它。

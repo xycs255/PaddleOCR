@@ -408,15 +408,16 @@ fun DialogHost() {
     val dw = (LocalView.current.parent as? DialogWindowProvider)?.window
     val a = remember { Animatable(if (still) 1f else 0f) }
     LaunchedEffect(now == null, still) {
-      if (now != null) a.animateTo(1f, Motion.spec(Motion.DIALOG_IN, still)) { dw?.setDimAmount(SCRIM * value) }
+      if (now != null) a.animateTo(1f, Motion.spec(Motion.DIALOG_IN, still))
       else {
-        a.animateTo(0f, Motion.spec(Motion.DIALOG_OUT, still, LinearEasing)) { dw?.setDimAmount(SCRIM * value) }
+        a.animateTo(0f, Motion.spec(Motion.DIALOG_OUT, still, LinearEasing))
         if (AppState.dialog == null) last = null
       }
     }
     if (dw != null) SideEffect {
       dw.setWindowAnimations(0)  // 进出自己画，不要系统主题里的那一套
-      dw.setDimAmount(SCRIM * a.value)
+      // 压暗只设一次，窗口没了它跟着没：每一帧都改窗口属性要和系统来回一趟，虚拟机忙的时候会掉帧
+      if (dw.attributes.dimAmount != SCRIM) dw.setDimAmount(SCRIM)
       // 正在淡掉：手指和按键都给下面的页面
       val off = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
       if (now == null) dw.addFlags(off) else dw.clearFlags(off)
