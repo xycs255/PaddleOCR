@@ -211,8 +211,12 @@ public final class VmEngine {
   volatile AppCompile apps;
   final CtxRelief ctxRelief;
   final MemFlow memFlow;
-  /** 开发者选项「厂商系统：新加速（试验）」 */
+  /** 开发者选项「新加速（试验）」 */
   final MakerBoost boost;
+  /** 开发者选项「通用加速」：原版系统的 */
+  final CommonTune tune;
+  /** 厂商系统带着的三个开关，没开成就先不带 */
+  final MakerExtras extras;
   /** KernelSU 安全模式（一次性，开机时替用户按音量下） */
   private final KsuSafeBoot ksuSafe = new KsuSafeBoot(new KsuSafeBoot.Io() {
     @Override
@@ -409,6 +413,8 @@ public final class VmEngine {
       }
     });
     boost = new MakerBoost(store.prefs());
+    tune = new CommonTune(store.prefs());
+    extras = new MakerExtras(store.prefs());
     direct = new DirectMap(this);
     memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
       private PhoneMem mem;
@@ -592,10 +598,14 @@ public final class VmEngine {
     AppExit gone = appGone();
     boolean byGpu = gpuKilled(gone);
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
-    boolean innocent = byGpu || gone != null && gone.innocentBoot(), byDirect = !innocent && direct.left();
-    direct.killed(innocent);  // 关掉了的话，设置里和以后每次开机都会说
+    boolean innocent = byGpu || gone != null && gone.innocentBoot();
+    innocent |= extras.killed(innocent) != null;  // 关掉了的话，设置里和以后每次开机都会说
+    boolean byDirect = !innocent && direct.left();
+    direct.killed(innocent);
     if (byDirect) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 也是一次只怪一样，它最新，先怪它
+    boolean others = boost.left() || store.prefs().contains(ACCEL_BOOT);
     boost.killed(innocent || byDirect);
+    tune.killed(innocent || byDirect || others);  // 通用加速最后才怪：厂商系统里跑稳了的
     gpuLeft(gone);
     accelKilled(gone);
     for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
@@ -2240,7 +2250,7 @@ public final class VmEngine {
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       ctxRelief.stopped();
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
-      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || wifiRan != null && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
+      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || (wifiRan != null || extras.active()) && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
       BootDoctor d = doctor;
       guardEnded(c, asked);
       boostEnded(asked, lastExit == 137 || lastExit == 9 || hostKilled);
@@ -2299,7 +2309,7 @@ public final class VmEngine {
       crashEnd();
       if (romLogs) romLog.settle(store);
       // 严格模式没开成的那次不看：崩的多半是它弄的
-      if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !wifiBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
+      if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !wifiBlamed && !extrasBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
       if (failed || kind == END_CRASHED || asked && gaveUp()) keepFailedLog(c, stage < DONE ? d : null);
       if (tried && failed && kind == END_OFF) notFailed(c);
       if (kind == END_CRASHED) {
@@ -2531,7 +2541,7 @@ public final class VmEngine {
         boostEnded(verdict.kind == BootVerdict.Kind.ASKED, hostKilled);
         ctxRelief.stopped();
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
-        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || wifiBlamed);
+        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || wifiBlamed || extrasBlamed);
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
@@ -2953,7 +2963,7 @@ public final class VmEngine {
       doctor.bpfSkip = true;
     }
     RunMode.injectBpfSkip(doctor.bpfSkip, cmd, ex);
-    // 自己试的那几次也不带：还在试的加速、还内存都不带，出了事只会是系统自己的。厂商系统平常就带的（injectMaker）照带
+    // 自己试的那几次也不带：还在试的加速、还内存都不带，出了事只会是系统自己的。厂商系统平常就带的（injectTune）照带
     boolean noAccel = gpuSelftest || trialBoot || doctor.off.contains(BootDoctor.Remedy.ACCEL);
     // fork 实验（开发者选项，默认关，内核命令行，不用重编）：spawn 握手自旋 + spawner 绑最快核（补丁 0076）、同址 mm 宿主 mmap 批量（补丁 0077）
     RunMode.injectKnobs(store.prefs().getBoolean("forkTune", false), RunMode.FORK_SPIN_ARGS, cmd, ex);
@@ -2961,8 +2971,11 @@ public final class VmEngine {
     RunMode.injectKnobs(!noAccel && store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
     // 只同步改过的页（v129 的修复，默认开）：关掉时告诉内核照旧整段同步；不是同址模式就不带。它不是加速，出问题时不会自动关
     RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
-    // 编译 bpf 程序（开发者选项，默认关）：实验室、测速对比那几次不带，要的是和平时一样的；出了问题自动恢复会先去掉它
-    int jit = gpuSelftest || doctor.once() || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
+    // 跟着手机的刷新、编译 bpf 程序、虚拟电池：平常开机才带。厂商系统另外只在同址模式里带，没开成就先放下（MakerExtras）
+    final boolean everyday = everyday(doctor, gpuSelftest), switches = everyday && (rom == null || extras.allowed() && "all".equals(RunMode.finalPolicy(cmd, ex)));
+    if (rom != null && everyday && !extras.allowed()) note(MakerExtras.TAG + extras.off());
+    // 编译 bpf 程序（开发者选项，默认关）：出了问题自动恢复会先去掉它
+    int jit = !switches || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
     RunMode.injectKnobs(jit > 0, Arrays.asList(RunMode.JIT_ARG + "=" + RunMode.JIT_VALUES[jit]), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
@@ -2973,20 +2986,22 @@ public final class VmEngine {
     // 跟着手机的 vsync（开发者选项，默认关）：自动恢复、自检、测速那几次不带，和平时开机一样；自己写了 vm.vsync= 的听他的
     boolean vsyncGiven = false;
     for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
-    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && !gpuSelftest && !doctor.once() && doctor.off.isEmpty()
+    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && switches && doctor.off.isEmpty()
         && store.prefs().getBoolean(PhoneVsync.PREF, false)) cmd.add(PhoneVsync.ARG + "1");
+    // 新加速、压缩内存、随时归还：选了档就管厂商系统，原版的要另外打开
+    final boolean boosted = !noAccel && (rom != null || boost.stock());
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
-    if (RunMode.injectZram(rom != null && !noAccel && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
+    if (RunMode.injectZram(boosted && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
       note(RunMode.ZRAM_TITLE + "：开着。建成了没有，看内核日志里「vinit: 压缩内存」那行；用了多少，看 cohost: profile mem2 的 swap");
     else if (RunMode.zramOdd(ex)) note("附加内核参数里的 " + RunMode.ZRAM_ARG + " 要写 1–16384 的整数（MB），或者 0 不用：这次没建");
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
-    if (rom != null && (!noAccel || trialBoot)) RunMode.injectMaker(cmd, ex);
-    String bn = boost.boot(rom != null && !noAccel, cmd, ex);
+    if (rom != null && (!noAccel || trialBoot)) RunMode.injectTune(cmd, ex);
+    String bn = boost.boot(boosted, rom != null, cmd, ex);
     if (bn != null) note(bn);
     File memCtl = MemFlow.file(dir);
     // 和上一行一样只在同址模式：安全模式要的就是什么都不多做
-    if (rom != null && !noAccel && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, false)) {
+    if (boosted && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, false)) {
       MemFlow.prepare(memCtl);
       RunMode.injectKnobs(true, MemFlow.args(memCtl), cmd, ex);
     }
@@ -3009,15 +3024,15 @@ public final class VmEngine {
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
       opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
     }
-    if (!gpuSelftest && !doctor.once() && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
+    if (switches && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
       GuestDefaults.Battery b = PhoneSync.read(ctx);
       if (b != null) opt.add(GuestDefaults.BATTERY_ARG + "=" + b.withCharge(PhoneSync.charge(ctx)).line());
     }
-    // 传感器：用户给这台打开了才有；厂商系统先不带。自动恢复、测速那几次不带，和平时开机一样
-    int sensors = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
+    // 传感器：用户给这台打开了才有；厂商系统有意不带（「隐私权限」页里写着为什么）。自动恢复、测速那几次也不带
+    int sensors = rom != null || !everyday || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
     if (sensors != 0 && guestApi != 29) opt.add("vm.sensors=1");  // vinit 装上 vmsens.so；安卓 10 的驱动不用它
     // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
-    int lens = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
+    int lens = rom != null || !everyday || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
     // 振动：开关关着也带，开着虚拟机时能马上打开。安卓 10 的振动服务是另一种，换不了。
     // 厂商系统也带：不能问 doctor.once()，它对厂商系统一直是真的（BootDoctor.trial），v169 就因为这个在厂商系统里一下也不振
@@ -3036,6 +3051,11 @@ public final class VmEngine {
       air = null;
       wifiNo = "启动参数太长，放不下";
     }
+    if (rom != null) extras.begin(c, !switches ? 0 : (vsyncGiven || !RunMode.hasKey(cmd, VSYNC_KEY) ? 0 : MakerExtras.VSYNC)
+        | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
+    else extras.begin(c, 0);
+    String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
+    if (tn != null) note(tn);
     if (air != null) cmd.replaceAll(a -> a.startsWith("vec0:transport=bess,") ? a + ",wifi=1" : a);  // 内核（um_wifi）把这块网卡变成 wlan0；注册不成就还是 eth1
     wifiStart(c, air);
     dev.start(c, guestApi, leftOut("vm.sensors") ? 0 : sensors);
@@ -3083,7 +3103,7 @@ public final class VmEngine {
     }
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
-    bootSlide = SlideTest.bootSet(cmd, rom == null ? -1 : boost.now(), refresh.view(true).pin, bootLean, bootExtra);
+    bootSlide = SlideTest.bootSet(cmd, rom != null, boost.now(), refresh.view(true).pin, bootLean, bootExtra);
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);
@@ -3155,7 +3175,7 @@ public final class VmEngine {
       });
       memFlowT0 = t0;
       if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl);
-      else if (rom != null) memFlow.sayOff();
+      else if (rom != null || boost.stock()) memFlow.sayOff();
       if (r != null) unlock(r.lock);
       post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
       console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
@@ -3230,7 +3250,7 @@ public final class VmEngine {
 
   // ---- 同址保护（CohostGuard）：带加速开到桌面、内核却停过或丢过同址进程，就关掉加速 ----
 
-  private static final String GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting";
+  private static final String VSYNC_KEY = RunMode.argKey(PhoneVsync.ARG), GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting";
 
   /** 最近一次同址保护做了什么；没有返回 null */
   CohostGuard.Note guardNote() {
@@ -3256,14 +3276,15 @@ public final class VmEngine {
     changed();
   }
 
-  /** 还在试的两样，一次只怪一个：带着系统文件直接映射的先怪它（最新），没带的才怪厂商系统的新加速 */
+  /** 还在试的几样，一次只怪一个：带着系统文件直接映射的先怪它（最新），然后是新加速、同址加速（{@link CohostGuard} 自己看），都没带才怪通用加速 */
   private void boostEnded(boolean asked, boolean host) {
-    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed, mapped = direct.used();
+    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed || extrasBlamed, mapped = direct.used(), boosted = boost.active();
     directOff(direct.ended(stage >= DONE, asked, crash, innocent));
-    String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped);
-    if (t == null) return;
-    note(MakerBoost.TAG + t);
-    toast(t);
+    String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped), u = tune.ended(stage >= DONE, asked, crash && lastExit != 0, innocent || mapped || boosted || accelerated);
+    if (t != null) note(MakerBoost.TAG + t);
+    if (u != null) note(CommonTune.TAG + u);
+    if (t == null && u == null) return;
+    toast(t != null ? t : u);
     changed();
   }
 
@@ -3320,7 +3341,10 @@ public final class VmEngine {
     java.util.EnumSet<BootDoctor.Remedy> on = java.util.EnumSet.noneOf(BootDoctor.Remedy.class);
     if (gg != null) on.add(BootDoctor.Remedy.GPU);
     if (mapped) on.add(BootDoctor.Remedy.DIRECT);
-    if (!old.isEmpty()) on.add(BootDoctor.Remedy.ACCEL);
+    accelerated = !old.isEmpty();
+    // 新加速、通用加速也归「不带同址加速」：原版没开成时一次全去掉，不用一样样试
+    if (accelerated || boost.active() || tune.active()) on.add(BootDoctor.Remedy.ACCEL);
+    doctor.onlyTune = tune.active() && !accelerated && !boost.active();
     if (mode == 1 && RunMode.policy(ex) == null) on.add(BootDoctor.Remedy.SAFE);  // 手写了 cohost= 的，改模式管不了它
     if (!bootExtra.isEmpty()) on.add(BootDoctor.Remedy.ARGS);
     if (RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) && !RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) on.add(BootDoctor.Remedy.BATTERY);
@@ -3512,6 +3536,29 @@ public final class VmEngine {
     return w != null && w.giveUp != null;
   }
 
+  /** 刚结束的这次怪的是厂商系统那几个开关（{@link MakerExtras}）：别的不算没开好 */
+  private boolean extrasBlamed;
+  /** 正开着（或刚停）的这次带着用户打开的同址加速 */
+  private volatile boolean accelerated;
+
+  /**
+   * 一次开机结束了：要不要把厂商系统的三个开关放下。放下就马上不带它们再开一次：厂商系统没开成平常是停下来等用户的，可这几样是升级以后
+   * 突然生效的，不能让人卡在开不了机。只有这一次，再不行照平常的规矩停下
+   */
+  private BootDoctor.Plan extrasEnded(BootVerdict v, boolean reached, boolean asked) {
+    if (!extras.active()) return null;
+    boolean gone = asked && (reached || !bootSlow && !v.looping() && !v.stuck());  // 用户自己不想等了的不算，等了很久、已经看得出开不成的算
+    boolean host = hostKilled || v.kind == BootVerdict.Kind.HOST_KILLED || !asked && (lastExit < 0 || lastExit == 137 || lastExit == 9);
+    boolean other = bootTest || selBlamed || wifiBlamed || v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST || !asked && v.kind == BootVerdict.Kind.ASKED;
+    String t = extras.ended(reached, gone, !sawPowerDown && !explained(), host || other);
+    if (t == null) return null;
+    extrasBlamed = true;
+    note(MakerExtras.TAG + t);
+    changed();
+    if (reached || asked) toast(t);
+    return reached ? null : new BootDoctor.Plan(true, null, t + "。这就不带它们再开一次");
+  }
+
   /** 刚结束的这次没到桌面，怪的是严格模式：厂商系统的加速（{@link #boostEnded}）不算没开好 */
   private boolean selBlamed;
 
@@ -3586,7 +3633,8 @@ public final class VmEngine {
       return;
     }
     String t = wifi != null && (v.blame().known() || gpuGuard == null) && wifiSuspect(v)
-        ? v.cause() + "。再等也开不到桌面，可以关机了。下次开机先不带 Wi-Fi。" + BootDoctor.ASK : d.loopText(v, bootOn), key = v.blame().known() ? v.blame().key : "?";
+        ? v.cause() + "。再等也开不到桌面，可以关机了。下次开机先不带 Wi-Fi。" + BootDoctor.ASK
+        : extras.first() ? v.cause() + "。再等也开不到桌面，可以关机了。下次开机先不带" + extras.names() + "。" + BootDoctor.ASK : d.loopText(v, bootOn), key = v.blame().known() ? v.blame().key : "?";
     setStatus("开机失败：" + t, ERR);
     if (key.equals(loopSaid) || key.equals("?") && !loopSaid.isEmpty()) return;  // 又崩了一次：只改次数
     boolean first = loopSaid.isEmpty();
@@ -3617,7 +3665,7 @@ public final class VmEngine {
    * 由 {@link GpuGuard} 记下来，一次只怪一样。asked = 用户让它停 / 重启的：不算没成，也不用什么办法。
    */
   private void guardEnded(VmConfig c, boolean asked) {
-    selBlamed = wifiBlamed = false;
+    selBlamed = wifiBlamed = extrasBlamed = false;
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
@@ -3646,6 +3694,8 @@ public final class VmEngine {
     selBlamed = se != null && !reached;
     BootDoctor.Plan air = wifiEnded(c, d, v, reached, asked, gg != null && gg.failed());  // 然后是 Wi-Fi，规矩一样
     if (se == null) se = air;
+    BootDoctor.Plan ex = extrasEnded(v, reached, asked);  // 厂商系统头一次带上的几个开关，也一样
+    if (se == null) se = ex;
     if (asked) {
       if (se == null && (bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
@@ -3666,7 +3716,7 @@ public final class VmEngine {
       pl = d.next(v, reached, restart, bootOn, at);
       // 系统文件直接映射、新加速开着就先怪它们（boostEnded）
       boolean plain = v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED && v.kind != BootVerdict.Kind.DATA_ERROR && v.kind != BootVerdict.Kind.WIPE_REQUEST;
-      String back = reached || d.measured ? "" : adaptBooted(c, false, plain && !hostKilled && !direct.used() && !boost.active());
+      String back = reached || d.measured ? "" : adaptBooted(c, false, plain && !hostKilled && !direct.used() && !boost.active() && !extras.active());
       if (!back.isEmpty()) pl = new BootDoctor.Plan(pl.again, pl.remedy, pl.text + "。" + back);
       note(BootDoctor.TAG + pl.text);
       if (!reached && !d.measured) recoveryNote(c, d, v, pl);
@@ -3852,7 +3902,7 @@ public final class VmEngine {
   String recoveryWay(VmConfig c) {
     java.util.Set<BootDoctor.Remedy> off = recoveryNow(c);
     List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
-    boolean accel = store.prefs().getBoolean(RunMode.TLB_BATCH_PREF, false);
+    boolean accel = store.prefs().getBoolean(RunMode.TLB_BATCH_PREF, false) || tune.on() || boost.stock() && boost.level() > 0;
     for (RunMode.Accel a : RunMode.ACCEL) accel |= store.prefs().getBoolean(a.pref, false);
     if (!c.gpuPass()) off.remove(BootDoctor.Remedy.GPU);
     if (!accel || !wantsCohostAll()) off.remove(BootDoctor.Remedy.ACCEL);
@@ -5049,6 +5099,8 @@ public final class VmEngine {
         bootDoneAt = SystemClock.elapsedRealtime();
         direct.reached();
         boost.reached();
+        tune.reached();
+        extras.reached();
         BootVerdict v = verdict;
         if (v != null) v.booted();
         GpuGuard gg = gpuGuard;
@@ -5167,10 +5219,10 @@ public final class VmEngine {
   private static final long KNOWN_MS = 75_000;
 
   /**
-   * 刚到桌面，厂商系统正一下拉起几十个进程，我们自己的诊断（十来遍 logcat、dumpsys）不去凑那个热闹。默认开：诊断晚半分钟看到的一样多，
+   * 刚到桌面，安卓正一下拉起几十个进程（厂商系统最多，v170 起同址模式的原版也推；安全模式照旧），我们自己的诊断（十来遍 logcat、dumpsys）不去凑那个热闹。默认开：诊断晚半分钟看到的一样多，
    * 推后的只有 App 自己的事，系统和应用一个也没推。自己试、测试用的开机照旧，它们按原来的时间量
    */
-  static final String LATE_PREF = "diagLate", LATE_TITLE = "厂商系统：自动诊断晚点做";
+  static final String LATE_PREF = "diagLate", LATE_TITLE = "自动诊断晚点做";
   private static final long LATE_MS = 35_000;
 
   /** 还开着，也没有别的操作在跑 */
@@ -5179,7 +5231,7 @@ public final class VmEngine {
   }
 
   private long diagLate() {
-    return romLogs && !trialBoot && !labBoot && store.prefs().getBoolean(LATE_PREF, true) ? LATE_MS : 0;
+    return (romLogs || expectCohostAll && !bootMeasured) && !trialBoot && !labBoot && store.prefs().getBoolean(LATE_PREF, true) ? LATE_MS : 0;
   }
 
   /** 几分钟到不了桌面：看几眼卡在哪，写进共享目录，不打扰控制台 */
@@ -5571,7 +5623,7 @@ public final class VmEngine {
 
   /**
    * 这次开机用 Wi-Fi 就返回那一份设置；不用是 null，原因在 wifiNo。
-   * 不看 {@link BootDoctor#once}：厂商系统每次都是那样开的。也不看 {@link BootDoctor#off}：记着的办法（比如兼容图形）和它无关，照样带。
+   * 不看 {@link BootDoctor#noRetry}：厂商系统每次都是那样开的。也不看 {@link BootDoctor#off}：记着的办法（比如兼容图形）和它无关，照样带。
    */
   private WifiSet wifiPlan(VmConfig c, boolean selftest, BootDoctor d) {
     wifiNo = "";
@@ -7140,7 +7192,8 @@ public final class VmEngine {
 
   /** 这台现在的相机和选的对不上，要重启：打开了但开机时没带，或者关了但虚拟机里还有（画面是黑的） */
   boolean cameraStale(VmConfig c) {
-    return isRunning(c) && CamHub.works(guestApi) && CamHub.OFF.equals(c.camera) != (cam.lens == 0);
+    // 厂商系统重启了也不带
+    return isRunning(c) && !romLogs && CamHub.works(guestApi) && CamHub.OFF.equals(c.camera) != (cam.lens == 0);
   }
 
   /** 启动参数太长，这次开机没放进去的 */
@@ -7153,7 +7206,7 @@ public final class VmEngine {
 
   /** 这台打开了传感器，但这次开机时没带上 */
   boolean sensorsStale(VmConfig c) {
-    return isRunning(c) && DevHub.REAL.equals(c.sensors) && dev.mask == 0;
+    return isRunning(c) && !romLogs && DevHub.REAL.equals(c.sensors) && dev.mask == 0;
   }
 
   /** 定位给什么，马上生效；lat、lng 只有指定位置用 */
@@ -7248,7 +7301,7 @@ public final class VmEngine {
     idReset = idDropped = idNameKept = false;
     idBad = idUnknown = null;
     boolean want = id != null && id.modem && gfx && Identity.canModem(maker, guestApi);
-    idNoModem = want && (d.once() || d.off.contains(BootDoctor.Remedy.MODEM));
+    idNoModem = want && (!everyday(d, false) || d.off.contains(BootDoctor.Remedy.MODEM));
     want &= !idNoModem;
     bootIdModem = VmGfx.setModem(want ? id.get(Identity.Field.IMEI) : null) && want;
     if (want && !bootIdModem) note("注意：渲染器没有虚拟基带，这次没有 IMEI");
@@ -7478,6 +7531,14 @@ public final class VmEngine {
   public boolean perfPlanActive() {
     PerfCompare.Plan pl = loadPlan();
     return pl != null && !pl.expired(System.currentTimeMillis());
+  }
+
+  /**
+   * 平常开机：不是自己试、实验室、测速对比，也不是自检。还在试的功能和跟着手机走的几样只在这时带。原版和厂商系统都用它；
+   * 别拿 {@link BootDoctor#noRetry} 代替，那个对厂商系统一直是真的。
+   */
+  private boolean everyday(BootDoctor d, boolean selftest) {
+    return !selftest && !trialBoot && !d.measured;
   }
 
   /** 两种模式对比的第二次开机：要测的就是那种模式，自动恢复不插手 */

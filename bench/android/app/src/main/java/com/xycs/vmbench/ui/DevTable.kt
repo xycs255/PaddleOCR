@@ -87,6 +87,12 @@ private fun toggle(
   put: (Boolean) -> Unit = { store.prefs().edit().putBoolean(pref, it).apply() }, sub: () -> String,
 ) = DevToggle(pref, title, words, def, { store.prefs().getBoolean(pref, def) }, put, sub, trial, ask, shown = shown)
 
+/** 厂商系统没开成时会先放下的几个（[MakerExtras]）：用户动过一个就重新试 */
+private fun makerSwitch(pref: String, on: Boolean) {
+  store.prefs().edit().putBoolean(pref, on).apply()
+  engine.extras.forget()
+}
+
 private fun pref(k: String, def: Boolean = false) = store.prefs().getBoolean(k, def)
 
 private var trying by mutableStateOf(false)
@@ -131,10 +137,10 @@ internal val DEV: List<DevSection> = listOf(
         "要让某一台 GSI 每次都跳过，在「启动参数」里写 vm.bpf_skip=1。") {
       "应急用，不是修复：只管下一次开机，对所有虚拟手机生效，联网多半不可用"
     },
-    DevPick(RunMode.JIT_PREF, RunMode.JIT_TITLE, "bpf jit 联网 流量", RunMode.JIT_NAME, { engine.bpfJit() }, { store.prefs().edit().putString(RunMode.JIT_PREF, RunMode.JIT_VALUES[it]).apply() },
-      { "管联网权限的小程序编译成机器码再跑，联网可能省一点 CPU。先选「只自测」：开机时试一遍就关上。没开到桌面时，App 会自动不带它再开" }, trial = true),
-    toggle(GuestDefaults.PREF_BATTERY_DEV, "虚拟电池", GuestDefaults.BATTERY_DEV_DEF, "电量 电压 电池", trial = true) {
-      "电量改由虚拟机内核里的一块电池给，应用也能读到电压和剩余容量" + if (pref(GuestDefaults.PREF_BATTERY, true)) "" else "。要先打开「设置 → 更多」里的「电量跟随手机」"
+    DevPick(RunMode.JIT_PREF, RunMode.JIT_TITLE, "bpf jit 联网 流量", RunMode.JIT_NAME, { engine.bpfJit() }, { store.prefs().edit().putString(RunMode.JIT_PREF, RunMode.JIT_VALUES[it]).apply(); engine.extras.forget() },
+      { "管联网权限的小程序编译成机器码再跑，联网可能省一点 CPU。先选「只自测」：开机时试一遍就关上。没开到桌面时，App 会自动不带它再开" + engine.extras.note() }, trial = true),
+    toggle(GuestDefaults.PREF_BATTERY_DEV, GuestDefaults.BATTERY_TITLE, GuestDefaults.BATTERY_DEV_DEF, "电量 电压 电池", trial = true, put = { makerSwitch(GuestDefaults.PREF_BATTERY_DEV, it) }) {
+      "电量改由虚拟机内核里的一块电池给，应用也能读到电压和剩余容量" + (if (pref(GuestDefaults.PREF_BATTERY, true)) "" else "。要先打开「设置 → 更多」里的「电量跟随手机」") + engine.extras.note()
     },
     DevGo("selinux", "SELinux", "", null, { "每台虚拟机自己选严格还是宽容，在它的「设置」里" }, needVm = true) { AppState.jump(Route.VmSettings(it!!.id), VmAt.SELINUX) },
   )),
@@ -147,13 +153,17 @@ internal val DEV: List<DevSection> = listOf(
   DevSection(DevPart.Accel, "accel", null, RunMode.ACCEL.map { a ->
     toggle(a.pref, a.title, false, "同址加速 " + a.shortName + " " + a.args.joinToString(" "), put = { engine.setAccel(it, listOf(a.pref)) }) { ACCEL_SAY[a.pref] ?: a.desc }
   }),
+  DevSection(DevPart.Accel, "common", null, listOf(
+    toggle(CommonTune.PREF, CommonTune.TITLE, true, "原版 gsi 卡顿 java 堆 内存 后台 commontune", trial = true, put = { engine.tune.set(it) }) { engine.tune.desc() },
+    DevPick(MakerBoost.PREF, MakerBoost.TITLE, "一加 oppo realme 卡顿 新加速 压缩内存 zram", MakerBoost.NAME, { engine.boost.level() }, { engine.boost.set(it) }, { engine.boost.desc() }, choices = { MakerBoost.choices() }),
+    toggle(MakerBoost.STOCK_PREF, MakerBoost.STOCK_TITLE, false, "原版 gsi 压缩内存 zram stockboost", trial = true, put = { engine.boost.setStock(it) }) { engine.boost.stockDesc() },
+  )),
   DevSection(DevPart.Accel, "each", null, listOf(
     DevGo("each", CohostCheck.TITLE, "加速 测试 自测", null, { if (engine.cohostBusy) "测着…" + (engine.cohostLabel ?: "") else "每项单独开一次很短的虚拟机，看对不对、快多少；不动这台的数据" }, needVm = true) {
       AppState.go(Route.CohostCheck(it!!.id))
     },
   )),
   DevSection(DevPart.Accel, "maker", "厂商系统", listOf(
-    DevPick(MakerBoost.PREF, MakerBoost.TITLE, "一加 oppo realme 卡顿 新加速 压缩内存 zram", MakerBoost.NAME, { engine.boost.level() }, { engine.boost.set(it) }, { engine.boost.desc() }, choices = { MakerBoost.choices() }),
     toggle(VmEngine.QUEUES_PREF, VmEngine.QUEUES_TITLE, false, "一加 oppo realme 广播 卡顿 收广播减半", trial = true) {
       ONLY_MAKER + "同时最多两个应用在收广播（平常四个），解锁后少抢一点处理器。代价是有应用收得慢时，后面的闹钟、短信、推送可能迟到"
     },
@@ -175,16 +185,16 @@ internal val DEV: List<DevSection> = listOf(
     DevGo("direct-del", "删掉「${RunMode.DIRECT_TITLE}」准备好的文件", "", null, { "这个功能关着，它们用不上。以后再打开会重新准备" }, value = { VmStore.sizeText(directKept()) }, gone = { directKept() == 0L }) {
       Thread({ engine.direct.deleteAll() }, "direct-delete").start()
     },
-  )),
-  DevSection(DevPart.Memory, "maker", "厂商系统", listOf(
-    toggle(MemAuto.PREF, MemAuto.TITLE, false, "一加 oppo realme 运存 自动内存 6 gb", trial = true) {
-      ONLY_MAKER + "内存选「自动」时，手机空得多就多给一点，最多 6 GB。给得多，手机剩得就少，切到后台更容易被系统关掉。下次开机生效"
-    },
     toggle(MemFlow.CACHE_PREF, MemFlow.CACHE_TITLE, false, "归还内存 文件缓存", trial = true, shown = { pref(MemFlow.PREF) }) {
       "手机内存紧张时，再一小块一小块地丢掉没在用的文件缓存，读回来多就停。丢多了会更卡。开着时「${MemGive.TITLE}」不起作用。马上生效"
     },
     toggle(MemFlow.TRIM_PREF, MemFlow.TRIM_TITLE, false, "归还内存 后台应用", trial = true, shown = { pref(MemFlow.PREF) }) {
       "虚拟手机在后台、手机内存很紧张、又没什么可还的时候，关掉它里面在后台的应用，好过整台被系统关掉。马上生效"
+    },
+  )),
+  DevSection(DevPart.Memory, "maker", "厂商系统", listOf(
+    toggle(MemAuto.PREF, MemAuto.TITLE, false, "一加 oppo realme 运存 自动内存 6 gb", trial = true) {
+      ONLY_MAKER + "内存选「自动」时，手机空得多就多给一点，最多 6 GB。给得多，手机剩得就少，切到后台更容易被系统关掉。下次开机生效"
     },
   )),
   // ---------------- 图形 ----------------
@@ -196,7 +206,9 @@ internal val DEV: List<DevSection> = listOf(
   DevSection(DevPart.Graphics, "draw", "画面和触摸", listOf(
     toggle(VmScreen.TOUCH_NOW_PREF, "触摸不攒批", true, "跟手 拖动 延迟", trial = true) { "手指的位置一到就送进虚拟机，可能更跟手，按着时多耗一点电。拖动变卡就关掉，马上生效" },
     toggle(VmScreen.TOUCH_AGE_PREF, "触摸带上真实的时间", true, "滑动 速度", trial = true) { "每个触摸点连同它发生的时间一起送，滑动的速度算得更准。内核太旧就和以前一样，马上生效" },
-    toggle(PhoneVsync.PREF, "跟着手机的屏幕刷新", false, "vsync 刷新率 卡顿 重复帧", trial = true) { "虚拟机的每次刷新和手机屏幕对齐，少一些隔一阵卡一下。只认安卓 14 自带的图形服务，画面不对就关掉。下次开机生效" },
+    toggle(PhoneVsync.PREF, PhoneVsync.TITLE, false, "vsync 刷新率 卡顿 重复帧", trial = true, put = { makerSwitch(PhoneVsync.PREF, it) }) {
+      "虚拟机的每次刷新和手机屏幕对齐，少一些隔一阵卡一下。只认安卓 14 自带的图形服务，画面不对就关掉。下次开机生效" + engine.extras.note()
+    },
     toggle(VmGfx.ONE_GO_PREF, "合成和送显一次做完", false, "延迟 帧", trial = true) { "每一帧少在两个线程之间来回等。画面不对就关掉，重开 App 后生效" },
     toggle(VmGfx.CTX_GUARD_PREF, "图形上下文建不出来时重试", true, "崩溃 opengl", trial = true) { "手机的图形驱动没答应时，等一会儿再试。关掉的话，应用可能一画图就崩。重开 App 后生效" },
     toggle(CtxRelief.PREF, "图形上下文快用完时请后台应用放掉", true, "崩溃 opengl 32 闪退", trial = true) { "手机给每个 App 的个数有限，虚拟机里所有应用一起用。快满时请后台应用放掉，实在不够就结束几个缓存着的。关掉的话，应用开多了，新开的可能闪退。重开 App 后生效" },
@@ -219,8 +231,8 @@ internal val DEV: List<DevSection> = listOf(
     DevToggle(SlideWatch.WAIT_PREF, "滑动时推后诊断", "卡顿 开机后 自动诊断 diagwait", true, { store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC) > 0 },
       { store.prefs().edit().putInt(SlideWatch.WAIT_PREF, if (it) SlideWatch.WAIT_SEC else 0).apply() },
       { "开机后 App 会自己跑几次诊断，正在滑的时候往后推，最多一分钟，免得拖慢画面。自己点的诊断不推。关掉就到点就跑。马上生效" }),
-    toggle(VmEngine.LATE_PREF, VmEngine.LATE_TITLE, true, "一加 oppo realme 卡顿 开机后 推后 错开 diaglate", trial = true) {
-      ONLY_MAKER + "刚到桌面那半分钟系统最忙，App 自己的几次诊断往后推 35 秒。只推 App 自己的，系统和应用照常。下次开机生效"
+    toggle(VmEngine.LATE_PREF, VmEngine.LATE_TITLE, true, "卡顿 开机后 推后 错开 diaglate", trial = true) {
+      "刚到桌面那半分钟系统最忙，用同址模式开时（导入的厂商系统哪种模式都是），App 自己的几次诊断往后推 35 秒。只推 App 自己的，系统和应用照常。下次开机生效"
     },
   )),
   // ---------------- 测试 ----------------

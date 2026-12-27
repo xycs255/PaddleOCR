@@ -74,7 +74,7 @@ internal fun rememberFact(c: VmConfig): State<VmFact> {
     snapshotFlow { AppState.tick }.conflate().collect {
       s.value = withContext(UiIo.dispatcher) {
         try {
-          VmFact(store.systemName(c), store.gsiOf(c)?.api() ?: 0, engine.cannotStart(c), lastBootFailed(c), lastFailWord(c))
+          VmFact(store.systemName(c), store.gsiOf(c)?.api() ?: 0, engine.cannotStart(c), lastBootFailed(c), lastFailWord(c), store.isMaker(c))
         } catch (e: Exception) {  // 正好在删、换系统：留着上一次的
           s.value
         }
@@ -334,7 +334,7 @@ private fun PhoneRows(c: VmConfig, fact: State<VmFact>) {
   val f = fact.value
   val snaps by rememberSnapCount(c)
   // 引擎和配置的值先取出来再给行用：ListGroup 的内容只有用到的值变了才重画
-  val line = privacyLine(c, f.api)
+  val line = privacyLine(c, f.api, f.maker)
   val tag = if (engine.isRunning(c)) inUseTag(Readings.now) else null
   val adapt = rememberTrial(c)?.let { adaptValue(it) }
   val who = Identity.title(c.ident)

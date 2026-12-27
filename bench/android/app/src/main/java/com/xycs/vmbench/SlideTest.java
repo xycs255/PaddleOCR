@@ -270,13 +270,13 @@ public final class SlideTest {
   }
 
   /**
-   * 这次开机带的那几样（{@link VmEngine#bootSlide}）。cmd = 最终的命令行；boost 小于 0 = 不是厂商系统，后面两样也不写。
+   * 这次开机带的那几样（{@link VmEngine#bootSlide}）。cmd = 最终的命令行；maker = 是厂商系统，不是的话后面两样不写，写通用加速。
    * extra = 用户写的附加内核参数：里面可能有序列号，只写一个校验数，看得出两次是不是同一份。
    */
-  static String bootSet(List<String> cmd, int boost, boolean pin, boolean lean, String extra) {
+  static String bootSet(List<String> cmd, boolean maker, int boost, boolean pin, boolean lean, String extra) {
     String vsync = RunMode.knobValue(cmd, PhoneVsync.ARG.substring(0, PhoneVsync.ARG.length() - 1)), accel = RunMode.accelNote(cmd), x = extra.trim();
     return RunMode.label(cmd, Collections.emptyList()) + "、跟着手机的屏幕刷新 " + on("1".equals(vsync))
-        + (boost < 0 ? "" : "、新加速 " + MakerBoost.NAME[boost] + "、厂商系统锁定刷新率 " + on(pin) + "、厂商系统减负 " + on(lean))
+        + "、新加速 " + MakerBoost.NAME[boost] + (maker ? "、厂商系统锁定刷新率 " + on(pin) + "、厂商系统减负 " + on(lean) : "、通用加速 " + on(RunMode.hasKey(cmd, RunMode.argKey(CommonTune.WATERMARK))))
         + "、同址加速 " + (accel == null ? "都没开" : accel) + "、附加内核参数 " + (x.isEmpty() ? "没填" : "填了（校验 " + Integer.toHexString(x.hashCode()) + "）");
   }
 

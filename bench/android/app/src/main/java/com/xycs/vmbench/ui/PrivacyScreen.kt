@@ -54,7 +54,7 @@ private object Refused {
 private var picRev by mutableIntStateOf(0)
 
 /** 要读文件、问系统的 */
-private data class PermFacts(val api: Int = 0, val location: Int = DevHub.NONE, val camera: Boolean = false, val noCamera: Boolean = false, val sensors: String = "")
+private data class PermFacts(val api: Int = 0, val location: Int = DevHub.NONE, val camera: Boolean = false, val noCamera: Boolean = false, val sensors: String = "", val maker: Boolean = false)
 
 /** 三项要写的，都是内存里的（这台的选项、引擎的字段）。引擎说一次话就算一次，算出来一样就不重画 */
 internal data class PermNow(
@@ -118,7 +118,7 @@ private fun AskParts(c: VmConfig, back: Int) {
   val n by remember(c.id) { derivedStateOf { AppState.tick; permNow(c) } }
   // 问系统的：进来、从手机设置和权限框回来、改了选项时才问，不跟着引擎
   val f = rememberOff(PermFacts(), c.id, back, n.location, n.camera, n.sensors) {
-    PermFacts(store.gsiOf(c)?.api() ?: 0, PhoneDevices.allowed(store.ctx), PhoneCamera.allowed(store.ctx), e.cam.none(c), e.dev.available().joinToString("、"))
+    PermFacts(store.gsiOf(c)?.api() ?: 0, PhoneDevices.allowed(store.ctx), PhoneCamera.allowed(store.ctx), e.cam.none(c), e.dev.available().joinToString("、"), store.isMaker(c))
   }
   // c 还是同一个对象，光传它会被跳过、停在旧样子：要写的都从 n 里拿
   Column(Modifier.padding(top = 6.dp)) {
@@ -171,6 +171,9 @@ private fun PermNote(text: String, warn: Boolean = false, action: Pair<String, (
   }
 }
 
+/** 厂商系统有意先不带的：选了也不起作用，说清楚 */
+private fun makerNot(what: String) = "导入的一加、OPPO、realme 系统先不给${what}：还没在这些系统上试过，免得多一个开不了机的原因"
+
 private const val TOO_OLD = "安卓 13 及以前的系统还不支持"
 private val toSettings = "去系统设置打开" to { AppState.host.openAppInfo() }
 
@@ -210,7 +213,7 @@ private fun LocationPart(c: VmConfig, n: PermNow, f: PermFacts) {
 
 @Composable
 private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts) {
-  val ok = CamHub.works(f.api)
+  val ok = CamHub.works(f.api) && !f.maker
   val problem = if (ok) n.camProblem else null
   val pic = rememberOff<ImageBitmap?>(null, c.id, n.camera, picRev) { if (c.camera == CamHub.PICTURE) thumb(c) else null }
   PermPart(
@@ -230,6 +233,7 @@ private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts) {
     },
   ) {
     when {
+      f.maker -> PermNote(makerNot("相机"))
       !ok -> PermNote(TOO_OLD)
       f.noCamera -> PermNote("你的手机没有相机，可以改用图片代替", true)
       n.camStale != null -> PermNote(n.camStale, true)
@@ -242,11 +246,12 @@ private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts) {
 
 @Composable
 private fun SensorPart(c: VmConfig, n: PermNow, f: PermFacts) {
-  val on = n.sensors == DevHub.REAL
+  val on = n.sensors == DevHub.REAL && !f.maker
   PermPart(
-    Ic.Sensors, "传感器", listOf(Option("关闭", "拿不到，不能自动转屏"), Option("真实", "知道转动和晃动")), if (on) 1 else 0, { turnSensors(c, it == 1) }, null,
+    Ic.Sensors, "传感器", listOf(Option("关闭", "拿不到，不能自动转屏"), Option("真实", "知道转动和晃动", !f.maker)), if (on) 1 else 0, { turnSensors(c, it == 1) }, null,
   ) {
     when {
+      f.maker -> PermNote(makerNot("传感器"))
       n.senStale != null -> PermNote(n.senStale, true)
       n.senDead -> PermNote("这个系统里没接上，虚拟机收不到数据", true)
       on -> PermNote(f.sensors.ifEmpty { "这部手机没有能用的传感器" } + "。切到别的 App 时先停")
@@ -386,10 +391,10 @@ private fun askPoint(c: VmConfig, was: String = if (c.lat == 0.0 && c.lng == 0.0
 }
 
 /** 这台页面上的一句话：「定位 大概 · 相机 图片代替 · 传感器 关闭」。api = 这台系统的（VmFact） */
-internal fun privacyLine(c: VmConfig, api: Int): String {
+internal fun privacyLine(c: VmConfig, api: Int, maker: Boolean = false): String {
   val loc = if (DevHub.canLocate(api)) LOC_NAME[LOC.indexOf(c.location)] else LOC_NAME[0]
-  val cam = if (CamHub.works(api)) CAM_NAME[CAM.indexOf(c.camera)] else CAM_NAME[0]
-  return "定位 $loc · 相机 $cam · 传感器 " + if (c.sensors == DevHub.REAL) "真实" else "关闭"
+  val cam = if (CamHub.works(api) && !maker) CAM_NAME[CAM.indexOf(c.camera)] else CAM_NAME[0]
+  return "定位 $loc · 相机 $cam · 传感器 " + if (c.sensors == DevHub.REAL && !maker) "真实" else "关闭"
 }
 
 /** 虚拟机现在正在用的，选的地方、图片代替也算：「加速度计 50 次/秒、真实位置」；没在用是空的 */

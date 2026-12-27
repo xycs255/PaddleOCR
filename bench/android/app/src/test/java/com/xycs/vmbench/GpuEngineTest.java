@@ -198,9 +198,9 @@ public class GpuEngineTest {
     kernelIs(BAD + "exit 0", BAD + "exit 1");
     boot();
     String[] b = boots();
-    assertEquals("直通、兼容图形、不带 KernelSU、安全模式，各一次", 4, b.length);
-    assertTrue(b[1].contains("cohost=all") && !b[3].contains("cohost=all"));
-    for (int i = 1; i < 4; i++) assertFalse(b[i], b[i].contains("vm.gpu=turnip"));
+    assertEquals("直通、兼容图形、不带 KernelSU、不带通用加速、安全模式，各一次", 5, b.length);
+    assertTrue(b[1].contains("cohost=all") && b[3].contains("cohost=all") && !b[3].contains(CommonTune.BG) && !b[4].contains("cohost=all"));
+    for (int i = 1; i < 5; i++) assertFalse(b[i], b[i].contains("vm.gpu=turnip"));
     assertEquals(VmEngine.ERR, e.level);
   }
 

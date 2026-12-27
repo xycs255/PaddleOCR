@@ -89,18 +89,20 @@ public class SlideTestTest {
   /** 比的是这次开机带的，不是设置里现在选的；每一样变了都看得出来，附加参数不照抄 */
   @Test public void settingsSayWhatIsReallyOn() {
     List<String> cmd = new ArrayList<>(Arrays.asList("mem=1M", "cohost=all"));
-    String base = SlideTest.bootSet(cmd, 0, true, true, "");
+    String base = SlideTest.bootSet(cmd, true, 0, true, true, "");
     assertEquals("同址模式（cohost=all）、跟着手机的屏幕刷新 关、新加速 关、厂商系统锁定刷新率 开、厂商系统减负 开、同址加速 都没开、附加内核参数 没填", base);
     List<String> all = new ArrayList<>(Arrays.asList(base,
-        SlideTest.bootSet(cmd, 1, true, true, ""), SlideTest.bootSet(cmd, 2, true, true, ""),
-        SlideTest.bootSet(cmd, 0, false, true, ""), SlideTest.bootSet(cmd, 0, true, false, ""),
-        SlideTest.bootSet(cmd, 0, true, true, "androidboot.serialno=ABC123"), SlideTest.bootSet(cmd, 0, true, true, "um_compact=1"),
-        SlideTest.bootSet(Arrays.asList("mem=1M"), 0, true, true, ""),
-        SlideTest.bootSet(Arrays.asList("cohost=all", "vm.vsync=1"), 0, true, true, ""),
-        SlideTest.bootSet(Arrays.asList("cohost=all", "cohost_svc=1"), 0, true, true, "")));
+        SlideTest.bootSet(cmd, true, 1, true, true, ""), SlideTest.bootSet(cmd, true, 2, true, true, ""),
+        SlideTest.bootSet(cmd, true, 0, false, true, ""), SlideTest.bootSet(cmd, true, 0, true, false, ""),
+        SlideTest.bootSet(cmd, true, 0, true, true, "androidboot.serialno=ABC123"), SlideTest.bootSet(cmd, true, 0, true, true, "um_compact=1"),
+        SlideTest.bootSet(Arrays.asList("mem=1M"), true, 0, true, true, ""),
+        SlideTest.bootSet(Arrays.asList("cohost=all", "vm.vsync=1"), true, 0, true, true, ""),
+        SlideTest.bootSet(Arrays.asList("cohost=all", "cohost_svc=1"), true, 0, true, true, "")));
     assertEquals(all.toString(), all.size(), new java.util.HashSet<>(all).size());
     assertFalse(all.toString(), all.toString().contains("ABC123"));
-    assertFalse("不是厂商系统", SlideTest.bootSet(cmd, -1, true, true, "").contains("新加速"));
+    String stock = SlideTest.bootSet(cmd, false, 0, true, true, "");
+    assertTrue("不是厂商系统：" + stock, stock.contains("、新加速 关、通用加速 关、") && !stock.contains("厂商系统"));
+    assertTrue(SlideTest.bootSet(Arrays.asList("cohost=all", CommonTune.WATERMARK), false, 0, true, true, "").contains("通用加速 开"));
 
     java.util.Set<String> now = new java.util.HashSet<>();
     now.add(e.slideTest.settings());

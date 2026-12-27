@@ -568,6 +568,7 @@ class PrivacyTest {
     engine.setLocation(c, DevHub.FIXED, 39.90872, 116.39748)
     assertTrue("开机时没带上", engine.sensorsStale(c))
     assertEquals("定位 指定位置 · 相机 关闭 · 传感器 真实", privacyLine(c, 34))
+    assertEquals("厂商系统先不给相机和传感器", "定位 指定位置 · 相机 关闭 · 传感器 关闭", privacyLine(c, 34, true))
     assertEquals("旧系统给不了的不写成给了", "定位 关闭 · 相机 关闭 · 传感器 真实", privacyLine(c, 33))
     shot("2-restart")
     AppState.reset(Route.VmSettings(c.id))

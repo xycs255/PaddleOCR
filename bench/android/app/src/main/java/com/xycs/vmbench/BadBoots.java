@@ -5,11 +5,13 @@ import android.os.SystemClock;
 
 /**
  * 还在试的功能，带着它开机连着几次没开好就该自动关掉：这里只数次数、记住关掉时说的话，关什么由用它的人做
- * （{@link MakerBoost}、{@link DirectMap}）。没到桌面、整个 App 没了、到了桌面以后内核出错停了，都算一次；
+ * （{@link MakerBoost}、{@link DirectMap}、{@link CommonTune}、{@link MakerExtras}）。没到桌面、整个 App 没了、到了桌面以后内核出错停了，都算一次；
  * 手机杀的、用户一会儿就停掉的不算；好好开到桌面、好好停了就从头数。
  */
 final class BadBoots {
   static final int MAX = 2;
+  /** 连着几次没开好就关；{@link MakerExtras} 头一次带着的，一次就算 */
+  int max = MAX;
   /** 用户自己停的：等了这么久还没到桌面，也算没开起来 */
   static final long WAITED_MS = 90_000;
 
@@ -103,7 +105,7 @@ final class BadBoots {
 
   private String count(String how) {
     int bad = prefs.getInt(name + "Bad", 0) + 1;
-    if (bad >= MAX) return "连着 " + bad + " 次没开好（这次" + how + "），自动关掉了，不确定是不是它的错";
+    if (bad >= max) return (bad == 1 ? "头一次带着就没开好（" : "连着 " + bad + " 次没开好（这次") + how + "），自动关掉了，不确定是不是它的错";
     prefs.edit().putInt(name + "Bad", bad).apply();
     return null;
   }

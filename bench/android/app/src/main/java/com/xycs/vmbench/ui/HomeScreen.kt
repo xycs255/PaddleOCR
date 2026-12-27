@@ -42,7 +42,7 @@ import kotlinx.coroutines.withContext
 // 要读文件、问系统的（系统名、上次有没有开成、为什么开不了）由 HomeFacts 在后台算好。手机图是静态的小图（PhoneStill），不是真画面。
 
 /** 一台的「事实」：得读文件才知道的 */
-data class VmFact(val system: String, val api: Int, val why: String?, val failed: Boolean, val failWord: String)
+data class VmFact(val system: String, val api: Int, val why: String?, val failed: Boolean, val failWord: String, val maker: Boolean = false)
 
 /** 首页要读文件的东西：后台算，算好了换掉。第一次还没算好时 vms 是空的 */
 data class HomeFacts(val vms: Map<String, VmFact> = emptyMap(), val imageReady: Boolean = true, val needImage: Boolean = false, val createReady: Boolean = false) {
@@ -52,7 +52,7 @@ data class HomeFacts(val vms: Map<String, VmFact> = emptyMap(), val imageReady: 
 
     /** 后台线程调；打开 App 时先算一次，首页一出来就有 */
     fun load(list: List<VmConfig>): HomeFacts = HomeFacts(
-      list.associate { it.id to VmFact(store.systemName(it), store.gsiOf(it)?.api() ?: 0, engine.cannotStart(it), lastBootFailed(it), lastFailWord(it)) },
+      list.associate { it.id to VmFact(store.systemName(it), store.gsiOf(it)?.api() ?: 0, engine.cannotStart(it), lastBootFailed(it), lastFailWord(it), store.isMaker(it)) },
       store.image.ready(), list.any { store.needsStock(it.system) }, Setup.pending && Setup.ready(),
     )
 
@@ -96,9 +96,10 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeM
   val f = facts.vms[c.id]
   val api = f?.api ?: 0
   val locOk = DevHub.canLocate(api)
-  val camOk = CamHub.works(api)
+  val maker = f?.maker == true  // 厂商系统先不给相机和传感器（隐私权限页里写着为什么）
+  val camOk = CamHub.works(api) && !maker
   val openLoc = locOk && (c.location == DevHub.REAL || c.location == DevHub.FUZZY)
-  val sen = c.sensors == DevHub.REAL
+  val sen = c.sensors == DevHub.REAL && !maker
   val now = if (on) r else Reading()
   val main = HomeMain(
     c.id, c.name, state, run == null && f?.failed == true, f?.failWord ?: "", if (on) bootStep6(e.stage) else 0, shortSystem(f?.system ?: ""),

@@ -320,7 +320,7 @@ public class LoopEngineTest {
     kernelIs("sleep 1; exit 1");
     e.start(c);
     stopped();
-    assertEquals(4, boots());
+    assertEquals("不带通用加速的那次不占次数", 5, boots());
     String first = memory().log;
     assertTrue(first, first.startsWith("fail-20") && !first.startsWith("fail-2099") && new File(c.logs(), first).isFile());
     assertEquals("别的都比它「新」", 11, VmEngine.failedLogs(c).size());
