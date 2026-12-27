@@ -34,7 +34,7 @@ func ip(s string) []net.IPAddr { return []net.IPAddr{{IP: net.ParseIP(s)}} }
 
 func vmTestResolver(sys *fakeSystem, servers []string, direct func(string) ([]net.IPAddr, error)) *vmResolver {
 	r := newVmResolver(sys)
-	r.hedge, r.total = 60*time.Millisecond, 600*time.Millisecond
+	r.hedge, r.total, r.tellWait = 60*time.Millisecond, 600*time.Millisecond, time.Hour
 	r.network = func() vmNet {
 		if servers == nil {
 			return vmNet{why: "没有拿到"}
@@ -282,5 +282,120 @@ func TestVmnetDNSWire(t *testing.T) {
 	}
 	if _, err := vmQuery(context.Background(), addr, "broken.example"); err == nil || vmIsNotFound(err) || err.Error() != "SERVFAIL" {
 		t.Error(err)
+	}
+}
+
+// 查不了的名字记一小会儿：只在别的名字答得出来时才算数，好的名字、断网、换网络、迟到的答案都不受影响
+func TestVmnetDNSMemo(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	type host struct {
+		n    atomic.Int32
+		good atomic.Bool
+	}
+	bad, good := &host{}, &host{}
+	good.good.Store(true)
+	var gen atomic.Int32
+	r := vmTestResolver(&fakeSystem{wait: time.Hour}, nil, nil)
+	r.hedge, r.memo, r.memoMore, r.tellWait = 20*time.Millisecond, 400*time.Millisecond, 1500*time.Millisecond, 400*time.Millisecond
+	r.network = func() vmNet { return vmNet{servers: []string{"x"}, gen: int(gen.Load())} }
+	r.query = func(_ context.Context, _, name string) ([]net.IPAddr, error) {
+		h := good
+		if strings.HasPrefix(name, "bad") {
+			h = bad
+		}
+		h.n.Add(1)
+		if h.good.Load() {
+			return ip("203.0.113.9"), nil
+		}
+		time.Sleep(20 * time.Millisecond)
+		return nil, errors.New("timeout")
+	}
+	ask := func(name string, ok bool, asked int32, why string) {
+		t.Helper()
+		h := good
+		if strings.HasPrefix(name, "bad") {
+			h = bad
+		}
+		was := h.n.Load()
+		_, err := r.LookupIPAddr(context.TODO(), name)
+		if (err == nil) != ok || vmIsNotFound(err) || h.n.Load()-was != asked {
+			t.Errorf("%s：%v，问了 %d 次", why, err, h.n.Load()-was)
+		}
+	}
+	ask("bad.example.cn.", false, 1, "第一次真的查")
+	ask("bad.example.cn.", false, 1, "没有别的名字答出来过：可能是整个网络不通，照常查")
+	ask("good.example.com.", true, 1, "好的")
+	ask("BAD.example.cn.", false, 0, "刚查过，直接说查不了，大小写一样看待")
+	ask("good.example.com.", true, 1, "好的不受影响")
+	time.Sleep(420 * time.Millisecond)
+	ask("bad.example.cn.", false, 1, "过了时间再查")
+	ask("good.example.com.", true, 1, "好的")
+	time.Sleep(500 * time.Millisecond)
+	ask("bad.example.cn.", false, 0, "连着查不了的记久一点")
+	gen.Add(1)
+	ask("bad.example.cn.", false, 1, "换了网络就忘掉")
+	ask("good.example.com.", true, 1, "好的")
+	bad.good.Store(true)
+	ask("bad.example.cn.", false, 0, "还记着")
+	time.Sleep(420 * time.Millisecond)
+	ask("bad.example.cn.", true, 1, "到时间就查得到了")
+	ask("bad.example.cn.", true, 1, "查得到就不再记")
+	time.Sleep(600 * time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := logs.String(); !strings.Contains(s, "域名查不了：.cn 7 次；其中 3 次是刚查过、直接答的") || strings.Contains(s, "example") {
+		t.Error(s)
+	}
+}
+
+// 很快就有答复的失败、「没有这个名字」不记；手机没网时不数；迟到的答案一来就忘掉
+func TestVmnetDNSMemoSkips(t *testing.T) {
+	log.SetOutput(&bytes.Buffer{})
+	defer log.SetOutput(os.Stderr)
+	for _, e := range []error{errors.New("SERVFAIL"), vmNotFound("a")} {
+		r := vmTestResolver(&fakeSystem{err: e}, []string{"x"}, func(string) ([]net.IPAddr, error) { return nil, e })
+		_, _ = r.LookupIPAddr(context.TODO(), "a.example.")
+		if len(r.bad) != 0 {
+			t.Errorf("%v：不该记", e)
+		}
+	}
+	r := vmTestResolver(&fakeSystem{err: errors.New("x")}, nil, nil)
+	r.network = func() vmNet { return vmNet{offline: true} }
+	_, _ = r.LookupIPAddr(context.TODO(), "a.example.")
+	if len(r.failed) != 0 {
+		t.Error(r.failed)
+	}
+	sys := &fakeSystem{wait: 200 * time.Millisecond, ips: ip("198.51.100.1")}
+	r = vmTestResolver(sys, nil, nil)
+	r.total = 80 * time.Millisecond
+	if _, err := r.LookupIPAddr(context.TODO(), "a.example."); err == nil {
+		t.Fatal("该超时")
+	}
+	r.mu.Lock()
+	n := len(r.bad)
+	r.mu.Unlock()
+	time.Sleep(200 * time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n != 1 || len(r.bad) != 0 {
+		t.Error("迟到的答案来了要忘掉", n, r.bad)
+	}
+}
+
+func TestVmnetDNSKind(t *testing.T) {
+	for h, want := range map[string]string{"conn-service-cn-04.allawntech.com.": "allawntech.com", "api-cn.store.heytapmobi.com": "heytapmobi.com",
+		"notheytapmobi.com.": ".com", "www.google.cn.": ".cn", "localhost.": "别的", "a.verylongsuffixhere.": "别的"} {
+		if k := vmKind(h); k != want {
+			t.Errorf("%s：%s", h, k)
+		}
+	}
+	r := newVmResolver(nil)
+	for i, k := range []string{".a", ".b", ".c", ".d", ".e", ".f", ".g", ".h"} {
+		r.failed[k] = 10 - i
+	}
+	if s := r.tally(); s != ".a 10 次、.b 9 次、.c 8 次、.d 7 次、.e 6 次、.f 5 次、其余 7 次" {
+		t.Error(s)
 	}
 }

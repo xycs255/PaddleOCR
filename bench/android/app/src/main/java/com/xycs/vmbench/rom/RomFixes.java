@@ -62,6 +62,7 @@ final class RomFixes {
       {"com.oplus.cosa", "游戏助手，没有东西给它管，常驻"},
       {"com.heytap.accessory", "手机互联，没有蓝牙，起来就崩、又被拉起（真机日志）"},
       {"com.qualcomm.qti.workloadclassifier", "要用高通的性能库，起来就崩（真机日志）"},
+      {RomSlot.PORTAL_OVERLAY, "里面的地址手机的网络可能连不上，又盖过设置，虚拟机就一直以为没网（真机日志）。改用开机时手机试过能通的，检测照样是虚拟机自己去连"},
       {"/system_ext/etc/criticallog_config.xml", "系统服务读到它就去等一个高通的服务，两回、每回 5 秒（真机日志）"},
       {"/system/lib64/lib_oplus_security.so", "系统服务重来时，主线程经它等加密引擎 5 秒（真机日志）。只去掉等待，不补加密的内容"},
       {"/system_ext/bin/minidumpreader", "每次开机等一个没有的服务 5 秒，然后崩溃（真机日志）"},
@@ -104,6 +105,7 @@ final class RomFixes {
     props(l, From.MAKER, RomSlot.PROPS);
     for (String x : RomSlot.FEATURES_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "关掉功能 " + x, why(NAMES, x));
     components(l, From.MAKER, RomSlot.COMPONENTS_OFF);
+    add(l, Kind.APP, From.MAKER, RomSlot.PORTAL_OVERLAY, "", "停用厂商写死的联网检测地址", why(NAMES, RomSlot.PORTAL_OVERLAY));
     add(l, Kind.FILE, From.MAKER, "decouping_wallpaper/default/vm", "1", "壁纸用静态的", "默认壁纸是视频，这里只能用处理器解，进桌面就占几个核");
     for (String x : RomSlot.BLANK_FILES) add(l, Kind.FILE, From.MAKER, x, "", "把 " + x + " 换成空的", why(NAMES, x));
     if (lean) {
