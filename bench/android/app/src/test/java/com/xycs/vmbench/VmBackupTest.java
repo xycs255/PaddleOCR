@@ -88,6 +88,35 @@ public class VmBackupTest {
     assertEquals("ABCDEF12|Xiaomi|", n.ident.get(Identity.Field.SERIAL) + "|" + n.ident.get(Identity.Field.BRAND) + "|" + n.ident.get(Identity.Field.MODEL));
   }
 
+  /** Wi-Fi 跟着备份走；这部手机上已经有同名的就换新的（里面存着的旧网络记着，开机时忘掉）；改坏的不收 */
+  @Test public void wifiTravelsWithTheBackup() throws Exception {
+    st.editWifi(c, w -> {
+      w.ssid = "我家 5G";
+      w.had = "我家 5G";
+      w.meter = WifiSet.YES;
+      w.failed("那边没连上", 1, true);
+    });
+    byte[] z = export(null);
+    VmConfig n = imp(z);
+    assertNotEquals("我家 5G", n.wifi.ssid);
+    assertEquals("我家 5G", n.wifi.had);
+    st.delete(n);
+    st.editWifi(c, w -> w.renew());
+    n = imp(z);
+    // 序列号还是和这台重着，算同一部的复制品，也换新的
+    assertNotEquals("我家 5G", n.wifi.ssid);
+    st.delete(n);
+    c.ident = st.renumber(c.ident);
+    n = imp(z);
+    assertEquals("我家 5G" + WifiSet.YES + 0, n.wifi.ssid + n.wifi.meter + n.wifi.fails);
+    st.delete(n);
+    n = imp(head(z, "wifi", new JSONObject().put("ssid", "a\nb").put("bssid", "$(id)").put("mode", "eth")));
+    assertTrue(n.wifi.ssid.matches("Home-[0-9A-F]{4}") && WifiSet.goodBssid(n.wifi.bssid) && n.wifi.mode.equals(WifiSet.ETH));
+    st.delete(n);
+    n = imp(head(z, "wifi", JSONObject.NULL));
+    assertTrue(n.wifi.ssid.startsWith("Home-"));
+  }
+
   @Test public void roundTrip() throws Exception {
     byte[] z = export(null);
     VmBackup.read(new ByteArrayInputStream(z), null, null, null);

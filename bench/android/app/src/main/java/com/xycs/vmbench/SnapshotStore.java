@@ -255,6 +255,11 @@ final class SnapshotStore {
     c.root = j.optString("root", c.root);
     c.net = j.optBoolean("net", c.net);
     if (c.ident != null) c.ident.olderData();  // 编号不跟着快照走，和真手机一样
+    if (c.wifi != null) {
+      WifiSet w = c.wifi.copy();
+      w.olderData();
+      c.wifi = w;
+    }
     c.saveOrThrow();
     SparseFiles.syncDir(c.dir);
     if (!from.isEmpty()) VmStore.deleteTree(src);  // 只剩 meta.json 了

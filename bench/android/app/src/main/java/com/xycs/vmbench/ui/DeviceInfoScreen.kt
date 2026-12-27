@@ -34,7 +34,10 @@ fun DeviceInfoScreen(c: VmConfig) {
   val edit: ((Identity) -> Unit) -> Unit = { change ->
     val x = c.ident?.copy() ?: Identity.legacy(c.id)
     change(x)
+    val was = c.ident ?: Identity.legacy(c.id)
     c.ident = x
+    // 整套换的（不是只改一项）：Wi-Fi 的名字和热点地址也换
+    if (x.resetIds && listOf(Identity.Field.SERIAL, Identity.Field.MAC).all { was.get(it) != x.get(it) }) c.wifi = store.newWifi(c, c.wifi)
     c.save()
     rev++
   }
@@ -106,7 +109,7 @@ private fun NumberRows(x: Identity, f: IdentFacts, edit: ((Identity) -> Unit) ->
   }
 }
 
-private const val RENEW_NOTE = "序列号、网卡地址都会换新的，应用会当成换了一台手机，可能要重新登录。应用自己存的东西、登录过的账号不会变；想从头开始，用「恢复出厂」。"
+private const val RENEW_NOTE = "序列号、网卡地址、Wi-Fi 名字都会换新的，应用会当成换了一台手机，可能要重新登录。应用自己存的东西、登录过的账号不会变；想从头开始，用「恢复出厂」。"
 
 @Composable
 private fun MoreFields(x: Identity, open: Boolean, flip: () -> Unit, edit: ((Identity) -> Unit) -> Unit) = Column {

@@ -893,7 +893,9 @@ public final class VmEngine {
   /** 连同附加内核参数里自己写的序列号：现在的，和这次（上次）开机用的 */
   private Identity.Mask maskOf(VmConfig c) {
     if (c == null) return Identity.Mask.NONE;
-    return Identity.Mask.of(c.ident == null ? Identity.legacy(c.id) : c.ident, Identity.typedSerials(Arrays.asList((extraArgs() + " " + bootExtra).split("\\s+"))));
+    Set<String> also = new java.util.LinkedHashSet<>(Identity.typedSerials(Arrays.asList((extraArgs() + " " + bootExtra).split("\\s+"))));
+    if (c.wifi != null) also.addAll(c.wifi.secrets());
+    return Identity.Mask.of(c.ident == null ? Identity.legacy(c.id) : c.ident, also);
   }
 
   private void keep(String s) {
@@ -2357,7 +2359,7 @@ public final class VmEngine {
     String mac = c.ident == null ? null : c.ident.get(Identity.Field.MAC);
     if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
     else post("网络：这台关了网络");
-    NetDns dns = net != null ? NetDns.start(ctx, net) : null;
+    NetDns dns = netDns = net != null ? NetDns.start(ctx, net, this::phoneMeter) : null;
     try {
       // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
       // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
@@ -2371,7 +2373,7 @@ public final class VmEngine {
           if (dns != null) dns.stop();
           net.destroy();
           net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
-          dns = net != null ? NetDns.start(ctx, net) : null;
+          dns = netDns = net != null ? NetDns.start(ctx, net, this::phoneMeter) : null;
         }
         if (net != null) pickProbe();
         if (doctor == null) doctor = newDoctor(c);
@@ -2399,7 +2401,12 @@ public final class VmEngine {
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
-        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu, d, r);
+        String end;
+        try {
+          end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu, d, r);
+        } finally {
+          wifiEnded(c);
+        }
         // 自己试的不在这里接着开：回到 start() 末尾，那里会看手机热不热、App 在不在前台，日志也从头收
         if (lastExit != REBOOT_EXIT || stopping || trialStep != null || trialing(c) != null) return end;
         writeLog(end);
@@ -2436,6 +2443,7 @@ public final class VmEngine {
       }
     } finally {
       VmSound.vmStopped();
+      netDns = null;
       if (dns != null) dns.stop();
       if (net != null) net.destroy();
     }
@@ -2503,6 +2511,7 @@ public final class VmEngine {
             String l = "vmnet: " + line;
             writeLog(l);
             post(l);
+            if (line.contains("DHCP：给了虚拟机地址")) netLeased = true;
             int dns = line.indexOf("DNS：");
             if (dns >= 0 && !line.startsWith("手机网络", dns + 4)) {
               synchronized (netLock) {
@@ -2881,9 +2890,19 @@ public final class VmEngine {
     // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
     int lens = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
+    WifiSet air = netSock == null ? null : wifiPlan(c, gpuSelftest, doctor);
+    List<String> airArgs = air == null ? new ArrayList<>() : air.args();
+    opt.addAll(airArgs);
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
     // 没放进去的就当没有：不然虚拟机里列着传感器却永远没有数据
     leftOut = noRoom;
+    if (air != null && !java.util.Collections.disjoint(noRoom, airArgs)) {
+      cmd.removeAll(airArgs);
+      air = null;
+      wifiNo = "启动参数太长，放不下";
+    }
+    if (air != null) cmd.replaceAll(a -> a.startsWith("vec0:transport=bess,") ? a + ",wifi=1" : a);  // 内核（um_wifi）把这块网卡变成 wlan0；注册不成就还是 eth1
+    wifiStart(c, air);
     dev.start(c, guestApi, leftOut("vm.sensors") ? 0 : sensors);
     cam.start(c, leftOut("vm.camera") ? 0 : lens);
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
@@ -4814,6 +4833,7 @@ public final class VmEngine {
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
         if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
         identBooted(c);
+        wifiBooted();
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
         failedGone();
@@ -5203,11 +5223,199 @@ public final class VmEngine {
       toast("正在自检，等它结束再做网络诊断");
       return;
     }
-    send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
+    send("echo ==网络诊断==; ip -4 -o addr | grep -v ' lo '; "
         + "dumpsys connectivity | grep -E \"Active default network\"; "
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
         + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
         + "echo ==网络诊断结束==");
+  }
+
+  // ---- 虚拟机里的 Wi-Fi（步骤在 GuestWifi） ----
+
+  /** 这次开机的 Wi-Fi；用以太网、没开机是 null */
+  private volatile GuestWifi wifi;
+  /** 选的是 Wi-Fi、这次却没用上的原因；没有是空串 */
+  private volatile String wifiNo = "";
+  /** 上次带着它没开到桌面，这次特意不带 */
+  private boolean wifiSkipped;
+  private volatile NetDns netDns;
+  /** 手机现在的网络按流量计费 */
+  private volatile boolean phoneMetered;
+  /** 这次开机里网络程序给过虚拟机地址 */
+  private volatile boolean netLeased;
+  private final Object wifiNap = new Object();
+
+  private void phoneMeter(boolean metered) {
+    phoneMetered = metered;
+    GuestWifi w = wifi;
+    if (w == null) return;
+    w.phone(metered);
+    wifiPoke();
+  }
+
+  private void wifiPoke() {
+    synchronized (wifiNap) {
+      wifiNap.notifyAll();
+    }
+  }
+
+  /**
+   * 这次开机用 Wi-Fi 就返回那一份设置；不用是 null，原因在 wifiNo。
+   * 不看 {@link BootDoctor#once}：厂商系统每次都是那样开的。
+   */
+  private WifiSet wifiPlan(VmConfig c, boolean selftest, BootDoctor d) {
+    wifiNo = "";
+    wifiSkipped = false;
+    WifiSet w = store.wifi(c);
+    if (!w.wanted(store.wifiByDefault(c), store.wifiApi(c))) return null;
+    mask = maskOf(c);  // 名字可能是刚生成的
+    if (w.gaveUp(appCode())) wifiNo = "连续 " + WifiSet.TRIES + " 次开机没连上 Wi-Fi（" + w.why + "）";
+    else if (w.skip) {
+      wifiNo = "上次带着 Wi-Fi 没开到桌面，这次先不带";
+      wifiSkipped = true;
+      store.editWifi(c, x -> x.skip = false);
+    } else if (selftest || comparing() || trialBoot) wifiNo = "这是测试用的开机";  // 远程实验室开的照样带：就是要看平常的样子
+    else if (!d.off.isEmpty()) wifiNo = BootDoctor.TAG + "这次没带 Wi-Fi";
+    if (wifiNo.isEmpty()) return w.copy();
+    note(GuestWifi.TAG + "这次用以太网，" + wifiNo);
+    return null;
+  }
+
+  private void wifiStart(VmConfig c, WifiSet w) {
+    netLeased = false;
+    if (w == null) {
+      wifi = null;
+      return;
+    }
+    final GuestWifi[] me = new GuestWifi[1];
+    me[0] = new GuestWifi(w, store.wifiApi(c), appCode(), phoneMetered, new GuestWifi.Io() {
+      @Override
+      public GuestShell.Res run(String script, long ms) throws IOException {
+        return guest.run(script, ms);
+      }
+
+      @Override
+      public void send(String line) {
+        VmEngine.this.send(line);
+      }
+
+      @Override
+      public boolean alive() {
+        return wifi == me[0] && vm != null && !stopping && !shuttingDown && (rebootReqAt == 0 || SystemClock.elapsedRealtime() - rebootReqAt >= 90000);
+      }
+
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+
+      @Override
+      public void nap(long ms) throws InterruptedException {
+        synchronized (wifiNap) {
+          if (wifi == me[0]) wifiNap.wait(Math.max(1, ms));
+        }
+      }
+
+      @Override
+      public boolean leased() {
+        return netLeased;
+      }
+
+      @Override
+      public void meter(boolean on) {
+        NetDns d = netDns;
+        if (d != null) d.say("metered " + (on ? 1 : 0));
+      }
+
+      @Override
+      public void edit(java.util.function.Consumer<WifiSet> change) {
+        store.editWifi(c, change);
+      }
+
+      @Override
+      public String keep() throws IOException {
+        try (GuestShell.Task t = guest.open()) {
+          BootLoader.copyAsset(ctx, "vmclip.jar", t.file("j.jar"));
+          GuestShell.Res r = t.exec(GuestWifi.KEEP, 40_000, null);
+          String s = r.outText() + " " + r.errText();
+          return LogDigest.cut(s.trim().replaceAll("\\s+", " "), 160);
+        }
+      }
+
+      @Override
+      public void note(String s) {
+        VmEngine.this.note(s);
+      }
+
+      @Override
+      public void changed() {
+        VmEngine.this.changed();
+      }
+    });
+    wifi = me[0];
+    note(GuestWifi.TAG + "这次开机用 Wi-Fi（模拟的，走手机现在的网络）");
+  }
+
+  private void wifiBooted() {
+    GuestWifi w = wifi;
+    if (w == null) return;
+    Thread t = new Thread(() -> {
+      try {
+        w.run();
+      } catch (InterruptedException ignored) {
+      }
+    }, "vm-wifi");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** 内核进程结束了。带着 Wi-Fi 自己死在桌面之前、或者死在连的时候，算没连上一次；你关的、手机杀的不算 */
+  private void wifiEnded(VmConfig c) {
+    GuestWifi w = wifi;
+    wifi = null;
+    wifiPoke();
+    if (w == null && !wifiSkipped) return;
+    BootVerdict v = verdict;
+    if (stopping || shuttingDown || rebootReqAt != 0 || hostKilled || lastExit < 0 || lastExit == 137 || lastExit == 9 || v != null && v.kind == BootVerdict.Kind.ASKED) return;
+    boolean desk = stage >= DONE;
+    if (w == null) {
+      if (!desk) store.editWifi(c, WifiSet::again);  // 不带也开不到桌面：上次那笔不是 Wi-Fi 的错
+      wifiSkipped = false;
+      return;
+    }
+    if (desk && w.state != GuestWifi.State.JOINING) return;
+    store.editWifi(c, x -> {
+      x.failed(desk ? "连的时候虚拟机自己停了" : "带着它没开到桌面", appCode(), false);
+      x.skip = !desk;
+    });
+  }
+
+  /** 设置页「联网方式」下面那行：开着时是现在怎样，没开时是上次的问题；没什么可说的是空串。要读文件，别在界面线程的重组里调 */
+  String wifiSay(VmConfig c) {
+    WifiSet s = store.wifi(c);
+    boolean want = s.wanted(store.wifiByDefault(c), store.wifiApi(c));
+    if (isRunning(c)) {
+      GuestWifi w = wifi;
+      if (w != null) return want ? w.state.text : "下次开机改用以太网";
+      if (want) return wifiNo.isEmpty() ? "下次开机改用 Wi-Fi" : "这次用的是以太网：" + wifiNo;
+    }
+    if (!want) return "";
+    if (s.gaveUp(appCode())) return "连续 " + WifiSet.TRIES + " 次开机没连上（" + s.why + "），改用以太网了";
+    return s.fails > 0 ? "上次开机没连上（" + s.why + "），下次再试" : "";
+  }
+
+  /** 改了「按流量计费」：开着的这台当场就改 */
+  void wifiMeter(VmConfig c, String meter) {
+    GuestWifi w = isRunning(c) ? wifi : null;
+    if (w == null) return;
+    w.meter(meter);
+    wifiPoke();
+  }
+
+  /** 改用了以太网、可以点「再试一次」 */
+  boolean wifiGaveUp(VmConfig c) {
+    WifiSet s = store.wifi(c);
+    return s.wanted(store.wifiByDefault(c), store.wifiApi(c)) && s.gaveUp(appCode());
   }
 
   // ---- 一键自检 ----
@@ -5919,6 +6127,12 @@ public final class VmEngine {
       @Override
       public Object[] identity(GuestShell.Tick tick) throws IOException {
         return identTest(tick);
+      }
+
+      @Override
+      public Object[] wifi() throws IOException {
+        GuestWifi w = wifi;
+        return w != null ? w.check() : new Object[] {SelfCheck.SKIP, !c.net ? "这台没开网络" : wifiNo.isEmpty() ? "这台用的是以太网" : "这次用的是以太网：" + wifiNo};
       }
 
       @Override

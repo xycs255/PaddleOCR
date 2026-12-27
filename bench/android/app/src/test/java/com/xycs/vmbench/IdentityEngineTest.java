@@ -43,6 +43,8 @@ public class IdentityEngineTest {
     script("libvmnet.so", "echo \"$*\" >>" + lib + "/net\necho \"vmnet: args $*\"\n: >\"$1\"\nexec sleep 60");
     e = VmEngine.get(RuntimeEnvironment.getApplication());
     c = store.create("主力机");
+    c.wifi.mode = WifiSet.ETH;  // Wi-Fi 多出来的参数在 WifiEngineTest 里看，这里只看手机信息
+    c.save();
     VmGfx.setForTest(0, "");
   }
 

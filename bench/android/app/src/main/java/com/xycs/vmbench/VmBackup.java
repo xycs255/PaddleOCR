@@ -75,6 +75,12 @@ final class VmBackup {
       return a == null ? null : a.toString();
     }
 
+    /** Wi-Fi 的名字这些；旧备份里没有，返回 null。读的时候每一项都重新查过 */
+    WifiSet wifi() {
+      JSONObject w = o.optJSONObject("wifi");
+      return w == null ? null : WifiSet.load(w);
+    }
+
     /** 手机信息；旧备份里没有，返回 null。备份谁都能改，读的时候每一项都重新查过 */
     Identity ident() {
       JSONObject i = o.optJSONObject("ident");
@@ -130,6 +136,11 @@ final class VmBackup {
         Identity id = c.ident.forCopy();
         if (snap != null) id.olderData();
         o.put("ident", id.json());
+      }
+      if (c.wifi != null) {
+        WifiSet w = c.wifi.copy();
+        if (snap != null) w.olderData();
+        o.put("wifi", w.json());
       }
       z.putNextEntry(new ZipEntry(HEAD));
       z.write(SnapshotStore.bytes(o));

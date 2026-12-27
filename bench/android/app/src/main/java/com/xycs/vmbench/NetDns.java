@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -14,6 +15,7 @@ import java.util.List;
 
 /**
  * 把手机当前网络的 DNS 服务器告诉网络程序（libvmnet.so）：它先问手机系统的解析器，不行就直接问这几个（android/net/dns_patch.go）。
+ * 顺带看它按不按流量计费，变了告诉 meter（虚拟机里的 Wi-Fi 要跟着标，{@link GuestWifi}）。
  * 每次换网络送一行「dns 地址,地址」到它的标准输入。没有网络送「-」；手机指定了私人 DNS（严格模式）送「private」，不能绕开它用明文查。
  */
 final class NetDns {
@@ -28,7 +30,7 @@ final class NetDns {
   }
 
   /** 开始盯着；拿不到网络服务也没关系，网络程序就只问系统解析器。返回的东西在网络程序结束时 stop */
-  static NetDns start(Context ctx, Process net) {
+  static NetDns start(Context ctx, Process net, java.util.function.Consumer<Boolean> meter) {
     NetDns d = new NetDns(ctx.getSystemService(ConnectivityManager.class), net.getOutputStream());
     if (d.cm == null) return d;
     try {
@@ -40,6 +42,11 @@ final class NetDns {
           }
 
           @Override
+          public void onCapabilitiesChanged(Network n, NetworkCapabilities p) {
+            meter.accept(metered(p));
+          }
+
+          @Override
           public void onLost(Network n) {
             d.send("dns -");
           }
@@ -47,6 +54,7 @@ final class NetDns {
         d.cm.registerDefaultNetworkCallback(d.cb);  // 注册完马上会报一次现在的网络
       } else {
         d.send(line(d.cm.getLinkProperties(d.cm.getActiveNetwork())));
+        meter.accept(d.cm.isActiveNetworkMetered());
       }
     } catch (RuntimeException e) {
       d.cb = null;  // 回调太多、系统服务出错：只是少一条路
@@ -62,6 +70,12 @@ final class NetDns {
       cm.unregisterNetworkCallback(c);
     } catch (RuntimeException ignored) {
     }
+  }
+
+  /** 安卓 11 起运营商能说「这会儿不限流量」（5G），那也不算 */
+  static boolean metered(NetworkCapabilities p) {
+    return !p.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        && !(Build.VERSION.SDK_INT >= 30 && p.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
   }
 
   private static String line(LinkProperties p) {
@@ -91,6 +105,11 @@ final class NetDns {
   private synchronized void send(String line) {
     if (line.equals(last)) return;
     last = line;
+    say(line);
+  }
+
+  /** 直接送一行，不管和上次一不一样 */
+  synchronized void say(String line) {
     try {
       to.write((line + "\n").getBytes(StandardCharsets.UTF_8));
       to.flush();
