@@ -175,8 +175,7 @@ public class LoopEngineTest {
     assertNotNull(e.store.prefs().getString("accelBooting", null));
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5));
     until("说清楚崩在哪儿", () -> e.status.contains("libdemo.so"));
-    assertNull(e.store.prefs().getString("gpuBooting", null));
-    assertNull(e.store.prefs().getString("accelBooting", null));
+    until("都没有嫌疑", () -> e.store.prefs().getString("gpuBooting", null) == null && e.store.prefs().getString("accelBooting", null) == null);
     assertTrue(new File(lib, "kill").createNewFile());
     stopped();
     assertEquals(1, boots());
@@ -197,7 +196,7 @@ public class LoopEngineTest {
     until("看出是反复退出", () -> e.status.contains("反复退出（4 次）"));
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5));
     until("说清楚下次怎么开", () -> e.status.contains("关掉再开机时会先用：不带同址加速"));
-    assertNull(e.store.prefs().getString("gpuBooting", null));
+    until("直通没有嫌疑", () -> e.store.prefs().getString("gpuBooting", null) == null);  // 话先说，标记随后才清
     assertNotNull("App 这时没了，加速还有嫌疑", e.store.prefs().getString("accelBooting", null));
     e.shutdown();
     stopped();

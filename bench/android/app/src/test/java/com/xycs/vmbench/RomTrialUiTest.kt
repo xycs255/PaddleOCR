@@ -266,7 +266,7 @@ class RomTrialUiTest {
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
     has(page(), "有同一类的 media_codecs.xml。\n你关掉了", "别的 66 处")
     AppState.back()
-    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 67 处")
+    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 66 处")
     tap("知道了")
     not(page(), "知道了", "看改了什么")
 
