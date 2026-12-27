@@ -54,6 +54,9 @@ final class VmGfx {
   // 虚拟机那边收到多少画面缓冲的更新（v150）。同样可能没有
   private static native String nativeCamStats();
 
+  /** 着色器编了几个、花了多久、存下的二进制读回来成没成（vmgfx.h）。老的渲染器库没有，会抛 UnsatisfiedLinkError */
+  private static native String nativeShaderStats();
+
   // 跟着手机的 vsync、直接送显时截图（v161）。同样可能没有
   private static native int nativeVsync(long deadline, long period);
 
@@ -296,6 +299,17 @@ final class VmGfx {
     if (!loaded) return "";
     try {
       String s = nativeCamStats();
+      return s == null ? "" : s.trim();
+    } catch (UnsatisfiedLinkError e) {
+      return "";
+    }
+  }
+
+  /** 着色器的账（从虚拟机上次连上渲染器起），一两行，开头都是「着色器」；没有是空串 */
+  static String shaderStats() {
+    if (!loaded) return "";
+    try {
+      String s = nativeShaderStats();
       return s == null ? "" : s.trim();
     } catch (UnsatisfiedLinkError e) {
       return "";

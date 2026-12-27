@@ -286,6 +286,10 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
 
 `gfx/build.sh host|android` 拉取固定版本的 gfxstream、打上 `gfxstream-android.patch`（让 CMake 支持以 Android 为主机），编译。
 
+着色器（v169，手机上没跑过）：诊断摘要的「着色器」一节是手机驱动编了几个、链接几次、花了多少毫秒，应用存下的程序二进制读回来成没成、为什么（`gfx/vmshader.h`）。
+读代码得出：应用冷启动读回自己存的二进制时，渲染器一直答「没链接成」，每次都从源码重编。**不要直接打开 `GlProgramBinaryLinkStatus`**：安卓 14 的底座会花屏，15 的视频会采错，16 以上开了也没人来读；
+每种的原因写在 `gfx/vmshader.h` 开头。
+
 ## 网络
 
 手机上没有 root，建不了 tap 网卡，所以和模拟器的 slirp 一样在用户态做 NAT：

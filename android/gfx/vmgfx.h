@@ -54,6 +54,10 @@ int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, c
 // 「；取回 N 次 N MB，平均 N.N ms，最长 N ms，没等到 N」（老内核不会送：「；内核不会送回」，那时别的都算「没有内容」）。
 // 从最近一台虚拟机连上起累计，取了不清零。返回写入长度，放不下返回 -1
 int vmgfx_cam_stats(char* out, int size);
+// 「着色器：……」一行文字（UTF-8）：手机驱动编了几个着色器、链接几次、花了多少毫秒，客户机存下的程序二进制读回来成没成、为什么
+// （vmshader.h）。连上超过一分钟的，换行以后再有「着色器（连上后头一分钟）：……」。
+// 从最近一台虚拟机连上起累计，取了不清零；还没编过是空串。返回写入长度，放不下返回 -1（2 KB 够）
+int vmgfx_shader_stats(char* out, int size);
 // 虚拟基带：给 15 位的 IMEI 就开，NULL 或空的就关（一开始是关的）。对下一台连上的虚拟机生效，连着的不变。
 // 返回 0；号码不对（要 15 位、校验位对、不全是 0）返回 -EINVAL，这时算关。日志里不写号码
 int vmgfx_set_modem(const char* imei);
