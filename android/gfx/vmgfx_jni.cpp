@@ -167,6 +167,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeSlides(JN
     return env->NewStringUTF(buf);
 }
 
+// 第一个字符是 vmgfx_ctx_wait 返回的数，后面是它填的
+extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeCtxWait(JNIEnv* env, jclass, jint timeoutMs) {
+    char buf[8192];  // 只有 ASCII；一个进程一行，不到 60 字节
+    buf[0] = (char)('0' + vmgfx_ctx_wait(timeoutMs, buf + 1, sizeof(buf) - 1));
+    return env->NewStringUTF(buf);
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativePaintWindow(JNIEnv*, jclass) { return vmgfx_paint_window(); }
 
 // 缓冲服务（/dev/vmbuf 的宿主一端），见 vmgfx.h

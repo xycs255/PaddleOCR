@@ -353,6 +353,7 @@ public final class RomSlot {
     if (lean) for (String p : LEAN_PROPS) b.append("prop ").append(p).append('\n');
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
+    for (String f : DISPLAY_OFF) b.append("feature-off ").append(DISPLAY_TABLE).append(' ').append(f).append('\n');
     if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
     if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(off(APPS_OFF)).append('\n');
     b.append("file /mnt/vendor/my_company/etc/config/com.vm.net.xml ").append(off(new String[] {PORTAL_OVERLAY})).append('\n');
@@ -409,12 +410,23 @@ public final class RomSlot {
    */
   static final String[] FEATURES_OFF = {
       "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support",
-      // 不要加 oplus.software.display.colormode_support：设置、SystemUI、护眼都看它。也不用加 sharpness_switch：它只藏掉设置里的开关，
-      // 系统服务每次开机照样把清晰度交给画面合成，那边记下就回，不等（v159 日志 19:56:22.263）
+      // 不要加 oplus.software.display.colormode_support：设置、SystemUI、护眼都看它。sharpness_switch 加了也没有用：它只藏掉设置里的开关，
+      // 系统服务每次开机照样把清晰度打开。清晰度要在画面合成自己的表里关，见 DISPLAY_OFF
       // 手机之间用蓝牙直接通话。我们没有蓝牙，电话进程一建它就碰到空的蓝牙适配器，剩下半个对象
       "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support",
       // 虚拟基带：com.oplus.subsys 里的 DmtpClient 每 3 秒找一次 IDmtpService，没有次数上限；它只看这个特性，为假就不建线程。那个包不能停，别人在等它
       "oplus.software.radio.virtualmodem_support"};
+
+  /** 画面合成（surfaceflinger）开机时照这份表决定装哪些功能。rom.h 只认这一份（ROM_FEATURES），改了两边一起改 */
+  static final String DISPLAY_TABLE = "/my_product/vendor/etc/multimedia_display_feature_config.xml";
+
+  /**
+   * 在那份表里关掉的。清晰度（Sharpness）：离开它名单上的应用（YouTube、抖音这些）的播放画面时，不管之前开没开成，都要去找高通屏幕的颜色服务
+   * IDisplayColorFeature，用的是「一直等到有」的那种找法，所以从那一刻等到关机（v168 日志 18:22:24.860 起，每秒一回）。等的是厂商自己的
+   * 四个后台线程之一，不挡合成，但排在同一个线程上的别的显示功能也跟着停。它调的是真机屏幕的硬件，这里关了没有损失。
+   * 表里没有这一项的（PLR110 就没有）、本来就关着的，vinit 看了内容就不动。
+   */
+  static final String[] DISPLAY_OFF = {"Sharpness"};
 
   /**
    * 要停掉的组件：「包名 类名」。虚拟机里用不上，一起来就崩、过一会儿又被拉起来（EapConfigReceiver 在 v165 日志里崩过：空的蓝牙适配器）。包本身留着，别处还要用。

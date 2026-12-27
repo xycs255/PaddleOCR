@@ -136,6 +136,13 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   done
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
+  mkdir "$T/full"
+  ninja -C "$W/build-host" fake_egl > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
+  ln -s "$W/build-host/libfake_egl.so" "$T/full/libEGL.so"
+  echo "== 送显：窗口接上时图形上下文用完了"
+  env DISPLAY=:$XN LIBGL_ALWAYS_SOFTWARE=1 vblank_mode=0 LP_NUM_THREADS=1 LD_LIBRARY_PATH="$T/full" timeout 120 "$W/build-host/present_gl_test" full \
+    > "$T/full.out" 2> "$T/full.err" || { grep -a '^失败' "$T/full.err" || tail -30 "$T/full.err"; exit 1; }
+  grep -a '^present_gl_test' "$T/full.err"
   echo "== 送显：安卓 10 以前（没有 ASurfaceControl）"; present noapi fail LD_LIBRARY_PATH="$T/noandroid"
   [ "${1:-}" = present ] && exit 0
 else
@@ -159,10 +166,10 @@ for t in cam_gl_test fetch_gl_test; do
   done
   cam ${t}_asan old "" ""
 done
-# 手机建不出图形上下文、切不过去、用完：off = 和原来一样（应用查到 0），on = 不再是 0
+# 手机建不出图形上下文、切不过去、用完：off = 和原来一样（应用查到 0），on = 不再是 0；v168 = 只重试，手机只给 32 个时会建不出来，on = 请后台的让出来
 mkdir "$T/egl"
 ln -s "$W/build-host/libfake_egl.so" "$T/egl/libEGL.so"
-for m in off on; do cam ctx_gl_test $m "$T/egl" ""; done
+for m in off v168 on; do cam ctx_gl_test $m "$T/egl" ""; done
 cam ctx_gl_test_asan on "$T/egl" ""
 cam ctx_gl_test on "$T/egl" 4
 # 着色器记账：数对不对、读不回来时重编的画面对不对；truth = 打开 GlProgramBinaryLinkStatus

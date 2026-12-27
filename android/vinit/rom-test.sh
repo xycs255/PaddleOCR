@@ -94,6 +94,29 @@ put "$I/ovreg/app/R/r" 'R\n'; put "$I/ovreg/app/Same/v" 'region\n'; put "$I/ovre
 put "$I/ovprod/app/M/m" 'M\n'; put "$I/ovprod/app/Same/v" 'my\n'; put "$I/ovprod/only/m" 'M\n'; put "$I/ovprod/file" 'x'; ln -s /dev/r/canary "$I/ovprod/evil"; ln -s /vendor/etc "$I/ovprod/vlink"
 LONG=""; for i in $(seq 30); do d="long/$i$(printf 'x%.0s' $(seq 150))"; mkdir -p "$I/ovprod/$d"; LONG+="/my_product/$d:"; done
 put "$I/ovprod/product_overlay/etc/permissions/a.xml" 'my\n'; put "$I/ovprod/product_overlay/media/audio/ui/u" 'my\n'
+# 高通性能库的替身、画面合成的功能表：另备几份，别的用例里一个字都不多
+cp -a "$I/sys" "$I/sysq"; put "$I/sysq/system/framework/QPerformance.jar" 'jar\n'; put "$I/sysq/system/lib64/libcompiler_rt.so" 'rt\n'
+cp -a "$I/sysq" "$I/sysqnors"; put "$I/sysqnors/system/build.prop" 'ro.build.version.sdk=36\nconfig.disable_renderscript=true\n'
+cp -a "$I/ext" "$I/extq"; put "$I/extq/lib64/libqti_performance.so" 'qti\n'
+FX=vendor/etc/multimedia_display_feature_config.xml
+mkdir -p "$I"/{feat,featoff,featodd}/vendor/etc
+cat > "$I/feat/$FX" <<'X'
+<?xml version="1.0" encoding="UTF-8"?>
+<filter-conf><version>1</version>
+    <!-- <feature name="Sharpness" enable="1"/> -->
+    <features>
+        <feature name="Sharpness2" enable="1"/>
+        <feature myname="Sharpness" name="Other" enable="1"/>
+        <feature name="Sharpness" enable="1">
+            <scene name="Sharpness" enable="1"/>
+        </feature>
+        <feature name="curtain" enable="1">a</feature>
+    </features>
+</filter-conf>
+X
+sed 's/name="Sharpness" enable="1">/name="Sharpness" enable="0">/' "$I/feat/$FX" > "$I/featoff/$FX"
+sed 's/name="Sharpness" enable="1">/name="Sharpness" enable="yes">/' "$I/feat/$FX" > "$I/featodd/$FX"
+img sysq ext4; img sysqnors ext4; img extq erofs; img feat erofs; img featoff erofs; img featodd erofs
 img prodov erofs; img ovreg erofs; img ovprod erofs
 img sys ext4; img vendor ext4; img vndksrc ext4; img my_stock ext4; img company ext4
 for i in product ext ext34 ext0 my_product company0 extevil vendorevil compevil; do img $i erofs; done
@@ -113,6 +136,7 @@ run() {
         cp "$T/cmdline" "$T/i/vndksrc/system/apex/com.android.vndk.current.apex" "$T/r/r/"; mv "$T/r/r/com.android.vndk.current.apex" "$T/r/r/want.apex"
         [ ! -e "$T/plan" ] || cp "$T/plan" "$T/r/r/"
         mkdir "$T/r/r/bpf"; [ "$w" = soc-none ] || { echo x > "$T/r/r/bpf/romsoc"; chmod 755 "$T/r/r/bpf/romsoc"; }
+        [ "$w" = perf-noshim ] || echo shim > "$T/r/r/vmqperf.so"
         echo secret > "$T/r/r/secret"; echo "<manifest type=\"framework\">
 </manifest>" > "$T/r/r/secret.xml"
         mknod "$T/r/null" c 1 3
@@ -256,6 +280,41 @@ printf 'vmrom 1\nprop ro.soc.model=vsoc_arm64\nend\n' > "$T/plan"
 soc soc "" " on" bpfloader
 soc soc-off "vm.rom.soc=0" " off" ""
 soc soc-none "" " 放不了程序（errno 2），没加" ""
+
+echo "== 高通性能库的替身"
+printf 'vmrom 1\nend\n' > "$T/plan"
+perf() {  # 哪一种 启动参数 system system_ext 日志里说的
+    local ARGS="$2"
+    expect "$1" 0 "system=$3 vendor=vendor system_ext=$4 product=product"
+    if [ "$(sed -n 's/^vinit: rom perf //p' "$T/log")" = "$5" ]; then ok "[$1] ${5:-一个字都不提}"; else no "[$1] 日志：$(grep 'rom perf' "$T/log")"; fi
+}
+NOPE="：没有性能库的替身，冷启动应用时系统服务可能崩"
+perf perf "" sysq extq "ok"
+perf perf-off "vm.rom.perf=0" sysq extq "off"
+perf perf-noshim "" sysq extq "skipped（没带 vmqperf.so）$NOPE"
+perf perf-noqti "" sysq ext "skipped（没有 libqti_performance.so）$NOPE"
+perf perf-nors "" sysqnors extq "skipped（这个系统不载入 compiler_rt）$NOPE"
+perf perf-fail "" sysq extq "skipped（Input/output error）$NOPE"
+
+echo "== 画面合成的功能表"
+FP=/my_product/$FX
+printf 'vmrom 1\ndisk my_product /mnt/vendor/my_product\nbind /mnt/vendor/my_product /my_product\nfeature-off %s Sharpness\nend\n' "$FP" > "$T/plan"
+feature() {  # 哪一种 启动参数 my_product 日志里说的
+    local ARGS="$2" want="$I/$3/$FX"
+    expect "$1" 0 "$MAIN my_product=$3"
+    if [ "$(sed -n 's/^vinit: rom \([a-z]*\) feature-off /\1 /p' "$T/log")" = "$4" ]; then ok "[$1] $4"; else no "[$1] 日志：$(grep 'feature-off' "$T/log")"; fi
+    [ "$1" != feature ] || want="$I/featoff/$FX"   # 只差那一个字符
+    if diff "$want" <(sed '1,/^FEATURE$/d; /^  \(ok  \|FAIL\)/d' "$T/log") > "$T/diff"; then ok "[$1] 内容"; else no "[$1] 内容"; cat "$T/diff"; fi
+}
+feature feature "" feat "ok $FP Sharpness"
+feature feature-keep "vm.rom.feature=0" feat "ok $FP Sharpness 启动参数说不关"
+feature feature-was "" featoff "ok $FP Sharpness 本来就关着"
+feature feature-odd "" featodd "warn $FP Sharpness 写法不认识，没有动"
+sed -i 's/ Sharpness$/ Nobody/' "$T/plan"
+feature feature-none "" feat "ok $FP Nobody 表里没有，不用关"
+sed -i 's/ Nobody$/ Sharpness/' "$T/plan"
+expect bg-nofeature 0 "$MAIN my_product=my_product"
+if grep -q "rom ok feature-off $FP Sharpness 没有这份表，不用关" "$T/log"; then ok "[feature] 没有这份表"; else no "[feature] 没有这份表"; fi
 
 echo "== 已经有的、没有的"
 printf 'vmrom 1\n%s\nvendor-ndk 34\nend\n' "$APEX" > "$T/plan"

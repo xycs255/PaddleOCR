@@ -1,6 +1,7 @@
 // 手机建不出图形上下文、切不过去时，客户机的应用看到什么：真的 vmgfx + gfxstream + Mesa，这里当虚拟机，假的 libEGL（fake_egl.cpp）造失败。
 // 真机上见过：建上下文失败被渲染器吞掉，应用以为成功了，glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS) 却是 0，Skia 建第一张纹理时就崩。
-// 由 check-gfx.sh 运行。ctx_gl_test [off]：off = VMGFX_CTX_GUARD=0，和原来一样（失败变成 0），证明这些失败造得出来
+// 由 check-gfx.sh 运行。ctx_gl_test [on|off|v168]：off = VMGFX_CTX_GUARD=0，和原来一样（失败变成 0），证明这些失败造得出来；
+// v168 = VMGFX_CTX_SAVE=0，只重试，不等、不收、不省，证明「手机只给 32 个」时真的会建不出来
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -73,9 +74,12 @@ struct Vm {
         std::lock_guard<std::mutex> l(tx);
         if (write(fd, b.data(), b.size()) != (ssize_t)b.size()) perror("write");
     }
-    uint32_t open(const char* name) {
+    // 新内核（补丁 0196）打开时带上是哪个进程：pid 和 16 字节的名字
+    uint32_t open(const char* name, uint32_t pid = 0, const char* comm = "") {
         const uint32_t id = next++;
-        msg(id, kOpen, ""), msg(id, kData, std::string(name) + std::string(1, '\0'));
+        char who[16] = "";
+        snprintf(who, sizeof(who), "%s", comm);
+        msg(id, kOpen, pid ? bytes({pid}) + std::string(who, 16) : ""), msg(id, kData, std::string(name) + std::string(1, '\0'));
         return id;
     }
     std::string wait(uint32_t id, size_t n) {
@@ -91,8 +95,8 @@ struct Vm {
 struct Proc {
     Vm& vm;
     uint32_t pp, gl;
-    explicit Proc(Vm& vm) : vm(vm) {
-        pp = vm.open("pipe:GLProcessPipe");
+    explicit Proc(Vm& vm, uint32_t pid = 0, const char* comm = "") : vm(vm) {
+        pp = vm.open("pipe:GLProcessPipe", pid, comm);
         vm.msg(pp, kData, bytes({100}));
         const std::string puid = vm.wait(pp, 8);
         CHECK(puid.size() == 8);
@@ -183,15 +187,162 @@ static std::string slurp(const std::string& f) {
     std::ifstream i(f);
     return std::string(std::istreambuf_iterator<char>(i), {});
 }
+static std::string status() {
+    char b[8192];
+    vmgfx_ctx_wait(0, b, sizeof(b));
+    return b;
+}
+static int num(const std::string& s, const std::string& w) {  // 「w 」后面的数
+    const size_t p = (" " + s).find(" " + w + " ");
+    return p == std::string::npos ? -1 : atoi(s.c_str() + p + w.size() + 1);
+}
 static int count(const std::string& s, const char* w) {
     int n = 0;
     for (size_t p = 0; (p = s.find(w, p)) != std::string::npos; p += strlen(w)) n++;
     return n;
 }
 
+// 手机只给 32 个（v168 在主力机上 6 次都是这样）。64 个应用来来去去，同时最多 14 个活着，每个两个上下文；有的退出，有的只是切到后台：
+// 不画了，上下文还占着。真的虚拟机里由 App 请系统 send-trim-memory，应用的画图线程自己销毁；这里照着做：
+// 有人催才放，老的先放，正在用的（最后 4 个）不动。回到前台再建
+template <class Live>
+static void limit32(Vm& vm, FakeEgl& f, Live live, int (*liveNow)(), int base, bool saves, int units) {
+    struct UiApp {
+        Proc p;
+        uint32_t c[2] = {}, s;
+        std::mutex lock;  // 画图的线程和来收的线程，真的里面是同一条线程排队
+        explicit UiApp(Vm& vm, int i) : p(vm, 1000 + i, ("app" + std::to_string(i)).c_str()), s(p.surface()) {}
+        bool draw(int units) {
+            std::lock_guard<std::mutex> l(lock);
+            for (auto& x : c)
+                if (!x && !(x = p.context())) return false;
+            return p.current(c[1], s) == 1 && p.texture() && p.current(c[0], s) == 1 && p.get(kMaxTex) == units && p.texture() && p.error() == 0;
+        }
+        void die() {
+            std::lock_guard<std::mutex> l(lock);
+            p.exit();
+        }
+        int trim() {
+            std::unique_lock<std::mutex> l(lock, std::try_to_lock);
+            if (!l || !p.gl) return 0;  // 刚回到前台，或者死了
+            p.current(0, 0);
+            int n = 0;
+            for (auto& x : c)
+                if (x) p.tell(OP_rcDestroyContext, {x}), x = 0, n++;
+            p.error();
+            return n;
+        }
+    };
+    std::mutex lock;
+    std::deque<std::shared_ptr<UiApp>> apps;
+    std::atomic<bool> done{false};
+    std::atomic<int> asked{0}, waited{0}, gave{0};
+    std::thread relief;
+    f.limit = 32;
+    if (saves) {
+        relief = std::thread([&] {  // CtxRelief.java 做的事
+            char b[8192];
+            while (!done) {
+                const int want = vmgfx_ctx_wait(200, b, sizeof(b));
+                if (!want) continue;
+                (want == 2 ? waited : asked)++;
+                usleep(want == 2 ? 300000 : 700000);  // 在虚拟机里跑脚本要这么久
+                std::vector<std::shared_ptr<UiApp>> back;
+                {
+                    std::lock_guard<std::mutex> l(lock);
+                    for (size_t i = 0; i + 4 < apps.size() && back.size() < 6; i++)
+                        if (apps[i]->c[0] || apps[i]->c[1]) back.push_back(apps[i]);
+                }
+                for (auto& a : back) gave += a->trim();
+            }
+        });
+        for (int i = 0; i < 100; i++) usleep(2000);  // 等它开始听
+    }
+    int bad = 0, most = 0, again = 0;
+    for (int i = 0; i < 64; i++) {
+        auto a = std::make_shared<UiApp>(vm, i);
+        std::shared_ptr<UiApp> old, back;
+        {
+            std::lock_guard<std::mutex> l(lock);
+            if (apps.size() >= 14) old = apps[i % 3], apps.erase(apps.begin() + i % 3);  // 老的死了，没有打招呼
+            if (i % 4 == 3) back = apps[0], apps.erase(apps.begin()), apps.push_back(back);  // 老的回到前台
+            apps.push_back(a);
+        }
+        if (old) old->die(), old.reset();
+        if (back) again += !back->c[0], bad += !back->draw(units);
+        bad += !a->draw(units);
+        most = std::max(most, liveNow());
+    }
+    const std::string s = status();
+    fprintf(stderr, "手机只给 32 个，64 个应用来来去去：没建好 %d，最多同时 %d 个，回到前台重建 %d 个；催了 %d 次、急的 %d 次，后台放掉 %d 个\n%s", bad,
+            most, again, asked.load(), waited.load(), gave.load(), s.c_str());
+    CHECK(most <= 32);
+    if (saves) {
+        CHECK(bad == 0 && again > 0 && gave > 0 && asked + waited > 0);
+        CHECK(s.find(" 1063 app63\n") != std::string::npos && num(s, "lost") == 0);
+        CHECK(num(s, "live") == liveNow());
+    } else {
+        CHECK(bad > 0);  // 原来就是这样崩的
+    }
+    done = true;
+    if (relief.joinable()) relief.join();
+    std::vector<std::shared_ptr<UiApp>> all(apps.begin(), apps.end());
+    if (saves) {
+        for (auto& a : all) a->trim();
+        CHECK(live(base) == base);
+        // 全是正在用的，没有后台的可收：等满时间照实说建不出来；另一个还在等的时候有人退出，马上就轮到它
+        std::thread listen([&] { char b[8192]; for (done = false; !done;) vmgfx_ctx_wait(100, b, sizeof(b)); });
+        usleep(100000);
+        std::deque<std::unique_ptr<Proc>> busy;
+        while (liveNow() < 31) {
+            busy.push_back(std::make_unique<Proc>(vm));
+            CHECK(busy.back()->start() != 0);
+        }
+        Proc last(vm), more(vm);
+        const auto ms = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        auto t = ms();
+        CHECK(last.start() != 0);  // 留给显示窗口的那个，等不到别人放才给应用
+        const auto held = ms() - t;
+        t = ms();
+        CHECK(more.start() == 0);
+        const auto full = ms() - t;
+        CHECK(last.get(kMaxTex) == units && last.texture());
+        usleep(2100000);
+        std::thread quit([&] { usleep(500000), busy.pop_front(), busy.pop_front(); });
+        t = ms();
+        CHECK(more.start() != 0 && more.get(kMaxTex) == units);
+        const auto freed = ms() - t;
+        quit.join();
+        fprintf(stderr, "都在用：最后一个等了 %d 毫秒，建不出来的等了 %d 毫秒，有人退出后 %d 毫秒就建好\n", (int)held, (int)full, (int)freed - 500);
+        CHECK(full >= 3900 && full < 4800 && freed < 1500 && held >= 1400 && held < 2500 && num(status(), "lost") == 1 && num(status(), "cap") > 0);
+        done = true;
+        listen.join();
+        char b[64];
+        // 只看一眼不能把「有人在等」拿走：App 正慢慢收着「快到了」的那一轮，看到了就得马上改急的
+        while (liveNow() < 32) busy.push_back(std::make_unique<Proc>(vm)), busy.back()->start();
+        usleep(2100000);
+        vmgfx_ctx_wait(1, b, sizeof(b));
+        std::thread waiting([&] { Proc p(vm); CHECK(p.start() == 0); });
+        usleep(500000);
+        CHECK(vmgfx_ctx_wait(0, b, sizeof(b)) == 2 && vmgfx_ctx_wait(0, b, sizeof(b)) == 2);
+        CHECK(vmgfx_ctx_wait(10, b, sizeof(b)) == 2 && vmgfx_ctx_wait(0, b, sizeof(b)) == 0);
+        waiting.join();
+        vmgfx_ctx_wait(-1, b, sizeof(b));  // 不听了：和原来一样，等 230 毫秒就算了
+        CHECK(strlen(b) < sizeof(b));
+        while (liveNow() < 32) busy.push_back(std::make_unique<Proc>(vm)), busy.back()->start();
+        Proc none(vm);
+        t = ms();
+        CHECK(none.start() == 0 && ms() - t < 1000);
+    }
+    all.clear(), apps.clear();
+    f.limit = 0;
+    CHECK(live(base) == base);
+}
+
 int main(int argc, char** argv) {
-    const bool off = argc > 1 && !strcmp(argv[1], "off");
+    const bool off = argc > 1 && !strcmp(argv[1], "off"), v168 = argc > 1 && !strcmp(argv[1], "v168"), saves = !off && !v168;
     setenv("VMGFX_CTX_GUARD", off ? "0" : "1", 1);
+    setenv("VMGFX_CTX_SAVE", v168 ? "0" : "1", 1);
     char dir[] = "/tmp/vmctxXXXXXX";
     if (!mkdtemp(dir)) return 1;
     const std::string sock = std::string(dir) + "/pipe", log = std::string(dir) + "/log";
@@ -204,7 +355,7 @@ int main(int argc, char** argv) {
     if (!get || !liveNow) return fprintf(stderr, "失败 没用上假的 libEGL.so\n"), 1;
     FakeEgl& f = *get();
     auto live = [&](int want) {  // 等到剩 want 个（进程退出以后清理要一会儿）
-        for (int i = 0; i < 600 && liveNow() != want; i++) usleep(5000);
+        for (int i = 0; i < 6000 && liveNow() != want; i++) usleep(5000);  // 机器忙时 3 秒不够；真漏了的等多久都回不来
         return liveNow();
     };
 
@@ -219,6 +370,13 @@ int main(int argc, char** argv) {
     fprintf(stderr, "正常：GL_MAX_TEXTURE_IMAGE_UNITS = %d\n", units);
     usleep(300000);
     const int base = liveNow();
+    {   // 渲染器自己的：公用的 1 个、等栅栏的 4 个。原来还有共享的根 1 个、从来不用的读回 2 个
+        const std::string s = status();
+        fprintf(stderr, "刚起来：%s", s.c_str());
+        CHECK(base == (saves ? 5 : 8) && num(s, "live") == base && num(s, "save") == saves);
+        CHECK(num(s, "shared") == (saves ? 1 : 2) && num(s, "sync") == 4 && num(s, "readback") == (saves ? 0 : 2) && num(s, "window") == 0);
+        CHECK(s.find("\np ") == std::string::npos);
+    }
 
     // 一、建上下文一直失败
     for (int e : {0x3003, 0x300E, 0x3006}) {  // BAD_ALLOC、CONTEXT_LOST、BAD_CONTEXT
@@ -311,6 +469,7 @@ int main(int argc, char** argv) {
         f.failCurrent = 0;
         CHECK(a.current(c, s) == 1 && a.get(kMaxTex) == units && a.texture() != 0);
     }
+    CHECK(live(base) == base);  // 上一个收拾干净了再来，不然那一次失败会落到它头上
     {
         Proc a(*vm);  // 只失败一次
         const uint32_t c = a.context(), s = a.surface();
@@ -414,6 +573,8 @@ int main(int argc, char** argv) {
         if (round > 1) CHECK(now[0] <= first[0] + 2 && now[1] <= first[1] + 2 && now[2] <= first[2] + 60);
         vm = std::make_unique<Vm>(sock);
     }
+    const size_t early = slurp(log).size();  // 下面的「九」只数这以前的
+    if (!off) limit32(*vm, f, live, liveNow, base, saves, units);
     fprintf(stderr, "线程退出时还占着上下文：%d\n", f.exitCurrent.load());
     CHECK(f.exitCurrent == left0);
     vm.reset();
@@ -429,12 +590,17 @@ int main(int argc, char** argv) {
     fprintf(stderr, "日志里栅栏没建成的 %d 行\n", count(text, "Failed to create EGL fence sync"));
     CHECK(count(text, "Failed to create EGL fence sync") == (off ? 20 : 0));  // off 有 40 次，写 20 次
     if (!off) {
+        const std::string whole = text;
+        const std::string text = whole.substr(0, early), late = whole.substr(early);
+        CHECK(!count(text, "到了手机的上限"));  // 没到上限的失败不算
+        CHECK(count(late, "到了手机的上限") == saves && count(late, "也建不出来：上限是整个 App") == saves);
+        CHECK(!saves || count(late, "；占着的：渲染器自己 5；虚拟机 ") > 1);
         CHECK(count(text, "图形上下文：建不出来") >= 4 && count(text, "图形上下文：一时建不出来") == 2 && !count(text, "EGL 0x0") && count(text, "0x3003") > 0 && count(text, "0x300e") > 0);
         CHECK(count(text, "图形上下文：切不过去") >= 1 && count(text, "图形上下文：一时切不过去") == 1);
         CHECK(count(text, "没有当前上下文就查上限 0x8872") >= 1);
         CHECK(count(text, "图形上下文：") <= 45 && count(text, "还有画图的线程没走完") == 1);
     }
-    fprintf(stderr, "ctx_gl_test %s：%d 项过，%d 项失败\n", off ? "off" : "on", gPass, gFail);
+    fprintf(stderr, "ctx_gl_test %s：%d 项过，%d 项失败\n", off ? "off" : v168 ? "v168" : "on", gPass, gFail);
     fflush(stderr);
     _exit(gFail ? 1 : 0);
 }

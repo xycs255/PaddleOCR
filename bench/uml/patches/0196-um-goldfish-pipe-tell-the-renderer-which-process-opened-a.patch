@@ -1,0 +1,61 @@
+Subject: [PATCH] um/goldfish_pipe: tell the renderer which process opened a pipe
+
+The phone's driver gives one App a limited number of GL contexts (32 on the phone this
+was seen on), and all the apps of the guest share it. When it runs out the renderer has
+to say who holds how many, and which apps in the background to ask for theirs back. All
+it knew was "the 27th process that uses graphics".
+
+GFPIPE_OPEN now carries the pid and the name of the process. It had no payload before. A
+renderer from before this reads the payload and ignores it; a renderer that knows it
+takes an empty one, from an older kernel, as "not known".
+
+The pid is the one of the opener's own pid namespace, which is what /proc has there.
+
+diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
+index 31cb932..8e76382 100644
+--- a/arch/um/drivers/goldfish_pipe.h
++++ b/arch/um/drivers/goldfish_pipe.h
+@@ -7,7 +7,8 @@
+  * All pipes share one stream socket; every message starts with this header
+  * (little endian), followed by |len| payload bytes.
+  *
+- *   GFPIPE_OPEN   guest -> host  a guest process opened /dev/goldfish_pipe
++ *   GFPIPE_OPEN   guest -> host  a guest process opened /dev/goldfish_pipe;
++ *                                struct gfpipe_who (older kernels: nothing)
+  *   GFPIPE_DATA   both ways      payload is pipe data; the first guest data of
+  *                                a pipe is the service name ("pipe:opengles\0")
+  *   GFPIPE_CLOSE  both ways      the pipe is closed (host: end of stream)
+@@ -20,6 +21,11 @@
+  *                                    signalling its fences
+  */
+ #define GFPIPE_OPEN	1
++/* pid: as /proc in its own pid namespace has it. comm: of the main thread */
++struct gfpipe_who {
++	unsigned int pid;
++	char comm[16];
++};
+ #define GFPIPE_DATA	2
+ #define GFPIPE_CLOSE	3
+ #define GFPIPE_SYNC_WAIT	4
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+index 0728765..8f85649 100644
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -705,6 +705,7 @@ out:
+ 
+ static int gf_open(struct inode *inode, struct file *file)
+ {
++	struct gfpipe_who who = { .pid = task_tgid_vnr(current) };
+ 	struct gf_pipe *p;
+ 	int id, err;
+ 
+@@ -730,7 +731,8 @@ static int gf_open(struct inode *inode, struct file *file)
+ 	p->id = id;
+ 	file->private_data = p;
+ 
+-	err = gf_tx(id, GFPIPE_OPEN, NULL, 0);
++	get_task_comm(who.comm, current->group_leader);
++	err = gf_tx(id, GFPIPE_OPEN, &who, sizeof(who));
+ 	if (err) {
+ 		spin_lock(&pipes_lock);
+ 		idr_remove(&pipes, id);

@@ -26,8 +26,16 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
 // 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带，64 = vmgfx_vsync，
-// 128 = 触摸的时刻，256 = 滑动时逐帧记录，512 = 振动（老库没有这个函数，调用方当 0）
+// 128 = 触摸的时刻，256 = 滑动时逐帧记录，512 = 振动，1024 = 下面的 vmgfx_ctx_wait（老库没有这个函数，调用方当 0）
 int vmgfx_caps(void);
+// 手机的图形上下文：每个 App 能有的个数有限，虚拟机里所有应用的都算在我们头上。等到快用完了（返回 1）或者有应用正因为
+// 建不出来在等（返回 2），最多等 timeoutMs 毫秒，没有事返回 0。App 有一个线程一直在等就算在听：渲染器这时才会让建不出来的
+// 应用等着（最多 4 秒），指望 App 去请虚拟机放掉一些。0 = 马上返回，只看一眼（1、2 还留着，下次等的时候照样给）；负数 = 不听了。
+// out 总会填，一行一条，都是 ASCII，size 至少 64：
+//   save 开没开 live 现在几个 peak 最多有过 cap 碰到过的上限 guess 猜的上限 hits 到过几次 saved 等到了几次 lost 没等到几次
+//   own shared n sync n readback n window n nowindow n     渲染器自己的
+//   p 第几个进程 占着几个 pid 名字                              虚拟机的；内核没说是谁时 pid 是 0、名字是 -
+int vmgfx_ctx_wait(int timeoutMs, char* out, int size);
 // 手机的传感器、定位给虚拟机。虚拟机里的驱动连过来、说话、断开时调 fn（在 vmgfx_run 的线程里，拿着锁：里面不能等别的线程）：
 //   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、vmvib、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
 // 没有数据给时什么也不发，驱动就像在没有信号的地方一样等着。

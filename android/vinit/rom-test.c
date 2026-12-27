@@ -27,6 +27,7 @@
 #define ROM_DIR R "/dir"
 #define BPF_DIR R "/bpf"
 #define ROM_NCPU t_ncpu()
+#define QPERF_SHIM R "/vmqperf.so"
 #define ROM_SYSRQ "/proc/version"   // 云上的内核没有 /proc/sysrq-trigger，拿一个一定有的代替
 
 static const char *which = "";
@@ -48,6 +49,9 @@ static int t_mount(const char *src, const char *dst, const char *type, unsigned 
     if (type && !strcmp(type, "selinuxfs")) { errno = ENODEV; return -1; }
     if (dst && !strcmp(dst, ROM_DIR) && type) inside = 1, binds = 0;
     if (inside && flags & MS_BIND && ++binds == 2 && !strcmp(which, "fail-bind")) { errno = EIO; return -1; }
+    char to[300];
+    ssize_t len = !strcmp(which, "perf-fail") && flags & MS_BIND ? readlink(dst, to, sizeof to - 1) : -1;
+    if (len > 0 && (to[len] = 0, strstr(to, "/libcompiler_rt.so"))) { errno = EIO; return -1; }
     if (flags & MS_MOVE && !strcmp(src, ROM_DIR)) {
         inside = 0;
         if (!strcmp(which, "fail-move")) { errno = EPERM; return -1; }
@@ -258,6 +262,28 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(strstr(cat("/vendor/etc/fstab.ranchu"), "vinit"), "后面的没做");
     } else if (!strncmp(which, "bg", 2) || !strncmp(which, "soc", 3)) {
         printf("%s", strstr(cat("/system/etc/init/hw/init.rc"), "\non property:oplus.opex.finish=1\n"));   // 由 rom-test.sh 对
+    } else if (!strncmp(which, "perf", 4)) {
+        int on = !strcmp(which, "perf");
+        CHECK(same("/system/lib64/libcompiler_rt.so", on ? "shim\n" : "rt\n"), "载入的那个");
+        if (strcmp(which, "perf-noqti")) CHECK(same("/system_ext/lib64/libqti_performance.so", on ? "rt\n" : "qti\n"), "挪过去的");
+        else CHECK(access("/system_ext/lib64/libqti_performance.so", F_OK), "不该多出来");
+        CHECK(at(mounts, "/system/lib64/libcompiler_rt.so", m) == on && at(mounts, "/system_ext/lib64/libqti_performance.so", m) == on, "%s", m);
+        // 退路：没进过桌面 zygote 就死了，照 init.rc 里的几行撤掉，两个都要回到原来的
+        char *undo = strstr(cat("/system/etc/init/hw/init.rc"), "\non property:init.svc.zygote=restarting && property:vm.qperf=0\n");
+        CHECK(!undo == !on, "退路");
+        if (on) CHECK(!stat("/system/lib64/libcompiler_rt.so", &st) && (st.st_mode & 07777) == 0644, "%o", st.st_mode);
+        if (on && undo) {
+            int gone = 0;
+            for (char *l = strchr(undo + 1, '\n'); l && !strncmp(l + 1, "    ", 4); l = strchr(l + 1, '\n')) {
+                char p[200];
+                if (sscanf(l + 1, " umount %199s", p) == 1 && umount(p) == 0) gone++;
+            }
+            CHECK(gone == 2 && same("/system/lib64/libcompiler_rt.so", "rt\n") && same("/system_ext/lib64/libqti_performance.so", "qti\n"), "撤了 %d 处", gone);
+            CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "\non early-init\n    setprop vm.qperf 0\n") && strstr(cat("/system/etc/init/hw/init.rc"), "\non property:sys.boot_completed=1\n    setprop vm.qperf 1\n"), "什么时候算");
+        }
+    } else if (!strncmp(which, "feature", 7)) {
+        printf("FEATURE\n%s", cat("/my_product/vendor/etc/multimedia_display_feature_config.xml"));   // 由 rom-test.sh 对
+        CHECK(at(mounts, "/my_product/vendor/etc/multimedia_display_feature_config.xml", m) == !strcmp(which, "feature"), "%s", m);
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
         CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);
@@ -391,6 +417,9 @@ static int bad_plans(void) {
         { "disable /system/etc/init/a.rc", WORDS }, { "disable /system/etc/init/a.rc a b", WORDS }, { "disable /system/etc/init/a.rc a/b", OUT }, { "disable /system/etc/init/a.rc ", OUT },
         { "disable /system/etc/init/a.xml a", OUT }, { "disable /vendor/etc/init/a.rc a", OUT }, { "disable /system/etc/a.rc a", OUT }, { "disable /system/x/etc/init/a.rc a", OUT },
         { "disable /product/etc/init a", OUT }, { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
+        { "feature-off", WORDS }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml", WORDS }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml A b", WORDS },
+        { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", NULL }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml ", OUT },
+        { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml a\"b", OUT }, { "feature-off /my_product/vendor/etc/a.xml Sharpness", OUT }, { "feature-off /vendor/etc/fstab.ranchu Sharpness", OUT },
         { "file", WORDS }, { "file /mnt/vendor/my_company/a", WORDS }, { "file /mnt/vendor/my_company/a ", WORDS },
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },
