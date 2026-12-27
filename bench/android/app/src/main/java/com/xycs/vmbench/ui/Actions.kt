@@ -342,16 +342,5 @@ fun setRunModeUi(mode: Int) {
 
 // ---------------- 导入系统文件 ----------------
 
-/**
- * 导入系统文件的交接：调用方（新建页、这台的设置）先 importGsi{ id -> … }，再由「导入系统文件」页选文件导入，
- * 导入成功后那一页调 GsiImportFlow.onDone?.invoke(新系统的编号)；从系统库进去的没有回调（null）。
- */
-object GsiImportFlow {
-  var onDone: ((String) -> Unit)? = null
-}
-
-/** 去「导入系统文件」页；导入成功后回调新系统的编号 */
-fun importGsi(done: (String) -> Unit) {
-  GsiImportFlow.onDone = done
-  AppState.go(Route.ImportGsi)
-}
+/** 选一个文件来导入（ImportScreen.kt）；导好以后点「换成这个系统」时回调它的编号 */
+fun importGsi(done: (String) -> Unit) = importFile(done)

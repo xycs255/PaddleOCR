@@ -259,7 +259,7 @@ class SwitchRedrawTest {
       listOf(Route.Detail(id), Route.Ksu(id)), listOf(Route.Detail(id), Route.Snapshots(id)), listOf(Route.Detail(id), Route.SelfCheck(id)),
       listOf(Route.Detail(id), Route.GpuCheck(id)), listOf(Route.Detail(id), Route.KernelCheck(id)), listOf(Route.Detail(id), Route.DiskCheck(id)),
       listOf(Route.Detail(id), Route.CohostCheck(id)), listOf(Route.Detail(id), Route.Floating(id)), listOf(Route.NewSystem),
-      listOf(Route.Bench), listOf(Route.KPerf), listOf(Route.RomCheck), listOf(Route.ImportGsi),
+      listOf(Route.Bench), listOf(Route.KPerf), listOf(Route.Import),
     )
     val p = store.prefs()
     val changes = listOf<Pair<String, () -> Unit>>(

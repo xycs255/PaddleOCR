@@ -582,7 +582,10 @@ class JourneyTest {
     AppState.reset(Route.Detail(main.id), Route.VmSettings(main.id))
     shot(a, "vm-settings-mem")
     e.sysError = "手机空间不够"
-    AppState.reset(Route.NewSystem, Route.ImportGsi)
+    Importing.clear()
+    Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
+    Importing.began = true
+    AppState.reset(Route.NewSystem, Route.Import)
     shot(a, "gsi-failed")
     e.importingSys = true
     e.sysWhat = "解压 system.img"
@@ -590,5 +593,6 @@ class JourneyTest {
     e.sysAll = 100
     shot(a, "gsi-running")
     e.importingSys = false
+    Importing.clear()
   }
 }

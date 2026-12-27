@@ -416,4 +416,24 @@ class RomTrialUiTest {
     shot("7-big", 1200)
     assertTrue(RomTrial.TOTAL_MS == 15 * 60_000L)  // 页面上写的「大约 15 分钟」
   }
+
+  /** 导入页「用它新建」→ 创建并开机：照旧先问要不要自己试，不直接开；默认不上网、不装 Root */
+  @Test fun importedThenBootStillAsks() {
+    kernel(desk)
+    val id = c.system.removePrefix(VmConfig.GSI_PREFIX)
+    store.delete(c)
+    AppState.reset(Route.Library, Route.Import)
+    newVmWith(id)
+    assertFalse(AppState.draft.net)
+    assertEquals(VmConfig.ROOT_NONE, AppState.draft.root)
+    Setup.beginNew()
+    for (i in 0 until 200) if (AppState.dialog == null) { idle(1700); Thread.sleep(10) }
+    assertNotNull("${AppState.stack.toList()} ${Setup.createError}", AppState.dialog)
+    assertEquals("要不要让它自己试？", AppState.dialog!!.title)
+    assertFalse(engine.busy || engine.running())
+    val made = store.list().single()
+    assertEquals(VmConfig.gsi(id), made.system)
+    assertTrue(engine.trialAsk(made))
+    Setup.vmId = null
+  }
 }

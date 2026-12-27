@@ -172,6 +172,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         // 面板开着时，下面的页面读屏读不到
         Box(if (AppState.sheet == null) Modifier else Modifier.clearAndSetSemantics { }) { Pages() }
         SheetHost()
+        MakeWatch()
         DialogHost()
       }
     }
