@@ -176,6 +176,11 @@ private fun MakerSection(changed: () -> Unit) {
         p.edit().putBoolean(GuestRefresh.PIN_PREF, on).apply()
         changed()
       })
+    ToggleRow(GuestRefresh.ADOPT_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统。多用几种办法看系统现在实际的刷新率；开机时画面不在前台就不改它，只跟着它；没换成会记下来、过一会儿再试；没锁定时系统自己换了，画面跟着它。关掉就和以前一样。下次开机生效",
+      p.getBoolean(GuestRefresh.ADOPT_PREF, true), { on ->
+        p.edit().putBoolean(GuestRefresh.ADOPT_PREF, on).apply()
+        changed()
+      })
     ToggleRow(VmEngine.QUEUES_TITLE, "实验，默认关，还没在手机上跑过。只管导入的一加、OPPO、realme 系统：同时最多两个应用在收广播（平常四个），解锁后那一阵少抢一点处理器（「${VmEngine.LEAN_TITLE}」开着时，几个用不上的服务本来就不再被叫起来，和这个开关无关）。代价是有应用收得慢时，后面的闹钟、短信、推送可能迟到。下次开机生效",
       p.getBoolean(VmEngine.QUEUES_PREF, false), { on ->
         p.edit().putBoolean(VmEngine.QUEUES_PREF, on).apply()
@@ -281,6 +286,11 @@ private fun GfxSection(changed: () -> Unit) {
     ToggleRow("记下每次滑动", "默认开，只记不改画面。滑的时候记下每一帧在哪一段耽误了，诊断摘要里的「滑动」就是它。改了马上生效",
       p.getBoolean(SlideWatch.PREF, true), {
         p.edit().putBoolean(SlideWatch.PREF, it).apply()
+        changed()
+      })
+    ToggleRow("滑动时推后诊断", "默认开。开机后 App 会自己跑几次诊断，正在滑的时候往后推，最多一分钟，免得拖慢画面。自己点的诊断不推。关掉就到点就跑",
+      p.getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC) > 0, {
+        p.edit().putInt(SlideWatch.WAIT_PREF, if (it) SlideWatch.WAIT_SEC else 0).apply()
         changed()
       })
     ToggleRow("画面里显示测流畅度", "画面的「工具」里多一个「测流畅度」", p.getBoolean("smoothBtn", false), {

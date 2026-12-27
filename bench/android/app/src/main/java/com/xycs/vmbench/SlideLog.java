@@ -59,6 +59,12 @@ final class SlideLog {
     int lost() {
       return Math.max(miss, want - got - unknown);
     }
+
+    /** 虚拟机其实按手机屏幕那么快时该有几帧。want 是头尾都算的：中间隔了 want - 1 段，一段变成几段 */
+    int wantAtPhone() {
+      int phone = phone0 > 0 ? phone0 : phone1;
+      return guest <= 0 || phone <= guest || want < 1 ? want : (want - 1) * phone / guest + 1;
+    }
   }
 
   /** 认不出来返回 null。line 不带 {@link #PREFIX} */
@@ -133,6 +139,8 @@ final class SlideLog {
   private final ArrayDeque<Slide> last = new ArrayDeque<>();
   private Slide worst;
   private int slides, real, want, got, miss, drop, late, crowd, noisy, faster;
+  /** 都按手机屏幕的刷新率算：该有几帧、少了几次、说不清上没上屏的 */
+  private int wantPhone, missPhone, unknown;
   private long ms;
   private double max;
   private final int[] why = new int[WHY.length];
@@ -149,6 +157,10 @@ final class SlideLog {
     want += s.want;
     got += s.got;
     miss += s.lost();
+    int wp = s.wantAtPhone();
+    wantPhone += wp;
+    missPhone += Math.max(s.miss, wp - s.got - s.unknown);
+    unknown += s.unknown;
     drop += s.drop;
     late += s.late;
     crowd += s.crowd;
@@ -184,6 +196,12 @@ final class SlideLog {
   /** 一百次刷新里少了几次新画面 */
   double lost() {
     return want == 0 ? 0 : 100.0 * miss / want;
+  }
+
+  /** 都按手机屏幕的刷新率算，一百次里少几次。有的帧说不清上没上屏：不算它们是一个数，都算没上屏是另一个 */
+  private String atPhone() {
+    String a = one(100.0 * missPhone / Math.max(1, wantPhone - unknown)), b = one(100.0 * (missPhone + unknown) / wantPhone);
+    return a.equals(b) ? a : a + "–" + b;
   }
 
   static double median(List<Double> v) {
@@ -263,6 +281,7 @@ final class SlideLog {
         + "；手指动到画面动 " + (lat < 0 ? "拿不到" : one(lat) + " ms"));
     if (real < slides) o.add((real == 0 ? "" : (slides - real) + " 次") + "真正上屏的时刻手机没说，按交给手机的时刻算（之后手机丢没丢看不出来）");
     if (faster > 0) o.add(faster + " 次里虚拟机交帧比它说的刷新率快得多：两边的刷新率没对上，画面会一步长一步短");
+    if (faster > 0 && wantPhone > want) o.add("刷新率记的不可信：按记下的算，每 100 次刷新少 " + one(lost()) + " 次；都按手机屏幕的算，少 " + atPhone() + " 次。哪几次是哪种，这里分不出来");
     if (noisy > 0) o.add(noisy + " 次松手后停了 0.25 秒以上又动：可能是滑完了，没算进去");
     List<String> tail = new ArrayList<>();
     Slide w = worst;

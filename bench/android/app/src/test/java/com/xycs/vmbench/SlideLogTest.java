@@ -58,6 +58,42 @@ public class SlideLogTest {
     assertFalse(text(l), text(l).contains("快得多"));
   }
 
+  /** v166 一加 15 的 13 次滑动，原文 */
+  private static final String[] V166 = {
+      "n=1 ms=1089 hold=88 real=1 want=57 got=27 miss=30 drop=0 same=8 crowd=0 idle=0 pause=0:0 unk=0 cut=0 late=7 gap=16.6/58.0/207.1/207.1 first=161 come=18.2 see=01 hz=60/120/120/60 why=app:4,guest:3 bad=410:207.1:app:199.8:0.1:1.0:0.9:0.1:16.8,617:207.1:app:208.4:0.0:0.8:0.5:1.1:15.2,351:58.0:app:61.3:0.0:0.4:0.4:1.2:9.6,302:49.7:guest:49.5:0.1:0.5:0.6:0.7:12.8,211:33.1:guest:38.2:0.1:0.3:0.7:0.9:10.9",
+      "n=2 ms=749 hold=80 real=1 want=41 got=41 miss=5 drop=0 same=0 crowd=4 idle=0 pause=0:0 unk=0 cut=0 late=5 gap=16.6/24.9/24.9/24.9 first=-1 come=16.7 see=11 hz=60/120/120/60 why=app:1,beat:4 bad=459:24.9:beat:19.1:0.0:0.3:0.5:1.3:17.0,426:24.9:beat:18.4:0.0:0.7:0.7:0.9:17.4,542:24.9:beat:20.2:0.0:0.5:0.5:1.2:16.2,691:24.9:beat:17.9:0.0:0.5:0.4:1.3:17.0,658:24.9:app:21.9:0.1:0.6:0.5:1.3:14.1",
+      "n=3 ms=871 hold=72 real=1 want=52 got=52 miss=8 drop=0 same=0 crowd=7 idle=0 pause=0:0 unk=0 cut=0 late=8 gap=16.6/24.9/24.9/24.9 first=-1 come=16.1 see=11 hz=60/120/120/60 why=app:3,beat:5 bad=365:24.9:app:22.8:0.0:0.7:0.3:1.3:11.6,456:24.9:beat:23.6:0.5:1.3:0.3:1.1:15.6,83:24.9:beat:19.1:0.0:1.1:0.3:1.3:15.9,117:24.9:beat:19.6:0.0:0.8:0.4:1.2:15.9,249:24.9:app:20.6:0.0:1.0:0.7:1.0:14.6",
+      "n=4 ms=700 hold=104 real=1 want=42 got=71 miss=0 drop=0 same=0 crowd=58 idle=0 pause=0:0 unk=10 cut=0 late=0 gap=8.3/8.3/16.6/16.6 first=30 come=8.3 see=10 hz=60/120/120/60 why=-",
+      "n=5 ms=688 hold=88 real=1 want=42 got=78 miss=0 drop=0 same=0 crowd=72 idle=0 pause=0:0 unk=3 cut=0 late=0 gap=8.3/8.3/16.6/16.6 first=-1 come=8.3 see=10 hz=60/120/120/60 why=-",
+      "n=6 ms=923 hold=104 real=1 want=53 got=94 miss=0 drop=0 same=4 crowd=81 idle=0 pause=0:0 unk=11 cut=0 late=0 gap=8.3/8.3/16.6/16.6 first=-1 come=8.2 see=10 hz=60/120/120/60 why=-",
+      "n=7 ms=1126 hold=112 real=1 want=65 got=109 miss=2 drop=0 same=1 crowd=90 idle=0 pause=0:0 unk=10 cut=0 late=2 gap=8.3/8.3/24.9/24.9 first=48 come=8.4 see=10 hz=60/120/120/60 why=comp:1,beat:1 bad=661:24.9:comp:28.1:0.0:0.4:0.3:1.3:9.2,993:24.9:beat:16.9:0.0:3.1:0.6:3.2:13.2",
+      "n=8 ms=499 hold=80 real=1 want=30 got=47 miss=0 drop=0 same=0 crowd=34 idle=0 pause=0:0 unk=6 cut=0 late=0 gap=8.3/16.6/16.6/16.6 first=-1 come=8.5 see=10 hz=60/120/120/60 why=-",
+      "n=9 ms=951 hold=88 real=1 want=54 got=58 miss=13 drop=0 same=0 crowd=25 idle=0 pause=0:0 unk=1 cut=0 late=11 gap=16.6/24.9/49.7/49.7 first=64 come=13.5 see=11 hz=60/120/120/60 why=app:4,comp:6,beat:1 bad=611:49.7:comp:49.9:0.7:0.3:0.3:1.3:11.0,694:41.5:comp:43.5:0.0:0.9:0.4:1.1:11.1,802:33.2:comp:35.8:0.0:0.4:1.0:0.6:10.0,329:33.2:app:32.0:0.1:0.3:0.5:1.0:14.9,138:24.9:comp:24.5:0.0:0.7:1.3:0.3:11.9",
+      "n=10 ms=438 hold=56 real=1 want=26 got=26 miss=8 drop=0 same=0 crowd=11 idle=0 pause=0:0 unk=0 cut=0 late=7 gap=16.6/24.9/49.7/49.7 first=-1 come=14.5 see=11 hz=60/120/120/60 why=app:3,comp:4 bad=73:49.7:comp:45.7:0.0:0.3:0.3:1.3:16.2,239:33.2:comp:33.5:0.0:1.1:0.3:1.3:13.0,372:24.9:app:25.4:0.0:0.3:0.3:1.3:13.6,272:24.9:comp:26.3:0.0:0.4:0.6:0.9:12.3,297:24.9:comp:27.4:0.1:0.8:0.4:0.9:9.6",
+      "n=11 ms=1415 hold=685 real=1 want=85 got=63 miss=40 drop=0 same=0 crowd=15 idle=0 pause=0:0 unk=3 cut=0 late=27 gap=16.6/33.1/215.4/215.4 first=-1 come=17.6 see=11 hz=60/120/120/60 why=app:8,comp:11,beat:8 bad=495:215.4:comp:214.9:0.1:0.5:0.3:5.9:10.1,379:58.0:comp:64.1:0.1:0.5:0.3:1.3:9.0,113:33.2:comp:29.5:0.0:0.5:0.3:1.1:17.5,934:33.2:comp:26.2:0.3:0.5:0.6:0.8:16.3,1050:33.2:app:30.0:0.0:0.3:0.2:1.4:16.0",
+      "n=12 ms=892 hold=161 real=1 want=53 got=26 miss=33 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=1 cut=0 late=15 gap=24.9/49.8/215.4/215.4 first=-1 come=25.1 see=11 hz=60/120/120/60 why=app:7,comp:7,beat:1 bad=676:215.4:comp:217.3:0.1:1.0:1.2:0.1:11.3,560:74.7:comp:78.9:0.2:0.4:0.4:1.2:12.1,510:49.8:comp:44.6:0.0:2.1:0.3:0.0:16.1,461:49.7:comp:48.0:0.0:0.4:0.6:0.9:11.3,129:41.5:app:42.8:0.4:1.1:0.4:1.1:12.7",
+      "n=13 ms=1021 hold=112 real=1 want=60 got=40 miss=31 drop=0 same=1 crowd=7 idle=0 pause=0:0 unk=1 cut=0 late=21 gap=24.9/49.7/66.3/66.3 first=-1 come=19.9 see=11 hz=60/120/120/60 why=app:8,comp:10,queue:1,beat:2 bad=582:66.3:comp:63.8:0.1:0.5:0.3:1.3:13.9,217:58.1:comp:60.6:0.0:0.3:0.3:1.3:9.8,60:58.0:comp:62.5:0.1:0.3:1.0:0.6:11.1,814:49.7:app:43.4:0.3:0.8:7.6:0.0:10.0,889:41.5:comp:40.2:0.0:0.5:0.7:0.7:15.1"
+  };
+
+  /** 有的滑动其实是 120，记的都是 60：两种算法都给，不猜哪几次 */
+  @Test public void bothRatesWhenTheRecordIsWrong() {
+    SlideLog l = new SlideLog();
+    for (String s : V166) l.add(s);
+    String t = text(l);
+    assertTrue(t, t.contains("每 100 次刷新少 25.8 次新画面"));
+    assertTrue(t, t.contains("\n刷新率记的不可信：按记下的算，每 100 次刷新少 25.8 次；都按手机屏幕的算，少 42–44 次。哪几次是哪种，这里分不出来\n"));
+    assertTrue(t.length() + "", t.length() <= SlideLog.MAX);
+    // 记得对的不说
+    for (int hz : new int[] {60, 120}) {
+      l = new SlideLog();
+      for (int i = 0; i < 3; i++) l.add(LINE.replace("come=16.7", hz == 60 ? "come=16.7" : "come=8.4").replace("hz=60/120/120/60", "hz=" + hz + "/120/120/" + hz));
+      assertFalse(text(l), text(l).contains("不可信"));
+    }
+    l = new SlideLog();  // 手机也是 60：没有第二个数可说
+    l.add(LINE.replace("come=16.7", "come=8.3").replace("hz=60/120/120/60", "hz=60/60/60/60"));
+    assertFalse(text(l), text(l).contains("不可信"));
+  }
+
   /** 日志断在半行、不是这个格式的：不要，也不出错 */
   @Test public void brokenLines() {
     for (int i = 0; i < LINE.indexOf(" why="); i++) assertNull(LINE.substring(0, i), SlideLog.parse(LINE.substring(0, i)));

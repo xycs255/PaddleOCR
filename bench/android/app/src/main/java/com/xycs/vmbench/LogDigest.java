@@ -561,6 +561,8 @@ public final class LogDigest {
 
     private final Mem mem = new Mem();
     private final SlideLog slides = new SlideLog();
+    private final KernelStalls stalls = new KernelStalls();
+    private final NetSteps.Say net = new NetSteps.Say();
 
     void feed(String raw) {
       n++;
@@ -588,6 +590,11 @@ public final class LogDigest {
         slides.add(raw.substring(SlideLog.PREFIX.length()));
         return;
       }
+      if (raw.startsWith(KernelStalls.PREFIX, body)) {  // 里面有函数名，别的节会当成出了事
+        stalls.add(raw.substring(body), ts);
+        return;
+      }
+      if (body == 0) net.add(raw);
 
       boolean profile = raw.startsWith(Slow.PROFILE, body);
       // 内核的看门狗线程定时打的，客户机卡死了也有：不打断时间空档，也不占事件 / 空档的「前后几行」
@@ -615,6 +622,7 @@ public final class LogDigest {
           reboots.newBoot();
           loops.newBoot();
           mem.newBoot();
+          stalls.newBoot();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
           addGap(prevTs, ts, line);
@@ -820,9 +828,11 @@ public final class LogDigest {
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       before = out.length();
       section(out, "滑动", slides.lines(), SlideLog.MAX);
+      section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
       if (small) cap += out.length() - before;  // 地方够时由「最后」那一节让，总长不变；不够时那里也没什么可让的了
       section(out, "手机内存", mem.lines(small), mem.max());  // 每份摘要都有，算在总长里
+      section(out, "手机的网络", net.lines(), NetSteps.MAX);
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;
@@ -3747,8 +3757,10 @@ public final class LogDigest {
     return title + cut(cause.replace('\n', ' '), 400) + "\n" + digest.substring(title.length());
   }
 
+  private static final String STALL_NAME = "虚拟机整台停住";
+
   /** 看卡顿最先要看的几节，按这个先后放在最前面：摘要从后面截，截不到它们 */
-  static final String[] FIRST = {"滑动", "手机内存", PERF_NAME, "图形上下文"};
+  static final String[] FIRST = {"滑动", STALL_NAME, "手机内存", PERF_NAME, "图形上下文"};
 
   /** 把 {@link #FIRST} 里有的几节挪到第一节前面；别的先后不变，一个字不多不少 */
   static String front(String digest) {

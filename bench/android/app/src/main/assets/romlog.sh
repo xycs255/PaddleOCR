@@ -135,6 +135,17 @@ M() {
     read -r a b c rest <$d/stat
     echo "${d##*/} 读了 $((c / 2048)) MB，一次预读 $(cat $d/queue/read_ahead_kb) KB"
   done
+  # 匿名内存（文件缓存以外的，收不回来）是谁的：只写进程名和 MB
+  S "匿名内存最多的 15 个进程（MB）"
+  set -- $(grep -H '^RssAnon:' /proc/[0-9]*/status 2>/dev/null | sed -n 's/.*\/\([0-9]*\)\/status:RssAnon:[^0-9]*\([0-9]*\) kB.*/\2 \1/p' | sort -rn | head -n 15)
+  f= m=
+  while [ $# -gt 1 ]; do f="$f /proc/$2/cmdline" m="$m $1:$2"; shift 2; done
+  [ -n "$f" ] || return 0
+  grep -a -z -H -m 1 . $f 2>/dev/null | tr '\0' '\n' | while IFS= read -r l; do
+    p=${l%%/cmdline:*} p=${p##*/} n=${l#*/cmdline:}
+    n=${n%% *}  # 有的把参数也写在名字里
+    for x in $m; do [ "${x#*:}" != "$p" ] || echo "${n##*/} $((${x%:*} / 1024))"; done
+  done
 }
 # 网页内核和隔离进程：推断是这个属性让它们一起来就崩，开完机后要改掉（android/vinit/romsoc.c）
 V() {
@@ -149,7 +160,7 @@ Q() {
     [ -n "$p" ] || continue
     for t in /proc/$p/task/*; do
       i=${t##*/}
-      c=$(cat $t/comm)
+      read -r c <$t/comm || continue  # 不起 cat：线程有几百个，起进程的工夫会拖慢正在画的
       [ $i = $p ] && c=主线程
       case $c in 主线程|RenderThread|RenderEngine) ;; *) continue ;; esac
       read -r a w x <$t/schedstat || continue

@@ -2357,7 +2357,7 @@ public final class VmEngine {
     String mac = c.ident == null ? null : c.ident.get(Identity.Field.MAC);
     if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
     else post("网络：这台关了网络");
-    NetDns dns = net != null ? NetDns.start(ctx, net) : null;
+    NetDns dns = net != null ? NetDns.start(ctx, net, this::note) : null;
     try {
       // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
       // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
@@ -2371,7 +2371,7 @@ public final class VmEngine {
           if (dns != null) dns.stop();
           net.destroy();
           net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
-          dns = net != null ? NetDns.start(ctx, net) : null;
+          dns = net != null ? NetDns.start(ctx, net, this::note) : null;
         }
         if (net != null) pickProbe();
         if (doctor == null) doctor = newDoctor(c);
@@ -2607,7 +2607,7 @@ public final class VmEngine {
     refreshVm = c.id;
     refresh.boot(c.id, c.refresh, table, how, hz);
     SystemImport s = store.gsiOf(c);
-    if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true));
+    if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true), store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true));
   }
 
   /** vinit 的一行：hwc3 的补丁打上了没有 */
@@ -4824,9 +4824,9 @@ public final class VmEngine {
         });
         final Process bootedVm = vm;
         if (romLogs) {
-          ui.postDelayed(() -> {
+          ui.postDelayed(() -> whenIdle(() -> {
             if (vm == bootedVm && bootedVm != null && !stopping) send(RomLog.command("desk"));
-          }, RomLog.DESK_MS);
+          }), RomLog.DESK_MS);
           ui.postDelayed(() -> {
             if (vm == bootedVm && bootedVm != null) send(RomLog.stopCommand());
           }, trialBoot ? RomTrial.LAST_MS + 60_000 : 180_000);
@@ -4837,10 +4837,16 @@ public final class VmEngine {
         }
         ui.postDelayed(this::autoDiagnose, 5000);
         // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
-        ui.postDelayed(() -> {
+        ui.postDelayed(() -> whenIdle(() -> {
           if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy && !checkBusy) autoDiagnose(false);
-        }, 55000);
-        ui.postDelayed(this::netDiagnose, 30000);
+          ui.postDelayed(() -> {  // 收它的结果，它让了多久这里就晚多久
+            if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
+            new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
+          }, 45000);
+        }), 55000);
+        ui.postDelayed(() -> whenIdle(() -> {
+          if (vm == bootedVm && bootedVm != null && !stopping) netDiagnose();
+        }), 30000);
         planBooted();
         // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」；第二次自动诊断（+55 秒）收完后再存一次换掉它，
         // 这样历史里那份带着完整的「现场」（VINTF 原因、焦点），而不是只有第一次没收完的
@@ -4848,10 +4854,6 @@ public final class VmEngine {
           if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
           new Thread(() -> saveBootDigest(c, bootedVm, false), "boot-digest").start();
         }, 20000);
-        ui.postDelayed(() -> {
-          if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
-          new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
-        }, 100000);
       } else if (!loopShown()) {
         setStatus("启动中", WORK);
       }
@@ -4864,6 +4866,18 @@ public final class VmEngine {
   private final RomLog romLog;
   /** 这次开的是厂商系统：系统日志一直往共享目录里写 */
   private volatile boolean romLogs;
+
+  /** 我们自己到点要跑的诊断：正在滑就往后让一让，免得算进卡顿里。最多让 {@link SlideWatch#WAIT_PREF} 秒，到时候照跑。界面线程 */
+  void whenIdle(Runnable r) {
+    whenIdle(r, SystemClock.elapsedRealtime());
+  }
+
+  private void whenIdle(Runnable r, long since) {
+    long w = SlideWatch.wait(SystemClock.elapsedRealtime(), since, 1000L * store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC));
+    if (w <= 0) r.run();
+    else ui.postDelayed(() -> whenIdle(r, since), w);
+  }
+
   /** 这次平常开机，停了以后拿来看有没有建议的；到桌面以后这么久才问虚拟机里装了什么，等开机那一阵过去 */
   private volatile RomTrial.Known adaptKnown;
   private static final long KNOWN_MS = 75_000;
@@ -5166,6 +5180,8 @@ public final class VmEngine {
       }
       note(p == null ? "网络：联网检测的地址一个都连不上（手机现在有网吗？）"
           : "网络：联网检测用 " + p.http + (p.https == null ? "（没有一个 HTTPS 的能通，只看 HTTP）" : p.https.equals(p.http) ? "" : "、" + p.https + "（HTTPS）"));
+      // 挑完了再细看一遍，不耽误挑：哪一步断的，摘要里要说
+      note(NetSteps.PREFIX + NetSteps.line(NetSteps.look(NetSteps::connect, 10_000)));
     }, "net-pick");
     t.setDaemon(true);
     t.start();
@@ -5203,11 +5219,19 @@ public final class VmEngine {
       toast("正在自检，等它结束再做网络诊断");
       return;
     }
-    send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
+    send(netDiagnoseCommand(romLogs));
+  }
+
+  /** romLogs：系统日志已经在收（{@link RomLog}），从那份里找；不然让 logcat 自己挑，不把整份日志打印出来再筛 */
+  static String netDiagnoseCommand(boolean romLogs) {
+    String own = "logcat -d -e \"PROBE|isCaptivePortal\" | grep -F NetworkMonitor/", kept = RomLog.MOUNT + "/" + RomLog.DIR + "/";
+    return "echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
         + "dumpsys connectivity | grep -E \"Active default network\"; "
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
-        + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
-        + "echo ==网络诊断结束==");
+        // 到桌面三分钟后就不收了（stop），那份是旧的；控制台不一定是 root，看不了也回去问 logcat
+        + (romLogs ? "if [ -r " + kept + "boot.txt ] && [ ! -e " + kept + "stop ]; then grep -E \"NetworkMonitor/.*(PROBE|isCaptivePortal)\" " + kept + "boot.txt; else " + own + "; fi" : own)
+        + " | cut -c1-200 | tail -6; "
+        + "echo ==网络诊断结束==";
   }
 
   // ---- 一键自检 ----
