@@ -184,6 +184,7 @@ public final class SlideTest {
   private void work(int me, Display d) {
     boolean down = false;
     try {
+      e.sf.now();  // 漏帧的数：倒数时记一次，做完再记一次，差就是这 20 秒的
       for (int i = COUNT_SEC; i > 0; i--) {
         left = i;
         e.changed();
@@ -247,6 +248,7 @@ public final class SlideTest {
     if (p.getString("slideTest", null) != null) w.putString("slideTestOld", p.getString("slideTest", null));
     w.putString("slideTest", r.save()).apply();
     e.note("滑动测试：" + r.verdict());
+    e.sf.now();
     seq++;
     why = null;
     state = IDLE;

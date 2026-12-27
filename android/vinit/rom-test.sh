@@ -32,7 +32,7 @@ if [ -z "$named" ] && grep -q 'mount("vm", rom_fd' "$HERE/rom.h"; then ok "叠�
 # ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram、sel 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
-grep -vE '\b(rom|id|zram|sel)_|\b(rom|id|zram|sel)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+grep -vE '\b(rom|id|zram|sel|sf)_|\b(rom|id|zram|sel|sftiming)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
 gcc "${CF[@]}" -iquote "$HERE" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
 wait $P
 
