@@ -5142,7 +5142,8 @@ public final class VmEngine {
     CohostGuard.Note n = gpuFailure(c), soft = gpuSoft(c);
     GpuCheck.Report r = gpuCheckReport(c);
     boolean booted = c.id.equals(gpuVm);
-    if (!c.gpuPass() && n == null && soft == null && r == null && !(booted && gpuNow)) return null;
+    GpuCheck.Report gl = gpuCheckReport(c, true);
+    if (!c.gpuPass() && n == null && soft == null && r == null && gl == null && !(booted && gpuNow)) return null;
     StringBuilder b = new StringBuilder(GpuPass.SECTION + "\n设置：" + (c.gpuPass() ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") : "兼容图形"));
     if (booted) b.append("；最近一次开机：").append(gpuNow ? "GPU 直通" : "兼容图形" + (gpuWhy != null ? "（" + gpuWhy + "）" : ""));
     b.append('\n');
@@ -5151,6 +5152,7 @@ public final class VmEngine {
     if (soft != null) b.append("没算失败的（").append(stamp(soft.time)).append("）：").append(soft.text).append('\n');
     if (booted && gpuNow && gpuFence != null) b.append("hwc3 的栅栏补丁没打上").append(gpuFence).append("：画面可能闪、缺块\n");
     b.append(gpuLive(c));
+    if (gl != null) b.append(gl.glyphSection(budget - b.length(), r != null));
     if (r != null) b.append(r.section(budget - b.length()));
     return b.toString();
   }
@@ -5158,6 +5160,8 @@ public final class VmEngine {
   // ---- GPU 直通测试（GpuCheck）：和同址逐项测试一样，单独起进程，占着 job ----
 
   volatile boolean gpuCheckBusy;
+  /** 正在做的是「字形图一分钟」 */
+  volatile boolean gpuCheckGlyph;
   /** 正在做哪一步（给界面） */
   volatile int gpuCheckPart;
   volatile int gpuCheckSeq;
@@ -5172,19 +5176,29 @@ public final class VmEngine {
 
   /** 这台上次的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
   static GpuCheck.Report gpuCheckReport(VmConfig c) {
-    GpuCheck.Report r = GpuCheck.Report.load(new File(c.logs(), GpuCheck.FILE));
+    return gpuCheckReport(c, false);
+  }
+
+  static GpuCheck.Report gpuCheckReport(VmConfig c, boolean glyph) {
+    GpuCheck.Report r = GpuCheck.Report.load(new File(c.logs(), glyph ? GpuCheck.GLYPH_FILE : GpuCheck.FILE));
     VmEngine e;
     synchronized (VmEngine.class) {
       e = inst;
     }
     if (r == null) return null;
     r.old = e != null && e.testOld(r.app, r.time);
-    return r.settled(e != null && e.gpuCheckBusy);
+    r.settled(e != null && e.gpuCheckBusy && e.gpuCheckGlyph == glyph);
+    GpuCheck.recover(r, gpuCheckLog(c, r.cur, glyph));
+    return r;
   }
 
   /** 每一步的完整输出存在这（下一次测试覆盖） */
   static File gpuCheckLog(VmConfig c, int part) {
-    return new File(c.logs(), part == GpuCheck.PHONE ? "gpucheck-phone.log" : "gpucheck-vm.log");
+    return gpuCheckLog(c, part, false);
+  }
+
+  static File gpuCheckLog(VmConfig c, int part, boolean glyph) {
+    return new File(c.logs(), (glyph ? "gpuglyph" : "gpucheck") + (part == GpuCheck.PHONE ? "-phone.log" : "-vm.log"));
   }
 
   private File gpuCheckGfxLog() {
@@ -5193,6 +5207,11 @@ public final class VmEngine {
 
   /** 开始；没开始返回 false，已经弹过提示 */
   public boolean gpuCheckRun(VmConfig c) {
+    return gpuCheckRun(c, false);
+  }
+
+  /** glyph = 「字形图一分钟」 */
+  public boolean gpuCheckRun(VmConfig c, boolean glyph) {
     String why = cannotGpuCheck(c);
     if (why != null) {
       toast(why);
@@ -5201,17 +5220,18 @@ public final class VmEngine {
     synchronized (this) {
       if (gpuCheckBusy) return false;
       gpuCheckBusy = true;
+      gpuCheckGlyph = glyph;
       gpuCheckSeq = 0;
       gpuCheckPart = GpuCheck.PHONE;
     }
     File rd = new File(ctx.getFilesDir(), "gpucheck-ramdisk.img");
     int cpus = Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS));
     long mem = store.memMb(c);
-    boolean started = runJob(GpuCheck.TITLE, true, () -> {
+    boolean started = runJob(glyph ? GpuCheck.GLYPH_TITLE : GpuCheck.TITLE, true, () -> {
       GpuCheck.Report r;
       try {
-        for (int i = GpuCheck.PHONE; i <= GpuCheck.VM; i++) gpuCheckLog(c, i).delete();
-        r = new GpuCheck(gpuCheckHost(c, rd, cpus, mem)).run(new GpuCheck.Report(System.currentTimeMillis(), appVersion(), cpus + " 核 " + mem + " MB"));
+        for (int i = GpuCheck.PHONE; i <= GpuCheck.VM; i++) gpuCheckLog(c, i, glyph).delete();
+        r = new GpuCheck(gpuCheckHost(c, rd, cpus, mem, glyph)).run(new GpuCheck.Report(System.currentTimeMillis(), appVersion(), cpus + " 核 " + mem + " MB", glyph));
       } finally {
         rd.delete();
         VmGfx.vmbufStop();
@@ -5219,17 +5239,18 @@ public final class VmEngine {
         gpuCheckBusy = false;
       }
       if (r.end.equals(CohostCheck.Report.CANCEL)) throw new GuestShell.Cancelled();
-      String s = r.summary() + (r.passed() ? "" : "。" + GpuCheck.DONT);
-      toast(GpuCheck.TITLE + "做完了：" + s);
-      VmService.notifyDone(ctx, GpuCheck.TITLE + "做完了", s);
+      String s = r.summary() + (glyph ? "" : !r.passed() ? "。" + GpuCheck.DONT : r.troubled() ? "。" + r.advice() : "");
+      toast(r.title() + "做完了：" + s);
+      VmService.notifyDone(ctx, r.title() + "做完了", s);
     }, null, null);
     if (!started) gpuCheckBusy = false;
     return started;
   }
 
-  private GpuCheck.Host gpuCheckHost(VmConfig c, File rd, int cpus, long mem) {
+  private GpuCheck.Host gpuCheckHost(VmConfig c, File rd, int cpus, long mem, boolean glyph) {
     return new GpuCheck.Host() {
       private Writer out;
+      private FileOutputStream file;
       private int outPart = -1;
       private long left;
 
@@ -5239,7 +5260,7 @@ public final class VmEngine {
         List<String> cmd;
         if (part == GpuCheck.PHONE) {
           // 在 App 自己的数据区里不能执行程序，原生库目录可以：所以它叫 lib*.so
-          cmd = Arrays.asList(nativeLib(GpuPass.HELLO).getPath(), nativeLib(GpuPass.DRIVER).getPath());
+          cmd = GpuCheck.phoneArgs(nativeLib(GpuPass.HELLO).getPath(), nativeLib(GpuPass.DRIVER).getPath(), glyph);
         } else {
           // 要在 vmbufListen 之前：渲染器这次可能还没起过，它的日志没人开，缓冲分不出来的原因就丢了。另写一份，不动上次开机的
           File gl = gpuCheckGfxLog();
@@ -5251,7 +5272,7 @@ public final class VmEngine {
           SystemImport gsi = store.gsiOf(c);
           cmd = checkCmd(rd, cpus, mem);
           cmd.addAll(GpuCheck.vmArgs((gsi != null ? gsi.system() : store.image.part("system")).getPath(), store.image.part("vendor").getPath(),
-              r == 0 ? vmbufSock().getPath() : null, gpuDebug()));
+              r == 0 ? vmbufSock().getPath() : null, gpuDebug(), glyph));
         }
         line(part, "启动：" + TextUtils.join(" ", cmd));
         ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -5266,7 +5287,8 @@ public final class VmEngine {
         outPart = part;
         left = 2 << 20;
         try {
-          out = new OutputStreamWriter(new FileOutputStream(gpuCheckLog(c, part)), StandardCharsets.UTF_8);
+          file = new FileOutputStream(gpuCheckLog(c, part, glyph));
+          out = new OutputStreamWriter(file, StandardCharsets.UTF_8);
         } catch (IOException e) {
           out = null;  // 存不了完整日志不耽误测
         }
@@ -5294,7 +5316,7 @@ public final class VmEngine {
       @Override
       public void save(GpuCheck.Report r) {
         try {
-          r.save(new File(c.logs(), GpuCheck.FILE));
+          r.save(new File(c.logs(), glyph ? GpuCheck.GLYPH_FILE : GpuCheck.FILE));
         } catch (IOException ignored) {
         }
         gpuCheckSeq++;
@@ -5312,6 +5334,7 @@ public final class VmEngine {
           out.write(line);
           out.write('\n');
           out.flush();
+          if (glyph && line.contains("GPU tiles.")) file.getFD().sync();  // 一分钟才十来行；手机要是重启了，就靠它知道画坏过
         } catch (IOException ignored) {
         }
       }

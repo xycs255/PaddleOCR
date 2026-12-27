@@ -28,6 +28,7 @@
 | `kgslpt_mem_mb=<n>` | 内核 | 全局显存上限，默认 2048 |
 | `vm.gpu=turnip` | vinit | 把 Turnip 盖到 `/vendor/lib64/hw/vulkan.ranchu.so` |
 | `vm.gpu.selftest=only` | vinit | 不开安卓，只跑 GPU 自检后关机 |
+| `vm.gpu.glyph=毫秒` | vinit | 和上一行一起：`gpu-hello` 不测别的，只把字形图和离屏层画这么久（最多 600000） |
 | `androidboot.hardwareegl=angle` | 官方 `init.ranchu.rc` | EGL 选 ANGLE |
 | `androidboot.debug.hwui.renderer=skiavk` | 官方 `init.ranchu.rc` | 可选：界面直接用 Vulkan 画 |
 
@@ -110,7 +111,7 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 - `hosterr`（`/proc/kgslpt` 和控制台）：手机的 kgsl 拒绝的调用、错误码、上下文、线程和进程。上下文已经被手机放弃时，附最多 4 个 GPU 出错地址（`pf0=地址/类型`）；`pf=` 是负数表示手机没答。为此每个上下文都带 `KGSL_CONTEXT_FAULT_INFO` 建，主力机的驱动认不认还没验证。
 - `cmd` 行的 `err=` 是手机拒绝的，`refused=` 是没问手机、在这里就拒绝的。
 - `fence` 行的 `live_max=`：同时存在的栅栏最多多少。几百个不算泄漏：主力机四次开机是 312–433 个，同期建了 2709–11836 个，和 SurfaceFlinger 每层保留一段历史对得上。
-- 客户机的驱动可以往 `/dev/kgsl-3d0` 写一行字，控制台上是 `kgslpt: note of pid …`。每个 open 最多 4 行，全部 10 秒最多 8 行。Turnip 用它说明设备为什么丢失。手机自己的 kgsl 没有 `write()`，写了只会得到 `EINVAL`。
+- 客户机的驱动可以往 `/dev/kgsl-3d0` 写一行字，控制台上是 `kgslpt: note of pid …`。每个 open 最多 4 行，全部 10 秒最多 8 行。Turnip 用它说明设备为什么丢失，填了 `rpnote` 时还说怎么画、怎么传图（自己隔 1.5 秒写一行，每行新开一次设备，每个进程最多 16 行）。手机自己的 kgsl 没有 `write()`，写了只会得到 `EINVAL`。
 
 ## 4. 渲染器（`android/gfx`）
 - 特性名 `AhbColorBuffer`（`VMGFX_FEATURES`）。开时 `ColorBufferGl::create` 先分配 AHB（`GPU_SAMPLED | GPU_FRAMEBUFFER | CPU_READ_OFTEN | CPU_WRITE_OFTEN` → 线性），用 `EGL_NATIVE_BUFFER_ANDROID` 建 EGLImage，再绑到 `m_tex`。失败就退回原来的 `glTexImage2D`，记一次。格式：RGBA8888、RGBX8888、RGB565、RGBA1010102、RGBA16F、YUV（存 RGBA8888）。BGRA 和其他格式照旧不用 AHB。
@@ -134,11 +135,13 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 ## 6. `gpu-hello`
 同一份源码编一个动态 bionic 程序，手机上由 App 直接跑，虚拟机里由 vinit 用 `/system/bin/bootstrap/linker64` 跑。参数：`gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--no-gmem] [--matrix-ms 毫秒] [--other 库]`。
 
-输出行（两边一样）：`GPU <步骤> PASS|FAIL|SKIP <键=值…>`，末行 `GPU done pass=<n> fail=<n> skip=<n>`。步骤：`load instance device info clear triangle compute fence syncmerge stress tiles tiles.gmem tiles.matrix`，有 `--vmbuf` 时在 `tiles.gmem` 前面加 `cb.import cb.render cb.check`（渲染到测试缓冲，再让宿主按 CPU 读出来算 CRC 对账）。
+输出行（两边一样）：`GPU <步骤> PASS|FAIL|SKIP <键=值…>`，末行 `GPU done pass=<n> fail=<n> skip=<n>`。步骤：`load instance device info clear triangle compute fence syncmerge stress tiles tiles.gmem tiles.matrix tiles.texels`，有 `--vmbuf` 时在 `tiles.gmem` 前面加 `cb.import cb.render cb.check`（渲染到测试缓冲，再让宿主按 CPU 读出来算 CRC 对账）。
 
 `tiles`：整屏线性图，每个像素的颜色就是自己的坐标，清屏画一遍、留着内容再画两遍（其中一遍渲染区域不对齐），逐个像素核对，连着 4 帧（Turnip 要看过前面几帧才会自己挑分块渲染）。不对时写：`strip` 条宽、`period` 隔几条重复一次、`move1..3=dx:dy` 错位最多的三种（这里显示的内容本来在 x+dx, y+dy）、`n1..3` 各多少像素、`rows` 坏的行范围、`first` 第一个坏像素的 x、`blank` 认不出来的、`layer` 位置对但盖错层的。
 
 `tiles.gmem`：最后另起一个进程，用 `TU_DEBUG=gmem` 强制分块渲染再测一遍。驱动平时可以不走分块，所以这行只报情况，不算失败：`PASS info=clean`、`SKIP info=corrupt …`（字段同上）、`SKIP info=failed step=…`、`SKIP info=hang`。
+
+`tiles.texels`（`gpu-hello/texels.h`，v173）：对照表不画字，这一步画字形图和离屏的透明层，见 `gpu/turnip/README.md` 的「字形图和离屏层」。同样只报情况；默认 2 秒（`--glyph-ms`），对照表用剩的不到 2 秒就少画些，两样合起来不超过 4.5 秒。`--glyph-only` 只跑它，App 的「字形图一分钟」用这个，虚拟机里由内核参数 `vm.gpu.glyph=毫秒` 打开。
 
 `tiles.matrix`（`gpu-hello/matrix.h`）：`tiles.gmem` 重现不了真界面上的错位，所以再用 `TU_DEBUG=gmem,rplog` 画一张对照表，每格只比 `base`（1080×2376 线性图，清屏、画满、写回）多一样东西。同样只报情况，不算失败。总共不超过 4.5 秒（`--matrix-ms`）；一格卡死或崩溃，杀掉它的进程，从下一格接着来，三次以后不再试。
 

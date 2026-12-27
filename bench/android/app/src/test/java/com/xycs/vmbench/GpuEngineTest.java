@@ -534,6 +534,43 @@ public class GpuEngineTest {
     assertTrue(d, d.contains("==GPU 直通==\n设置：兼容图形") && d.contains("两步都通过") && d.contains("虚拟机 G2 done pass=1"));
   }
 
+  /** 「字形图一分钟」：同样的两步，参数多几个，结果和日志另存，不盖掉平常那份 */
+  @Test public void theGlyphMinute() throws Exception {
+    HostFacts.setReaderForTest(k -> "false");
+    String tex = "echo 'GPU tiles.texels SKIP info=corrupt ok=3/4 ms=9 again=corrupt bad=layer fix=noubwc'; ";
+    kernelIs("exit 1", VM_OK.replace("echo 'GPU done", tex + "echo 'GPU done"));
+    e.setGpuMode(c, GpuPass.STD);
+    assertTrue(e.gpuCheckRun(c, true));
+    assertTrue(e.gpuCheckGlyph);
+    assertEquals("字形图一分钟，等它做完", e.cannotStart(c));
+    idle();
+    assertNull("平常那份没有", VmEngine.gpuCheckReport(c));
+    GpuCheck.Report r = VmEngine.gpuCheckReport(c, true);
+    assertTrue(r.full(), r.glyph && r.corrupt() && r.summary().contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"));
+    assertTrue(boots()[0], Arrays.asList(boots()[0].split(" ")).containsAll(Arrays.asList("vm.gpu.selftest=only", "vm.gpu.glyph=60000")));
+    String phone = new String(Files.readAllBytes(VmEngine.gpuCheckLog(c, GpuCheck.PHONE, true).toPath()), StandardCharsets.UTF_8);
+    assertTrue(phone, phone.contains("libvulkan_vm.so --glyph-only --glyph-ms 60000"));
+    assertFalse(VmEngine.gpuCheckLog(c, GpuCheck.PHONE).exists());
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==GPU 直通==") && d.contains("\n字形图一分钟 ") && d.contains("虚拟机 GPU tiles.texels SKIP info=corrupt"));
+    // 做到虚拟机那步时 App 没了：从它的完整日志里捡回来
+    GpuCheck.Report cut = new GpuCheck.Report(System.currentTimeMillis(), "172", "", true);
+    cut.cur = GpuCheck.VM;
+    File saved = new File(c.logs(), GpuCheck.GLYPH_FILE);
+    byte[] was = Files.readAllBytes(saved.toPath());
+    cut.save(saved);
+    r = VmEngine.gpuCheckReport(c, true);
+    assertTrue(r.full(), r.end.equals(CohostCheck.Report.KILLED) && r.full().contains("虚拟机 GPU tiles.texels SKIP info=corrupt"));
+    Files.write(saved.toPath(), was);
+    // 再做平常那项：两份都在
+    kernelIs("exit 1", VM_OK);
+    assertTrue(e.gpuCheckRun(c));
+    idle();
+    assertFalse(e.gpuCheckGlyph);
+    d = e.digestNow(c);
+    assertTrue(d, d.contains("\n字形图一分钟 ") && d.contains("\nGPU 直通测试 "));
+  }
+
   @Test public void theCheckNeedsTheVmOffAndTheFiles() throws Exception {
     HostFacts.setReaderForTest(k -> "false");
     kernelIs("exec sleep 20", VM_OK);

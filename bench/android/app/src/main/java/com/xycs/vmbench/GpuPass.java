@@ -54,15 +54,16 @@ final class GpuPass {
   }
 
   /**
-   * 填的词里和分块渲染（驱动补丁 0004、0008、0009，android/gpu/turnip/README.md）有关的，说清是什么意思；没有是空串。只说明，不改填的字。
+   * 填的词里和分块渲染（驱动补丁 0004、0008、0009，android/gpu/turnip/README.md）有关的，和看着有用、其实只给自测用的 a2djunk（补丁 0011），说清是什么意思；没有是空串。只说明，不改填的字。
    * 摘要里不知道是哪种显卡，所以不写「和默认一样」：Adreno 830 默认就不分块，740、750 默认由驱动自己挑
    */
   static String debugNote(String s) {
     List<String> w = Arrays.asList(s.split(","));
+    if (w.contains("a2djunk") && !w.contains("a2dregs")) return "故意在寄存器里留下别的值，只给测试用";
     if (w.contains("sysmem")) return "不分块，直接画到内存";
     if (w.contains("resolvefull") && !w.contains("resolvecntl")) return "故意画坏，只给测试用";
     if (w.contains("noresolvecntl")) return "分块时不写那个寄存器，只用来对照，画面可能错位";
-    return s.equals("gmem") || s.equals("gmem,resolvecntl") || s.equals("resolvecntl,gmem") ? "强制分块渲染；看到花字、错位就换成 sysmem 比一比" : "";
+    return w.contains("gmem") ? "强制分块渲染；看到花字、错位就换成 sysmem 比一比" : "";
   }
 
   /** 日志和摘要里写的：填的词，后面括号里是说明 */

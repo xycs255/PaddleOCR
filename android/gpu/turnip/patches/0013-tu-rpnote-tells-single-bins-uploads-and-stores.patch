@@ -1,0 +1,254 @@
+tu: TU_DEBUG=rpnote says more than the render passes of several bins
+
+Only with rpnote. It was three kinds of render passes of several bins for each
+process. Now up to six of those, and four of the ones with one bin or straight
+to memory (small layers), four of the uploads to images of one byte for each
+pixel or 565, with the tiling, and two of the write-backs that are not the fast
+event (render areas that are not aligned):
+
+  rp mode=... as before
+  up fmt=9 tiling=ubwc img=1024x1024 area=5:7+23x31 row=24 off=3 aligned=0
+  st path=2d fmt=37 tiling=ubwc img=... area=... aligned=0
+
+Each line for the console of a VM has its own open file and they are 1.5 s
+apart: the kernel there takes four for each file and eight in 10 s, and those of
+the device's own file are for the reason why it was lost.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2663,6 +2663,26 @@
+    uint32_t pitch = src_width * block_size;
+    uint32_t layer_size = src_height * pitch;
+ 
++   if (TU_DEBUG(RPNOTE) &&
++       (block_size == 1 || dst_format == PIPE_FORMAT_B5G6R5_UNORM ||
++        dst_format == PIPE_FORMAT_R5G6B5_UNORM)) {
++      const struct fdl_layout *layout = &dst_image->layout[0];
++      const bool odd = (info->bufferOffset & 63) || (pitch & 63);
++      char key[60], text[200];
++      snprintf(key, sizeof(key), "%u %u %u %u %u %d", dst_image->vk.format,
++               layout->ubwc, layout->tile_mode, layout->width0,
++               layout->height0, odd);
++      snprintf(text, sizeof(text),
++               "up fmt=%u tiling=%s img=%ux%u area=%d:%d+%ux%u row=%u "
++               "off=%u aligned=%d",
++               dst_image->vk.format,
++               layout->ubwc ? "ubwc" : layout->tile_mode ? "tiled" : "linear",
++               layout->width0, layout->height0, offset.x, offset.y,
++               extent.width, extent.height, pitch,
++               (unsigned) (info->bufferOffset & 63), !odd);
++      tu_note(TU_NOTE_UPLOAD, key, text);
++   }
++
+    ops->setup(cmd, cs, src_format, dst_format,
+               info->imageSubresource.aspectMask, blit_param, false, dst_image->layout[0].ubwc,
+               (VkSampleCountFlagBits) dst_image->layout[0].nr_samples,
+@@ -6100,6 +6120,22 @@
+ 
+    assert(cmd->state.gmem_layout == TU_GMEM_LAYOUT_AVOID_CCU);
+ 
++   if (TU_DEBUG(RPNOTE)) {
++      const VkRect2D *area = &cmd->state.render_areas[0];
++      char key[40], text[200];
++      snprintf(key, sizeof(key), "%u %d %d", dst->format, dst->samples > 1,
++               unaligned);
++      snprintf(text, sizeof(text),
++               "st path=%s fmt=%u tiling=%s img=%ux%u area=%d:%d+%ux%u "
++               "aligned=%d",
++               dst->samples > 1 ? "3d" : "2d", dst->format,
++               dst_iview->image->layout[0].ubwc ? "ubwc" : "other",
++               dst_iview->view.width, dst_iview->view.height, area->offset.x,
++               area->offset.y, area->extent.width, area->extent.height,
++               !unaligned);
++      tu_note(TU_NOTE_STORE, key, text);
++   }
++
+    if (fast_path_conditional) {
+       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_NO_FAST_STORE));
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4145,9 +4145,10 @@
+    tu_trace_end_render_pass<CHIP>(cmd, false, NULL);
+ }
+ 
+-/* TU_DEBUG=rplog: a line for every render pass. TU_DEBUG=rpnote: only those
+- * that take more than one bin, each kind once, a few for each process; also by
+- * write() on the kgsl device, which gets it to the console of a VM.
++/* TU_DEBUG=rplog: a line for every render pass. TU_DEBUG=rpnote: each kind
++ * once, see tu_note(). Those of several bins are told apart by all that is in
++ * the line, the others by how they are rendered, their attachments and whether
++ * the render area is the whole framebuffer and aligned.
+  */
+ static void
+ tu_log_render_pass(struct tu_cmd_buffer *cmd, bool sysmem)
+@@ -4160,10 +4161,7 @@
+    const uint32_t bins =
+       sysmem ? 0 : vsc->tile_count.width * vsc->tile_count.height;
+    char s[260];
+-   int n;
+-
+-   if (!TU_DEBUG(RPLOG) && bins < 2)
+-      return;
++   int n, att_at;
+ 
+    n = snprintf(s, sizeof(s),
+                 "rp mode=%s bins=%ux%u tile=%ux%u layout=%s fb=%ux%u "
+@@ -4176,6 +4174,7 @@
+                 fb->width, fb->height, area->offset.x, area->offset.y,
+                 area->extent.width, area->extent.height,
+                 !sysmem && use_hw_binning(cmd), pass->subpass_count);
++   att_at = MIN2(n, (int) sizeof(s) - 1);
+ 
+    /* format, samples; tiling: linear, tiled or ubwc; load: clear, load or
+     * neither; store or not
+@@ -4198,27 +4197,24 @@
+    if (TU_DEBUG(RPLOG))
+       mesa_logw("%s", s);
+ 
+-   if (TU_DEBUG(RPNOTE) && bins > 1) {
+-      static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+-      static uint32_t seen[3];
+-      static unsigned count;
+-      const uint32_t hash = _mesa_hash_string(s);
+-      bool fresh = true;
+-
+-      simple_mtx_lock(&lock);
+-      for (unsigned i = 0; i < count; i++)
+-         fresh &= seen[i] != hash;
+-      fresh &= count < ARRAY_SIZE(seen);
+-      if (fresh)
+-         seen[count++] = hash;
+-      simple_mtx_unlock(&lock);
+-
+-      if (fresh) {
+-         mesa_logw("%s", s);
+-         if (write(cmd->device->fd, s, n) < 0) {
+-            /* A phone, or an older VM: logcat has it. */
+-         }
+-      }
++   if (TU_DEBUG(RPNOTE)) {
++      const struct fd_dev_info *info = cmd->device->physical_device->info;
++      const uint32_t x2 = area->offset.x + area->extent.width;
++      const uint32_t y2 = area->offset.y + area->extent.height;
++      const bool part = area->offset.x || area->offset.y || x2 != fb->width ||
++                        y2 != fb->height;
++      const bool odd = area->offset.x % info->gmem_align_w ||
++                       area->offset.y % info->gmem_align_h ||
++                       x2 % info->gmem_align_w || y2 % info->gmem_align_h;
++      char key[300];
++
++      snprintf(key, sizeof(key), "%c%d%d%d%s", sysmem ? 's' : 'g',
++               cmd->state.gmem_layout == TU_GMEM_LAYOUT_FULL, part, odd,
++               s + att_at);
++      if (bins > 1)
++         tu_note(TU_NOTE_BINS, s, s);
++      else
++         tu_note(TU_NOTE_SINGLE, key, s);
+    }
+ }
+ 
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -6,10 +6,16 @@
+ #include "tu_util.h"
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <stdarg.h>
++#include <unistd.h>
+ 
+ #include "util/os_file.h"
+ #include "util/os_file_notify.h"
++#include "util/hash_table.h"
++#include "util/log.h"
++#include "util/os_time.h"
++#include "util/simple_mtx.h"
+ #include "util/timespec.h"
+ #include "util/u_math.h"
+ #include "vk_enum_to_str.h"
+@@ -18,6 +24,57 @@
+ #include "tu_device.h"
+ #include "tu_pass.h"
+ 
++/* write() on the kgsl device of a VM is a line on its console. It takes four for
++ * each open file and eight in 10 s from everyone, and drops the rest without
++ * telling. So: an open file for each line, which leaves those of the device to
++ * the reason why it was lost, and 1.5 s between two of them. A phone says
++ * EINVAL: logcat has it.
++ */
++void
++tu_note(enum tu_note_kind kind, const char *key, const char *text)
++{
++   static const uint8_t quota[TU_NOTE_KINDS] = { 6, 4, 4, 2 };
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   static uint32_t seen[TU_NOTE_KINDS][6];
++   static uint8_t count[TU_NOTE_KINDS];
++   static char queue[16][300];
++   static unsigned head, tail;
++   static int64_t last;
++   char now[sizeof(queue[0])];
++   const uint32_t hash = _mesa_hash_string(key);
++   bool fresh = true, send = false;
++
++   simple_mtx_lock(&lock);
++   for (unsigned i = 0; i < count[kind]; i++)
++      fresh &= seen[kind][i] != hash;
++   fresh &= count[kind] < quota[kind] && tail < ARRAY_SIZE(queue);
++   if (fresh) {
++      seen[kind][count[kind]++] = hash;
++      snprintf(queue[tail++], sizeof(queue[0]), "%s", text);
++   }
++   if (head < tail) {
++      const int64_t t = os_time_get_nano();
++      if (!last || t - last > 1500000000ll) {
++         last = t;
++         memcpy(now, queue[head++], sizeof(now));
++         send = true;
++      }
++   }
++   simple_mtx_unlock(&lock);
++
++   if (fresh)
++      mesa_logw("%s", text);
++   if (send) {
++      const int fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
++      if (fd >= 0) {
++         if (write(fd, now, strlen(now)) < 0) {
++            /* A phone, or an older VM. */
++         }
++         close(fd);
++      }
++   }
++}
++
+ static const struct debug_control tu_debug_options[] = {
+    { "startup", TU_DEBUG_STARTUP },
+    { "nir", TU_DEBUG_NIR },
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -90,6 +90,24 @@
+    TU_DEBUG_CLEAR_SYNC               = BITFIELD64_BIT(50),
+ };
+ 
++/* TU_DEBUG=rpnote: what tu_note() tells apart, each with its own number of
++ * lines in a process.
++ */
++enum tu_note_kind
++{
++   TU_NOTE_BINS,   /* a render pass of several bins */
++   TU_NOTE_SINGLE, /* ... of one, or straight to memory */
++   TU_NOTE_UPLOAD, /* buffer to an image of one channel, or 565 */
++   TU_NOTE_STORE,  /* a bin that the 2D or 3D path writes back */
++   TU_NOTE_KINDS,
++};
++
++/* Say text once for each key: in logcat at once, on the console of a VM a
++ * little later, when tu_note() is called again.
++ */
++void
++tu_note(enum tu_note_kind kind, const char *key, const char *text);
++
+ struct tu_env {
+     std::atomic<uint64_t> debug;
+     uint64_t start_debug;

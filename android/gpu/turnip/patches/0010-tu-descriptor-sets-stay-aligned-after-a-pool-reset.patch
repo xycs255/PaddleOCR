@@ -1,0 +1,113 @@
+tu: descriptor sets stay 64-byte aligned after a pool is reset
+
+Upstream cd38201df ("tu: Fix descriptor set alignment after descriptor pool
+reset", MR 46498, 2026-11-19), written for 26.2.8. It is not in any 26.2 or
+26.3 release. vkResetDescriptorPool set the heap up again without alloc_high =
+false and with 32 bytes more than the pool has. The next sets came from the
+top, 32 bytes off, and the last one could end after the pool. The GPU drops the
+low 6 bits of the address, so it read other descriptors than the CPU wrote:
+the wrong texture, or the wrong buffer.
+
+Only for pools with FREE_DESCRIPTOR_SET_BIT that are reset. Not proven that the
+UI of the guest has such pools, or that this is what garbled its text.
+
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -41,6 +41,19 @@
+    return pool->host_bo ?: (uint8_t *) pool->bo->map;
+ }
+ 
++/* util_vma_heap uses 0 for a failed allocation, so its offsets start here. Any
++ * multiple of TU_DESCRIPTOR_SET_ALIGNMENT does, this one is easy to notice when
++ * it leaks.
++ */
++#define TU_POOL_HEAP_START 0xc0ffee0000000000ull
++
++static void
++tu_descriptor_pool_heap_init(struct tu_descriptor_pool *pool, uint64_t size)
++{
++   util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_START, size);
++   pool->bo_heap.alloc_high = false;
++}
++
+ static uint32_t
+ descriptor_size(struct tu_device *dev,
+                 const VkDescriptorSetLayoutBinding *binding,
+@@ -655,13 +668,15 @@
+ 
+       if (!pool->host_memory_base) {
+          uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
++            util_vma_heap_alloc(&pool->bo_heap, set->size,
++                                TU_DESCRIPTOR_SET_ALIGNMENT);
+          if (!pool_vma_offset)
+             return VK_ERROR_FRAGMENTED_POOL;
+ 
+-         assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
+-         set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
++         assert(pool_vma_offset >= TU_POOL_HEAP_START &&
++                pool_vma_offset + set->size <=
++                   TU_POOL_HEAP_START + pool->size);
++         set->offset = pool_vma_offset - TU_POOL_HEAP_START;
+          current_offset = set->offset;
+       } else {
+          if (current_offset + set->size > pool->size)
+@@ -670,6 +685,7 @@
+          pool->current_offset += set->size;
+       }
+ 
++      assert(current_offset % TU_DESCRIPTOR_SET_ALIGNMENT == 0);
+       set->mapped_ptr = (uint32_t*)(pool_base(pool) + current_offset);
+       set->va = pool->host_bo ? 0 : pool->bo->iova + current_offset;
+    }
+@@ -711,7 +727,7 @@
+ 
+    if (set->size) {
+       util_vma_heap_free(&pool->bo_heap,
+-                         (uint64_t) set->offset + TU_POOL_HEAP_OFFSET,
++                         TU_POOL_HEAP_START + set->offset,
+                          set->size);
+    }
+ 
+@@ -800,11 +816,8 @@
+       pool->host_memory_ptr = pool->host_memory_base;
+       pool->host_memory_end = (uint8_t*)pool + size;
+    } else {
+-      if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
+-         pool->bo_heap.alloc_high = false;
+-      }
++      if (bo_size)
++         tu_descriptor_pool_heap_init(pool, bo_size);
+    }
+ 
+    if (bo_size) {
+@@ -898,8 +911,7 @@
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      tu_descriptor_pool_heap_init(pool, pool->size);
+    }
+ 
+    pool->entry_count = 0;
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -28,11 +28,10 @@
+  */
+ #define MAX_SET_SIZE ((1 << 28) * 4)
+ 
+-/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+- * ensure we can allocate the entire BO without hitting zero. The actual
+- * amount doesn't matter.
++/* The bindless base address of a descriptor set must be 64-byte aligned,
++ * otherwise the hardware reads descriptors from the wrong place.
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_DESCRIPTOR_SET_ALIGNMENT (4 * FDL6_TEX_CONST_DWORDS)
+ 
+ struct tu_descriptor_set_binding_layout
+ {

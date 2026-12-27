@@ -1,0 +1,86 @@
+tu: a8xx: TU_DEBUG=a2dregs and a2djunk, for uploads after GMEM rendering
+
+No change without them. The 2D engine does the uploads of glyphs and the
+stores that are not aligned. Three of its registers are never set for an
+upload: TPL1_A2D_WINDOW_OFFSET and TPL1_A2D_BIN_SIZE hold the last bin of the
+last GMEM pass, TPL1_A2D_FILTER_CNTL what another context left. Nobody has shown
+that an upload looks at them. To find out:
+
+  a2dregs  writes 0 to the three before a copy, clear or blit outside a render
+           pass. Never in store_cp_blit(), which needs those of its bin.
+  a2djunk  writes something else first, and 0 again when the operation is done.
+           For the self-test only: does it change the picture at all? With both,
+           a2dregs has the last word.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -641,6 +641,20 @@
+          .mask = 0xf));
+ }
+ 
++/* What the texture side of the 2D engine keeps of the bins: GMEM rendering
++ * leaves the last bin in the first two, and nothing here writes the third.
++ */
++static void
++tu8_emit_a2d_leftover_regs(struct tu_cs *cs, uint32_t offset, uint32_t bin,
++                           uint32_t filter)
++{
++   tu_cs_emit_pkt4(cs, 0xb2d1, 1); /* TPL1_A2D_WINDOW_OFFSET */
++   tu_cs_emit(cs, offset);
++   tu_cs_emit_pkt4(cs, 0xb2d6, 2); /* TPL1_A2D_BIN_SIZE, TPL1_A2D_FILTER_CNTL */
++   tu_cs_emit(cs, bin);
++   tu_cs_emit(cs, filter);
++}
++
+ template <chip CHIP>
+ static void
+ r2d_setup(struct tu_cmd_buffer *cmd,
+@@ -658,6 +672,14 @@
+ 
+    if (!cmd->state.pass) {
+       tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
++
++      /* Not in store_cp_blit(): the stores of a bin need what the bin set. */
++      if (CHIP >= A8XX) {
++         if (TU_DEBUG(A2D_JUNK))
++            tu8_emit_a2d_leftover_regs(cs, 16 | (4 << 16), 0x00020006, 1);
++         if (TU_DEBUG(A2D_REGS))
++            tu8_emit_a2d_leftover_regs(cs, 0, 0, 0);
++      }
+    }
+ 
+    r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format, aspect_mask, blit_param, clear, ubwc, false);
+@@ -667,7 +689,10 @@
+ r2d_teardown(struct tu_cmd_buffer *cmd,
+              struct tu_cs *cs)
+ {
+-   /* nothing to do here */
++   /* The junk is not for the next one that uses the GPU. */
++   if (TU_DEBUG(A2D_JUNK) && !cmd->state.pass &&
++       cmd->device->physical_device->info->chip >= 8)
++      tu8_emit_a2d_leftover_regs(cs, 0, 0, 0);
+ }
+ 
+ static void
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -67,6 +67,8 @@
+    { "plainstore", TU_DEBUG_PLAIN_STORE },
+    { "resolvefull", TU_DEBUG_RESOLVE_FULL },
+    { "noresolvecntl", TU_DEBUG_NO_RESOLVE_CNTL },
++   { "a2dregs", TU_DEBUG_A2D_REGS },
++   { "a2djunk", TU_DEBUG_A2D_JUNK },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -85,6 +85,8 @@
+    TU_DEBUG_PLAIN_STORE              = BITFIELD64_BIT(45),
+    TU_DEBUG_RESOLVE_FULL             = BITFIELD64_BIT(46),
+    TU_DEBUG_NO_RESOLVE_CNTL          = BITFIELD64_BIT(47),
++   TU_DEBUG_A2D_REGS                 = BITFIELD64_BIT(48),
++   TU_DEBUG_A2D_JUNK                 = BITFIELD64_BIT(49),
+ };
+ 
+ struct tu_env {

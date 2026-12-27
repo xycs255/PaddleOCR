@@ -104,7 +104,7 @@ static struct mx {
 } *mx;
 static struct { pid_t pid; int go; } mxp = { -1, -1 };
 
-static int opt_matrix_ms = 4500;
+static int opt_matrix_ms = 4500, matrix_used_ms;
 static const char *opt_other = "libvulkan.so";
 /* 一次提交最多等多久；两倍这么久一帧都没画完算卡死。整个对照表很慢的时候（云端软件渲染）跟着放宽 */
 static int64_t wait_ns(void) { return (int64_t)opt_matrix_ms * 1000000 / 6; }
@@ -552,10 +552,22 @@ static int rig_look_tex(struct rig *r, uint32_t tag, int th, char *txt, size_t c
 
 /* ---- 驱动的说法（TU_DEBUG=rplog，每个渲染通道一行）---- */
 static int log_in = -1, log_out = -1;
+/* texels.h 另外要知道一张离屏图的说法：多大，附件是哪种 */
+static uint32_t log_w, log_h;
+static char log_lay;
+/* 驱动的日志先收下来，挑出 rplog 的行 */
+static void log_pipe(void)
+{
+	int p[2];
+	if (!pipe2(p, O_NONBLOCK | O_CLOEXEC)) {
+		log_in = p[0], log_out = fcntl(2, F_DUPFD_CLOEXEC, 3);
+		dup2(p[1], 2);
+	}
+}
 static void log_take(struct mxrun *m, uint32_t w, uint32_t h)
 {
 	static char t[65536];
-	char fb[32], *l, *e;
+	char fb[32], fb2[32], *l, *e;
 	size_t n = 0;
 	ssize_t k;
 	if (log_in < 0)
@@ -564,6 +576,7 @@ static void log_take(struct mxrun *m, uint32_t w, uint32_t h)
 		n += (size_t)k;
 	t[n] = 0;
 	snprintf(fb, sizeof(fb), " fb=%ux%u ", w, h);
+	snprintf(fb2, sizeof(fb2), " fb=%ux%u ", log_w, log_h);
 	for (l = t; *l; l = e) {
 		char *p, mode[8];
 		int a, b, c, d;
@@ -578,6 +591,8 @@ static void log_take(struct mxrun *m, uint32_t w, uint32_t h)
 			m->bw = gm ? a : -1, m->bh = gm ? b : 0, m->tw = c, m->th = d;
 			if ((p = strstr(p, " att=")))
 				sscanf(p, " att=%*dx%*d%c", &m->lay);
+		} else if (log_w && strstr(p, fb2) && (p = strstr(p, " att="))) {
+			sscanf(p, " att=%*dx%*d%c", &log_lay);
 		}
 	}
 }
@@ -752,7 +767,6 @@ static void mx_env(unsigned f)
 static void worker(const char *path, int from, int to) __attribute__((noreturn));
 static void worker(const char *path, int from, int to)
 {
-	int p[2];
 	char tu[300];
 	quiet();
 	mx_env(cells[mx->r[from].cell].f);
@@ -760,11 +774,7 @@ static void worker(const char *path, int from, int to)
 	setenv("TU_DEBUG", tu, 1);
 	if (strstr(tu, "unaligned_store"))
 		setenv("TU_GMEM", "11534336", 0); /* 这个写法用另一种摆放，整屏只剩一块；少给点内存，还是两块 */
-	/* 驱动的日志先收下来，挑出 rplog 的行 */
-	if (!pipe2(p, O_NONBLOCK | O_CLOEXEC)) {
-		log_in = p[0], log_out = fcntl(2, F_DUPFD_CLOEXEC, 3);
-		dup2(p[1], 2);
-	}
+	log_pipe();
 	if (open_driver(path)) {
 		snprintf(mx->r[from].txt, sizeof(mx->r[from].txt), "at=device %.100s", why);
 		atomic_store(&mx->r[from].verdict, V_FAILED);
@@ -784,11 +794,11 @@ static void worker(const char *path, int from, int to)
 }
 
 /* 旁边另一个进程一直画，两边轮着用同一块 GPU。真实界面旁边总有别人：手机原厂的驱动（送显的合成）、客户机里别的进程 */
-static void other_main(const char *path, bool twin) __attribute__((noreturn));
-static void other_main(const char *path, bool twin)
+static void other_main(const char *path, bool twin, int ms) __attribute__((noreturn));
+static void other_main(const char *path, bool twin, int ms)
 {
 	static struct rig a, b;
-	const int64_t end = now_ns() + (int64_t)opt_matrix_ms * 1000000;
+	const int64_t end = now_ns() + (int64_t)ms * 1000000;
 	int n = 0;
 	quiet();
 	if (twin)
@@ -841,7 +851,7 @@ static void run_range(const char *path, int i, int to)
 			atomic_store(&mx->other, 0), atomic_store(&mx->stop, 0);
 			mx->otherr[0] = 0;
 			if (!(o = fork()))
-				other_main(cells[mx->r[i].cell].f & C_TWIN ? path : opt_other, cells[mx->r[i].cell].f & C_TWIN);
+				other_main(cells[mx->r[i].cell].f & C_TWIN ? path : opt_other, cells[mx->r[i].cell].f & C_TWIN, opt_matrix_ms);
 		}
 		if (!(w = fork()))
 			worker(path, i, to);
@@ -1108,6 +1118,7 @@ static int st_matrix(void)
 		if (!last)
 			usleep(5000);
 	}
+	matrix_used_ms = (int)ms_since(end - (int64_t)opt_matrix_ms * 1000000);
 	kill(mxp.pid, SIGKILL); /* 它的孩子跟着死 */
 	waitpid(mxp.pid, NULL, WNOHANG);
 	/* 没结果的按表数，不按打出来的行数：管事的可能还没排到就到点了 */
