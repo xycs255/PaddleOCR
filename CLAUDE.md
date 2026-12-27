@@ -56,7 +56,7 @@
 - 内核能力自测（`android/vinit/kcheck.c`）的离线检查：`bash android/vinit/kcheck-test.sh`（要 root，不开虚拟机，半分钟）。改 `KC` 开头那几种行时，`KernelCheck.java` 要一起改。要带参数才测得到的项，参数加在 `KernelCheck.STEP`，那里带了不等于平常开机带。
 - 安卓 15 起缺的 bpf 表由 `android/vinit/bpfmaps.c` 补空的，离线检查：`bash android/vinit/bpfmaps-test.sh`（要 root）。安卓 10–13 的 vinit 检查：`bash android/vinit/old-test.sh <解开的镜像目录>`，不带参数只查 `main()` 建 /dev 的顺序。
 - v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
-- 模拟 Wi-Fi 的内核部分（`um_wifi.c`，补丁 0186–0188，v167，没有在虚拟机里跑过）：`KSRC=<内核树> bash bench/uml/tests/wifi/check-wifi.sh`（几秒，不开虚拟机）。`vec0` 带 `wifi=1` 才是 `wlan0`，名字和 BSSID 走 `um_wifi.ssid=`、`um_wifi.bssid=`；内核自己的日志不写这两样，但开机时会把整条命令行打出来，存日志的一方要盖掉。
+- 模拟 Wi-Fi 的内核部分（`um_wifi.c`，补丁 0186–0188，v167，没有在虚拟机里跑过）：`KSRC=<内核树> bash bench/uml/tests/wifi/check-wifi.sh`（几秒，不开虚拟机）。`vec0` 带 `wifi=1` 才是 `wlan0`；不带的网卡名和收发路径不变，但这几样总在：网卡关掉再打开能用（0186）、`net_device` 的布局、开机时 cfg80211 找一次 regulatory.db、nl80211 在所以 wificond 比以前多走几步。换内核以后要用真手机不带 `wifi=1` 开一次，和上一版比。名字和 BSSID 走 `um_wifi.ssid=`、`um_wifi.bssid=`；内核自己的日志不写这两样，但开机时会把整条命令行打出来，存日志的一方要盖掉。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
 - 「性能探针」（开发者选项，性能计划的 E2–E9，没在真机跑过）：`bench/native/kperf.c` 量，`KPerf.java` 读结果和对照门槛，`KPerfRun.java` 起程序和存结果，`KPerfHint.java` 是只能在 App 进程里做的性能提示。改 `kperf-probe:` 开头的行时 `KPerf.java` 和 `KPerfTest` 要一起改；改 C 后跑 `bash bench/native/check-kperf.sh`（半分钟，不开虚拟机，电脑上的数只说明程序对不对）。

@@ -33,6 +33,7 @@ unsigned long jiffies = 1000;
 struct timer_list *timers;
 struct work_struct *works[4];
 struct napi_struct *napis;
+bool pdev_there[8];
 int build_transport_data(struct vector_private *vp) { return 0; }
 
 #define EQ(a, b) do { long long x_ = (long long)(a), y_ = (long long)(b); ++*checks; \
@@ -273,6 +274,7 @@ static void down(struct net_device *d)
 }
 
 // ---- the host side: a socket that takes what it has room for, and packets that wait
+static bool isopen[8];
 static int nopen, room = 1 << 20, sent, waiting, fail_open, fail_irq, irqs;
 struct vector_fds *uml_vector_user_open(int unit, struct arglist *p)
 {
@@ -282,16 +284,17 @@ struct vector_fds *uml_vector_user_open(int unit, struct arglist *p)
 	if (fail_open)
 		return NULL;
 	f = calloc(1, sizeof(*f));
-	f->rx_fd = f->tx_fd = 100 + unit;
+	f->rx_fd = f->tx_fd = 100 + unit;	// one fd under two names, as the transport has it
+	EQ(isopen[unit], 0);
+	isopen[unit] = true;
 	nopen++;
 	return f;
 }
-void os_close_file(int fd)	// one fd under two names, as the transport has it: each name is closed
+void os_close_file(int fd)	// once: by the second time the number may be another CPU's
 {
-	static int half;
-
-	if ((half ^= 1))
-		nopen--;
+	EQ(fd >= 100 && fd < 100 + ARRAY_SIZE(isopen) && isopen[fd - 100], 1);
+	isopen[fd - 100] = false;
+	nopen--;
 }
 int uml_vector_recvmsg(int fd, void *hdr, int flags) { return 0; }
 int uml_vector_writev(int fd, void *hdr, int n) { return 0; }
@@ -484,9 +487,11 @@ static void t_no_memory(void)
 static void t_no_netdev(void)	// nothing of the wiphy is left behind
 {
 	fail_netdev = -ENOMEM;
+	__lsan_disable();	// the arguments: once per boot
 	start(WIFI);
+	__lsan_enable();
 	EQ(!!phy, 0);
-	EQ(!!wlan, 0);
+	EQ(!!wlan || pdev_there[0], 0);
 }
 static void t_attach(void)
 {
@@ -860,6 +865,20 @@ static void t_rescue_taken(void)
 	EQ(rescue_param->set("1", NULL), -EBUSY);
 	EQ(!!strstr(klog, "um_wifi: rescue: no eth2 (-16)\n"), 1);
 }
+static void t_rescue_failed(void)	// nothing is left behind, and it can be tried again
+{
+	struct net_device *d = home();
+
+	fail_netdev = -ENOMEM;
+	EQ(rescue_param->set("1", NULL), -EIO);
+	fail_netdev = 0;
+	EQ(!!strstr(klog, "um_wifi: rescue: no eth2 (-5)\n"), 1);
+	EQ(dev("wlan0") == d && !dev("eth2"), 1);
+	join(d);
+	EQ(rescue_param->set("1", NULL), 0);
+	EQ(up(dev("eth2")), 0);
+	EQ(rx(dev("eth2"), 4), 4);
+}
 static void t_remove(void)	// the management console takes it away
 {
 	struct net_device *d = home();
@@ -898,7 +917,7 @@ int main(void)
 #define T(f) boot_one(#f, f)
 	T(t_eth); T(t_eth_wifi0); T(t_no_cfg80211); T(t_no_memory); T(t_no_netdev); T(t_attach); T(t_second); T(t_scan); T(t_open);
 	T(t_connect); T(t_refused); T(t_interrupted); T(t_station); T(t_unsent); T(t_fail_open); T(t_often); T(t_rescue);
-	T(t_rescue_taken); T(t_remove);
+	T(t_rescue_taken); T(t_rescue_failed); T(t_remove);
 	for (arg = 0; arg < ARRAY_SIZE(ARGS); arg++)
 		T(t_args);
 	printf("%s: %d boots, %d checks\n", bad ? "FAIL" : "ok", nboot, *checks);

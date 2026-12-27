@@ -16,8 +16,11 @@ checked. New file um_wifi.c, which also lists the parameters (um_wifi.ssid= and 
 - Going down ends a scan and a connect that are under way, each with one answer.
 
 If cfg80211 does not take it, the name is what it was, ethN, with a line in the log.
-Without wifi=1, or without CONFIG_CFG80211, nothing is different but a look at the
-carrier for each packet that comes in.
+Without wifi=1 the name is ethN and the packets take the way they took, but for a look
+at the carrier for each one that comes in. The kernel as a whole
+is not what it was with CONFIG_CFG80211: nl80211 exists, which wificond finds; at boot
+it looks for regulatory.db; struct net_device is laid out differently, so that modules
+have to be built again.
 
 diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
 index 9e6421763..f0c481b68 100644
@@ -574,7 +577,7 @@ index 000000000..57e671994
 +
 +#endif
 diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
-index c833a1e6c..f8225a065 100644
+index 59194d5c6..7ac3287c2 100644
 --- a/arch/um/drivers/vector_kern.c
 +++ b/arch/um/drivers/vector_kern.c
 @@ -34,6 +34,7 @@
@@ -629,7 +632,7 @@ index c833a1e6c..f8225a065 100644
  	netif_stop_queue(dev);
  	/* both may be running now, and nothing of what they use is left below */
  	timer_delete_sync(&vp->tl);
-@@ -1593,6 +1597,7 @@ static void vector_eth_configure(
+@@ -1599,6 +1603,7 @@ static void vector_eth_configure(
  	struct vector_device *device;
  	struct net_device *dev;
  	struct vector_private *vp;
@@ -637,7 +640,7 @@ index c833a1e6c..f8225a065 100644
  	int err;
  
  	device = kzalloc_obj(*device);
-@@ -1668,6 +1673,10 @@ static void vector_eth_configure(
+@@ -1674,6 +1679,10 @@ static void vector_eth_configure(
  	/* primary IRQ - fixme */
  	dev->irq = 0; /* we will adjust this once opened */
  
@@ -648,7 +651,7 @@ index c833a1e6c..f8225a065 100644
  	rtnl_lock();
  	err = register_netdevice(dev);
  	rtnl_unlock();
-@@ -1681,6 +1690,7 @@ static void vector_eth_configure(
+@@ -1687,6 +1696,7 @@ static void vector_eth_configure(
  	return;
  
  out_undo_user_init:

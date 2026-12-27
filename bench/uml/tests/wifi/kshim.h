@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <malloc.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -209,8 +210,9 @@ struct device_driver { const char *name; };
 struct platform_device { const char *name; int id; struct device dev; };
 struct platform_driver { struct device_driver driver; };
 #define platform_driver_register(d) ((void)(d))
-static inline int platform_device_register(struct platform_device *p) { return 0; }
-static inline void platform_device_unregister(struct platform_device *p) { p->dev.release(&p->dev); }
+extern bool pdev_there[8];	// the driver core has each name.id once
+static inline int platform_device_register(struct platform_device *p) { if (pdev_there[p->id]) return -EEXIST; pdev_there[p->id] = true; return 0; }
+static inline void platform_device_unregister(struct platform_device *p) { pdev_there[p->id] = false; p->dev.release(&p->dev); }
 #define dev_set_drvdata(d, v) ((d)->data = (v))
 #define SET_NETDEV_DEV(n, d) ((n)->parent = (d))
 struct net_device;
@@ -276,7 +278,26 @@ static inline struct net_device *alloc_etherdev(size_t n)
 		d->carrier = true;
 	return d;
 }
-#define free_netdev(d) free(d)
+static inline void free_netdev(struct net_device *d)	// with what is in it: none of that may be waiting to run
+{
+	void *end = (char *)d + malloc_usable_size(d);
+
+	for (struct timer_list **t = &timers; *t; )
+		if ((void *)*t > (void *)d && (void *)*t < end) {
+			if ((*t)->pending)
+				FAIL("freed with a timer");
+			*t = (*t)->next;
+		} else {
+			t = &(*t)->next;
+		}
+	for (size_t i = 0; i < ARRAY_SIZE(works); i++)
+		if ((void *)works[i] > (void *)d && (void *)works[i] < end) {
+			if (works[i]->pending)
+				FAIL("freed with work");
+			works[i] = NULL;
+		}
+	free(d);
+}
 #define netif_running(d) ((d)->running)
 #define netif_carrier_ok(d) ((d)->carrier)
 #define netif_carrier_on(d) ((d)->carrier = true)
