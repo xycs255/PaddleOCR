@@ -46,9 +46,11 @@ public class RomPropsTest {
   private static final String V167 = "file /mnt/vendor/my_company/etc/config/com.vm.net.xml <app><disable pkg=\"com.google.android.networkstack.overlay\" priority=\"1\"/></app>\n";
   /** v167 加的属性，四种开关都有：按电源键不等那个没有的诊断服务 */
   private static final String[] V167_PROPS = {"prop persist.sys.saupwk_test=true"};
+  /** v169 加的，四种开关都有：画面合成里不装清晰度 */
+  private static final String V169 = "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness\n";
 
   /**
-   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN}、{@link #V167}、{@link #V167_PROPS} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
+   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN}、{@link #V167}、{@link #V167_PROPS}、{@link #V169} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
    * 以后有意改了清单（{@link RomSlot#PROPS} 之类），加的写进那几张单子；没打算改却不过，就是改坏了
    */
   @Test
@@ -74,6 +76,8 @@ public class RomPropsTest {
       }
       assertTrue(now, now.contains("\n" + V167));
       now = now.replace(V167, "");
+      assertTrue(now, now.contains("\n" + V169));
+      now = now.replace(V169, "");
       assertEquals("减负 " + lean + "，减半 " + few, was[k], sha(now));
     }
     RomSlot s = slot(CPH2649);

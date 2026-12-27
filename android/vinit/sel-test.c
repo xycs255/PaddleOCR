@@ -15,6 +15,7 @@ static int fake_uname(struct utsname *u) {
 #define SDCARD_BIN "/tmp/rfs/sdcard-fuse"
 #define SENS_SHIM "/tmp/rfs/vmsens.so"
 #define VIB_PROG "/tmp/rfs/vmvib"
+#define QPERF_SHIM "/tmp/rfs/vmqperf.so"
 #define GPU_DIR "/tmp/rfs/gpu"
 #define BPF_DIR "/tmp/rfs/bpf"
 #define DMA_HEAP "/tmp/dma_heap"
@@ -90,6 +91,11 @@ int main(int argc, char **argv) {
         CHECK(mount(NEWROOT "/debug_ramdisk/over.xml", NEWROOT "/product/etc/a.xml", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
     }
 
+    // 高通性能库的替身：有那个类的厂商系统才换
+    int qp = exists("/system/framework/QPerformance.jar") && exists("/system_ext/lib64/libqti_performance.so");
+    rom_root = open(NEWROOT, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    rom_qperf();
+
     static char props[256 * 1024];
     int old = slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0 && old_api_of(prop_sdk(props)) > 0;   // 老系统没有 GPU 直通
     int post = exists("/postinstall");   // 安卓 10 没有
@@ -128,6 +134,7 @@ int main(int argc, char **argv) {
     CHECK(slurp(post ? NEWROOT "/postinstall/labels" : NEWROOT "/oem/labels", list + 1, sizeof list - 1) > 0, "没有单子");
     CHECK(has("vendor_configs_file", "/vendor/etc/fstab.ranchu"), "%s", list);
     if (!old) CHECK(has("same_process_hal_file", "/vendor/lib64/hw/vulkan.ranchu.so"), "驱动");
+    if (qp) CHECK(has("system_lib_file", "/system/lib64/libcompiler_rt.so") && !strstr(list, "/libqti_performance.so"), "性能库替身的标签");   // 挪过去的那个还在它自己的分区里，标签没变
     if (exists(VIB_RC)) CHECK(has("hal_vibrator_default_exec", VIB_HAL) && has("vendor_configs_file", VIB_RC), "振动服务的标签");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
@@ -184,6 +191,8 @@ int main(int argc, char **argv) {
     int st = 0;
     waitpid(pid, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "状态 %#x", st);
+    if (qp) CHECK(slurp(NEWROOT "/system/lib64/libcompiler_rt.so", a, 3) != 0 && !memcmp(a, "QP", 2) && !strcmp(xa(NEWROOT "/system/lib64/libcompiler_rt.so"), "u:object_r:system_lib_file:s0") &&
+                  strstr(xa(NEWROOT "/system_ext/lib64/libqti_performance.so"), ":system_lib_file:s0"), "%s", xa(NEWROOT "/system_ext/lib64/libqti_performance.so"));
     CHECK(!strcmp(xa(NEWROOT "/vendor/etc/fstab.ranchu"), "u:object_r:vendor_configs_file:s0"), "%s", xa(NEWROOT "/vendor/etc/fstab.ranchu"));
     if (lay) {   // 重挂过：来源里没有 NEWROOT 了，两层的东西都还在；里面盖着文件的那处没有动
         static char m[512 * 1024];

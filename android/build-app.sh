@@ -75,6 +75,11 @@ R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/sdcard-fuse" "$HERE/vinit/sdcard.c"
 # 传感器驱动的垫片（见 vinit/vmsens.c）：只有打开了传感器的虚拟机才装，离线测试 vinit/vmsens-test.sh
 "$NB/aarch64-linux-android30-clang" -shared -fPIC -O2 -Wall -Wextra -fvisibility=hidden -s -Wl,-soname,vmsens.so -o "$R/vmsens.so" "$HERE/vinit/vmsens.c"
+# 厂商系统里高通性能库的替身（见 vinit/vmqperf.c）：由 rom.h 的 rom_qperf() 顶在 libcompiler_rt.so 的位置，离线测试 vinit/vmqperf-test.sh。
+# 依赖 libqti_performance.so（到时候那里是挪过去的 compiler_rt）：编的时候拿一个同名的空库来连
+QP="$HERE/.work/qperf"; mkdir -p "$QP"
+"$NB/aarch64-linux-android30-clang" -shared -nostdlib -x c -Wl,-soname,libqti_performance.so -o "$QP/libqti_performance.so" /dev/null
+"$NB/aarch64-linux-android30-clang" -shared -fPIC -O2 -Wall -Wextra -Werror -fvisibility=hidden -s -Wl,-soname,libcompiler_rt.so -Wl,--no-as-needed -o "$R/vmqperf.so" "$HERE/vinit/vmqperf.c" -L"$QP" -lqti_performance
 # 振动服务（见 vinit/vmvib.c）：vinit 在 vm.vib= 时拿它换掉底座的样品，离线测试 vinit/vmvib-test.sh
 "$NB/aarch64-linux-android30-clang" -O2 -Wall -Wextra -s -o "$R/vmvib" "$HERE/vinit/vmvib.c" -lbinder_ndk -llog
 # GPU 转发自检（见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它

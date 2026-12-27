@@ -45,7 +45,7 @@ public class RomNeedsTest {
     did.put("IRadioConfig", new String[] {"\nprop ro.radio.noril=true\n"});
     did.put("ocenter", new String[] {"\nprop persist.sys.ocenter.enable=false\n"});
     did.put("IDmtpService", new String[] {off("radio.virtualmodem_support")});
-    did.put("IDisplayColorFeature", new String[] {off("display.color_space_support"), off("display.game_color_space_support")});
+    did.put("IDisplayColorFeature", new String[] {off("display.color_space_support"), off("display.game_color_space_support"), "\nfeature-off " + RomSlot.DISPLAY_TABLE + " Sharpness\n"});
     for (RomNeeds.Need n : RomNeeds.ALL) {
       assertEquals(n.key, n.tier == RomNeeds.Tier.HANDLED, did.containsKey(n.key));
       if (did.containsKey(n.key)) for (String s : did.get(n.key)) assertTrue(n.key + s, plan.contains(s));

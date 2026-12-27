@@ -45,7 +45,8 @@ public final class RomNeeds {
           "oplus_gaia 只看 persist.sys.ocenter.enable；它自己的线程等，不碰界面；v160 26 次，v159 没停包时没有"),
       new Need("IDmtpService", Tier.HANDLED, "没有虚拟基带。有个后台每 3 秒找一次，关了那个功能就不找了", "com.oplus.subsys 的 DmtpClient 只看 virtualmodem_support；v159–v161 找了 16、18、34 次"),
       new Need("IDisplayColorFeature", Tier.HANDLED, "没有屏幕颜色服务，画面合成会一直等它。已知会去等它的几个功能关掉了，还看到在等，就是有漏的",
-          "照代码看的，六份日志里没有碰到过；关了三个色彩功能；清晰度那条只在它自己的后台线程里等，没有处理；colormode_support 还开着（设置、SystemUI 都看它），没看到它引起等待"),
+          "关了三个色彩功能（照代码看的）和清晰度（v168 日志：18:22:24.860 离开 YouTube 的播放画面，后台线程 784 开始等，到日志完一共 50 回；主线程和滑动没有变差）；"
+              + "云端下发的功能表版本更高时清晰度可能又打开；colormode_support 还开着（设置、SystemUI 都看它），没看到它引起等待"),
       new Need("IPerf", Tier.IGNORE, "没有高通性能服务", "l159 151 次，查不到就走"),
       new Need("IPerformance", Tier.OPEN, "没有厂商性能服务。大多查不到就走，声音服务的一个后台线程会等 5 秒，不挡放音",
           "v161：551/754 在 09:03:09.778 开始等，14.782 没等到又等一回，19.789 才走；PerformanceManager 接住异常继续"),
