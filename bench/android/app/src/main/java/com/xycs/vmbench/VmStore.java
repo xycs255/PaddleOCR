@@ -362,6 +362,7 @@ public final class VmStore {
     VmConfig c = new VmConfig(d.getName(), d);
     c.name = name;
     c.ident = renumber(new Identity());
+    c.wifi = newWifi(c, null);
     c.created = System.currentTimeMillis();
     c.save();
     vms.add(c);
@@ -373,6 +374,51 @@ public final class VmStore {
     do x.renewAll();
     while (numberTaken(x));
     return x.forCopy();
+  }
+
+  // ---- 虚拟机里的 Wi-Fi ----
+
+  /** 这台的 Wi-Fi；以前的虚拟机没有，第一次用到时生成一份存下来。要写文件，别在界面线程的重组里调 */
+  synchronized WifiSet wifi(VmConfig c) {
+    if (c.wifi == null) {
+      c.wifi = newWifi(c, null);
+      c.save();
+    }
+    return c.wifi;
+  }
+
+  /** 改一项：换一份新的再存，开机线程手里那份不动 */
+  synchronized void editWifi(VmConfig c, java.util.function.Consumer<WifiSet> change) {
+    WifiSet w = wifi(c).copy();
+    change.accept(w);
+    c.wifi = w;
+    c.save();
+  }
+
+  /** 新的名字、密码、热点地址，和现有的都不一样；from 不是空的就只换这几样，别的照抄 */
+  synchronized WifiSet newWifi(VmConfig c, WifiSet from) {
+    WifiSet w = from == null ? WifiSet.fresh() : from.copy();
+    if (from != null) w.renew();
+    while (wifiTaken(w)) w.renew();
+    w.bssidApart(c.ident == null ? Identity.OLD_MAC : c.ident.get(Identity.Field.MAC));
+    return w;
+  }
+
+  private boolean wifiTaken(WifiSet w) {
+    for (VmConfig o : vms) if (w.clashes(o.wifi)) return true;
+    return false;
+  }
+
+  /** 这台的系统是不是默认用 Wi-Fi（要读导入系统的目录） */
+  boolean wifiByDefault(VmConfig c) {
+    return WifiSet.byDefault(!c.isGsi(), isMaker(c), wifiApi(c));
+  }
+
+  /** 按哪个版本的安卓拼 Wi-Fi 命令；0 = 看不出来（换了 system 的 GSI），按 14 */
+  int wifiApi(VmConfig c) {
+    SystemImport s = gsiOf(c);
+    com.xycs.vmbench.rom.RomSlot r = s == null ? null : s.rom();
+    return r != null ? r.sdk() : s == null ? 0 : s.api();
   }
 
   /** 别的虚拟机已经用着这里面的哪个编号 */
@@ -431,6 +477,7 @@ public final class VmStore {
       c.ident.nameDone = "";
       c.save();
     }
+    if (c.wifi != null) editWifi(c, WifiSet::dataGone);
     prepareInitBoot(c);
   }
 
@@ -497,6 +544,8 @@ public final class VmStore {
     // 机型照抄；编号换新的，不然两台在应用看来是同一部手机
     t.ident = renumber(src.ident == null ? new Identity() : src.ident.copy());
     t.ident.resetIds = true;
+    // Wi-Fi 也换新的名字；/data 里存着的旧网络开机时会忘掉
+    t.wifi = newWifi(t, src.wifi);
     // 传感器、定位、相机的选择不带过去：新的一台要用户自己再选一次
     try {
       File ib = BootLoader.initBoot(src.dir);
@@ -540,6 +589,9 @@ public final class VmStore {
       t.ident = h.ident();
       boolean taken = t.ident != null && numberTaken(t.ident);
       if (t.ident == null || taken) t.ident = renumber(t.ident == null ? new Identity() : t.ident);
+      WifiSet w = h.wifi();
+      if (w != null) w.again();  // 在别的手机上没连成，不算这里的
+      t.wifi = w == null || taken || wifiTaken(w) ? newWifi(t, w) : w;
       if (taken) t.ident.resetIds = true;  // android_id 在 /data 里，不换的话应用还是认成同一部，和复制一台一样
       VmConfig c = adopt(t);
       c.renumbered = taken;

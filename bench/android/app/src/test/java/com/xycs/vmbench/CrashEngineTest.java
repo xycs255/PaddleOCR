@@ -43,6 +43,7 @@ public class CrashEngineTest {
     e.guest.pollMs = 10;
     c = e.store.find(id);
     c.ident = null;  // 开机后核对手机信息也要往控制台敲一行，这里数的、用 hold 卡住的只该是取崩溃记录的
+    e.store.editWifi(c, w -> w.mode = WifiSet.ETH);  // 连 Wi-Fi 也是
     c.save();
     dir = new File(cache, "tombstones");
     VmStore.deleteTree(dir);

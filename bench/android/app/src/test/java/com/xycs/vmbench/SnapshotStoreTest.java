@@ -71,10 +71,14 @@ public class SnapshotStoreTest {
     assertEquals(2, mark(k.data()));
     assertNull(k.broken);
     // 再恢复回去：刚才留下的那份真的能用
+    if (c.wifi == null) c.wifi = st.newWifi(c, null);
+    c.wifi.failed("没连上", 1, true);
+    c.save();
     SnapshotStore.restore(st, c, k, null, false, null);
     assertEquals(2, mark(c.userdata()));
     assertEquals(2, boot(c.dir));
     assertEquals(VmConfig.gsi(g.id()), c.system);
+    assertEquals("以前没连上的是另一个系统", 0, c.wifi.fails);
   }
 
   /** /data 换过了：以前记着的开机方式（比如「不带 KernelSU」）不算了 */

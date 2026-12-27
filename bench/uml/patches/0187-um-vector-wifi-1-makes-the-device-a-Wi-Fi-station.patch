@@ -1,0 +1,661 @@
+Subject: [PATCH] um: vector: wifi=1 makes the device a Wi-Fi station
+
+Android, and apps, treat Ethernet and Wi-Fi differently. With wifi=1 among the
+arguments of vecN: the device registers with cfg80211 before it registers as a net
+device, and its name is wlan0. There is always one network to be found, connecting to
+it by name works, and from then on the packets take the way they took as eth1, in the
+same batches. It is an imitation: no radio, no encryption, and the password is not
+checked. New file um_wifi.c, which also lists the parameters (um_wifi.ssid= and so on).
+
+- The supplicant of Android 14 and later stays in the four-way handshake until the
+  driver says that the port is authorized. It is said right after the connect result;
+  cfg80211 keeps the order.
+- The connect result has the elements of both frames, from which Android tells that it
+  is Wi-Fi 5.
+- Not connected, the carrier is off: nothing is sent, and what comes in is dropped.
+- Going down ends a scan and a connect that are under way, each with one answer.
+
+If cfg80211 does not take it, the name is what it was, ethN, with a line in the log.
+Without wifi=1 the name is ethN and the packets take the way they took, but for a look
+at the carrier for each one that comes in. The kernel as a whole
+is not what it was with CONFIG_CFG80211: nl80211 exists, which wificond finds; at boot
+it looks for regulatory.db; struct net_device is laid out differently, so that modules
+have to be built again.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 9e6421763..f0c481b68 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -7,6 +7,7 @@
+ # in to pcap.o
+ 
+ vector-objs := vector_kern.o vector_user.o vector_transports.o
++vector-$(CONFIG_CFG80211) += um_wifi.o
+ mconsole-objs := mconsole_kern.o mconsole_user.o
+ hostaudio-objs := hostaudio_kern.o
+ ubd-objs := ubd_kern.o ubd_user.o ubd_crypt_user.o vmxts.o
+diff --git a/arch/um/drivers/um_wifi.c b/arch/um/drivers/um_wifi.c
+new file mode 100644
+index 000000000..a2c9df5da
+--- /dev/null
++++ b/arch/um/drivers/um_wifi.c
+@@ -0,0 +1,503 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wifi=1 of a vector device: the same device, as a cfg80211 station named wlan0.
++ *
++ * An imitation. There is no radio, and nothing is encrypted: the packets take the way
++ * they take as eth1. One network is always in the scan results, with the name, the
++ * address and the signal of the command line, and whoever asks for it by name gets
++ * connected. The password is not looked at. What the supplicant hands over is derived
++ * from it, and there is nobody here to compare it with.
++ *
++ *   um_wifi.ssid=   the name, UTF-8 in hex, 1 to 32 bytes, no control characters
++ *   um_wifi.bssid=  the address of the access point, with colons
++ *   um_wifi.sec=    1 (default) WPA2, 0 an open network
++ *   um_wifi.rate=   what is told as the link speed, Mbit/s
++ *   um_wifi.rssi=   what is told as the signal, dBm
++ *
++ * A value that is no good gets the default and a line in the log. The log has neither
++ * the name nor an address.
++ *
++ * Why not virt_wifi on top of eth1: it cannot change its address, which Android does,
++ * and it hands over one packet at a time.
++ */
++
++#define pr_fmt(fmt) "um_wifi: " fmt
++
++#include <linux/etherdevice.h>
++#include <linux/hex.h>
++#include <linux/math64.h>
++#include <linux/moduleparam.h>
++#include <linux/rtnetlink.h>
++#include <linux/slab.h>
++#include <net/cfg80211.h>
++#include "um_wifi.h"
++
++/* the object is part of vector.o */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "um_wifi."
++
++/* the name and the address are for root alone: apps need a permission for them */
++static char *ssid_arg;
++module_param_named(ssid, ssid_arg, charp, 0400);
++static char *bssid_arg;
++module_param_named(bssid, bssid_arg, charp, 0400);
++static int sec = 1;
++module_param(sec, int, 0444);
++static int rate = 866;
++module_param(rate, int, 0444);
++static int rssi = -48;
++module_param(rssi, int, 0444);
++
++static u8 ssid[IEEE80211_MAX_SSID_LEN];
++static int ssid_len;
++static u8 bssid[ETH_ALEN];
++
++static struct net_device *wlan;		/* the device that is one */
++
++struct um_wifi {
++	struct wireless_dev wdev;
++	struct net_device *dev;
++	struct cfg80211_scan_request *req;
++	struct wiphy_delayed_work scan, conn;
++	bool connecting;
++	u16 status;		/* what conn will answer */
++	u8 *req_ie;		/* and the elements of the request it was */
++	size_t req_len;
++};
++
++/* channel 36, 80 MHz: allowed by the rules the kernel starts with, no regulatory.db */
++#define CHAN 36
++#define CHAN_MID 42
++
++#define R(b) { .bitrate = (b) }
++static struct ieee80211_rate rates[] = {
++	R(10), R(20), R(55), R(110),	/* 2.4 GHz only */
++	R(60), R(90), R(120), R(180), R(240), R(360), R(480), R(540),
++};
++static struct ieee80211_channel chan2 = {
++	.band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6, .max_power = 20,
++};
++static struct ieee80211_channel chan5 = {
++	.band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = CHAN, .max_power = 20,
++};
++
++/* two streams, short guard interval, up to 80 MHz: 866.7 Mbit/s */
++#define HT_CAP (IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_20 | \
++		IEEE80211_HT_CAP_SGI_40 | \
++		(WLAN_HT_CAP_SM_PS_DISABLED << IEEE80211_HT_CAP_SM_PS_SHIFT))
++#define HT_MCS { .rx_mask = { 0xff, 0xff }, .tx_params = IEEE80211_HT_MCS_TX_DEFINED }
++#define VHT_MCS { .rx_mcs_map = cpu_to_le16(0xfffa), .tx_mcs_map = cpu_to_le16(0xfffa) }
++
++static struct ieee80211_supported_band band2 = {
++	.band = NL80211_BAND_2GHZ, .channels = &chan2, .n_channels = 1,
++	.bitrates = rates, .n_bitrates = ARRAY_SIZE(rates),
++	.ht_cap = { .ht_supported = true, .cap = HT_CAP, .mcs = HT_MCS },
++};
++static struct ieee80211_supported_band band5 = {
++	.band = NL80211_BAND_5GHZ, .channels = &chan5, .n_channels = 1,
++	.bitrates = rates + 4, .n_bitrates = ARRAY_SIZE(rates) - 4,
++	.ht_cap = { .ht_supported = true, .cap = HT_CAP, .mcs = HT_MCS },
++	.vht_cap = { .vht_supported = true, .cap = IEEE80211_VHT_CAP_SHORT_GI_80,
++		     .vht_mcs = VHT_MCS },
++};
++static const u32 ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
++static const u32 akms[] = { WLAN_AKM_SUITE_PSK };
++
++/* The elements of the frames that were never sent, in the order of their numbers. */
++static const u8 ie_rates[] = {
++	WLAN_EID_SUPP_RATES, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c,
++};
++static const struct {
++	u8 id, len;
++	struct ieee80211_ht_cap v;
++} __packed ie_ht_cap = {
++	WLAN_EID_HT_CAPABILITY, sizeof(struct ieee80211_ht_cap),
++	{ .cap_info = cpu_to_le16(HT_CAP), .mcs = HT_MCS },
++};
++/* CCMP for both, PSK, nothing about protected management frames: that would be WPA3 */
++static const u8 ie_rsn[] = {
++	WLAN_EID_RSN, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
++	1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
++};
++static const struct {
++	u8 id, len;
++	struct ieee80211_ht_operation v;
++} __packed ie_ht_op = {
++	WLAN_EID_HT_OPERATION, sizeof(struct ieee80211_ht_operation),
++	{ .primary_chan = CHAN,
++	  .ht_param = IEEE80211_HT_PARAM_CHA_SEC_ABOVE | IEEE80211_HT_PARAM_CHAN_WIDTH_ANY },
++};
++static const struct {
++	u8 id, len;
++	struct ieee80211_vht_cap v;
++} __packed ie_vht_cap = {
++	WLAN_EID_VHT_CAPABILITY, sizeof(struct ieee80211_vht_cap),
++	{ .vht_cap_info = cpu_to_le32(IEEE80211_VHT_CAP_SHORT_GI_80), .supp_mcs = VHT_MCS },
++};
++static const struct {
++	u8 id, len;
++	struct ieee80211_vht_operation v;
++} __packed ie_vht_op = {
++	WLAN_EID_VHT_OPERATION, sizeof(struct ieee80211_vht_operation),
++	{ .chan_width = IEEE80211_VHT_CHANWIDTH_80MHZ, .center_freq_seg0_idx = CHAN_MID,
++	  .basic_mcs_set = cpu_to_le16(0xfffc) },
++};
++
++#define IE_MAX (2 + IEEE80211_MAX_SSID_LEN + sizeof(ie_rates) + sizeof(ie_ht_cap) + \
++		sizeof(ie_rsn) + sizeof(ie_ht_op) + sizeof(ie_vht_cap) + sizeof(ie_vht_op))
++
++static u8 *put(u8 *p, const void *ie, size_t n)
++{
++	return n ? memcpy(p, ie, n) + n : p;
++}
++
++static u8 *put_ssid(u8 *p)
++{
++	*p++ = WLAN_EID_SSID;
++	*p++ = ssid_len;
++	return put(p, ssid, ssid_len);
++}
++
++/* what the access point says of itself: in a scan, or when it takes a station */
++static size_t ap_ies(u8 *ie, bool in_scan)
++{
++	u8 *p = ie;
++
++	if (in_scan)
++		p = put_ssid(p);
++	p = put(p, ie_rates, sizeof(ie_rates));
++	p = put(p, &ie_ht_cap, sizeof(ie_ht_cap));
++	if (in_scan && sec)
++		p = put(p, ie_rsn, sizeof(ie_rsn));
++	p = put(p, &ie_ht_op, sizeof(ie_ht_op));
++	p = put(p, &ie_vht_cap, sizeof(ie_vht_cap));
++	p = put(p, &ie_vht_op, sizeof(ie_vht_op));
++	return p - ie;
++}
++
++static struct um_wifi *w_of(struct net_device *dev)
++{
++	return container_of(dev->ieee80211_ptr, struct um_wifi, wdev);
++}
++
++/* the network is in the scan results, as of now; the caller puts it back */
++static struct cfg80211_bss *seen(struct wiphy *wiphy)
++{
++	u8 ie[IE_MAX];
++
++	return cfg80211_inform_bss(wiphy, &chan5, CFG80211_BSS_FTYPE_PRESP, bssid,
++				   div_u64(ktime_get_boottime_ns(), 1000),
++				   WLAN_CAPABILITY_ESS | (sec ? WLAN_CAPABILITY_PRIVACY : 0),
++				   100, ie, ap_ies(ie, true), DBM_TO_MBM(rssi), GFP_KERNEL);
++}
++
++static void scan_end(struct um_wifi *w, bool aborted)
++{
++	struct cfg80211_scan_info info = { .aborted = aborted };
++
++	if (w->req)
++		cfg80211_scan_done(w->req, &info);
++	w->req = NULL;
++}
++
++static void scan_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct um_wifi *w = container_of(work, struct um_wifi, scan.work);
++
++	cfg80211_put_bss(wiphy, seen(wiphy));
++	scan_end(w, false);
++}
++
++static int op_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
++{
++	struct um_wifi *w = wiphy_priv(wiphy);
++
++	if (w->req)
++		return -EBUSY;
++	w->req = req;
++	wiphy_delayed_work_queue(wiphy, &w->scan, msecs_to_jiffies(100));
++	return 0;
++}
++
++static void conn_free(struct um_wifi *w)
++{
++	w->connecting = false;
++	kfree(w->req_ie);
++	w->req_ie = NULL;
++}
++
++static void conn_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct um_wifi *w = container_of(work, struct um_wifi, conn.work);
++	struct cfg80211_bss *bss = NULL;
++	u8 ie[IE_MAX];
++
++	if (!w->status) {
++		bss = seen(wiphy);
++		if (!bss)
++			w->status = WLAN_STATUS_UNSPECIFIED_FAILURE;
++	}
++	/*
++	 * Takes the bss over. The elements of both sides have to be there: from them the
++	 * supplicant tells Android which Wi-Fi it is, and how wide.
++	 */
++	cfg80211_connect_bss(w->dev, bss ? bssid : NULL, bss, w->req_ie, w->req_len,
++			     ie, ap_ies(ie, false), w->status, GFP_KERNEL,
++			     NL80211_TIMEOUT_UNSPECIFIED);
++	conn_free(w);
++	if (!bss)
++		return;
++	netif_carrier_on(w->dev);
++	/*
++	 * And only then: the keys are fine. The supplicant of Android 14 and later waits
++	 * for it, the older ones do not mind. Both are told in the order they come here.
++	 */
++	if (sec)
++		cfg80211_port_authorized(w->dev, bssid, NULL, 0, GFP_KERNEL);
++	pr_info("connected\n");
++}
++
++static int op_connect(struct wiphy *wiphy, struct net_device *dev,
++		      struct cfg80211_connect_params *sme)
++{
++	struct um_wifi *w = w_of(dev);
++	const char *why = NULL;
++	u8 *p;
++
++	if (sme->ssid_len != ssid_len || memcmp(sme->ssid, ssid, ssid_len))
++		why = "another name";
++	else if (sme->bssid && !ether_addr_equal(sme->bssid, bssid))
++		why = "another access point";
++	else if (sec && !sme->crypto.psk)
++		why = "no key came with it";
++	if (why)
++		pr_info("not connecting: %s\n", why);
++	/* connected, and asked for what is not there: that one stays */
++	if (why && netif_carrier_ok(dev))
++		return -ENOENT;
++
++	p = kmalloc(IE_MAX + sme->ie_len, GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	/* a second one before the first has its answer: they get one together */
++	wiphy_delayed_work_cancel(wiphy, &w->conn);
++	conn_free(w);
++	w->req_ie = p;
++	p = put_ssid(p);
++	p = put(p, ie_rates, sizeof(ie_rates));
++	p = put(p, sme->ie, sme->ie_len);
++	p = put(p, &ie_ht_cap, sizeof(ie_ht_cap));
++	p = put(p, &ie_vht_cap, sizeof(ie_vht_cap));
++	w->req_len = p - w->req_ie;
++	w->status = why ? WLAN_STATUS_UNSPECIFIED_FAILURE : WLAN_STATUS_SUCCESS;
++	w->connecting = true;
++	wiphy_delayed_work_queue(wiphy, &w->conn, msecs_to_jiffies(50));
++	return 0;
++}
++
++/* still connecting: that did not work out */
++static void conn_drop(struct um_wifi *w)
++{
++	if (!w->connecting)
++		return;
++	wiphy_delayed_work_cancel(w->wdev.wiphy, &w->conn);
++	conn_free(w);
++	cfg80211_connect_result(w->dev, NULL, NULL, 0, NULL, 0,
++				WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
++}
++
++static int op_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason)
++{
++	conn_drop(w_of(dev));
++	netif_carrier_off(dev);
++	cfg80211_disconnected(dev, reason, NULL, 0, true, GFP_KERNEL);
++	pr_info("disconnected, reason %d\n", reason);
++	return 0;
++}
++
++static int op_get_station(struct wiphy *wiphy, struct wireless_dev *wdev, const u8 *mac,
++			  struct station_info *si)
++{
++	struct net_device *dev = wdev->netdev;
++
++	if (!netif_carrier_ok(dev) || !ether_addr_equal(mac, bssid))
++		return -ENOENT;
++	si->filled = BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
++		     BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
++		     BIT_ULL(NL80211_STA_INFO_TX_FAILED) |
++		     BIT_ULL(NL80211_STA_INFO_SIGNAL) |
++		     BIT_ULL(NL80211_STA_INFO_TX_BITRATE) |
++		     BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
++	si->tx_packets = dev->stats.tx_packets;
++	si->rx_packets = dev->stats.rx_packets;
++	si->tx_failed = dev->stats.tx_dropped;
++	si->signal = rssi;
++	if (rate == 866)	/* as the capabilities say */
++		si->txrate = (struct rate_info) {
++			.flags = RATE_INFO_FLAGS_VHT_MCS | RATE_INFO_FLAGS_SHORT_GI,
++			.mcs = 9, .nss = 2, .bw = RATE_INFO_BW_80,
++		};
++	else
++		si->txrate = (struct rate_info) { .legacy = rate * 10 };
++	si->rxrate = si->txrate;
++	return 0;
++}
++
++static int op_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev, int idx, u8 *mac,
++			   struct station_info *si)
++{
++	if (idx)
++		return -ENOENT;
++	ether_addr_copy(mac, bssid);
++	return op_get_station(wiphy, wdev, mac, si);
++}
++
++static int op_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev, unsigned int link,
++			  struct cfg80211_chan_def *cd)
++{
++	if (!netif_carrier_ok(wdev->netdev))
++		return -ENODATA;
++	*cd = (struct cfg80211_chan_def) {
++		.chan = &chan5, .width = NL80211_CHAN_WIDTH_80, .center_freq1 = 5210,
++	};
++	return 0;
++}
++
++/* Android switches it on and off with the screen; there is nothing to save */
++static int op_power(struct wiphy *wiphy, struct net_device *dev, bool on, int timeout)
++{
++	return 0;
++}
++
++static const struct cfg80211_ops ops = {
++	.scan = op_scan,
++	.connect = op_connect,
++	.disconnect = op_disconnect,
++	.get_station = op_get_station,
++	.dump_station = op_dump_station,
++	.get_channel = op_get_channel,
++	.set_power_mgmt = op_power,
++};
++
++static void read_args(const u8 *own)
++{
++	size_t n = ssid_arg ? strlen(ssid_arg) : 0;
++	int i;
++
++	ssid_len = 0;
++	if (n && n % 2 == 0 && n / 2 <= sizeof(ssid) && !hex2bin(ssid, ssid_arg, n / 2)) {
++		for (i = 0; i < n / 2 && ssid[i] >= 0x20 && ssid[i] != 0x7f; i++)
++			;
++		if (i == n / 2)
++			ssid_len = i;
++	}
++	if (!ssid_len) {
++		pr_info("%s ssid=, using the default\n", ssid_arg ? "bad" : "no");
++		ssid_len = strlen("Home");
++		memcpy(ssid, "Home", ssid_len);
++	}
++	if (!bssid_arg || strlen(bssid_arg) != 3 * ETH_ALEN - 1 || !mac_pton(bssid_arg, bssid) ||
++	    !is_valid_ether_addr(bssid) || ether_addr_equal(bssid, own)) {
++		pr_info("%s bssid=, using a random one\n", bssid_arg ? "bad" : "no");
++		eth_random_addr(bssid);
++	}
++	if (sec != 0 && sec != 1) {
++		pr_info("bad sec=%d, using 1\n", sec);
++		sec = 1;
++	}
++	if (rate < 1 || rate > 6000) {
++		pr_info("bad rate=%d, using 866\n", rate);
++		rate = 866;
++	}
++	if (rssi < -90 || rssi > -20) {
++		pr_info("bad rssi=%d, using -48\n", rssi);
++		rssi = -48;
++	}
++}
++
++static int attach(struct net_device *dev)
++{
++	struct wiphy *wiphy;
++	struct um_wifi *w;
++	int err;
++
++	if (wlan)		/* there is one name and one address */
++		return -EBUSY;
++	read_args(dev->dev_addr);
++	wiphy = wiphy_new(&ops, sizeof(*w));
++	if (!wiphy)
++		return -ENOMEM;
++	w = wiphy_priv(wiphy);
++	w->dev = dev;
++	w->wdev.wiphy = wiphy;
++	w->wdev.iftype = NL80211_IFTYPE_STATION;
++	wiphy_delayed_work_init(&w->scan, scan_work);
++	wiphy_delayed_work_init(&w->conn, conn_work);
++
++	wiphy->max_scan_ssids = 4;
++	wiphy->max_scan_ie_len = 1000;
++	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
++	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
++	wiphy->bands[NL80211_BAND_2GHZ] = &band2;
++	wiphy->bands[NL80211_BAND_5GHZ] = &band5;
++	wiphy->cipher_suites = ciphers;
++	wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);
++	wiphy->akm_suites = akms;
++	wiphy->n_akm_suites = ARRAY_SIZE(akms);
++	/* there is one access point: no scans in the background for a better one */
++	wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
++	/* the four-way handshake is the driver's, so nobody waits for its frames */
++	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
++	ether_addr_copy(wiphy->perm_addr, dev->dev_addr);
++
++	err = wiphy_register(wiphy);
++	if (err) {
++		wiphy_free(wiphy);
++		return err;
++	}
++	wlan = dev;
++	dev->ieee80211_ptr = &w->wdev;
++	netif_carrier_off(dev);
++	pr_info("an imitation: %s, %d Mbit/s, %d dBm\n", sec ? "WPA2" : "open", rate, rssi);
++	return 0;
++}
++
++int um_wifi_attach(struct net_device *dev)
++{
++	int err = attach(dev);
++
++	if (err)
++		pr_info("no Wi-Fi (%d), it stays %s\n", err, dev->name);
++	return err;
++}
++
++void um_wifi_detach(struct net_device *dev)
++{
++	struct wiphy *wiphy;
++
++	if (!dev->ieee80211_ptr)
++		return;
++	wiphy = dev->ieee80211_ptr->wiphy;
++	dev->ieee80211_ptr = NULL;
++	wlan = NULL;
++	wiphy_unregister(wiphy);
++	wiphy_free(wiphy);
++}
++
++/*
++ * cfg80211 has disconnected before it comes here, but it does not end a scan: that it
++ * expects of the driver. And a device whose open failed comes here as well.
++ */
++void um_wifi_stop(struct net_device *dev)
++{
++	struct um_wifi *w;
++
++	if (!dev->ieee80211_ptr)
++		return;
++	w = w_of(dev);
++	guard(wiphy)(w->wdev.wiphy);
++	wiphy_delayed_work_cancel(w->wdev.wiphy, &w->scan);
++	scan_end(w, true);
++	conn_drop(w);
++	netif_carrier_off(dev);
++}
+diff --git a/arch/um/drivers/um_wifi.h b/arch/um/drivers/um_wifi.h
+new file mode 100644
+index 000000000..57e671994
+--- /dev/null
++++ b/arch/um/drivers/um_wifi.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_WIFI_H
++#define __UM_WIFI_H
++
++#include <linux/netdevice.h>
++
++#ifdef CONFIG_CFG80211
++/* before register_netdevice(), without the rtnl; nothing of dev has changed if it fails */
++int um_wifi_attach(struct net_device *dev);
++/* after unregister_netdev(), or when register_netdevice() failed */
++void um_wifi_detach(struct net_device *dev);
++/* first thing in ndo_stop */
++void um_wifi_stop(struct net_device *dev);
++
++/* a station that is not connected hears nothing */
++static inline bool um_wifi_deaf(const struct net_device *dev)
++{
++	return unlikely(!netif_carrier_ok(dev)) && dev->ieee80211_ptr;
++}
++#else
++static inline int um_wifi_attach(struct net_device *dev) { return -EOPNOTSUPP; }
++static inline void um_wifi_detach(struct net_device *dev) { }
++static inline void um_wifi_stop(struct net_device *dev) { }
++static inline bool um_wifi_deaf(const struct net_device *dev) { return false; }
++#endif
++
++#endif
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+index 59194d5c6..7ac3287c2 100644
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -34,6 +34,7 @@
+ #include "mconsole_kern.h"
+ #include "vector_user.h"
+ #include "vector_kern.h"
++#include "um_wifi.h"
+ 
+ /*
+  * Adapted from network devices with the following major changes:
+@@ -792,6 +793,7 @@ static int vector_remove(int n, char **error_out)
+ 	if (vp->fds != NULL)
+ 		return -EBUSY;
+ 	unregister_netdev(dev);
++	um_wifi_detach(dev);
+ 	platform_device_unregister(&vec_d->pdev);
+ 	return 0;
+ }
+@@ -864,7 +866,7 @@ static int vector_legacy_rx(struct vector_private *vp)
+ 	}
+ 
+ 	if (skb != NULL) {
+-		if (pkt_len > vp->header_size) {
++		if (pkt_len > vp->header_size && !um_wifi_deaf(vp->dev)) {
+ 			if (vp->header_size > 0) {
+ 				header_check = vp->verify_header(
+ 					vp->header_rxbuffer, skb, vp);
+@@ -980,7 +982,7 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget)
+ 
+ 	for (i = 0; i < packet_count; i++) {
+ 		skb = (*skbuff_vector);
+-		if (mmsg_vector->msg_len > vp->header_size) {
++		if (mmsg_vector->msg_len > vp->header_size && !um_wifi_deaf(vp->dev)) {
+ 			if (vp->header_size > 0) {
+ 				header_check = vp->verify_header(
+ 					mmsg_vector->msg_hdr.msg_iov->iov_base,
+@@ -1013,7 +1015,8 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget)
+ 			vp->dev->stats.rx_packets++;
+ 			napi_gro_receive(&vp->napi, skb);
+ 		} else {
+-			/* Overlay header too short to do anything - discard.
++			/* Overlay header too short to do anything, or not
++			 * connected to the Wi-Fi - discard.
+ 			 * We can actually keep this skb and reuse it,
+ 			 * but that will make the prep logic too complex.
+ 			 */
+@@ -1107,6 +1110,7 @@ static int vector_net_close(struct net_device *dev)
+ {
+ 	struct vector_private *vp = netdev_priv(dev);
+ 
++	um_wifi_stop(dev);
+ 	netif_stop_queue(dev);
+ 	/* both may be running now, and nothing of what they use is left below */
+ 	timer_delete_sync(&vp->tl);
+@@ -1599,6 +1603,7 @@ static void vector_eth_configure(
+ 	struct vector_device *device;
+ 	struct net_device *dev;
+ 	struct vector_private *vp;
++	char *wifi = uml_vector_fetch_arg(def, "wifi");
+ 	int err;
+ 
+ 	device = kzalloc_obj(*device);
+@@ -1674,6 +1679,10 @@ static void vector_eth_configure(
+ 	/* primary IRQ - fixme */
+ 	dev->irq = 0; /* we will adjust this once opened */
+ 
++	/* wifi=1: a Wi-Fi interface named wlan0, or as before if that cannot be had */
++	if (wifi && !strcmp(wifi, "1") && !um_wifi_attach(dev))
++		strscpy(dev->name, "wlan0");
++
+ 	rtnl_lock();
+ 	err = register_netdevice(dev);
+ 	rtnl_unlock();
+@@ -1687,6 +1696,7 @@ static void vector_eth_configure(
+ 	return;
+ 
+ out_undo_user_init:
++	um_wifi_detach(dev);
+ 	return;
+ out_free_netdev:
+ 	free_netdev(dev);

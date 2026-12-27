@@ -58,6 +58,8 @@ final class BootDoctor {
   /** 每次没开成的情况，一次一行 */
   final List<String> steps = new ArrayList<>();
   String evidence = "";
+  /** 带着模拟的 Wi-Fi 没开到桌面：这一路再开都不带（{@link WifiSet#skip}），所以后面几次换的、怪的都和它无关 */
+  boolean noWifi;
   /** 第一次没开成的那次的完整日志（logs 里的文件名）：后面几次多半已经换过东西，要看的是它 */
   String log = "";
   private int boots;

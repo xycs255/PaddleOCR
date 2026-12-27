@@ -48,6 +48,7 @@ fun VmSettingsScreen(c: VmConfig) {
     }
     item("in") { InsideRows(c, running) }
     item("boot") { BootRows(c, running, rev) }
+    item("wifi") { WifiSection(c, rev.intValue.let { c.net }) }
     item("data") { DataRows(c, running) }
   }
 }

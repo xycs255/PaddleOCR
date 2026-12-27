@@ -89,6 +89,9 @@ final class SelfCheck {
     /** 这次开机的原生崩溃（{@link Tombstones#script}），顺便记下来给诊断摘要用 */
     Tombstones.Found crashes(GuestShell.Tick tick) throws IOException;
 
+    /** 模拟的 Wi-Fi 连着没有：{状态, 说明} */
+    Object[] wifi() throws IOException;
+
     /** 现在不能试横屏的原因；null = 可以 */
     String cannotRotate();
 
@@ -278,6 +281,7 @@ final class SelfCheck {
       new Check("install", "安装服务", false, this::install),
       new Check("sound", "声音", false, this::sound),
       new Check("net", "网络", false, this::net),
+      new Check("wifi", "Wi-Fi 连接", false, this::wifi),
       new Check("rotate", "横屏", false, this::rotate),
       new Check("refresh", "屏幕刷新率", false, this::refresh),
       new Check("battery", "电量", false, this::battery),
@@ -743,6 +747,11 @@ final class SelfCheck {
 
   private Item ident() throws IOException {
     Object[] r = h.identity(tick);
+    return item((Integer) r[0], (String) r[1]);
+  }
+
+  private Item wifi() throws IOException {
+    Object[] r = h.wifi();
     return item((Integer) r[0], (String) r[1]);
   }
 
