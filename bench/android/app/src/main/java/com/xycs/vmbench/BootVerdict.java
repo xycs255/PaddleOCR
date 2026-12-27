@@ -23,6 +23,9 @@ final class BootVerdict {
   /** 程序要求重启，但说的理由是出了事：不能当成用户要的 */
   private static final Pattern BAD = Pattern.compile("fail|missing|error|crash|panic|watchdog|rescue|corrupt", Pattern.CASE_INSENSITIVE);
 
+  /** init 停下以前自己说的出了什么错 */
+  private static final Pattern FAILED = Pattern.compile("fail|could not|cannot|unable|error|No such file", Pattern.CASE_INSENSITIVE);
+
   /** vinit 的 die()：说完原因就一直等着，不会退出（vinit.c） */
   private static final String VINIT_DIE = "vinit: 失败：";
 
@@ -36,6 +39,8 @@ final class BootVerdict {
   boolean again;
   private boolean ext4;
   private String hint;
+  /** init 自己上一句说的，它停下时就是原因 */
+  private String said = "";
   private boolean stuck, reached;
 
   /** 结论；{@link #end} 之前可能是 null */
@@ -64,11 +69,12 @@ final class BootVerdict {
     else if (init.blamed()) {
       first(init.critical() ? Kind.CRITICAL : Kind.SERVICE, l);
       service = init.service();
-    } else if (l.startsWith("init: InitFatalReboot")) first(Kind.INIT_FATAL, l);
+    } else if (l.startsWith("init: InitFatalReboot")) first(Kind.INIT_FATAL, said.isEmpty() ? l : said);
     else if (l.startsWith(VINIT_DIE)) {
       stuck = true;
       first(Kind.NO_START, l);
     } else if (hint == null) hint = l.startsWith("vinit: VMGPU FAIL ") ? "虚拟机里 GPU 直通走不通" : CohostCheck.fatal(l);
+    if (l.startsWith("init: ")) said = FAILED.matcher(l).find() ? l : "";
   }
 
   private void first(Kind k, String l) {

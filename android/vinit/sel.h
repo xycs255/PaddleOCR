@@ -379,7 +379,7 @@ static int sel_again(char *arg) {
     if (access(SEL_MOUNTS, R_OK) == 0) sel_mounts();
     for (int i = 0; i < sel_n; i++) at += !strcmp(sel_m[i].at, arg), in += sel_under(sel_m[i].at, arg);
     if (at > 1 || in) { errno = EBUSY; return -1; }
-    return umount2(arg, MNT_DETACH) < 0 || mount("overlay-overlay", arg, "overlay", MS_RDONLY, opt) < 0 ? -1 : 0;
+    return umount2(arg, MNT_DETACH) < 0 || mount("vm", arg, "overlay", MS_RDONLY, opt) < 0 ? -1 : 0;
 }
 
 static int sel_labels(const char *list) {

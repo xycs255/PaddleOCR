@@ -25,6 +25,10 @@ order="$(awk '
     on && /^}/ { exit }' "$HERE/vinit.c")"
 if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok "main() 里的顺序"; else no "main() 里的顺序：$order"; fi
 
+# ---- 叠加的来源名：以 overlay 开头的，安卓 16 QPR 的 init 会当成调试系统，当场中止（见 rom_do_overlay） ----
+named="$(grep -nE 'mount\("overlay' "$HERE"/*.c "$HERE"/*.h || true)"
+if [ -z "$named" ] && grep -q 'mount("vm", rom_fd' "$HERE/rom.h"; then ok "叠加的来源名"; else no "叠加的来源名：$named"; fi
+
 # ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram、sel 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!

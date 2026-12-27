@@ -699,7 +699,7 @@ static void old_seccomp_dir(const char *more, size_t n) {
         chmod(D[i], 0755);
     }
     if (write_policy(NEWROOT "/debug_ramdisk/vendor_etc/seccomp_policy/mediaextractor.policy", more, n) < 0 ||
-        mount("overlay", NEWROOT "/vendor/etc", "overlay", MS_RDONLY,
+        mount("vm", NEWROOT "/vendor/etc", "overlay", MS_RDONLY,
               "lowerdir=" NEWROOT "/debug_ramdisk/vendor_etc:" NEWROOT "/vendor/etc") < 0) {
         say("给 /vendor/etc 加 seccomp_policy 失败（errno %d），media.extractor 的沙箱没改", errno);
         return;

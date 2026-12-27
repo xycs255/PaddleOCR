@@ -280,7 +280,7 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(strstr(cat("/my_company/build.prop"), "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\npersist.sys.activity_manager_native_boot.bcast_extra_running_urgent_process_queues=3\n"), "属性");
     } else if (!strcmp(which, "overlay")) {
         CHECK(!strcmp(ls("/product/app"), "M P R Same") && same("/product/app/Same/v", "region\n") && same("/product/app/P/p", "P\n"), "先写的在上面：%s", ls("/product/app"));
-        CHECK(at(mounts, "/product/app", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- overlay overlay-overlay ro") && strstr(m, "userxattr"), "%s", m);
+        CHECK(at(mounts, "/product/app", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- overlay vm ro") && strstr(m, "userxattr"), "%s", m);
         // 厂商的包管理在这一行里找 my_X 字样，找不到就把 /my_X 再扫一遍
         CHECK(strstr(m, "lowerdir=" NEWROOT "/my_stock/app:" NEWROOT "/my_product/app:" NEWROOT "/product/app") && !strstr(mounts, "/proc/self/fd"), "%s", m);
         CHECK(!at(mounts, "/vendor/etc", m) && !at(mounts, "/vendor/etc/permissions", m) && at(mounts, "/", m) == 1 && !strstr(m, "- overlay") && !strcmp(ls("/my_company"), "") && same("/vendor/etc/init.rc", "service v /bin/v\n"), "跟着链接叠到别处了");

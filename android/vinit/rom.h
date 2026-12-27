@@ -360,7 +360,9 @@ static void rom_do_bind(const char *from, const char *to) {
 
 // 不在的来源去掉，要叠的地方不在就不挂。只剩一层时叠加挂不成，那一层要是别处的就绑过来。
 // lowerdir 要写真的路径，不能写 /proc/self/fd/N：厂商的包管理到 /proc/mounts 里找 /product/priv-app 那行的 my_X 字样，
-// 没有的就当没叠上，把 /my_X 里的应用再扫一遍。路径里没有链接（rom_plain），所以前面直接加 NEWROOT 就是打开的那个目录
+// 没有的就当没叠上，把 /my_X 里的应用再扫一遍。路径里没有链接（rom_plain），所以前面直接加 NEWROOT 就是打开的那个目录。
+// 来源名（第一个参数）不能以 overlay 开头，别处替系统叠的也一样：安卓 16 QPR 起 init 加载 SELinux 时翻 /proc/mounts，有一行这样开头就当成
+// adb remount 改过的调试系统，去复制 /system/xbin/overlay_remounter；正式版没有这个文件，init 当场中止
 static void rom_do_overlay(const char *to, char *layers) {
     int fd[ROM_LAYERS], n = 0, own = 0, e = 0;
     struct stat t = { 0 }, st[ROM_LAYERS];
@@ -384,7 +386,7 @@ static void rom_do_overlay(const char *to, char *layers) {
     snprintf(note, sizeof note, "%d 层%s%s", n, *lost ? "，没有" : "", lost);
     if (why) rom_bad("overlay", to, why, e);
     else if (n == own) { snprintf(note, sizeof note, "%s，不用挂", own ? "只有它自己" : "来源都没有"); rom_good("overlay", to, note); }
-    else if ((n > 1 ? mount("overlay-overlay", rom_fd(b, q), "overlay", MS_RDONLY, opt) : rom_mount(fd[0], dup(b))) < 0) rom_bad("overlay", to, n > 1 ? "叠不上" : "绑定不了", errno);
+    else if ((n > 1 ? mount("vm", rom_fd(b, q), "overlay", MS_RDONLY, opt) : rom_mount(fd[0], dup(b))) < 0) rom_bad("overlay", to, n > 1 ? "叠不上" : "绑定不了", errno);
     else rom_good("overlay", to, note);
     while (n) close(fd[--n]);
     close(b);

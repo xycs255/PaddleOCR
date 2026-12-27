@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
             char o[300], at[100];
             snprintf(o, sizeof o, O, i ? "etc" : "app", i ? "etc" : "app");
             snprintf(at, sizeof at, NEWROOT "/product/%s", i ? "etc" : "app");
-            CHECK(mount("overlay-overlay", at, "overlay", MS_RDONLY, o) == 0, "%s：%s", at, strerror(errno));
+            CHECK(mount("vm", at, "overlay", MS_RDONLY, o) == 0, "%s：%s", at, strerror(errno));
         }
         write_file(NEWROOT "/debug_ramdisk/over.xml", "y", 1);
         CHECK(mount(NEWROOT "/debug_ramdisk/over.xml", NEWROOT "/product/etc/a.xml", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));

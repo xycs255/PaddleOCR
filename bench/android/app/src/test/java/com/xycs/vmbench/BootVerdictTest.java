@@ -95,6 +95,15 @@ public class BootVerdictTest {
     is(BootVerdict.Kind.SERVICE, v(99, 6, String.format(ROF, "x"), "init: Received sys.powerctl='reboot,shell' from pid: 5000 (reboot)"));
   }
 
+  /** init 中止：原因是它停下前说的那一句，不是「signal 6」；上一句不是在说出错就不拿 */
+  @Test public void whyInitAborted() {
+    String l = "init: Failed to copy \"/system/xbin/overlay_remounter\" to \"/second_stage_resources/overlay_remounter\" No such file or directory";
+    BootVerdict v = v(99, 2, "[    0.9] init: Loading SELinux policy", "[    0.9] " + l, "[    0.9] init: InitFatalReboot: signal 6", "[    0.9] init:   #00 pc 0000000000198ad4  /system/bin/init (x)");
+    is(BootVerdict.Kind.INIT_FATAL, v);
+    assertEquals(l, v.evidence);
+    assertEquals("init: InitFatalReboot: signal 6", v(99, 2, "init: Failed to open a: b", "init: Loading SELinux policy", "init: InitFatalReboot: signal 6").evidence);
+  }
+
   /** vinit 说「失败」以后就一直等着：原因就是它，带不带时间戳都认；别的程序说的不算 */
   @Test public void vinitGaveUp() {
     String l = "vinit: 失败：挂载 vendor（/dev/ubdb，ext4）到 /newroot/vendor（errno 22 Invalid argument）";
