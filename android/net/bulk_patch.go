@@ -5,8 +5,12 @@ package forwarder
 // 每条连接两个方向各一块，不能一上来就给大的：几百条连接光缓冲就几十 MB。
 
 import (
+	"errors"
 	"io"
 	"net"
+	"sync"
+	"syscall"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
@@ -15,6 +19,12 @@ import (
 var VmnetBulk = 256 << 10
 
 const bulkMin = 32 << 10
+
+// 拿着大块等了这么久还没有数据，就换回小块接着等：浏览器会留着几十上百条用过的连接不关
+var bulkIdle = time.Second
+
+// 大块大家轮着用：要的时候借，用完就还
+var bulkPool = sync.Pool{New: func() any { b := make([]byte, VmnetBulk); return &b }}
 
 type bulkConn struct{ *gonet.TCPConn }
 
@@ -38,10 +48,26 @@ func (c *bulkConn) ReadFrom(r io.Reader) (int64, error) { return bulkCopy(c.TCPC
 func (c *bulkConn) WriteTo(w io.Writer) (int64, error)  { return bulkCopy(w, c.TCPConn) }
 
 func bulkCopy(w io.Writer, r io.Reader) (int64, error) {
-	buf := make([]byte, bulkMin)
+	d, _ := r.(interface{ SetReadDeadline(time.Time) error }) // 两头的连接都没有别人设时限
+	own := make([]byte, bulkMin)
+	buf := own
+	var big *[]byte // 借来的大块
+	giveBack := func() {
+		if big != nil {
+			bulkPool.Put(big)
+			big, buf = nil, own
+			if d != nil {
+				_ = d.SetReadDeadline(time.Time{})
+			}
+		}
+	}
+	defer giveBack()
 	var sum int64
 	small := 0
 	for {
+		if big != nil && d != nil {
+			_ = d.SetReadDeadline(time.Now().Add(bulkIdle))
+		}
 		n, err := r.Read(buf)
 		if n > 0 {
 			m, werr := w.Write(buf[:n])
@@ -53,21 +79,31 @@ func bulkCopy(w io.Writer, r io.Reader) (int64, error) {
 				return sum, io.ErrShortWrite
 			}
 		}
-		if err == io.EOF {
-			return sum, nil
-		}
-		if err != nil {
-			return sum, err
-		}
 		switch {
-		case n == len(buf) && len(buf) < VmnetBulk:
-			buf, small = make([]byte, min(4*len(buf), VmnetBulk)), 0
+		case err == io.EOF:
+			return sum, nil
+		case big != nil && bulkTimeout(err):
+			giveBack()
+		case err != nil:
+			return sum, err
+		case big == nil:
+			if n == len(buf) {
+				big, small = bulkPool.Get().(*[]byte), 0
+				buf = *big
+			}
 		case n > bulkMin/2:
 			small = 0
-		case len(buf) > bulkMin:
-			if small++; small >= 64 { // 数据早就不多了：把大块还掉
-				buf, small = make([]byte, bulkMin), 0
+		default:
+			if small++; small >= 64 { // 数据早就不多了
+				giveBack()
 			}
 		}
 	}
+}
+
+// bulkTimeout：到了我们设的时限。连接自己超时（ETIMEDOUT）也说 Timeout，不能算；gonet 的超时不认 os.ErrDeadlineExceeded，只能看是不是 syscall 的错
+func bulkTimeout(err error) bool {
+	var ne net.Error
+	var no syscall.Errno
+	return errors.As(err, &ne) && ne.Timeout() && !errors.As(err, &no)
 }

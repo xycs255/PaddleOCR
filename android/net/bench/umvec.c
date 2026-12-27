@@ -13,6 +13,7 @@
 //   WAKE_US  空闲时被叫醒要多久（睡，不占 CPU）   DEPTH     一次收几帧（vec0 的 depth，默认 64）
 //   MTU      网卡的 MTU（默认 1500）            VNET=1    帧前面带 virtio_net_hdr（补丁 0186 的 vnet=1）
 //   QUIET=1  忙的时候关掉 SIGIO，歇之前再打开（只用来量它值多少，内核里没有做）
+//   DROP     每一千帧丢几帧，收、发都丢（看重传对不对，平时没有丢帧）
 //   RMEM     tcp_rmem（默认是安卓给以太网的 "524288 1048576 3145728"）
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -47,7 +48,8 @@
 static int g_tap, g_sock, g_ep, g_depth = 64, g_vnet, g_quiet;
 static uint64_t g_sig_ns, g_frame_ns, g_wake_us;
 static volatile int g_in, g_missed;
-static uint64_t n_sig, n_poll, n_rx, n_rxb, n_max, n_ack, n_err;
+static uint64_t n_sig, n_poll, n_rx, n_rxb, n_max, n_ack, n_err, n_drop;
+static unsigned g_drop;
 static char *g_rx, *g_tx, *g_tx2;
 static struct mmsghdr g_m[MAXD];
 static struct iovec g_v[MAXD];
@@ -74,6 +76,12 @@ static uint64_t env(const char *k, uint64_t d) {
   return s && *s ? strtoull(s, NULL, 10) : d;
 }
 
+static int lose(unsigned *seed) {
+  if (!g_drop || (unsigned)rand_r(seed) % 1000 >= g_drop) return 0;
+  __atomic_fetch_add(&n_drop, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
 // 协议栈交给网卡的帧，读空为止。两个线程都会来：拿着锁，不然一条连接的帧会乱序
 static int drain(char *b, int wait) {
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -81,7 +89,9 @@ static int drain(char *b, int wait) {
   ssize_t n;
   if (wait) pthread_mutex_lock(&mu);
   else if (pthread_mutex_trylock(&mu)) return 0;  // 另一个正在发，它会读到空
+  static unsigned seed = 1;
   while ((n = read(g_tap, b, BUF)) > 0) {
+    if (lose(&seed)) continue;
     while (send(g_sock, b, (size_t)n, MSG_NOSIGNAL) < 0) {
       if (errno != EAGAIN && errno != EINTR) break;
       struct pollfd p = {g_sock, POLLOUT, 0};
@@ -105,6 +115,8 @@ again:
     for (int i = 0; i < n; i++) {
       if (!g_m[i].msg_len) _exit(3);  // vmnet 没了
       burn(g_frame_ns);
+      static unsigned seed = 2;
+      if (lose(&seed)) continue;
       while (write(g_tap, g_v[i].iov_base, g_m[i].msg_len) < 0)
         if (errno != EINTR) {
           n_err++;
@@ -204,6 +216,7 @@ int main(int argc, char **argv) {
   g_sig_ns = env("SIG_NS", 0);
   g_frame_ns = env("FRAME_NS", 0);
   g_wake_us = env("WAKE_US", 0);
+  g_drop = (unsigned)env("DROP", 0);
   if (unshare(CLONE_NEWNET | CLONE_NEWNS)) die("unshare");
   nic((int)env("MTU", 1500));
   // GRO：UML 的驱动一轮收进来的帧一起过 napi_gro_receive。tap 每写一次就算一轮，合不起来；让它在 GRO 里多留 GRO_NS（默认 20 微秒）
@@ -286,7 +299,8 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "\n");
   }
-  printf("UMVEC 信号=%llu 收轮=%llu 收帧=%llu 平均帧=%llu 一轮最多=%llu 当场回=%llu 写错=%llu\n", (unsigned long long)n_sig, (unsigned long long)n_poll,
-         (unsigned long long)n_rx, (unsigned long long)(n_rx ? n_rxb / n_rx : 0), (unsigned long long)n_max, (unsigned long long)n_ack, (unsigned long long)n_err);
+  printf("UMVEC 信号=%llu 收轮=%llu 收帧=%llu 平均帧=%llu 一轮最多=%llu 当场回=%llu 写错=%llu 丢掉=%llu\n", (unsigned long long)n_sig, (unsigned long long)n_poll,
+         (unsigned long long)n_rx, (unsigned long long)(n_rx ? n_rxb / n_rx : 0), (unsigned long long)n_max, (unsigned long long)n_ack, (unsigned long long)n_err,
+         (unsigned long long)n_drop);
   return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }

@@ -219,3 +219,47 @@ func TestVmnetVnetOffAndOld(t *testing.T) {
 		t.Fatal(err, b[:n])
 	}
 }
+
+// 网关的广播（ARP）发给所有连着的网卡，不管那边说好了没有。它抢在答复前面，内核就当成答非所问、退回一帧一帧；
+// 抢在答复之后、换写法之前，那一帧就少了头。所以刚连上、虚拟机还没出声时一帧也不发，答复一定最先到
+func TestVmnetAnswerComesFirst(t *testing.T) {
+	defer func() { VmnetVnet = true }()
+	for i := 0; i < 200; i++ {
+		VmnetVnet = i%2 == 0
+		v, g := pair(t)
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if n, err := v.Write([]byte("broadcast")); err == nil && n != 9 {
+					t.Error("写了多少说错了", n)
+				}
+			}
+		}()
+		go func() { _, _ = v.Read(make([]byte, 100)) }()
+		if i%3 == 0 {
+			time.Sleep(100 * time.Microsecond)
+		}
+		_, _ = g.Write([]byte(vnetHello))
+		b := make([]byte, 100)
+		want, frame := vnetHello, string(make([]byte, vnetLen))+"broadcast"
+		if !VmnetVnet {
+			want, frame = vnetNo, "broadcast"
+		}
+		for k := 0; k < 20; k++ {
+			n, err := g.Read(b)
+			if err != nil || string(b[:n]) != want {
+				t.Fatalf("第 %d 次第 %d 个：%q %v", i, k, b[:n], err)
+			}
+			want = frame
+		}
+		close(stop)
+		_ = g.Close()
+		<-done
+	}
+}

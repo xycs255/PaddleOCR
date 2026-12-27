@@ -18,6 +18,7 @@ import (
 	"net"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	log "github.com/sirupsen/logrus"
@@ -41,6 +42,8 @@ const (
 
 	vnetNeedsCsum = 1 // VIRTIO_NET_HDR_F_NEEDS_CSUM
 	vnetTCPv4     = 1 // VIRTIO_NET_HDR_GSO_TCPV4
+
+	vnetWait = time.Second // 内核等答复也是这么久
 
 	// 一大段最多多大：连以太网头不超过 64 KB，也不超过虚拟机给一帧备的 65536 字节
 	gsoMax = 65000
@@ -66,9 +69,10 @@ type VmnetConn struct {
 	net.Conn
 	raw syscall.RawConn
 
-	vnet atomic.Bool
-	got  bool // 收到过第一个包了（这几个只有 Read 用）
-	rxh  [vnetLen]byte
+	vnet  atomic.Bool
+	ready atomic.Bool   // 收到过第一个包、怎么收发已经定了。见 Write
+	born  time.Time     // 什么时候连上的
+	rxh   [vnetLen]byte // 只有 Read 用
 
 	// 下面的只在 Switch.writeLock 里用
 	hdrs [batchMax * hdrMax]byte
@@ -88,7 +92,15 @@ func NewVmnetConn(c *net.UnixConn) (*VmnetConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &VmnetConn{Conn: c, raw: r}, nil
+	return &VmnetConn{Conn: c, raw: r, born: time.Now()}, nil
+}
+
+// roomy：一大段放得进这种 socket 的发送缓冲（Linux 默认 208 KB）。放不进时 sendmsg 说 EMSGSIZE，整个网卡就断了。
+// 虚拟机那头是同一个手机、同一种 socket，用的是同一个默认值
+func (c *VmnetConn) roomy() bool {
+	n := 0
+	_ = c.raw.Control(func(fd uintptr) { n, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF) })
+	return n >= 2*65536
 }
 
 // RxPartial：刚 Read 到的这一帧校验和还没算（虚拟机知道不用算）。和 Read 在同一个线程里问
@@ -104,22 +116,26 @@ func (c *VmnetConn) Read(b []byte) (int, error) {
 			continue // 空的
 		}
 		n, err := c.Conn.Read(b)
-		if err != nil || c.got {
+		if err != nil || c.ready.Load() {
 			return n, err
 		}
-		c.got = true
 		if string(b[:n]) != vnetHello {
+			c.ready.Store(true)
 			return n, nil
 		}
-		if VmnetVnet {
-			// 先认了再答：答了以后那边马上就按新的发。这时候没有别人在写：那边还没发过一帧，不知道它的地址
-			c.vnet.Store(true)
+		// 先答，再放别人写：答复一定是第一个包。那边得了答复就按新的发，下一个 Read 已经是新的读法
+		if VmnetVnet && c.roomy() {
 			_, err = c.Conn.Write([]byte(vnetHello))
+			c.vnet.Store(true)
 			log.Infof("网卡：和虚拟机说好一次收发一大段（vnet=1）")
+		} else if VmnetVnet {
+			_, err = c.Conn.Write([]byte(vnetNo))
+			log.Infof("网卡：虚拟机问能不能一次收发一大段，手机的 socket 缓冲太小，不用")
 		} else {
 			_, err = c.Conn.Write([]byte(vnetNo))
 			log.Infof("网卡：虚拟机问能不能一次收发一大段，这次关着")
 		}
+		c.ready.Store(true)
 		if err != nil {
 			return 0, err
 		}
@@ -149,8 +165,13 @@ func (c *VmnetConn) readv(b []byte) (n int, err error) {
 	return max(n-vnetLen, 0), nil
 }
 
-// Write 发一帧没有 GSO 的（ARP、DHCP、UDP、SYN……，校验和都已经算好）
+// Write 发一帧没有 GSO 的（ARP、DHCP、UDP、SYN……，校验和都已经算好）。
+// 网关的广播发给所有连着的网卡，也包括刚连上、还没说好的：那边在等答复，收到别的就当我们不认识 vnet=1。
+// 它连地址都还没有，扔掉就好，ARP 会再问。一连上就问，所以过了 vnetWait 还不出声的就是不会问的
 func (c *VmnetConn) Write(b []byte) (int, error) {
+	if !c.ready.Load() && time.Since(c.born) < vnetWait {
+		return len(b), nil
+	}
 	if !c.vnet.Load() {
 		return c.Conn.Write(b)
 	}
