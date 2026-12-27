@@ -75,6 +75,12 @@ static int psi_fake(int uid) { return psi_got[uid != 1000]; }
 static int t_psi_two(long v) { psi_got[0] = v >> 8; psi_got[1] = (signed char)v; psi_ask = psi_fake; return t_psi_system(0); }
 static int psi_once(int uid) { return uid == 1000 ? EINVAL : (puts("  FAIL uid 1000 不成还去试 10000"), abort(), 0); }
 static int t_psi_stop(long x) { psi_ask = psi_once; return t_psi_system(x); }
+static int psi_nofd(int uid) { return uid == 1000 ? 0 : psi_as(uid); }
+static int t_psi_nofd(long x) {  // uid 10000 是真的去打开，但一个文件都打不开
+    setrlimit(RLIMIT_NOFILE, &(struct rlimit){x, x});
+    psi_ask = psi_nofd;
+    return t_psi_system(0);
+}
 static int t_uid_caps(long uid) {  // 真的换身份、去掉特权、写进去：电脑的内核没有补丁 0185，该回 EINVAL
     int e = psi_as(uid);
     return e == EINVAL ? OK : miss("uid %ld got %d", uid, e);
@@ -193,6 +199,9 @@ int main(void) {
     want("系统进程被拒", t_psi_two, EINVAL << 8 | EINVAL, MISS, "uid 1000 errno=22");
     want("应用也放行了", t_psi_two, 0, MISS, "uid 10000 may do it, too");
     want("换不了身份不算缺", t_psi_two, 0 << 8 | 0xff, SKIP, "cannot become uid 10000");
+    want("应用打不开文件，看不出内核让不让", t_psi_two, 0 << 8 | EACCES, SKIP, "uid 10000 errno=13, cannot tell");
+    want("应用没内存，也看不出", t_psi_two, 0 << 8 | ENOMEM, SKIP, "uid 10000 errno=12, cannot tell");
+    want("应用真的打不开文件", t_psi_nofd, 0, SKIP, "uid 10000 errno=24, cannot tell");
     want("系统进程被拒就不试应用", t_psi_stop, 0, MISS, "uid 1000 errno=22");
     want("真的换成 uid 1000", t_uid_caps, 1000, OK, "");
     want("真的换成 uid 10000", t_uid_caps, 10000, OK, "");

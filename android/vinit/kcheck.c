@@ -529,7 +529,10 @@ static int t_psi_system(long x) {
     if (e) return miss("uid 1000 errno=%d", e);
     // 普通应用不能有：那是一秒醒十次的实时线程
     e = psi_ask(10000);
-    return e < 0 ? skip("cannot become uid 10000") : e ? OK : miss("uid 10000 may do it, too");
+    if (e < 0) return skip("cannot become uid 10000");
+    if (!e) return miss("uid 10000 may do it, too");
+    // 同样的字 uid 1000 刚写成，EINVAL 就是内核不让；打不开、没内存这些看不出让不让
+    return e == EINVAL ? OK : skip("uid 10000 errno=%d, cannot tell", e);
 }
 // 厂商的系统服务从这个目录里的名字算 CPU 分几组，打不开就是空指针（补丁 0143，只有 um_cpu_policy= 时有）。不查 scaling_available_frequencies：有意不给
 static const char *cpufreq_dir = "/sys/devices/system/cpu/cpufreq";  // 离线测试换成假的
