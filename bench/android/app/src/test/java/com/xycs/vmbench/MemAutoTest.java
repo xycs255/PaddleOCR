@@ -73,6 +73,63 @@ public class MemAutoTest {
     assertEquals(VmStore.autoMemMb(23500), MemAuto.pick(23500, 23000, 0));
   }
 
+  private static final long[][] PHONES = {  // 系统报的、v169、快速模式原版、快速模式厂商系统
+      {3700, 2048, 2048, 2048}, {5600, 2048, 2048, 2304}, {7400, 2048, 2304, 3328}, {9400, 3072, 3072, 4096},
+      {11200, 3584, 3584, 4608}, {PHONE, 4608, 4608, 4608}, {17000, 5632, 5632, 5632}, {23500, 7680, 7680, 7680}, {31000, 8192, 8192, 8192}};
+
+  /** 一共多大的手机给多少。15107 是量的，别的按标称估的 */
+  @Test public void byPhoneSize() throws Exception {
+    VmConfig a = store.create("原版"), m = maker("一加");
+    a.memMb = 0;
+    for (long[] p : PHONES) {
+      String at = p[0] + " MB 的手机";
+      phone(p[0], p[0] / 2);
+      for (int mode = 0; mode < 2; mode++)
+        for (String extra : new String[] {"", "cohost=all", "cohost=off"}) {
+          store.prefs().edit().putInt("runMode", mode).putString("extraArgs", extra).commit();
+          boolean fast = extra.isEmpty() ? mode == 1 : extra.endsWith("all");
+          assertEquals(at, fast ? p[2] : p[1], store.memMb(a));
+          assertEquals(at, fast ? p[3] : p[1], store.memMb(m));
+        }
+      for (int i = 1; i < 4; i++) if (p[0] > 5000) assertTrue(at + "：不越过提醒和归还内存的 45%", p[i] <= MemGive.Gate.cap(new MemGive.Phone(0, p[0], 0, true, false)) && MemGive.warn(p[i], p[0], 0, true) == null);
+      assertTrue(at + "：不比以前少", p[2] >= p[1] && p[3] >= p[2]);
+    }
+    long was = 0, wasMaker = 0;
+    for (long t = 2500; t < 33000; t += 50) {  // 大一点的手机不会反而少
+      long s = VmStore.autoFast(t, false), k = VmStore.autoFast(t, true);
+      assertTrue("" + t, s >= was && k >= wasMaker && k >= s && s >= VmStore.autoMemMb(t) && s - VmStore.autoMemMb(t) <= 256);
+      was = s;
+      wasMaker = k;
+    }
+  }
+
+  /** 快速模式的多给，实际用安全模式开时退回 v169 的数；看手机空得多才给的、自己定的不动 */
+  @Test public void safeModeGetsWhatItAlwaysGot() throws Exception {
+    VmConfig a = store.create("原版"), m = maker("一加");
+    a.memMb = 0;
+    store.prefs().edit().putInt("runMode", 1).commit();
+    phone(7400, 3500);
+    for (VmConfig c : new VmConfig[] {a, m}) {
+      store.memStart(c, false);
+      assertEquals(c == a ? 2304 : 3328, store.memMb(c));
+      store.memSafe(c);
+      assertEquals(2048, store.memMb(c));
+      assertEquals(2048, store.memGiven(c));
+      store.memStop();
+      c.memMb = 3072;
+      store.memStart(c, false);
+      store.memSafe(c);
+      assertEquals(3072, store.memMb(c));
+      store.memStop();
+      c.memMb = 0;
+    }
+    store.prefs().edit().putBoolean(MemAuto.PREF, true).commit();
+    phone(PHONE, 9500);
+    store.memStart(m, false);
+    store.memSafe(m);
+    assertEquals(5632, store.memMb(m));
+  }
+
   /** 多给了的，用满以后手机还在「宽松」那条线上：归还内存那边（v162 的 MemPlan 前台也是这条）不会转头又要回去 */
   @Test public void whatIsGivenIsNotAskedBack() {
     assertEquals(2832, MemAuto.leave(PHONE));

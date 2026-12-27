@@ -642,7 +642,7 @@ class ScreenRailTest {
     f.set(engine, c.id)
     step(200)
     tools()
-    has("安卓 14 以上才能换")
+    has("安卓 13 以上才能换")
     shot("$tag-tools-60")
     f.set(engine, null)
   }

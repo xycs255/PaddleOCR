@@ -2497,6 +2497,7 @@ public final class VmEngine {
         if (!noArgs) d.args = extraArgs();
         bootExtra = noArgs ? "" : d.args;
         bootMode = d.off.contains(BootDoctor.Remedy.SAFE) ? 0 : wantMode;
+        if (!RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+")))) store.memSafe(c);
         if (!d.off.isEmpty()) note(BootDoctor.TAG + "这次开机：" + String.join("、", BootDoctor.names(d.off)));
         final boolean gpu = gpuPrepare(c, gfxSock != null);
         // 虚拟机里自己点的重启也走到这：换不了渲染器，至少说一声，不然看着像打开了却没用
@@ -2719,12 +2720,19 @@ public final class VmEngine {
     } else if (!gfx || !VmGfx.canModes()) {
       how = RefreshRate.OLD;
       give = table = new int[] {hz};
+    } else if (guestApi == RefreshRate.BY_START) {
+      how = RefreshRate.REBOOT;
+      // 自动恢复换着方式再开的时候不带：高刷新率还没在这个系统上试过，开不成时别让它跟着
+      if (c.refresh != 0 && doctor.off.isEmpty()) hz = RefreshRate.pick(table, c.refresh);
+      else if (c.refresh > RefreshRate.BASE) note("屏幕刷新率：这次在自动恢复，先用 60 Hz");
+      give = new int[] {hz};
+      if (hz != RefreshRate.BASE) cmd.add(VSYNC_ARG + hz);
     } else if (guestApi > 0) {
       how = RefreshRate.GUEST;
       give = table = new int[] {hz};
     } else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) {
       how = RefreshRate.REBOOT;
-      hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX));
+      hz = c.refresh != 0 ? RefreshRate.pick(table, c.refresh) : RefreshRate.pick(table, Math.min(RefreshRate.auto(table), store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX)));
       give = new int[] {hz};
       if (hz != RefreshRate.BASE) cmd.add(VSYNC_ARG + hz);
     } else {
@@ -2744,6 +2752,7 @@ public final class VmEngine {
     refreshH = h;
     refreshVm = c.id;
     refresh.boot(c.id, c.refresh, table, how, hz);
+    if (how == RefreshRate.REBOOT && guestApi == RefreshRate.BY_START) refresh.plain();
     SystemImport s = store.gsiOf(c);
     if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true), store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true), store.prefs().getBoolean(GuestRefresh.HOLD_PREF, true));
   }
@@ -2778,6 +2787,8 @@ public final class VmEngine {
     if (c.id.equals(refreshVm) && isRunning(c)) return refresh.view(vm != null);
     RefreshRate r = new RefreshRate();
     r.setting(c.refresh);
+    int api = store.apiOf(c);
+    r.plain(api == RefreshRate.BY_START);
     android.view.Display d = PhoneScreen.main(ctx);
     r.phone(PhoneScreen.rates(d), d == null ? 0 : d.getRefreshRate(), false, 0);
     RefreshRate.View v = new RefreshRate.View();
@@ -2785,7 +2796,10 @@ public final class VmEngine {
     v.want = r.want();
     v.choices = r.choices();
     if (fpsFixed(Arrays.asList(extraArgs().split("\\s+")))) v.how = RefreshRate.FIXED;
-    else if (store.apiOf(c) > 0) v.how = RefreshRate.GUEST;
+    else if (api == RefreshRate.BY_START) {
+      v.how = RefreshRate.REBOOT;
+      v.plain = true;
+    } else if (api > 0) v.how = RefreshRate.GUEST;
     else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) v.how = RefreshRate.REBOOT;
     return v;
   }

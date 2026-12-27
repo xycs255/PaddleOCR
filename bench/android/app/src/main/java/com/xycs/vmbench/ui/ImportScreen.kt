@@ -587,7 +587,7 @@ private fun DoneCard() {
     Column(Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
       if (f != null) Txt("「${f.first}」已经装好，占 ${f.second}。" + if (f.third) "开机还要 Android 14 原版的底层文件，新建时会一起下载。" else "", Ty.Body, p.grey)
       if (Importing.rom) Txt(
-        "用它单独建一台来试，默认不上网、不装 Root，内存最好给 4 GB 以上。第一次开机前会问你一次，要不要让 App 自己开机试几次，大约 15 分钟。" +
+        "用它单独建一台来试，默认不上网、不装 Root，内存最好给 4.5 GB 以上，内存 8 GB 的手机给不了这么多，会比较卡。第一次开机前会问你一次，要不要让 App 自己开机试几次，大约 15 分钟。" +
           "不让它试的话，等 10 分钟还到不了桌面就关机，把日志发给开发者。",
         Ty.Body, p.grey,
       )

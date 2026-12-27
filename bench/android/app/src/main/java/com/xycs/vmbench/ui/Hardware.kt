@@ -94,7 +94,7 @@ internal fun CpuPart(cpus: Int, enabled: Boolean, small: Boolean = false, tag: S
   }
 }
 
-private class HostMem(val total: Long, val avail: Long, val auto: Long, val byFree: Boolean, val system: String)
+private class HostMem(val total: Long, val avail: Long, val auto: Long, val byFree: Boolean, val system: String, val maker: Boolean)
 
 private var lastMem: HostMem? = null  // 再进来时先用上次问到的，不闪
 
@@ -105,7 +105,7 @@ internal fun MemPart(memMb: Int, system: String, enabled: Boolean, small: Boolea
   // 有虚拟机开着（不一定是这一台）：手机可用的内存被它占了一大块，换开这一台前它要先关，不拿来比
   val idle by remember { derivedStateOf { AppState.tick; !engine.running() && !engine.busy } }
   // 手机一共多少、现在可用多少都要问系统（binder）
-  val h = rememberOff(lastMem?.takeIf { it.system == system }, idle, system) { HostMem(store.totalRamMb(), if (idle) store.availRamMb() else 0L, store.autoMb(system), store.autoByFree(system), system).also { lastMem = it } }
+  val h = rememberOff(lastMem?.takeIf { it.system == system }, idle, system) { HostMem(store.totalRamMb(), if (idle) store.availRamMb() else 0L, store.autoMb(system), store.autoByFree(system), system, store.isMaker(system)).also { lastMem = it } }
   Column {
     HwTitle(Ic.MemoryBars, "内存", h?.let { "你的手机有 " + VmStore.memText(it.total / 512 * 512) }, small, tag)
     if (h == null) return@Column
@@ -119,7 +119,7 @@ internal fun MemPart(memMb: Int, system: String, enabled: Boolean, small: Boolea
       Txt("自己定：" + VmStore.memText(mem), Ty.Link, modifier = UNDER)
       MemorySlider(mem.toInt().coerceIn(VmStore.MIN_MEM_MB, maxMem(h.total)), VmStore.MIN_MEM_MB, maxMem(h.total), 512, enabled, onMem, EDGE)
     }
-    val warn = MemGive.warn(mem, h.total, h.avail, memMb == 0)
+    val warn = MemGive.warn(mem, h.total, h.avail, memMb == 0) ?: if (h.maker && mem < VmStore.MAKER_MEM_MB) "厂商系统占内存多，给不到 ${VmStore.memText(VmStore.MAKER_MEM_MB.toLong())} 会比较卡" else null
     Row(EDGE.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
       Txt(warn ?: if (memMb == 0 && h.byFree) "开机时按手机剩多少内存再定，用到才真正占用" else "用到才真正占用", Ty.Small, if (warn != null) p.ink else p.grey, Modifier.weight(1f).padding(top = 8.dp, bottom = 4.dp))
       if (enabled && !fine) {
@@ -166,7 +166,7 @@ internal fun DpiPart(res: Int, dpi: Int, onDpi: (Int) -> Unit) = Column {
   Txt("越大，字和图标越大。" + if (dpi == 0) "自动现在是 ${VmStore.autoDpiForRes(res)}。" else "", Ty.Small, LocalPal.current.grey, EDGE.padding(top = 8.dp))
 }
 
-/** 刷新率：自动 + 手机支持的。系统换不了的（安卓 13 及以下、渲染器太旧）只剩 60 Hz，不能点，下面说原因 */
+/** 刷新率：自动 + 手机支持的。系统换不了的（安卓 12L 及以下、渲染器太旧）只剩 60 Hz，不能点，下面说原因 */
 @Composable
 internal fun RefreshPart(v: RefreshRate.View, onHz: (Int) -> Unit) = Column {
   val only = v.how == RefreshRate.GUEST || v.how == RefreshRate.OLD

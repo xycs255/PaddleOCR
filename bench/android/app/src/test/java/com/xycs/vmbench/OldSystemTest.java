@@ -207,6 +207,28 @@ public class OldSystemTest {
     until(() -> e.job == null && !e.busy && !e.running());
   }
 
+  /** 安卓 13：开机时定。自动还是 60、命令行和以前一样；自己选了才带上，自动恢复换着方式再开时不带 */
+  @Test public void android13PicksItsRateAtBoot() throws Exception {
+    VmConfig c = vm(install("emulator-33-r02", A11));
+    assertEquals(33, e.store.apiOf(c));
+    RefreshRate.View v = e.refreshView(c);
+    assertTrue(v.how == RefreshRate.REBOOT && v.plain && v.want == 60);
+    kernel("init: starting service 'servicemanager'...");
+    for (int hz : new int[] {0, 60, 90, 120}) {
+      e.setRefresh(c, hz);
+      new File(lib, "boots").delete();
+      e.start(c);
+      until(() -> new File(lib, "boots").length() > 0 && e.running());
+      List<String> cmd = Arrays.asList(new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8).trim().split("\\s+"));
+      assertEquals("" + hz, hz > 60, cmd.contains("androidboot.qemu.vsync=" + hz));
+      assertEquals("" + cmd, hz > 60, cmd.toString().contains("qemu.vsync"));
+      assertFalse(cmd.toString().contains("vm.fps.modes"));
+      assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@" + Math.max(60, hz)));
+      e.forceStop();
+      until(() -> e.job == null && !e.busy && !e.running());
+    }
+  }
+
   /** 老 init 的说法只对老系统算数 */
   @Test public void stagesOfNewSystemsStayTheSame() {
     String old = "init: starting service 'zygote'...";

@@ -79,7 +79,7 @@ fun defaultDraft() {
   d.reset(store)
   d.name = "我的虚拟手机"
   d.cpus = minOf(6, VmStore.maxCpus())
-  d.memMb = VmStore.autoMemMb(store.totalRamMb()).toInt()
+  d.memMb = 0
 }
 
 fun phantomLimitOff(): Boolean? = HostFacts.phantomLimitOff()
