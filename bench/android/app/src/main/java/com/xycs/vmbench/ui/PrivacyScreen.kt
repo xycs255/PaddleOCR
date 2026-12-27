@@ -81,7 +81,7 @@ fun PrivacyScreen(c: VmConfig) {
   var back by remember { mutableIntStateOf(0) }
   val life = LocalLifecycleOwner.current.lifecycle
   LaunchedEffect(life) { life.repeatOnLifecycle(Lifecycle.State.RESUMED) { back++ } }
-  AppPage(header = { BackHeader("隐私权限", sub = "它能看到什么，你说了算", who = c.name) }) {
+  AppPage(header = { BackHeader("隐私权限", sub = "它能看到什么，你说了算", who = c.name) }, float = { PendingBar(c) }) {
     item("now") { NowBars(c) }
     item("ask") { AskParts(c, back) }
     item("rows") { MoreRows(c) }
@@ -122,9 +122,10 @@ private fun AskParts(c: VmConfig, back: Int) {
   }
   // c 还是同一个对象，光传它会被跳过、停在旧样子：要写的都从 n 里拿
   Column(Modifier.padding(top = 6.dp)) {
-    LocationPart(c, n, f)
-    CameraPart(c, n, f)
-    SensorPart(c, n, f)
+    // 首页点哪一项就跳到哪一段（AppState.jump）
+    Column(Modifier.flash("ask/location")) { LocationPart(c, n, f) }
+    Column(Modifier.flash("ask/camera")) { CameraPart(c, n, f) }
+    Column(Modifier.flash("ask/sensors")) { SensorPart(c, n, f) }
   }
 }
 
@@ -257,8 +258,8 @@ private fun SensorPart(c: VmConfig, n: PermNow, f: PermFacts) {
 private fun MoreRows(c: VmConfig) {
   val (clip, hide) = remember(c.id) { derivedStateOf { AppState.tick; c.clipSync to c.noCapture } }.value
   ListGroup(Modifier.padding(top = 20.dp)) {
-    ToggleRow("剪贴板", null, clip, { engine.setClipSync(c, it) }, leading = Ic.Clipboard, on = "共享", off = "不共享")
-    ToggleRow("防截屏和录屏", null, hide, { engine.setNoCapture(c, it) }, leading = Ic.NoCapture)
+    ToggleRow("剪贴板", null, clip, { engine.setClipSync(c, it) }, leading = Ic.Clipboard, on = "共享", off = "不共享", modifier = Modifier.flash("rows/clip"))
+    ToggleRow("防截屏和录屏", null, hide, { engine.setNoCapture(c, it) }, leading = Ic.NoCapture, modifier = Modifier.flash("rows/secure"))
     ListRow("手机信息", value = Identity.title(c.ident), icon = Ic.Phone, chevron = true, onClick = { AppState.go(Route.DeviceInfo(c.id)) })
     ListRow("照片和通讯录", value = "从不共享", icon = Ic.People)
     ListRow("麦克风", value = "还不支持", icon = Ic.Mic, divider = false)
@@ -273,7 +274,7 @@ internal fun wayOut(t: DevHub.Trouble): (() -> Unit)? = when (t) {
 }
 
 /** 选了但这次开机没带上：参数太长放不下的，光重启没有用 */
-private fun restart(key: String) = if (engine.leftOut(key)) "启动参数太长，这次没放进去。删掉一些附加内核参数，再重启这台虚拟机" else "重启这台虚拟机后生效"
+private fun restart(key: String) = if (engine.leftOut(key)) "启动参数太长，这次没放进去。在「开发与测试 → 内核与启动」里删掉一些，再重启这台虚拟机" else "重启这台虚拟机后生效"
 
 internal fun turnSensors(c: VmConfig, on: Boolean) {
   engine.setSensors(c, on)

@@ -139,7 +139,7 @@ class UiShotTest {
     gsi.system = VmConfig.gsi(store.gsis().first().id())
     gsi.save()
     go(a, "${prefix}12-new-system", Route.NewSystem)
-    go(a, "${prefix}13-new-hardware", Route.NewSystem, Route.NewHardware)
+    go(a, "${prefix}13-trouble", Route.Detail(main.id), Route.Trouble(main.id))
     go(a, "${prefix}14-app-settings", Route.AppSettings)
     go(a, "${prefix}15-storage", Route.AppSettings, Route.Storage)
     go(a, "${prefix}16-developer", Route.AppSettings, Route.Developer)

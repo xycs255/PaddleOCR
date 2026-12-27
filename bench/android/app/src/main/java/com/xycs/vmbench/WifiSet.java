@@ -213,6 +213,27 @@ final class WifiSet {
     return b.toString();
   }
 
+  /** 名字、密码、热点地址都一样 */
+  boolean sameNet(WifiSet o) {
+    return ssid.equals(o.ssid) && pass.equals(o.pass) && bssid.equals(o.bssid) && sec.equals(o.sec);
+  }
+
+  /** 开着时改的不要了：联网方式和名字这几样换回 o 的。连得怎样是真的发生过的，不动；o 已经改用以太网的，这次开机没试过，那笔账也放回去 */
+  void back(WifiSet o, int ver) {
+    if (!sameNet(o)) keepPast();
+    mode = o.mode;
+    ssid = o.ssid;
+    pass = o.pass;
+    bssid = o.bssid;
+    sec = o.sec;
+    if (o.gaveUp(ver) && !gaveUp(ver)) {
+      fails = o.fails;
+      lost = o.lost;
+      why = o.why;
+      failVer = o.failVer;
+    }
+  }
+
   boolean clashes(WifiSet o) {
     return o != null && o != this && (ssid.equals(o.ssid) || bssid.equals(o.bssid));
   }

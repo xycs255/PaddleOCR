@@ -239,6 +239,9 @@ class RomTrialUiTest {
     page()
     assertEquals(Route.Detail(c.id), AppState.top)
     assertFalse(pipPending)
+    AppState.reset()
+    ctl.newIntent(android.content.Intent(ctl.get(), VmActivity::class.java).putExtra("open", "screen"))
+    assertEquals("旧通知也进不去，到这台的页面看进度", Route.Detail(c.id), AppState.top)
     assertEquals("正在自己试，试完才能进画面", engine.slideTest.cannot())
     has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在「", "这次：先不启动「DemoService」")
     t = page(Route.Home)
@@ -415,5 +418,25 @@ class RomTrialUiTest {
     until { engine.trialOn(c) && engine.hasConsole() }
     shot("7-big", 1200)
     assertTrue(RomTrial.TOTAL_MS == 15 * 60_000L)  // 页面上写的「大约 15 分钟」
+  }
+
+  /** 导入页「用它新建」→ 创建并开机：照旧先问要不要自己试，不直接开；默认不上网、不装 Root */
+  @Test fun importedThenBootStillAsks() {
+    kernel(desk)
+    val id = c.system.removePrefix(VmConfig.GSI_PREFIX)
+    store.delete(c)
+    AppState.reset(Route.Library, Route.Import)
+    newVmWith(id)
+    assertFalse(AppState.draft.net)
+    assertEquals(VmConfig.ROOT_NONE, AppState.draft.root)
+    Setup.beginNew()
+    for (i in 0 until 200) if (AppState.dialog == null) { idle(1700); Thread.sleep(10) }
+    assertNotNull("${AppState.stack.toList()} ${Setup.createError}", AppState.dialog)
+    assertEquals("要不要让它自己试？", AppState.dialog!!.title)
+    assertFalse(engine.busy || engine.running())
+    val made = store.list().single()
+    assertEquals(VmConfig.gsi(id), made.system)
+    assertTrue(engine.trialAsk(made))
+    Setup.vmId = null
   }
 }

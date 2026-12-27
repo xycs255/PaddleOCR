@@ -128,7 +128,7 @@ class RecoveryUiTest {
     e.ksuManager = VmEngine.KSU_FAMILIES[0][2].split(" ")[0]
     set("vm", FakeVm())
     set("doctor", d)
-    val pages = listOf<Array<Route>>(arrayOf(Route.Engine(c.id)), arrayOf(Route.Developer), arrayOf(Route.Lab), arrayOf(Route.VmSettings(c.id)))
+    val pages = listOf<Array<Route>>(arrayOf(Route.AppSettings), arrayOf(Route.VmSettings(c.id)))
     for (r in pages) {
       val t = page(*r)
       assertTrue(t, t.contains("先用安全模式"))
@@ -142,7 +142,7 @@ class RecoveryUiTest {
     t = page(Route.Ksu(c.id))
     assertTrue(t, t.contains("下次开机按原来的方式带上"))
     assertFalse(t, t.contains("还没生效") || t.contains("按原来的方式再试"))
-    t = page(Route.Engine(c.id))
+    t = page(Route.AppSettings)
     assertTrue(t, t.contains("要等下次开机才生效"))
     // 真的没加载上的，和以前一样
     set("doctor", BootDoctor(null))
@@ -178,7 +178,7 @@ class RecoveryUiTest {
     tap("再试严格")
     assertFalse(File(c.dir, SelinuxMode.FILE).exists())
     assertFalse(page(Route.Detail(c.id)).contains("用严格没开成"))
-    t = page(Route.Kernel)
+    t = page(Route.DevGroup(DevPart.Boot))
     assertTrue(t, t.contains("每台虚拟机自己选严格还是宽容"))
     ctl.pause().stop().destroy()
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))

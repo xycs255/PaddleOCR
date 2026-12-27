@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -92,7 +91,7 @@ fun StorageScreen() {
   val p = LocalPal.current
   val deleting = deletingAll
   // 删除中把返回键也吃掉（顶栏的返回按钮被下面的遮罩挡住）
-  BackHandler(enabled = deleting) {}
+  PageBack(enabled = deleting) {}
   var rev by remember { mutableIntStateOf(0) }
   val key by remember { derivedStateOf { AppState.tick; Triple(engine.downloading, engine.job == null, engine.importingSys) } }
   val d = rememberOff<StoreData?>(null, rev, key) { loadStorage() }

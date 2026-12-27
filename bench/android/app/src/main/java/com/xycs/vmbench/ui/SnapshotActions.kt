@@ -72,7 +72,7 @@ object AfterOff {
 /** 开着的要先关机：能不能做，先不管「开着」这一条 */
 private fun refuseUnlessRunning(c: VmConfig): Boolean = !engine.isRunning(c) && refuseModify(c)
 
-private const val OFF_NOTE = "会先正常关机，没保存的内容会丢；做完不会自己开机。"
+private const val OFF_NOTE = "会先正常关机，没保存的内容会丢。"
 
 fun takeSnapshot(c: VmConfig) {
   if (refuseUnlessRunning(c)) return
@@ -85,19 +85,27 @@ fun takeSnapshot(c: VmConfig) {
   val need = SnapshotStore.need(c.dir)
   VmStore.noSpace(c.dir, need)?.let { return AppState.alert("拍不了", it) }
   val def = fmtDateTime(System.currentTimeMillis())
-  AppState.ask(
-    if (on) "关机并拍快照" else "拍快照", def, "快照的名字",
+  val again = if (on) DialogCheck("拍完自动开机", null, true) else null  // 本来就关着的，拍完也照样关着
+  AppState.dialog = DialogSpec(
+    if (on) "关机并拍快照" else "拍快照",
     (if (on) OFF_NOTE + "\n" else "") + "存下这台现在的样子：装好的应用、文件和 Root。约占 ${VmStore.sizeText(need)}，要一点时间，中途可以取消。" + if (on && fs != 2) "" else fsNote(fs),
-    if (on) "关机并拍" else "拍",
-  ) { s ->
+    if (on) "关机并拍" else "拍", input = def, inputHint = "快照的名字", check = again, onConfirm = { s ->
     val name = s.trim().take(24).ifBlank { def }
+    val start = again?.on == true
     AfterOff.run(c, "拍快照", on) {
       if (!refuseModify(c)) engine.runJob("拍快照", true, { SnapshotStore.take(store, c, name, jobStep) }, {
         snapRev++
-        AppState.host.toast("快照拍好了")
+        // 拍的时候开了别的、或者现在开不了：只说拍好了
+        val go = start && !engine.busy && engine.cannotStart(c) == null && otherRunning(c) == null
+        val again = go && (engine.needsRelaunch(c) || engine.gfxModeStale())
+        // 开着时改过画面大小、图形方式：要重开 App 才开得了。拍的时候已经答应自动开机了，不再弹窗等人点；会打断下载的才问
+        val straight = again && relaunchBusy() == null && relaunchNote().isEmpty()
+        if (go && !straight) startVm(c, openDetail = false)
+        AppState.host.toast("快照拍好了" + if (straight) "，重开 App 后自动开机" else if (again) "，开机要先重开 App" else if (start && engine.active()?.id == c.id) "，正在开机" else "")
+        if (straight) AppState.host.relaunch(c.id)
       }, jobFailed("快照没拍成"))
     }
-  }
+  })
 }
 
 internal fun restoreSnapshot(c: VmConfig, s: SnapshotStore.Snap) {
@@ -112,7 +120,7 @@ internal fun restoreSnapshot(c: VmConfig, s: SnapshotStore.Snap) {
   val consume = VmStore.noSpace(c.dir, SnapshotStore.need(s.dir)) != null
   val what = "现在的应用和文件会被换掉。系统会是 ${s.systemTitle}，Root 会是 ${rootShort(s.root)}；名字、处理器、内存、分辨率" +
     (if (store.isMaker(sys) && !store.isMaker(c)) "不变。这是厂商的系统，先不让它上网，要用再到「设置」里打开。" else "、上网不变。") +
-    (if (on) "\n$OFF_NOTE" else "") +
+    (if (on) "\n${OFF_NOTE}恢复完不会自己开机。" else "") +
     if (consume) "\n手机空间不够再拷一份，所以会直接用掉这份快照：恢复以后列表里就没有它了。" else ""
   fun go(keep: Boolean) = AfterOff.run(c, "恢复快照", on) {
     if (!refuseModify(c)) engine.runJob("恢复快照", true, {

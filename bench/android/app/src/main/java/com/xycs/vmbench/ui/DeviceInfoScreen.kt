@@ -40,9 +40,10 @@ fun DeviceInfoScreen(c: VmConfig) {
     if (x.resetIds && listOf(Identity.Field.SERIAL, Identity.Field.MAC).all { was.get(it) != x.get(it) }) c.wifi = store.newWifi(c, c.wifi)
     c.save()
     rev++
+    AppState.refresh()  // 底部那条「重启后生效」也要当场跟着变
   }
   val x = rev.let { c.ident ?: Identity.legacy(c.id) }
-  AppPage(header = { BackHeader("手机信息", sub = "应用看到的是什么手机，你说了算", who = c.name) }) {
+  AppPage(header = { BackHeader("手机信息", sub = "应用看到的是什么手机，你说了算", who = c.name) }, float = { PendingBar(c) }) {
     item("now") { NowLines(c, rev) }
     if (f != null) {
       item("kind") { KindRows(c, x, f, edit) }
@@ -78,9 +79,10 @@ private fun KindRows(c: VmConfig, x: Identity, f: IdentFacts, edit: ((Identity) 
       FieldRow(x, Identity.Field.NAME, edit, empty = "跟着型号", divider = false)
     }
     // 选机型不替人改屏幕，只给一条路。「跟随手机」本来就是长的
-    if (x.preset() != null && !engine.isRunning(c) && !VmStore.isFollow(c.res) && c.res != long && long >= 0) LinkButton("屏幕也调成长屏", {
-      c.res = long
-      c.dpi = 0
+    val res = c.after().res
+    if (x.preset() != null && !VmStore.isFollow(res) && res != long && long >= 0) LinkButton("屏幕也调成长屏", {
+      setNext(c, VmPending.DPI, 0)
+      setNext(c, VmPending.RES, long)
       edit { }
     }, modifier = Modifier.padding(horizontal = Dim.Edge), pad = 0.dp)
   }

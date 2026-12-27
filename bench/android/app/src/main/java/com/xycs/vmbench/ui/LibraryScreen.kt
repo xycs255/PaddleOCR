@@ -29,12 +29,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-// 系统库（v147 样稿 FLibrary，导航页）：已装好、正在下载、可以下载、导入系统文件；样稿里没有的内核入口放在最下面。
+// 系统（导航页）：导入系统、正在下载、已装好、可以下载。内核在开发与测试里。
 // 列表在后台算（目录要走一遍），下载开始 / 结束、导入完才重算；每秒都变的只有正在下载的那张卡，单独包在 LiveTick 里。
 
 /** 装好的一个系统。version = 圆里写的安卓版本，说不准是 null；kind = 官方 / 第三方 / 导入的；names = 在用它的几台；entry = 清单里是哪一份 */
@@ -46,12 +49,12 @@ internal class GsiEntry(
 /** 「可以下载」里的一行 */
 internal class CatalogRow(val id: String, val version: String, val title: String, val sub: String, val boot: GsiCatalog.Boot)
 
-private class LibData(val ready: Boolean, val pending: Boolean, val imageBytes: Long, val stockNames: List<String>, val gsis: List<GsiEntry>, val more: List<CatalogRow>) {
+internal class LibData(val ready: Boolean, val pending: Boolean, val imageBytes: Long, val stockNames: List<String>, val gsis: List<GsiEntry>, val more: List<CatalogRow>) {
   val total get() = (if (ready) imageBytes else 0L) + gsis.sumOf { it.bytes }
 }
 
 /** 上次算好的：再进来先画它，不闪一下空的 */
-private var lastLib: LibData? = null
+internal var lastLib: LibData? = null
 
 private val ANDROID_N = Regex("Android (\\d+L?)")
 
@@ -67,7 +70,7 @@ internal fun usedBy(names: List<String>): String = when (names.size) {
   else -> "${names.size} 台在用"
 }
 
-/** 系统库里先列几份：官方的每个安卓版本一份、能开机的，再加两家第三方的；装好了的、正在下的不列。14 已经有原版了 */
+/** 系统页里先列几份：官方的每个安卓版本一份、能开机的，再加两家第三方的；装好了的、正在下的不列。14 已经有原版了 */
 internal fun suggested(c: GsiCatalog, skip: Set<String>): List<CatalogRow> {
   val official = (c.entries.filter { it.google() && !it.gms } + c.images).filter { it.boot == GsiCatalog.Boot.OK && it.android != "14" }
     .distinctBy { it.android }.filter { it.id !in skip }.take(4)
@@ -76,7 +79,7 @@ internal fun suggested(c: GsiCatalog, skip: Set<String>): List<CatalogRow> {
 }
 
 /** 后台线程调：装好的系统占多大、谁在用，还能下什么 */
-private fun loadLib(): LibData {
+internal fun loadLib(): LibData {
   val c = GsiCatalog.get(store.ctx)
   val vms = store.list()
   val list = store.gsis().map { g ->
@@ -91,15 +94,6 @@ private fun loadLib(): LibData {
     .also { lastLib = it }
 }
 
-/** 去「导入系统文件」。从新建页过来的，导入好了替它选上；别的地方进去没有回调，不沿用上次留下的 */
-internal fun importFile() {
-  if (Route.NewSystem in AppState.stack) importGsi { AppState.draft.cloneFrom = null; AppState.draft.use(VmConfig.gsi(it), store) }
-  else {
-    GsiImportFlow.onDone = null
-    AppState.go(Route.ImportGsi)
-  }
-}
-
 @Composable
 fun LibraryScreen() {
   var rev by remember { mutableIntStateOf(0) }
@@ -112,11 +106,11 @@ fun LibraryScreen() {
     }
   }
   val d = rememberOff(lastLib, rev, key) { loadLib() }
-  AppPage(header = { TopHeader("系统库") }, reserveNav = true) {
-    item("installed") { if (d != null) Installed(d) { rev++ } }
+  AppPage(header = { TopHeader("系统") }, reserveNav = true) {
+    item("import") { LiveTick { ImportCard() } }
     item("now") { LiveTick { DownloadsNow(d) } }
+    item("installed") { if (d != null) Installed(d) { rev++ } }
     item("more") { if (d != null) CanDownload(d) }
-    item("import") { LiveTick { ImportAndKernel() } }
   }
 }
 
@@ -124,29 +118,37 @@ fun LibraryScreen() {
 private fun Installed(d: LibData, changed: () -> Unit) {
   val n = d.gsis.size + if (d.ready) 1 else 0
   Column {
-    SectionTitle("已装好", hint = if (n > 0) "共 ${VmStore.sizeText(d.total)}" else null, top = 0.dp)
+    SectionTitle("已装好", hint = if (n > 0) "共 ${VmStore.sizeText(d.total)}" else null)
     if (n == 0) Txt("还没有装好的系统，先下载一个。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge, vertical = 8.dp))
-    if (d.ready) SystemRow("14", "Android 14 原版", "官方 · ${VmStore.sizeText(d.imageBytes)}", usedBy(d.stockNames), divider = d.gsis.isNotEmpty()) { stockMenu(d.imageBytes) }
+    if (d.ready) SystemRow("14", "Android 14 原版", "官方 · ${VmStore.sizeText(d.imageBytes)}", usedBy(d.stockNames), divider = d.gsis.isNotEmpty()) { stockMenu(d) }
     d.gsis.forEachIndexed { i, g ->
       SystemRow(g.version, g.title, "${g.kind} · ${VmStore.sizeText(g.bytes)}", usedBy(g.names), divider = i < d.gsis.lastIndex) { gsiMenu(g, changed) }
     }
   }
 }
 
-private fun stockMenu(bytes: Long) {
-  AppState.dialog = DialogSpec("Android 14 原版", "Google 官方的模拟器镜像。导入的系统大多也要用它的底层文件。", "取消", cancel = null, items = listOf("用它新建虚拟手机", "重新下载"),
-    onPick = { if (it == 0) newVm() else redownloadImageConfirm(bytes) })
+/** 原版的面板：导入的系统大多也要用它的底层文件，所以不能删 */
+private fun stockMenu(d: LibData) {
+  AppState.sheet = SheetSpec("Android 14 原版") { close ->
+    Txt("Google 官方的模拟器镜像 · ${VmStore.sizeText(d.imageBytes)} · ${usedBy(d.stockNames)}。导入的系统大多也要用它的底层文件，所以不能删。", Ty.Body, LocalPal.current.grey, Modifier.padding(bottom = 8.dp))
+    ListRow("用它新建虚拟手机", icon = Ic.Plus, onClick = { newVm() })
+    ListRow("重新下载", "现在的照常能用，新的全下好才换上", icon = Ic.Refresh, divider = false, onClick = {
+      close()
+      redownloadImageConfirm(d.imageBytes)
+    })
+  }
 }
 
 private fun gsiMenu(g: GsiEntry, changed: () -> Unit) {
-  val items = listOfNotNull("用它新建虚拟手机", if (g.entry != null) "看说明" else null, "删除")
-  AppState.dialog = DialogSpec(g.title, g.info.ifEmpty { null }, "取消", cancel = null, items = items, onPick = {
-    when (items[it]) {
-      "看说明" -> AppState.go(Route.SystemInfo(g.entry!!))
-      "删除" -> confirmDeleteGsi(g, changed)
-      else -> newVmWith(g.id)
-    }
-  })
+  AppState.sheet = SheetSpec(g.title) { close ->
+    Txt("${g.kind} · ${VmStore.sizeText(g.bytes)} · ${usedBy(g.names)}" + if (g.info.isEmpty()) "" else "\n${g.info}", Ty.Body, LocalPal.current.grey, Modifier.padding(bottom = 8.dp))
+    ListRow("用它新建虚拟手机", icon = Ic.Plus, onClick = { newVmWith(g.id) })
+    if (g.entry != null) ListRow("看说明", icon = Ic.Info, chevron = true, onClick = { AppState.go(Route.SystemInfo(g.entry)) })
+    ListRow("删除", icon = Ic.Trash, danger = true, divider = false, onClick = {
+      close()
+      confirmDeleteGsi(g, changed)
+    })
+  }
 }
 
 // ---------------- 正在下载 ----------------
@@ -161,43 +163,47 @@ private fun DownloadsNow(d: LibData?) {
   }
 }
 
-/** 系统镜像（Android 14 原版）正在下 / 停在半路的那张卡；没在下就不画。ready = 旧的还在用 */
+/**
+ * 系统镜像（Android 14 原版）正在下 / 停在半路的那张卡；没在下就不画（always = 还没开始也画，新建走到一半时）。ready = 旧的还在用。
+ * note 是没出错、没在等网络时写的那句
+ */
 @Composable
-private fun ImageNowCard(ready: Boolean, modifier: Modifier) {
+internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = false, note: String? = null, onClick: (() -> Unit)? = null) {
   val e = engine
   val err = e.dlError
-  if (!e.downloading && err == null && e.dlDone <= 0) return
+  if (!always && !e.downloading && err == null && e.dlDone <= 0) return
   val total = if (e.dlTotal > 0) e.dlTotal else AndroidImage.ZIP_SIZE
-  val paused = err == DownloadRetry.PAUSED
-  val cancel = Act("取消", "取消下载 Android 14 原版", ::cancelImageConfirm)
+  val calm = err == null || err == DownloadRetry.PAUSED
   DownloadCard(
     "14", "Android 14 原版",
-    if (e.downloading && !e.canPause()) "正在${e.dlWhat} ${if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0}%" else haveText(e.dlDone, total),
+    if (e.downloading && !e.canPause()) "正在${e.dlWhat} ${if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0}%"
+    else if (!e.downloading && calm && e.dlDone <= 0) "还没开始下载 · ${VmStore.sizeText(total)}"
+    else downloadLine(if (e.downloading) "正在下载" else if (calm) "暂停了" else "停住了", e.dlDone, total),
     if (e.downloading && e.dlTotal <= 0) null else (e.dlDone.toFloat() / total).coerceIn(0f, 1f),
-    if (e.downloading) e.dlNote else if (paused || err == null) (if (ready) "暂停了，现在用的还是旧的" else "暂停了") else err,
-    bad = !e.downloading && err != null && !paused,
+    if (e.downloading && e.dlNote != null) e.dlNote else if (!e.downloading && !calm) err else note ?: Make.stockNote() ?: if (ready) "现在用的还是旧的" else null,
+    bad = !e.downloading && !calm,
     acts = listOfNotNull(
+      Act("取消", "取消下载 Android 14 原版") { cancelImageConfirm() },
       if (e.canPause()) Act("暂停", "暂停下载 Android 14 原版") { e.pauseDownload() }
-      else if (!e.downloading) Act(if (paused || err == null) "继续" else "重试", "接着下载 Android 14 原版") { e.install() } else null,
-      cancel,
+      else if (!e.downloading) Act(if (calm) "继续" else "重试", "接着下载 Android 14 原版") { e.install() } else null,
     ),
-    modifier = modifier,
+    modifier = modifier, onClick = onClick,
   )
 }
 
-/** 取消下载系统镜像（系统库、正在创建页）：下了一半的删掉。after 在开始取消以后调 */
-internal fun cancelImageConfirm(after: () -> Unit) {
+/** 取消下载系统镜像（首页、系统页、正在创建页都是它）：下了一半的删掉；有一台排着等它的，也不建了，先说清楚。after 在开始取消以后调 */
+internal fun cancelImageConfirm(after: () -> Unit = {}) {
+  val also = if (Setup.waitsForImage()) "排着要建的「${Setup.pendingName}」也不建了。" else ""
   AppState.dialog = DialogSpec(
-    "取消下载？", if (store.image.ready()) "已经下载的部分会删掉，现在的系统不受影响。" else "已经下载的部分会删掉，要用时得重新下。",
+    "取消下载？", if (store.image.ready()) "已经下载的部分会删掉，现在的系统不受影响。" else "已经下载的部分会删掉，要用时得重新下。$also",
     "取消下载", danger = true, cancel = "接着下",
     onConfirm = {
       engine.cancelDownload()
+      if (also.isNotEmpty()) Setup.clearPending()
       after()
     },
   )
 }
-
-private fun cancelImageConfirm() = cancelImageConfirm {}
 
 /** 「已下 362 / 863 MB」 */
 internal fun haveText(done: Long, total: Long): String {
@@ -205,41 +211,6 @@ internal fun haveText(done: Long, total: Long): String {
   val (a, u) = sizeParts(done)
   val (b, v) = sizeParts(total)
   return if (u == v) "已下 $a / $b $u" else "已下 $a $u / $b $v"
-}
-
-/** 下载卡上的一个按钮：字、读屏念的名字、点了做什么 */
-internal class Act(val text: String, val desc: String, val onClick: () -> Unit)
-
-/**
- * 正在下载的卡：版本号 + 名字 + 下了多少 + 按钮，下面是进度条，再下面是等网络 / 出错的那句（bad = 红字）。
- * fraction = null 是不知道总量（来回扫）。系统字号大时按钮挪到下面
- */
-@Composable
-internal fun DownloadCard(
-  version: String?, title: String, sub: String, fraction: Float?, note: String?, bad: Boolean, acts: List<Act>, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null,
-) {
-  val p = LocalPal.current
-  val stack = bigText()
-  AppCard(modifier, onClick = onClick) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      VersionDisc(version)
-      Spacer(Modifier.width(14.dp))
-      Column(Modifier.weight(1f)) {
-        Txt(title, Ty.Note)
-        Txt(sub, Ty.Sub, p.grey)
-      }
-      if (!stack) for (a in acts) {
-        Spacer(Modifier.width(8.dp))
-        PillButton(a.text, a.onClick, kind = PillKind.Outline, desc = a.desc, pad = 14.dp)  // 名字也在这一行
-      }
-    }
-    Spacer(Modifier.height(12.dp))
-    ProgressBar(fraction, desc = "${title}下载进度")
-    if (note != null) Txt(note, Ty.Small, if (bad) p.red else p.grey, Modifier.padding(top = 10.dp))
-    if (stack && acts.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      for (a in acts) PillButton(a.text, a.onClick, Modifier.weight(1f), PillKind.Outline, desc = a.desc)
-    }
-  }
 }
 
 // ---------------- 可以下载 ----------------
@@ -251,31 +222,9 @@ private fun CanDownload(d: LibData) {
   Column {
     // 链接高 44，标题行 32：上下各多出 6
     SectionTitle("可以下载", top = 14.dp, trailing = { LinkButton("全部", { AppState.go(Route.DownloadSystem) }, arrow = true, pad = 0.dp) })
-    if (stock) SystemRow("14", "Android 14 原版", "官方 · ${VmStore.sizeText(AndroidImage.ZIP_SIZE)} · 推荐", "能开机", LocalPal.current.green, d.more.isNotEmpty()) { downloadImageConfirm() }
+    if (stock) SystemRow("14", "Android 14 原版", "官方 · ${VmStore.sizeText(AndroidImage.ZIP_SIZE)} · 推荐", "能开机", LocalPal.current.green, d.more.isNotEmpty()) { stockSheet() }
     d.more.forEachIndexed { i, x ->
-      SystemRow(x.version, x.title, x.sub, bootLabel(x.boot), bootColor(x.boot), i < d.more.lastIndex) { AppState.go(Route.SystemInfo(x.id)) }
-    }
-  }
-}
-
-/** 第一次下载 Android 14 原版 */
-private fun downloadImageConfirm() {
-  val size = VmStore.sizeText(AndroidImage.ZIP_SIZE)
-  AppState.confirm(
-    "下载 Android 14 原版？", "要下 $size，断了会接着下。" + if (onWifi()) "" else "没连 Wi‑Fi，会用流量。", "下载",
-  ) { engine.install() }
-}
-
-// ---------------- 导入、内核 ----------------
-
-@Composable
-private fun ImportAndKernel() {
-  val e = engine
-  Column {
-    PillButton(importLabel(), ::importFile, Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp, bottom = 12.dp).fillMaxWidth(), PillKind.Secondary, Ic.Document)
-    ListGroup {
-      ListRow(RomScan.TITLE, romSub(), icon = Ic.Help, chevron = true, onClick = { AppState.go(Route.RomCheck) })
-      ListRow("内核", value = kernelShort() ?: "内置", icon = Ic.Chip, chevron = true, onClick = { AppState.go(Route.Kernel) }, divider = false)
+      CatalogRowItem(x, i < d.more.lastIndex)
     }
   }
 }
@@ -286,34 +235,52 @@ internal fun romSub(): String {
   return if (!r.busy()) "看手机厂商的包缺什么，只读不开机" else if (r.phase == RomScan.Phase.CHECK) "正在查 ${r.percent}%" else "正在查…"
 }
 
-/** 「导入系统文件」；正在导入时是进度，点进去看 */
-internal fun importLabel(): String {
+/** 可以下载的一份：点开先说清楚，再决定下不下 */
+@Composable
+internal fun CatalogRowItem(x: CatalogRow, divider: Boolean, edge: Dp = Dim.Edge) =
+  SystemRow(x.version, x.title, x.sub, bootLabel(x.boot), bootColor(x.boot), divider, edge) { GsiCatalog.get(store.ctx).find(x.id)?.let(::downloadSheet) }
+
+// ---------------- 导入 ----------------
+
+/** 最上面的「导入系统」：选文件；正在导的是进度；有结果还没看过、还没导入的，提一句 */
+@Composable
+private fun ImportCard() {
+  val p = LocalPal.current
   val e = engine
-  if (!e.importingSys) return "导入系统文件"
-  return "正在导入系统" + if (e.sysAll > 0) " ${(e.sysDone * 100 / e.sysAll).coerceIn(0, 100)}%" else "…"
+  val busy = Importing.busy()
+  Column {
+    AppCard(Modifier.padding(top = 4.dp)) {
+      if (!busy) {
+        Txt("导入系统", Ty.Section, modifier = Modifier.semantics { heading() })
+        Txt(IMPORT_ABOUT, Ty.Body, p.grey, Modifier.padding(top = 4.dp, bottom = 14.dp))
+        ImportButton("选一个文件", PillKind.Primary)
+      } else {
+        val pct = if (e.importingSys) importPct() else if (e.rom.busy() && e.rom.phase == RomScan.Phase.CHECK) e.rom.percent else null
+        Txt(importLabel(), Ty.Section, modifier = Modifier.semantics { heading() })
+        Txt(Importing.name.ifEmpty { e.rom.name }, Ty.Body, p.grey, Modifier.padding(top = 4.dp, bottom = 14.dp), maxLines = 2)
+        ProgressBar(pct?.let { it / 100f }, desc = "导入进度")
+        PillButton("去看看", ::toImport, Modifier.fillMaxWidth().padding(top = 14.dp), PillKind.Secondary)
+      }
+    }
+    val t = when (if (busy) null else Importing.unseen()) {
+      ImportStep.READY -> "有一个查完了，还没导入"
+      ImportStep.COPY -> "有一个要先复制到手机里才能查"
+      ImportStep.DONE -> "刚才的导入好了"
+      ImportStep.BAD -> "刚才的没导入成"
+      else -> null
+    }
+    if (t != null) ListGroup(Modifier.padding(top = 4.dp)) { ListRow(t, Importing.name.ifEmpty { e.rom.name }.ifEmpty { null }, icon = Ic.Info, chevron = true, divider = false, onClick = ::toImport) }
+  }
 }
 
 // ---------------- 一行系统 ----------------
 
-/** 36 的灰圆里写安卓版本；说不准版本的放系统图标 */
-@Composable
-internal fun VersionDisc(version: String?) {
-  val p = LocalPal.current
-  // 圆都一样大，后面的名字才对得齐；字最多放大两成，「12L」再大就出圆了（名字里也写着版本）
-  val d = LocalDensity.current
-  Box(Modifier.size(36.dp).clip(CircleShape).background(p.tonal).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-    if (version == null) AppIcon(Ic.Layers, null, p.ink, Dim.IconDisc) else CompositionLocalProvider(LocalDensity provides Density(d.density, minOf(d.fontScale, 1.2f))) {
-      Txt(version, Ts(15, 22, FontWeight.SemiBold), maxLines = 1)
-    }
-  }
-}
-
 /** 一个系统：圆里的版本号 + 名字、说明 + 右边的字 + 箭头，高 64；分隔线从文字开始 */
 @Composable
-internal fun SystemRow(version: String?, title: String, sub: String, value: String, valueColor: Color = LocalPal.current.grey, divider: Boolean = true, onClick: () -> Unit) {
+internal fun SystemRow(version: String?, title: String, sub: String, value: String, valueColor: Color = LocalPal.current.grey, divider: Boolean = true, edge: Dp = Dim.Edge, onClick: () -> Unit) {
   val p = LocalPal.current
   val line = p.line
-  Row(Modifier.padding(horizontal = Dim.Edge).fillMaxWidth().tap(onClick, area = true), verticalAlignment = Alignment.CenterVertically) {
+  Row(Modifier.padding(horizontal = edge).fillMaxWidth().tap(onClick, area = true), verticalAlignment = Alignment.CenterVertically) {
     VersionDisc(version)
     Spacer(Modifier.width(14.dp))
     Row(
@@ -362,6 +329,7 @@ internal fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
       android.os.Handler(android.os.Looper.getMainLooper()).post {
         if (engine.gsi.doneId == id) engine.gsi.clearDone()
         if (engine.romImport.doneId == id) engine.romImport.doneId = null
+        Importing.forget(id)
         AppState.refresh()
         done()
       }
@@ -369,7 +337,7 @@ internal fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
   }
 }
 
-/** 重新下载系统镜像（系统库的更多操作、存储页都从这里进）：进「准备」页重新下，新的全好了才换掉现在的。bytes = 现在占的大小 */
+/** 重新下载系统镜像（系统页的更多操作、存储页都从这里进）：进「准备」页重新下，新的全好了才换掉现在的。bytes = 现在占的大小 */
 internal fun redownloadImageConfirm(bytes: Long) {
   if (engine.downloading || engine.gsi.active) {
     AppState.host.toast("正在下载，等一下")

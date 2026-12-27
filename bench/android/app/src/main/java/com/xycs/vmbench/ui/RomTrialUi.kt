@@ -130,7 +130,7 @@ private fun TryTop(c: VmConfig, t: TryNow, fact: State<VmFact>) {
   }) { m ->
     Column(m, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)) {
       StatusPill(PillKind2.Booting, "正在自己试")
-      Txt(t.name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
+      Txt(t.name, Ty.PhoneName, modifier = Modifier.sharedName(c.id, t.name, Ty.PhoneName).semantics { heading() }, maxLines = 3)
       if (fact.value.system.isNotEmpty()) Txt(fact.value.system, Ty.Value, LocalPal.current.grey)
     }
   }

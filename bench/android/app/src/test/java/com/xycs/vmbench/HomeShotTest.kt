@@ -209,9 +209,10 @@ class HomeShotTest {
     has(AppState.dialog!!.title, "关掉主力机，开测试机？")
     draw("home-$tag-switch")
     AppState.dialog = null
-    tap("关机")
-    has(AppState.dialog!!.title, "关掉主力机？")
-    AppState.dialog = null
+    tap("重启或关机")
+    assertEquals("主力机", AppState.sheet!!.title)
+    draw("home-$tag-power")
+    AppState.sheet = null
     Readings.setForTest(Reading())
     // 点进去
     tap("进入主力机")
@@ -304,7 +305,7 @@ class HomeShotTest {
     engine.dlTotal = AndroidImage.ZIP_SIZE
     t = page()
     draw("home-download")
-    has(t, "系统镜像", "暂停")
+    has(t, "Android 14 原版", "正在下载", "取消", "暂停")
     engine.downloading = false
     engine.dlDone = 0
     close()

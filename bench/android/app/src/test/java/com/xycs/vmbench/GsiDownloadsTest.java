@@ -133,7 +133,7 @@ public class GsiDownloadsTest {
     assertFalse(dir().exists());
     assertFalse(e.working() || e.importingSys);
     assertNull(e.gsi.entry);
-    assertEquals("这个已经下载过了，在系统库里", e.gsi.start(x));
+    assertEquals("这个已经下载过了，在「系统」里", e.gsi.start(x));
     // 快照、备份记的是 INFO：编号变了也找得回来
     assertEquals("gsi:" + id, e.store.findSystem("gsi:g99", s.info()));
   }

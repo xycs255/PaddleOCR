@@ -192,7 +192,8 @@ class DeviceInfoTest {
       assertEquals(Route.DeviceInfo(c.id), AppState.top)
     }
     AppState.draft.reset(store)
-    open(Route.NewHardware)
+    open(Route.NewSystem)
+    tap("更多设置")
     shot("6-draft")
     tap("机型")
     pick("OnePlus 12")

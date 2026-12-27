@@ -581,6 +581,9 @@ public final class VmEngine {
       memHintKeep(gone);
       appGoneKeep(gone);
     }
+    // 上次开着时改的、还没轮到用 App 就没了：现在合进去。刚才没了的那台要等它的摘要写好（appGoneKeep 做完会合）
+    Thread keeping = goneWork;
+    for (VmConfig v : store.list()) if (keeping == null || !v.id.equals(gone.run.vm)) applyNext(v, false);
   }
 
   // ---- App 上次是怎么没的（AppExit） ----
@@ -644,6 +647,7 @@ public final class VmEngine {
       } catch (IOException ignored) {
         // 同上
       } finally {
+        if (!live(c)) applyNext(c, false);
         goneWork = null;
       }
     }, "app-exit");
@@ -1997,9 +2001,60 @@ public final class VmEngine {
    * 这台要走 GPU 直通、渲染器却是按兼容图形起的，也一样；反过来不用：直通的渲染器照样能给兼容图形用。
    */
   public boolean needsRelaunch(VmConfig c) {
+    c = c.after();
     int[] r = c.resolution();
     if (VmGfx.appliedFeatures() != null && !GpuPass.hasFeature(VmGfx.appliedFeatures()) && gpuWanted(c)) return true;
     return VmGfx.startedWidth != 0 && (VmGfx.startedWidth != r[0] || VmGfx.startedHeight != r[1]);
+  }
+
+  // ---- 开着时改的设置（VmPending） ----
+
+  /** 开着、正在开，或者停了马上接着开：这时改的要等下次开机 */
+  boolean live(VmConfig c) {
+    VmConfig a = active();
+    return isRunning(c) || a != null && a.id.equals(c.id);
+  }
+
+  /** 改一项要重启才生效的设置（{@link VmPending} 里的那几项）。这台没开着就直接存；开着就先放着，下次开机前合进去，这之前能撤销 */
+  void setNext(VmConfig c, String key, Object value) {
+    synchronized (c) {
+      boolean was = value.equals(VmPending.get(c.after(), key));
+      c.next.put(key, value.equals(VmPending.get(c, key)) ? null : value);
+      if (!live(c)) applyNext(c, false);
+      if (key.equals(VmPending.MEM) && !was) memHintClear(c);
+    }
+    changed();
+  }
+
+  /** 开着时改的全都不要了，还是原来的 */
+  void undoNext(VmConfig c) {
+    synchronized (c) {
+      if (live(c)) c.next.clear();
+    }
+    changed();
+  }
+
+  /** 合进去。here = 这个进程、这个渲染器接着开：换不了的（画面尺寸、第一次用直通）留着，等重开 App */
+  private Set<String> applyNext(VmConfig c, boolean here) {
+    synchronized (c) {
+      Set<String> done = c.applyNext(here ? needApp(c) : java.util.Collections.emptySet());
+      if (done.contains(VmPending.SELINUX)) selForget(c);
+      if (done.contains(VmPending.GPU)) gpuTryAgain(c);
+      return done;
+    }
+  }
+
+  /** 改了的里面哪几项要重开 App 才用得上；没有就是普通重启就行 */
+  Set<String> needApp(VmConfig c) {
+    Set<String> l = new java.util.HashSet<>();
+    VmConfig a = c.after();
+    int[] r = a.resolution();
+    if (c.next.has(VmPending.RES) && VmGfx.startedWidth != 0 && (VmGfx.startedWidth != r[0] || VmGfx.startedHeight != r[1])) {
+      l.add(VmPending.RES);
+      l.add(VmPending.DPI);  // 是照新的画面选的
+    }
+    if (c.next.has(VmPending.GPU) && VmGfx.appliedFeatures() != null && !GpuPass.hasFeature(VmGfx.appliedFeatures()) && gpuWanted(a)) l.add(VmPending.GPU);
+    return l;
   }
 
   public int[] screenSize(VmConfig c) {
@@ -2212,6 +2267,8 @@ public final class VmEngine {
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
       // 要在下面重新开机之前做完（重新开机会清空 last.log）
       if (!stopping || failed) saveBootDigest(c);
+      if (nr != null || !live(c)) applyNext(c, nr != null && !nr.next);  // 摘要写好以后：里面说的是这一次用的
+      changed();
       ui.post(this::swapImage);  // 新镜像下好了在等关机：要排在下面重新开机之前
       if (nr != null) {
         Retry go = nr;
@@ -2298,6 +2355,7 @@ public final class VmEngine {
     File dir = c.dir;
     direct.stopAndWait();
     appGoneWait();
+    applyNext(c, true);
     openLogFile(c);
     if (r == null || r.next) AppExit.age(exitFile(c));
     if (r == null || r.next) synchronized (crashSync) {  // 和 last.log 一起换：上一次开机的崩溃不能留到这一次
@@ -2349,7 +2407,7 @@ public final class VmEngine {
     String applied = VmGfx.appliedFeatures();
     int am = 2;
     for (int m = 0; m < 3; m++) if (applied != null && gfxFeatures(m).equals(GpuPass.base(applied))) am = m;
-    post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发者选项里选的不一样：要把 App 划掉重开）" : ""));
+    post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发与测试里选的不一样：要把 App 划掉重开）" : ""));
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     boolean sound = store.prefs().getBoolean("sound", true);
     String sndSock = VmSound.prepare(ctx, sound);
@@ -2358,6 +2416,7 @@ public final class VmEngine {
     File netSock = new File(ctx.getCacheDir(), "vmnet.sock");
     Process net = null;
     String mac = c.ident == null ? null : c.ident.get(Identity.Field.MAC);
+    boolean netOn = c.net, adbOn = c.adbForward;
     if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
     else post("网络：这台关了网络");
     NetDns dns = netDns = net != null ? NetDns.start(ctx, net, this::note, this::phoneMeter) : null;
@@ -2369,11 +2428,19 @@ public final class VmEngine {
         lastExit = -1;  // 上一次的退出码不能算到这一次头上（准备、读日志时出了错的）
         final Identity id = c.ident == null ? null : c.ident.copy();  // 这次开机就用这一份；开着时改的下次才算
         mask = maskOf(c);
-        if (net != null && id != null && !id.get(Identity.Field.MAC).equals(mac)) {  // 开着时换过网卡地址，又在虚拟机里点了重启：网络程序也要认新的
-          mac = id.get(Identity.Field.MAC);
+        Set<String> neu = applyNext(c, true);  // 第一圈在上面合过了；这里是虚拟机自己重启的
+        if (!neu.isEmpty()) note("开着时改的设置，从这次开机起用上了：" + c.cpus + " 核，内存 " + (c.memMb == 0 ? "自动" : c.memMb + " MB") + "，上网" + (c.net ? "开" : "关"));
+        if (neu.contains(VmPending.MEM)) store.memStart(c, true);
+        boolean newMac = id != null && !id.get(Identity.Field.MAC).equals(mac);
+        // 开着时换过网卡地址、改过上网或 adb，又在虚拟机里点了重启：网络程序也要认新的
+        if (c.net != netOn || c.net && (adbOn != c.adbForward || net != null && newMac)) {
+          if (newMac) mac = id.get(Identity.Field.MAC);
+          netOn = c.net;
+          adbOn = c.adbForward;
           if (dns != null) dns.stop();
-          net.destroy();
-          net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
+          if (net != null) net.destroy();
+          net = netOn ? startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, adbOn, mac) : null;
+          if (!netOn) post("网络：这台关了网络");
           dns = netDns = net != null ? NetDns.start(ctx, net, this::note, this::phoneMeter) : null;
         }
         if (net != null) pickProbe();
@@ -2388,14 +2455,16 @@ public final class VmEngine {
         if (!d.off.isEmpty()) note(BootDoctor.TAG + "这次开机：" + String.join("、", BootDoctor.names(d.off)));
         final boolean gpu = gpuPrepare(c, gfxSock != null);
         // 虚拟机里自己点的重启也走到这：换不了渲染器，至少说一声，不然看着像打开了却没用
-        if (GPU_STALE.equals(gpuWhy)) {
-          note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
+        Set<String> wait = needApp(c);
+        if (wait.contains(VmPending.RES)) toast("画面大小这次没换：重开 App 以后才生效");
+        if (GPU_STALE.equals(gpuWhy) || wait.contains(VmPending.GPU)) {
+          note(GpuGuard.TAG + "这次没用上，" + GPU_STALE);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
         List<RomAdapt.Item> with = rom == null ? new ArrayList<>() : adaptBoot(c);
         if (with == null) return "（自己试：手机存不进去，没有开）";
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
-        if (rom != null && noStops()) note("开发者选项「" + NO_STOPS_TITLE + "」开着");
+        if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
         String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
@@ -2905,6 +2974,7 @@ public final class VmEngine {
     int lens = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
     WifiSet air = netSock == null ? null : wifiPlan(c, gpuSelftest, doctor);
+    wifiAt = netSock == null ? null : new WifiAt(c.id, c.wifi.copy(), store.wifiByDefault(c), store.wifiApi(c));
     List<String> airArgs = air == null ? new ArrayList<>() : air.args();
     opt.addAll(airArgs);
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
@@ -2955,7 +3025,7 @@ public final class VmEngine {
     post(exLine);
     String forkNote = RunMode.forkTuneNote(cmd);
     if (forkNote != null) {
-      String fl = "fork 实验开关：" + forkNote + "（只改同址 fork 的等待方式 / 宿主 mmap 次数；对比 /proc/umlstat 的 spawn_ns 和 tlb_mmaps，关掉在开发者选项）" + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+      String fl = "fork 实验开关：" + forkNote + "（只改同址 fork 的等待方式 / 宿主 mmap 次数；对比 /proc/umlstat 的 spawn_ns 和 tlb_mmaps，关掉在开发与测试）" + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
       writeLog(fl);
       post(fl);
     }
@@ -2984,7 +3054,7 @@ public final class VmEngine {
       post(dn);
     }
     if (RunMode.bpfSkipOn(cmd)) {
-      String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
+      String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发与测试里的开关只管这一次开机，已自动关掉）";
       writeLog(bl);
       post(bl);
     }
@@ -3268,11 +3338,13 @@ public final class VmEngine {
 
   /** 用户选的，下次开机生效。再选一次严格 = 再试一次 */
   void setSelinux(VmConfig c, String mode) {
-    c.selinux = SelinuxMode.mode(mode);
-    c.save();
+    if (SelinuxMode.STRICT.equals(SelinuxMode.mode(mode))) selForget(c);
+    setNext(c, VmPending.SELINUX, SelinuxMode.mode(mode));
+  }
+
+  private void selForget(VmConfig c) {
     selUnsaved.remove(c.id);
     selFile(c).delete();
-    changed();
   }
 
   private static boolean strictChosen(VmConfig c) {
@@ -3424,7 +3496,7 @@ public final class VmEngine {
 
   /** 设置里那一行下面的话；没有是 null。要读文件 */
   String selinuxStatus(VmConfig c) {
-    return SelinuxMode.status(strictChosen(c), selinuxRecord(c), extraArgs(), isRunning(c), c.id.equals(selVm) ? sel : null);
+    return SelinuxMode.status(strictChosen(c.after()), selinuxRecord(c), extraArgs(), isRunning(c), c.id.equals(selVm) ? sel : null);
   }
 
   /** 正开着（或刚开过）的那台：选的和实际的，给远程实验室 */
@@ -4408,9 +4480,9 @@ public final class VmEngine {
   }
 
   void setGpuMode(VmConfig c, String mode) {
-    c.gpuMode = GpuPass.mode(mode);
-    c.save();
-    gpuTryAgain(c);  // 重新打开就是想再试；编号给过别的虚拟机的话，那台的记录也在这里清掉
+    boolean on = GpuPass.TURNIP.equals(GpuPass.mode(mode));
+    setNext(c, VmPending.GPU, GpuPass.mode(mode));
+    if (on || !live(c)) gpuTryAgain(c);  // 重新打开就是想再试；编号给过别的虚拟机的话，那台的记录也在这里清掉
   }
 
   /** 选了直通、下次开机却会用兼容图形的原因；没选直通、或者会走直通，返回 null */
@@ -5527,6 +5599,45 @@ public final class VmEngine {
     if (s.gaveUp(appCode())) return s.gaveWhy() + "，改用以太网了";
     if (s.skip) return "上次没开到桌面，下次先不带 Wi-Fi，用以太网开";
     return s.fails > 0 ? "上次开机没连上（" + s.why + "），下次再试" : "";
+  }
+
+  /** 这次开机时选的 Wi-Fi（和用没用上无关），给设置页对「改了、还没用上」。开着时系统换不了，按系统算出来的两样记着就行 */
+  static final class WifiAt {
+    final String vm;
+    final WifiSet set;
+    final boolean def;
+    final int api;
+
+    WifiAt(String vm, WifiSet set, boolean def, int api) {
+      this.vm = vm;
+      this.set = set;
+      this.def = def;
+      this.api = api;
+    }
+
+    boolean on(WifiSet w) {
+      return w.wanted(def, api);
+    }
+  }
+
+  volatile WifiAt wifiAt;
+
+  /** 开着时改过、下次开机才用的 Wi-Fi 设置：写成几个字；没改是空串。按流量计费当场就改，不算。这次因为老连不上用了以太网、点过「再试一次」的也算 */
+  String wifiStale(VmConfig c) {
+    WifiAt at = wifiAt;
+    WifiSet now = c.wifi;
+    if (at == null || now == null || !isRunning(c) || !c.id.equals(at.vm) || !c.after().net) return "";
+    if (at.on(now) != at.on(at.set)) return at.on(now) ? "联网方式 Wi-Fi" : "联网方式 以太网";
+    if (at.on(now) && at.set.gaveUp(appCode()) && !now.gaveUp(appCode())) return "再试一次 Wi-Fi";
+    return !at.on(now) || now.sameNet(at.set) ? "" : now.ssid.equals(at.set.ssid) ? "Wi-Fi 密码" : "Wi-Fi 名字";
+  }
+
+  /** 上面那几样不要了，还是这次开机用的 */
+  void wifiUndo(VmConfig c) {
+    WifiAt at = wifiAt;
+    if (at == null || wifiStale(c).isEmpty()) return;
+    store.editWifi(c, w -> w.back(at.set, appCode()));
+    changed();
   }
 
   /** 改了「按流量计费」：开着的这台当场就改 */
@@ -6972,6 +7083,19 @@ public final class VmEngine {
   /** 开着时改了手机信息：要重启才生效 */
   boolean identStale(VmConfig c) {
     return isRunning(c) && c.id.equals(bootIdVm) && (!Identity.sameBoot(bootId, c.ident, c.id) || c.ident != null && c.ident.resetIds && (bootId == null || !bootId.resetIds));
+  }
+
+  /** 开着时改的手机信息不要了：还是这次开机用的那份 */
+  void identUndo(VmConfig c) {
+    if (!identStale(c)) return;
+    Identity to = bootId == null ? null : bootId.copy(), now = c.ident;
+    if (to != null) {
+      if (now != null) to.nameDone = now.nameDone;
+      if (idReset) to.resetIds = false;  // 这次开机已经换过了
+    }
+    c.ident = to;
+    c.save();
+    changed();
   }
 
   /** 自检的一项：{状态, 说明} */

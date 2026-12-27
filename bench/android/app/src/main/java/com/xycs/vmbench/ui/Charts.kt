@@ -1,5 +1,8 @@
 package com.xycs.vmbench
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,6 +56,9 @@ import kotlinx.coroutines.delay
 @Composable
 fun ProgressBar(fraction: Float?, color: Color = LocalPal.current.violet, height: Dp = 6.dp, track: Color = LocalPal.current.tonal, modifier: Modifier = Modifier, desc: String? = null) {
   val sweep: State<Float>? = if (fraction == null) rememberPulse(1400) else null
+  val still = rememberReduceMotion()
+  // 走到新位置要 300 毫秒，只在画的时候读
+  val slow = if (fraction == null || still) null else animateFloatAsState(fraction.coerceIn(0f, 1f), tween(Motion.PROGRESS, easing = LinearEasing), label = "progress")
   Box(
     modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(height / 2)).background(track)
       .semantics {
@@ -63,7 +69,7 @@ fun ProgressBar(fraction: Float?, color: Color = LocalPal.current.violet, height
       .drawBehind {
         val r = CornerRadius(size.height / 2)
         if (sweep == null) {
-          val f = fraction!!.coerceIn(0f, 1f)
+          val f = slow?.value ?: fraction!!.coerceIn(0f, 1f)
           if (f > 0f) drawRoundRect(color, size = Size(maxOf(size.height, size.width * f), size.height), cornerRadius = r)
         } else {
           val w = size.width * 0.35f

@@ -7,7 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-// 机制测试（开发者选项 → 测试）：比较手机上原生的系统调用、缺页、进程切换，和虚拟机内核里同样操作的耗时。
+// 机制测试（开发与测试 → 测试）：比较手机上原生的系统调用、缺页、进程切换，和虚拟机内核里同样操作的耗时。
 
 @Composable
 fun BenchScreen() {

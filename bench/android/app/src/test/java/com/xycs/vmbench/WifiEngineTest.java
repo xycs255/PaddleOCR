@@ -207,6 +207,68 @@ public class WifiEngineTest {
     assertFalse("上次开机的不留", f.exists());
   }
 
+  /** 开着时改了联网方式、名字：说得出下次开机要换什么，撤销就回到这次开机用的；当场就改的（按流量计费）不算 */
+  @Test public void changesWaitForTheNextBootAndCanBeUndone() throws Exception {
+    kernelIs("echo sys.boot_completed=1\nwhile [ ! -f " + lib + "/go ]; do sleep 0.05; done\nexit 0");
+    e.start(c);
+    for (int i = 0; i < 1500 && !e.booted(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue(e.booted());
+    String name = c.wifi.ssid, pass = c.wifi.pass;
+    assertEquals("", e.wifiStale(c));
+    store.editWifi(c, w -> w.meter = WifiSet.NO);
+    assertEquals("", e.wifiStale(c));
+    store.editWifi(c, w -> w.pass = "abcdefgh12");
+    assertEquals("Wi-Fi 密码", e.wifiStale(c));
+    store.editWifi(c, w -> w.ssid = "Home-Test");
+    assertEquals("Wi-Fi 名字", e.wifiStale(c));
+    store.editWifi(c, w -> w.mode = WifiSet.ETH);
+    assertEquals("联网方式 以太网", e.wifiStale(c));
+    e.setNext(c, VmPending.NET, false);
+    assertEquals("下次不上网，就不用说它", "", e.wifiStale(c));
+    e.undoNext(c);
+    e.wifiUndo(c);
+    assertEquals("", e.wifiStale(c));
+    WifiSet w = disk();
+    assertEquals(name + pass + WifiSet.AUTO + WifiSet.NO, w.ssid + w.pass + w.mode + w.meter);
+    assertTrue("换过的名字日志里还要遮", w.secrets().contains("Home-Test"));
+    e.forceStop();
+    for (int i = 0; i < 1500 && e.running(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    store.editWifi(c, x -> x.mode = WifiSet.ETH);
+    assertEquals("关了机就没有等着这回事", "", e.wifiStale(c));
+  }
+
+  /** 老连不上、这次用了以太网：开着时点「再试一次」，也算要重启才生效的；撤销就把那笔账放回去 */
+  @Test public void tryingAgainWhileRunningWaitsToo() throws Exception {
+    int ver = RuntimeEnvironment.getApplication().getPackageManager().getPackageInfo(RuntimeEnvironment.getApplication().getPackageName(), 0).versionCode;
+    store.editWifi(c, w -> w.failed("虚拟机里没有连上它", ver, true));
+    kernelIs("echo sys.boot_completed=1\nwhile [ ! -f " + lib + "/go ]; do sleep 0.05; done\nexit 0");
+    e.start(c);
+    for (int i = 0; i < 1500 && !e.booted(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue(e.booted());
+    assertFalse(cmd(1).toString(), cmd(1).toString().contains("wifi=1"));
+    assertTrue(e.wifiGaveUp(c));
+    assertEquals("", e.wifiStale(c));
+    store.editWifi(c, WifiSet::again);
+    assertEquals("再试一次 Wi-Fi", e.wifiStale(c));
+    e.wifiUndo(c);
+    assertEquals("", e.wifiStale(c));
+    assertTrue(e.wifiGaveUp(c) && disk().lost && disk().why.equals("虚拟机里没有连上它"));
+    e.forceStop();
+    for (int i = 0; i < 1500 && e.running(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+  }
+
   /** 带着 Wi-Fi 死在桌面之前：下一次先不带；再一次还这样，以后就用以太网 */
   @Test public void dyingBeforeTheDesktopLeavesItOutNextTime() throws Exception {
     kernelIs("echo '[    1.0] init: init first stage started!'\n[ $n = 1 ] && exit 1\necho sys.boot_completed=1\nexit 0");

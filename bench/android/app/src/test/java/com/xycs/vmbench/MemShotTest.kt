@@ -23,7 +23,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** 内存设得太大时设置页的提醒、开发者选项里的归还开关：截图（app/build/ui-shots，mem- 开头）；看一眼不改用户设的数 */
+/** 内存设得太大时设置页的提醒、「更多」里的归还开关：截图（app/build/ui-shots，mem- 开头）；看一眼不改用户设的数 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -72,8 +72,9 @@ class MemShotTest {
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "1-too-big", 3600)
     assertEquals(9728, VmConfig.load(c.dir).memMb)
-    AppState.reset(Route.AppSettings, Route.Developer)
-    shot(root, "2-switch", 4200)
+    AppState.reset(Route.AppSettings, Route.MoreSettings)
+    shot(root, "2-switch", 2400)
+    assertTrue(texts(root), texts(root).contains(MemGive.TITLE))
   }
 
   /** 另一台开着时，可用的内存少是因为它：不叫人去关别的 App */
@@ -122,7 +123,7 @@ class MemShotTest {
     store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, 9728, 15234).toText()).commit()
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "9-settings", 3600)
-    click(root, "自动")
+    click(root, "4.5 GB，推荐")  // 刷新率、显示大小也有「自动」
     assertEquals(0, VmConfig.load(c.dir).memMb)
     assertFalse(store.prefs().contains(MemHint.PREF + c.id))
   }

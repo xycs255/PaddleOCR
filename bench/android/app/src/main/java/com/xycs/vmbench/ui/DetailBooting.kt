@@ -71,7 +71,7 @@ private fun BootTop(c: VmConfig, h: BootHead, fact: State<VmFact>) {
   }) { m ->
     Column(m, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)) {
       StatusPill(if (h.stopping) PillKind2.ShuttingDown else PillKind2.Booting, if (h.stopping) "正在停" else "开机中")
-      Txt(h.name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
+      Txt(h.name, Ty.PhoneName, modifier = Modifier.sharedName(c.id, h.name, Ty.PhoneName).semantics { heading() }, maxLines = 3)
       if (fact.value.system.isNotEmpty()) Txt(fact.value.system, Ty.Value, p.grey)
       if (h.stage >= 0) BootTimes(c)
     }

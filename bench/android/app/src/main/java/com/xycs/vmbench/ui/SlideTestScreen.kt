@@ -20,7 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// 滑动测试（开发者选项 → 测试）：App 自己滑 20 秒，看每一帧卡在哪一段。做事的在 SlideTest，算账、写话的在 SlideLog。
+// 滑动测试（开发与测试 → 测试）：App 自己滑 20 秒，看每一帧卡在哪一段。做事的在 SlideTest，算账、写话的在 SlideLog。
 
 @Composable
 internal fun SlideTestScreen() {
@@ -97,7 +97,7 @@ internal fun SlideTestBar(modifier: Modifier) {
   val from = remember { t.seq }
   // 滑完了、没滑成：回到结果那一页（从别处打开画面的不管）
   val done by remember { derivedStateOf { AppState.tick; t.state() == SlideTest.IDLE && AppState.stack.getOrNull(AppState.stack.lastIndex - 1) == Route.SlideTest && (t.seq != from || t.why != null) } }
-  if (done) LaunchedEffect(Unit) { AppState.back() }
+  if (done) LaunchedEffect(Unit) { if (AppState.top is Route.Screen) AppState.back() }
   if (s != SlideTest.READY && s != SlideTest.COUNT) return
   val p = palOf(true)  // 画面页总是深色
   val display = LocalContext.current.let { PhoneScreen.main(it) }

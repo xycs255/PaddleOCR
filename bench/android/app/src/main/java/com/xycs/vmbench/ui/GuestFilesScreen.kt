@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.offset
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -70,7 +69,7 @@ fun GuestFilesScreen(c: VmConfig) {
   val back: () -> Unit = {
     if (trail.isEmpty()) AppState.back() else dir = trail.removeAt(trail.lastIndex)
   }
-  BackHandler(enabled = trail.isNotEmpty(), onBack = back)
+  PageBack(enabled = trail.isNotEmpty(), onBack = back)
   AppPage(
     header = {
       Column {

@@ -14,15 +14,15 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
-// 虚拟机设置里的「Wi-Fi」：联网方式、名字、密码、按不按流量计费。哪一页要用，插一行 WifiSection(c, c.net) 就行。
-// 都是存好了下次开机才用，只有「按流量计费」当场改。名字是随机的，不读手机自己连着哪个 Wi-Fi。
+// 这台的设置 →「连接」里的「Wi-Fi」：联网方式、名字、密码、按不按流量计费。
+// 都是存好了下次开机才用，只有「按流量计费」当场改；开着时改了，底部那条「重启后生效」会列出来（VmEngine.wifiStale）。名字是随机的，不读手机自己连着哪个 Wi-Fi。
 
 private const val ABOUT_WIFI = "虚拟机里看到的 Wi-Fi 是模拟的，实际用的是手机现在的网络。"
 
 /** 要读文件才知道的 */
 private data class WifiFacts(val on: Boolean, val can: Boolean, val byDefault: Boolean, val gaveUp: Boolean, val say: String, val set: WifiSet)
 
-/** net：这台开没开「上网」。关着就没有这一节 */
+/** net：这台开没开「上网」（看改过以后的）。关着就没有这一节 */
 @Composable
 internal fun WifiSection(c: VmConfig, net: Boolean) {
   if (!net) return
@@ -37,21 +37,24 @@ internal fun WifiSection(c: VmConfig, net: Boolean) {
   val edit: ((WifiSet) -> Unit) -> Unit = { change ->
     store.editWifi(c) { change(it) }
     rev++
+    AppState.refresh()  // 底部那条「重启后生效」也要跟着变
   }
+  // 用以太网时名字、计费这几行不在：搜到它们跳过来，闪「联网方式」
+  val link = Modifier.flash("net/link").let { if (f.on) it else it.flash("net/ssid").flash("net/meter") }
   Column {
-    SectionTitle("Wi-Fi")
+    HwTitle(Ic.Wifi, "Wi-Fi", null, small = true)
     ListGroup {
       ListRow(
-        "联网方式", if (f.can) null else "安卓 10 只能用以太网", value = if (f.on) "Wi-Fi" else "以太网", icon = Ic.Wifi, chevron = f.can, divider = f.on,
+        "联网方式", if (f.can) null else "安卓 10 只能用以太网", value = if (f.on) "Wi-Fi" else "以太网", chevron = f.can, divider = f.on, modifier = link,
         onClick = if (f.can) ({ chooseLink(f, edit) }) else null,
       )
       if (f.on) {
-        ListRow("Wi-Fi 名字", value = f.set.ssid, chevron = true, onClick = { askWifi("Wi-Fi 名字", f.set.ssid, NAME_NOTE, WifiSet::badName) { s -> edit { rename(it) { w -> w.ssid = s } } } })
+        ListRow("Wi-Fi 名字", value = f.set.ssid, chevron = true, modifier = Modifier.flash("net/ssid"), onClick = { askWifi("Wi-Fi 名字", f.set.ssid, NAME_NOTE, WifiSet::badName) { s -> edit { rename(it) { w -> w.ssid = s } } } })
         ListRow(
           "密码", if (plain) f.set.pass else "••••••••", trailing = { SideLink(if (plain) "藏起来" else "显示", { plain = !plain }) },
           onClick = { askWifi("Wi-Fi 密码", f.set.pass, "8 到 63 位的字母、数字或符号。虚拟机会自己连，平时用不到。", WifiSet::badPass) { s -> edit { rename(it) { w -> w.pass = s } } } },
         )
-        ListRow("按流量计费", METER_SUB[f.set.meter], value = METER_NAMES[f.set.meter], chevron = true, divider = false, onClick = { chooseMeter(c, f.set.meter, edit) })
+        ListRow("按流量计费", METER_SUB[f.set.meter], value = METER_NAMES[f.set.meter], chevron = true, divider = false, modifier = Modifier.flash("net/meter"), onClick = { chooseMeter(c, f.set.meter, edit) })
       }
     }
     if (f.say.isNotEmpty()) Txt(

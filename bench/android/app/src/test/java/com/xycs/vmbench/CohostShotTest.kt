@@ -17,7 +17,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** 同址逐项测试页、开发者选项里的「同址加速」的截图（app/build/ui-shots，cohost- 开头）；「用这些加速正常开机」点了才改设置 */
+/** 同址逐项测试页、开发与测试里的「加速」的截图（app/build/ui-shots，cohost- 开头）；「用这些加速正常开机」点了才改设置 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -101,8 +101,8 @@ class CohostShotTest {
     e.setAccel(true, listOf("accelSvc", "accelLazy"))
     store.prefs().edit().putString("cohostGuardNote", CohostGuard.Note(System.currentTimeMillis(), c.id,
       CohostGuard.accelText("主力机", "内核停了（panic）", listOf("系统调用直达"))).toText()).commit()
-    AppState.reset(Route.AppSettings, Route.Developer)
-    shot(root, "5-developer", 6000)
+    AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Accel))
+    shot(root, "5-developer", 3600)
     val d = e.digestNow(c)
     assertTrue(d, d.contains("==同址逐项测试==") && d.contains("==同址保护=="))
   }

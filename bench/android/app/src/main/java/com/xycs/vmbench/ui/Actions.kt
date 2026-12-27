@@ -54,12 +54,6 @@ fun stopVm(c: VmConfig) {
   AppState.confirm("关掉${c.name}？", "没保存的内容会丢。", "关机") { engine.shutdown() }
 }
 
-fun uptime(): String {
-  val s = if (engine.startedAt > 0) (android.os.SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0
-  return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-  else String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
-}
-
 /** 下载 / 导入的进度文字 */
 fun dlText(): String {
   val e = engine
@@ -70,14 +64,6 @@ fun dlText(): String {
   val secs = (android.os.SystemClock.elapsedRealtime() - e.dlStartedAt) / 1000.0
   val speed = if (secs > 1) String.format(Locale.ROOT, " · %.1f MB/s", (e.dlDone - e.dlStartBytes).coerceAtLeast(0) / 1048576.0 / secs) else ""
   return "下载 $pct%（${VmStore.sizeText(e.dlDone)} / ${VmStore.sizeText(e.dlTotal)}）$speed"
-}
-
-/** 没在下载时那一行：停在哪、为什么 */
-fun pausedText(): String {
-  val e = engine
-  val have = if (e.dlDone > 0) "已下 ${VmStore.sizeText(e.dlDone)}" else ""
-  val why = e.dlError ?: return have.ifEmpty { "还没开始下载" }
-  return if (have.isEmpty()) why else "$why · $have"
 }
 
 fun newVm() {
@@ -317,7 +303,7 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
     return
   }
   if (refuseModify(c)) return
-  AppState.confirm("换系统会清空应用和文件", snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回来。" }.ifEmpty { "还没有快照，换了就回不来。" } +
+  AppState.confirm("给「${c.name}」换系统？", "应用和文件都会清空。" + snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回来。" }.ifEmpty { "还没有快照，换了就回不来。" } +
     (if (store.isMaker(want) && !store.isMaker(c)) "这是厂商的系统，换好后先不让它上网、也不装 Root，要用再到「设置」里打开。" else ""), "清空并换", danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("换系统", {
@@ -338,20 +324,4 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
 fun setRunModeUi(mode: Int) {
   engine.setRunMode(mode)
   AppState.refresh()
-}
-
-// ---------------- 导入系统文件 ----------------
-
-/**
- * 导入系统文件的交接：调用方（新建页、这台的设置）先 importGsi{ id -> … }，再由「导入系统文件」页选文件导入，
- * 导入成功后那一页调 GsiImportFlow.onDone?.invoke(新系统的编号)；从系统库进去的没有回调（null）。
- */
-object GsiImportFlow {
-  var onDone: ((String) -> Unit)? = null
-}
-
-/** 去「导入系统文件」页；导入成功后回调新系统的编号 */
-fun importGsi(done: (String) -> Unit) {
-  GsiImportFlow.onDone = done
-  AppState.go(Route.ImportGsi)
 }

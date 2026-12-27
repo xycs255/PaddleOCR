@@ -37,6 +37,7 @@ private fun rect(x: Float, y: Float, w: Float, h: Float, r: Float) =
   else "M${x + r},$y h${w - 2 * r} a$r,$r 0 0,1 $r,$r v${h - 2 * r} a$r,$r 0 0,1 ${-r},$r h${2 * r - w} a$r,$r 0 0,1 ${-r},${-r} v${2 * r - h} a$r,$r 0 0,1 $r,${-r} z"
 
 object Ic {
+  val Search = icon(circle(11f, 11f, 6.5f), "m16 16 4.5 4.5")
   val Back = icon("m14.5 5-7 7 7 7")
   val Chevron = icon("m9.5 6 6 6-6 6")
   val Down = icon("m6 9.5 6 6 6-6")
@@ -68,7 +69,6 @@ object Ic {
   val Send = icon("M4 12l16-8-6 16-2.5-6.5z")
   val Bell = icon("M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5zM10 20.5h4")
   val Info = icon(circle(12f, 12f, 8.5f), "M12 11v5M12 8h.01")
-  val Play = icon("M8 5v14l11-7z")
   val Stop = icon("M7 7h10v10H7z")
   val Screen = icon("M4 5h16v11H4z", "M9 20h6M12 16v4")
   val Clock = icon(circle(12f, 12f, 8.5f), "M12 7.5V12l3 2")
@@ -90,7 +90,6 @@ object Ic {
   val Sun = icon(circle(12f, 12f, 4f), "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4")
   val Pulse = icon("M2.5 12.5H7l2.8-7.5 4.4 14 2.8-6.5h4.5")
   val Speaker = icon("M4 9h4l5-4v14l-5-4H4z", "M16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11")
-  val Music = icon("M9 18V6l11-2v12", circle(6.5f, 18f, 2.5f), circle(17.5f, 16f, 2.5f))
   val Globe = icon(circle(12f, 12f, 9f), "M3 12h18", "M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18")
   val ExternalLink = icon("M14 4h6v6M20 4l-9 9", "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5")
   val ArrowUpSend = icon("M12 19V5M6 11l6-6 6 6")
@@ -99,7 +98,6 @@ object Ic {
   val ScanCamera = icon("M4 8.5V6a2 2 0 0 1 2-2h2.5M15.5 4H18a2 2 0 0 1 2 2v2.5M20 15.5V18a2 2 0 0 1-2 2h-2.5M8.5 20H6a2 2 0 0 1-2-2v-2.5", circle(12f, 12f, 3f))
   val Grid = icon("M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z")
   val Record = icon(circle(12f, 12f, 8.5f), solid(circle(12f, 12f, 3.5f)))
-  val Plug = icon("M9 3v5M15 3v5", "M6 8h12v4a6 6 0 0 1-12 0z", "M12 18v3")
   val Close = icon("m6 6 12 12M18 6 6 18")
   val Mic = icon(rect(9f, 3f, 6f, 11f, 3f), "M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3")
   val Image = icon("M4 5h16v14H4z", circle(9f, 10f, 1.8f), "M20 16l-5-5-8 8")

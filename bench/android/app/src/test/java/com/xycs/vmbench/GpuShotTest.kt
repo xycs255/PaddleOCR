@@ -23,7 +23,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** GPU 直通：「引擎与性能」里的两张图形卡、测试页、开发者选项的截图（app/build/ui-shots，gpu- 开头）；打开时要先确认 */
+/** GPU 直通：这台的设置里选图形、测试页、「测试」页的截图（app/build/ui-shots，gpu- 开头）；打开时要先确认 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -104,7 +104,7 @@ class GpuShotTest {
     val c = store.create("主力机")
     val e = engine
     e.setRunMode(0)
-    AppState.reset(Route.VmSettings(c.id), Route.Engine(c.id))
+    AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "1-off")
     assertFalse(c.gpuPass())
 
@@ -121,12 +121,10 @@ class GpuShotTest {
     assertEquals(1, e.runMode())
     shot(root, "3-on")
     assertTrue(texts(root), texts(root).contains("界面用 Vulkan 画"))
-    AppState.reset(Route.VmSettings(c.id))
-    shot(root, "4-settings")
 
     // 上次没成：原因和「再试一次」
     store.prefs().edit().putString("gpuFail." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.reason("vmbuf", "errno=5")).toText()).commit()
-    AppState.reset(Route.VmSettings(c.id), Route.Engine(c.id))
+    AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "5-failed")
     val t = texts(root)
     assertTrue(t, t.contains("上次没成") && t.contains("再试一次"))
@@ -135,11 +133,11 @@ class GpuShotTest {
     shot(root, "6-safe-mode")
     assertTrue(texts(root).contains("换成快速模式"))
     e.setRunMode(1)
-    // 附加内核参数写死了安全模式：不给「一起换」，说去哪改
+    // 启动参数写死了安全模式：不给「一起换」，说去哪改
     store.prefs().edit().putString("extraArgs", "cohost=off").commit()
     e.setGpuMode(c, GpuPass.STD)
     gpuPassOn(c)
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("附加内核参数"))
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("「启动参数」"))
     assertFalse(c.gpuPass())
     AppState.dialog = null
     store.prefs().edit().remove("extraArgs").commit()
@@ -171,10 +169,10 @@ class GpuShotTest {
     assertTrue(AppState.dialog!!.message!!.startsWith(GPU_WARN))
     AppState.dialog = null
     e.setGpuMode(c, GpuPass.STD)
-    AppState.reset(Route.VmSettings(c.id), Route.Engine(c.id))
+    AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "11-tested-bad")
     // 真的点那张卡：结果要自己读出来
-    tapText(root, GpuPass.TITLE)
+    tapText(root, "试验中")
     assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("没过：驱动在手机上能用"))
     AppState.dialog = null
 
@@ -196,7 +194,7 @@ class GpuShotTest {
     e.current = null
     VmGfx.setForTest(0, null)
     restartVm(c)
-    assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message == null)
+    assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message == "没保存的内容会丢。")
     AppState.dialog = null
     store.prefs().edit().putString("gpuSoft." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(125_000, "启动动画")).toText()).commit()
     AppState.reset(Route.Detail(c.id))
@@ -210,8 +208,8 @@ class GpuShotTest {
     e.gpuCheckSeq = 2
     shot(root, "9-running", 2673)
     e.gpuCheckBusy = false
-    AppState.reset(Route.AppSettings, Route.Developer)
-    shot(root, "10-developer", 17000)  // 新样子的行高一些，纸要长到能排下整页
+    AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test))
+    shot(root, "10-developer", 3600)
     val dev = texts(root)
     assertTrue(dev, dev.contains(GpuCheck.TITLE) && !dev.contains("GPU 转发自检"))
   }

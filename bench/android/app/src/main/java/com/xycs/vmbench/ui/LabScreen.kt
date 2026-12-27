@@ -42,7 +42,7 @@ import androidx.compose.ui.window.DialogProperties
 import java.util.Locale
 import kotlinx.coroutines.withContext
 
-// 实验室 · 性能对比（样稿 S20，导航页）：一键测速、测试结果（宿主 vs 虚拟机的倍数）、Beta 功能、开发者。
+// M0 基准（开发与测试 → 测试）：一键测速、测试结果（宿主 vs 虚拟机的倍数）、两种模式对比、测试记录。以前是底栏的「实验室」。
 // 数字全部来自引擎存的测速记录（engine.perfRec，每种模式一份最近一次的）；没测过就是空状态，没有示例数据。
 
 /** 一行结果：宿主 / 虚拟机的耗时（ns）、倍数 = 虚拟机 / 宿主、另一种模式的倍数 */
@@ -62,8 +62,6 @@ private class LabData(val sec: PerfCompare.Rec?, val co: PerfCompare.Rec?, val p
   }
 }
 
-/** 运行模式的显示名：0 安全模式 / 1 快速模式（页面上不叫「同址模式」） */
-private fun modeLabel(mode: Int): String = if (mode == 1) "快速模式" else "安全模式"
 
 /** 列表里的显示名（照样稿的叫法；键见 PerfCompare.ROWS） */
 private fun rowName(key: String, fallback: String): String = when (key) {
@@ -130,18 +128,11 @@ fun LabScreen() {
   // 两张卡共用一份记录：读 tick 的活放进 derivedStateOf，只有「在测 / 对比表」真变了才重画这一页
   val data = rememberLabData()
   AppPage(
-    header = {
-      TopHeader("实验室", trailing = { CircleIconButton(Ic.History, "测试记录", { showHistory = true }) })
-    },
-    reserveNav = true,
+    header = { BackHeader("M0 基准", trailing = { CircleIconButton(Ic.History, "测试记录", { showHistory = true }) }) },
   ) {
     item("speed") { SpeedCard(data) }
     item("results") { ResultsCard(data) }
-    item("beta-h") { SectionLabel("试验中的功能") }
-    item("beta") { BetaCard() }
-    item("phantom") { LimitNote() }
-    item("dev-h") { SectionLabel("开发者") }
-    item("dev") { DevCard() }
+    item("cmp") { ListGroup(Modifier.padding(top = 12.dp)) { CompareRow() } }
   }
   if (showHistory) HistoryDialog { showHistory = false }
 }
@@ -153,8 +144,7 @@ private fun SpeedCard(dataState: androidx.compose.runtime.State<LabData?>) {
   val p = LocalPal.current
   val data = dataState.value
   AppCard(padding = androidx.compose.foundation.layout.PaddingValues(20.dp)) {
-    Txt("M0 基准", Ty.Section)
-    Txt("宿主和虚拟机跑同一组测试，给出倍数", Ty.Body, p.grey)
+    Txt("手机和虚拟机跑同一组测试，给出倍数", Ty.Body)
     Spacer(Modifier.height(16.dp))
     LiveTick {
       val e = engine
@@ -248,7 +238,7 @@ private fun EmptyResults(otherHasData: Boolean, safe: Boolean) {
   Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
     Txt(if (otherHasData) "${if (safe) "安全模式" else "快速模式"}还没测过" else "还没有测试数据", Ty.Note)
     Txt(
-      if (otherHasData) "切到这种运行模式、开机后点上面的「开始测试」，或用开发者选项里的「两种模式对比」一次测完两种"
+      if (otherHasData) "切到这种运行模式、开机后点上面的「开始测试」，或用下面的「两种模式对比」一次测完两种"
       else "开机后点上面的「开始测试」：手机和虚拟机各跑一遍，这里就会出现每一项的倍数",
       Ty.Body, LocalPal.current.grey, Modifier.padding(top = 4.dp),
     )
@@ -308,43 +298,17 @@ private fun RatioBar(ratio: Double, extraColor: Color) {
   }
 }
 
-// ---------------- Beta 功能 ----------------
+// ---------------- 两种模式对比 ----------------
 
+/** 快速、安全各测一遍（「测试」那一页也有） */
 @Composable
-private fun BetaCard() {
-  var rev by remember { mutableIntStateOf(0) }  // 开关改了 prefs 之后让这块重读
-  rev
+private fun CompareRow() {
   AppState.tick
   val e = engine
-  val prefs = store.prefs()
-  val fast = e.runMode() == 1
-  val stale = e.runModeStale()
-  val held = e.current?.takeIf { e.isRunning(it) && e.recoverySafe(it) }
-  ListGroup {
-    ToggleRow(
-      "快速模式（同址内核）",
-      "系统调用不再绕道；理论上虚拟机里的恶意 App 能改内核内存" + if (stale) "。现在跑的是${modeLabel(e.bootMode())}，下次开机生效" else if (held != null) "。" + recoverySafeText(held) else "",
-      fast, { setRunModeUi(if (it) 1 else 0); rev++ }, badge = "Beta",
-    )
-    ToggleRow(
-      "在画面工具里显示测流畅度", "画面的「工具」里多一个「测流畅度」",
-      prefs.getBoolean("smoothBtn", false),
-      { prefs.edit().putBoolean("smoothBtn", it).apply(); rev++ },
-      divider = false,
-    )
-  }
-}
-
-// ---------------- 开发者 ----------------
-
-/** 单项测试都在开发者选项的「测试」里，这里只留和上面的结果有关的那个 */
-@Composable
-private fun DevCard() {
-  AppState.tick
-  ListGroup {
-    CompareRow()
-    ListRow("开发者选项", "机制测试、网络诊断、渲染方式、内核参数", icon = Ic.Code, chevron = true, divider = false, onClick = { AppState.go(Route.Developer) })
-  }
+  ListRow(
+    "两种模式对比", if (e.perfBusy) "测着…" else if (!e.booted()) "开机后才能测：快速、安全各测一遍，约 5 分钟" else e.compareSubtitle(),
+    icon = Ic.Gauge, enabled = e.booted() && !e.perfBusy, chevron = true, divider = false, onClick = { confirmCompare() },
+  )
 }
 
 // ---------------- 测试记录 ----------------
@@ -356,7 +320,7 @@ private fun HistoryDialog(onDismiss: () -> Unit) {
   val text by produceState<String?>(null) {
     value = withContext(UiIo.dispatcher) {
       val e = engine
-      e.perfTable ?: e.compareText() ?: "还没有测试记录。\n点「开始测试」，或用「开发者」里的「两种模式对比」。"
+      e.perfTable ?: e.compareText() ?: "还没有测试记录。\n点「开始测试」，或用「两种模式对比」。"
     }
   }
   val shape = RoundedCornerShape(Dim.RDialog)

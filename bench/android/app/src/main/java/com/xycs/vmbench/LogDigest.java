@@ -2726,7 +2726,7 @@ public final class LogDigest {
             ? "应急开关：vm.bpf_skip=1 开着，但 vinit 在 init 的 rc 里没找到 exec_start bpfloader，没有跳过（init 的写法变了）：" + skipLine
             : "应急开关：vm.bpf_skip=1 开着（不是修复：bpfloader 没跑，没有 bpf map / prog，联网多半不可用）：" + skipLine);
       } else {
-        l.add("应急开关 vm.bpf_skip：没开（开发者选项「GSI 应急：跳过 bpf 加载」，默认关）");
+        l.add("应急开关 vm.bpf_skip：没开（开发与测试「跳过 bpf 加载」，默认关）");
       }
       // 原始行：头几行和最后几行
       l.add("相关行共 " + total + " 行，" + (total > HEAD + TAIL ? "头 " + HEAD + " 行和最后 " + TAIL + " 行" : "全部") + "：");

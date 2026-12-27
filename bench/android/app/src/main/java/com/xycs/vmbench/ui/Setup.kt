@@ -31,6 +31,9 @@ object Setup {
   /** 有没做完的创建（系统还没下好，或者下好了还没建） */
   val pending: Boolean get() = plan != null
 
+  /** 排着的那台正等着 Android 14 原版下好（不等它的不算） */
+  fun waitsForImage(): Boolean = pending && !store.image.ready() && store.needsStock(system())
+
   /** 没做完的那台的名字 */
   val pendingName: String get() = plan?.let { runCatching { JSONObject(it).getString("name") }.getOrNull() } ?: ""
 
@@ -88,6 +91,7 @@ object Setup {
         memMb = o.optInt("memMb")
         res = o.optInt("res", VmStore.RES_FOLLOW)
         dpi = o.optInt("dpi")
+        refresh = o.optInt("refresh")
         root = o.optString("root", VmConfig.ROOT_OFFICIAL)
         net = o.optBoolean("net", true)
         model = o.optString("model")
@@ -121,7 +125,7 @@ object Setup {
     if (!engine.downloading) engine.dlError = null  // 上次断网 / 暂停留下的，不清掉就不会自己开始下
     val d = AppState.draft
     savePlan(JSONObject().put("name", d.name).put("system", d.system).put("cloneFrom", d.cloneFrom ?: "")
-      .put("cpus", d.cpus).put("memMb", d.memMb).put("res", d.res).put("dpi", d.dpi).put("root", d.root).put("net", d.net).put("model", d.model)
+      .put("cpus", d.cpus).put("memMb", d.memMb).put("res", d.res).put("dpi", d.dpi).put("refresh", d.refresh).put("root", d.root).put("net", d.net).put("model", d.model)
       .put("welcome", fromWelcome).toString())
     AppState.go(Route.Preparing)
   }
@@ -135,7 +139,7 @@ object Setup {
     ) { begin(false) }
   }
 
-  /** 只是进「准备」页下载 / 重新下载系统镜像（首页的下载卡、系统库、存储页）：清掉上一次留下的状态，不跳转（调用方自己 go） */
+  /** 只是进「准备」页下载 / 重新下载系统镜像（首页的下载卡、系统页、存储页）：清掉上一次留下的状态，不跳转（调用方自己 go） */
   fun beginDownloadOnly() {
     vmId = null
     downloadOnly = true
@@ -152,11 +156,11 @@ object Setup {
 }
 
 /** 照着草稿建一台（复制 / 新建），在后台做；做完回调。出错时把原因记到 Setup.createError（引擎只会弹一句 toast） */
-internal fun createFromDraft(done: (VmConfig) -> Unit) {
-  val d = AppState.draft
+internal fun createFromDraft(d: Draft = AppState.draft, done: (VmConfig) -> Unit) {
+  val mine = d === AppState.draft  // 「下载并新建」自己带一份草稿来，正在走的新建不受它影响
   val src = d.cloneFrom?.let { store.find(it) }
   var made: VmConfig? = null
-  Setup.createError = null
+  if (mine) Setup.createError = null
   val began = engine.runJob(if (src != null) "复制「${src.name}」" else "创建「${d.name}」", src != null, {
     try {
       made = if (src != null) {
@@ -173,6 +177,7 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
         c.memMb = d.memMb
         c.res = d.res
         c.dpi = d.dpi
+        c.refresh = d.refresh
         c.root = if (d.root == VmConfig.ROOT_NONE || BootLoader.canPatch(store.ctx, d.root)) d.root else VmConfig.ROOT_NONE
         c.net = d.net
         c.ident.use(DeviceModels.find(d.model))
@@ -186,12 +191,12 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
         c
       }
     } catch (e: Exception) {
-      Setup.createError = e.message ?: e.javaClass.simpleName
+      if (mine) Setup.createError = e.message ?: e.javaClass.simpleName
       throw e
     }
   }, {
-    Setup.clearPending()
+    if (mine) Setup.clearPending()
     made?.let(done)
   }, null)
-  if (!began) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
+  if (!began && mine) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
 }
