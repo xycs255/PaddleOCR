@@ -213,6 +213,7 @@ public class RomTrialEngineTest {
     e.shutdown();
     off();
     // 从这里到 vinit 换服务、登记功能是 rom-test.sh 里的 [vib]，用的是同一行清单、同一种参数；振动服务说的话是 vmvib-test.sh
+    e.setRunMode(1);  // 安全模式的厂商系统和 v169 一样，不带
     kernel("echo '[    0.5] vinit: vmvib rom waves=327'; echo '[    0.5] vinit: vmvib ok 1,27'; echo '[    0.5] vinit: vmvib rom ok'; " + UP + "exit 3");
     e.start(c);
     off();
@@ -263,6 +264,8 @@ public class RomTrialEngineTest {
     assertFalse(b, b.contains("vm.prop.dalvik") || b.contains("sysctl.vm") || b.contains(" vm.bg="));
     assertFalse(b, b.contains("vm.sensors") || b.contains("vm.camera"));
     assertFalse("重启了也不会有，不说要重启", e.sensorsStale(c) || e.cameraStale(c));
+    String say = carried();
+    assertTrue(say, say.startsWith("带了 厂商系统自己那份通用加速、") && say.contains(PhoneVsync.TITLE + "、" + RunMode.JIT_TITLE + "、" + GuestDefaults.BATTERY_TITLE) && say.contains("传感器、相机（厂商系统不带）"));
     e.shutdown();
     off();
     // 对比的第二次
@@ -282,6 +285,8 @@ public class RomTrialEngineTest {
     e.start(c);
     off();
     assertEquals("安全模式和 v169 一样", 0, with(boots()[boots().length - 1]));
+    assertFalse("震动也不带：v169 没有", boots()[boots().length - 1].contains(VibHub.ARG + "="));
+    assertTrue(carried(), carried().contains("（厂商系统只在同址模式里带）"));
   }
 
   /** 升级以后头一次带上、没开到桌面：马上不带它们再开一次，说清楚是哪几样，别的加速不跟着记；用户再动一次开关才重新试 */
@@ -313,6 +318,51 @@ public class RomTrialEngineTest {
     assertEquals("重新试：还不行又放下，再开的那次也没开成，照平常的规矩停下", 2, boots().length);
     assertTrue(with(boots()[0]) == 3 && with(boots()[1]) == 0);
     assertEquals("这次才轮到别的", 1, e.store.prefs().getInt("makerBoostBad", 0));
+  }
+
+  /** 诊断摘要里最近一次开机的「这次带没带」 */
+  private String carried() {
+    String d = e.digestNow(c);
+    int at = d.indexOf(Carried.TAG);
+    assertTrue(d, at >= 0);
+    return d.substring(at + Carried.TAG.length(), d.indexOf('\n', at));
+  }
+
+  /** 升级以后头一次带上，没死但反复崩：App 自己重启它，不带它们再开，不用等用户来关 */
+  @Test public void stuckWithTheSwitchesRestartsByItself() throws Exception {
+    three(true);
+    kernel(UP + "case \"$*\" in *um_bpf_jit*) " + LOOP + SIT + "exit 0;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("自己重启，不带它们就到了", () -> boots().length == 2 && e.booted());
+    assertTrue(with(boots()[0]) == 3 && with(boots()[1]) == 0);
+    assertFalse(e.extras.allowed());
+    assertTrue(carried(), carried().contains("（上次带着没开好，厂商系统先不带）"));
+    assertEquals("别的加速不跟着记", 0, e.store.prefs().getInt("makerBoostBad", 0));
+  }
+
+  /** 也没崩，就停在那儿：十分钟、又三分钟没动静才重启；带着到过桌面的不替用户动 */
+  @Test public void frozenWithTheSwitches() throws Exception {
+    three(true);
+    kernel(UP + "case \"$*\" in *um_bpf_jit*) " + SIT + "exit 0;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("起来了", () -> boots().length == 1 && e.stage >= 1);
+    pass(CohostGuard.SLOW_MS - 60_000);
+    assertEquals(1, boots().length);
+    pass(60_000 + SelinuxMode.STILL_MS + 10_000);
+    until("不带它们就到了", () -> boots().length == 2 && e.booted());
+    assertEquals(0, with(boots()[1]));
+    e.shutdown();
+    off();
+    e.extras.forget();
+    kernel(UP + "[ $n = 1 ] || { " + SIT + "exit 0; }; fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    e.shutdown();
+    off();
+    e.start(c);
+    until("起来了", () -> boots().length == 2 && e.stage >= 1);
+    pass(CohostGuard.SLOW_MS + SelinuxMode.STILL_MS + 40_000);
+    assertTrue("留给用户定", boots().length == 2 && e.running() && !e.booted());
   }
 
   /** 带着到过桌面的：碰巧失败一次不算，照平常停下；连着两次才放下。App 整个没了也数 */

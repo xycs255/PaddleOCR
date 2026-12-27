@@ -761,9 +761,41 @@ public final class VmStore {
   /** 给虚拟机的内存最少选多少 MB */
   static final int MIN_MEM_MB = 2048;
 
-  /** 自动档：手机内存的 1/3，2–8 GB，按 512 MB 取整 */
+  /** 自动档：手机内存的 1/3，2–8 GB，按 512 MB 取整。安全模式一直是它，快速模式见 {@link #autoFast} */
   public static long autoMemMb(long total) {
     return Math.min(8192, Math.max(MIN_MEM_MB, total / 3)) / 512 * 512;
+  }
+
+  /** 厂商系统给到这么多才不用一直丢文件再读（{@link MemAuto} 开头：4016 MB 一点也省不掉） */
+  static final int MAKER_MEM_MB = 4608;
+
+  /**
+   * 快速模式的自动档（15107 是量的，别的手机是按标称的 93% 估的，没有在上面跑过）：
+   * <pre>
+   * 手机        系统报的   原版         厂商系统
+   * 6 GB        约 5600   2048         2304（以前 2048）
+   * 8 GB        约 7400   2304（2048）  3328（以前 2048）
+   * 12 GB       约 11200  3584         4608（以前 3584）
+   * 16 GB       15107     4608         4608
+   * 24 GB       约 23500  7680         7680
+   * </pre>
+   * 4 GB 以下按 256 取整：512 一格在小内存手机上一下就少掉两成。厂商系统往 {@link #MAKER_MEM_MB} 靠，不过手机内存的 45%：
+   * 再多归还内存就会当成占多了去要（{@link MemGive.Gate#cap}），设置里也会提醒。
+   * 8 GB 的给 3328：4016 里能丢的只有映射着的文件 992，加上内核要留的约 200，少于 3.2 GB 多半开不起来。
+   * 代价是手机剩得少（按可用六成估：12 GB 剩约 1.2 GB，8 GB 剩几百 MB），靠归还内存撑着，切到后台更容易被清掉。
+   */
+  static long autoFast(long total, boolean maker) {
+    long mb = Math.min(8192, Math.max(MIN_MEM_MB, total / 3));
+    if (maker) mb = Math.max(mb, Math.min(MAKER_MEM_MB, total * 45 / 100));
+    int step = mb < 4096 ? 256 : 512;
+    return mb / step * step;
+  }
+
+  /** 「自动」至少给多少：看这个系统和现在选的运行方式 */
+  private long autoLeast(String system) {
+    long total = totalRamMb();
+    boolean fast = RunMode.wantsCohostAll(prefs().getInt("runMode", 0), java.util.Arrays.asList(prefs().getString("extraArgs", "").trim().split("\\s+")));
+    return fast ? autoFast(total, isMaker(system)) : autoMemMb(total);
   }
 
   /** 这台要给多少：用户定的，或者「自动」现在会给的；开着的那台是开机时给的 */
@@ -779,10 +811,11 @@ public final class VmStore {
    */
   public long autoMb(String system) {
     long total = totalRamMb();
-    if (!autoByFree(system)) return autoMemMb(total);
+    long least = autoLeast(system);
+    if (!autoByFree(system)) return least;
     long avail = pin == null ? PhoneMem.availMb(proc) : 0;
     synchronized (this) {
-      return shown = MemAuto.pick(total, avail, shown);
+      return shown = MemAuto.pick(total, avail, shown, least);
     }
   }
 
@@ -828,6 +861,16 @@ public final class VmStore {
     android.content.SharedPreferences.Editor ed = prefs().edit();
     (c.memMb > 0 ? ed.remove(GIVEN + c.id) : ed.putInt(GIVEN + c.id, (int) mb)).apply();
     return same;
+  }
+
+  /** 这次其实用安全模式开（自动恢复换过来的，或者快速模式刚退回去）：自动的内存也照安全模式的给，命令行和一直用安全模式的一样 */
+  void memSafe(VmConfig c) {
+    Pin p = pin;
+    if (p == null || c.memMb > 0) return;
+    long total = totalRamMb(), old = autoMemMb(total);
+    if (p.mb <= old || p.mb > autoFast(total, isMaker(c.system))) return;  // 更多的是看手机空得多才给的，和运行方式无关
+    pin = last = new Pin(p.id, old, p.byFree);
+    prefs().edit().putInt(GIVEN + c.id, (int) old).apply();
   }
 
   void memStop() {

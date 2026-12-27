@@ -74,7 +74,7 @@
 
 ## 已知问题和待办（截至 2026-12-24）
 - **同址模式开机慢**：主力机 v128（加速全关）2026-12-24 开机 171.7 秒，以前是 35–50 秒，只有经过 system_server 的事慢。原因没定。v129 改了页表锁方面的两处（补丁 0091，`cohost_sync=0` 关掉），加了内核采样（0090）和摘要里的「开机慢在哪」，v129 在主力机上开过一次：15.5 秒，崩溃 0 次。只有一次，也没关掉 `cohost_sync` 对比过，**不能写成已经修好**。摘要里的「开机慢在哪」怎么读见 `android/docs/cohost.md` 第 16.1 节。以前把慢开机归到「窗口断开」和「后台限速」，这次两样都解释不了。
-- **v128 的四项同址加速从没开过机**（同一批的内核修正 0086、0087、0089 在主力机上开过一次机，没有崩溃）：四个开关默认关（`cohost_svc`；`cohost_lazy` / `cohost_around` / `um_tlb_batch`；`cohost_tmpl`；`cohost_park_us` / `um_idle_poll_us` / `cohost_prewake`），0086、0087、0089 修的是老问题，不受开关控制、两种模式都有影响。没有任何速度数字，不要写「快了多少」。先看手机上「同址逐项测试」（`CohostCheck`）的结果，测法见 `android/README.md` 的 v128，做法和限制见 `android/docs/cohost.md` 第 15 节。改内核里 `/proc/cohost` 的行名或 `cohost:` 开头的提示时，`CohostCheck.java` 要一起改。
+- **同址加速（v128 的四项，加上后来的共七项）只在主力机上跑过**：v156 到 v169 的日志里七项一起开着，开机、日用都有；别的芯片没试过。开关默认关，新用户第一台由 `QuickStart` 问过才一起打开。`cohost_park_us` 在后来的日志里是 0，不是「少睡多等」给的 150。v128 的四个开关（`cohost_svc`；`cohost_lazy` / `cohost_around` / `um_tlb_batch`；`cohost_tmpl`；`cohost_park_us` / `um_idle_poll_us` / `cohost_prewake`），0086、0087、0089 修的是老问题，不受开关控制、两种模式都有影响。没有任何速度数字，不要写「快了多少」。先看手机上「同址逐项测试」（`CohostCheck`）的结果，测法见 `android/README.md` 的 v128，做法和限制见 `android/docs/cohost.md` 第 15 节。改内核里 `/proc/cohost` 的行名或 `cohost:` 开头的提示时，`CohostCheck.java` 要一起改。
 - **以前脚本判的「没有内核警告」不能作数**：`c3-patterns.txt` 的 WARNING 写法在这个内核上从来匹配不到，v128 才改对，之后没有重跑过。
 - **备用机 A14 开机循环**：zygote 的 "Jit thread pool" 线程在 `__clear_cache` 处段错误，500 秒内 79 次。v125 补丁 0079 修了，**待真机验证**，测法见 `android/README.md` 的 v125。
   - 根因：反汇编官方镜像的 `libartbase.so`，崩溃地址 `0x5f2c0` 就是 `ic ivau, x9`；UML 判断写操作只看 ESR.WnR，没排除 ESR.CM（缓存维护）。
@@ -160,7 +160,8 @@
   - 没到桌面归自动恢复的 `Remedy.ACCEL`；只有它、没有用户打开的加速时（`BootDoctor.onlyTune`），那一次不占 `MAX`，自检没过也不试；到了桌面又崩的才自己数。两种模式对比的同址那一边哪次开都要带，不然先测哪边会影响结果。
   - 测试：`RecoveryEngineTest`、`CommonTuneTest`；vinit 那边 `bash android/vinit/bg-test.sh [真的 init.rc…]`（不用 root）。
 - **「这次带不带某样功能」只问 `VmEngine.everyday()`**（不是自己试、实验室、对比第二次、自检）。`BootDoctor.noRetry()`（以前叫 `once()`）只回答没开成要不要自动再开，对厂商系统一直是真的，拿它当条件，厂商系统就永远带不上：震动、vsync、bpf JIT、虚拟电池都这么漏过。
-  - 后三样在厂商系统里由 `MakerExtras.java` 看着：没带着到过桌面的，头一次没开成就放下并再开一次；只在同址模式带。再给厂商系统新开一个会影响开机的开关，也放进去。传感器、相机有意不带，「隐私权限」页写着。
+  - 每次开机写一行「这次带没带：」（`Carried.java`、`VmEngine.carried`），带了哪些、没带的为什么，摘要里有。加新的可选功能要在 `carried` 里加一项，看最后的命令行，不看打算；原因里不能有「：」（摘要按「名字：」认别的行）。
+  - 后三样在厂商系统里由 `MakerExtras.java` 看着：没带着到过桌面的，头一次没开成就放下并再开一次；反复崩、停住不动的由 App 重启（`extrasRestart`，也只这一次）；只在同址模式带。再给厂商系统新开一个会影响开机的开关，也放进去。传感器、相机有意不带，「隐私权限」页写着。
   - 摘要里「滑动、手机内存、桌面性能账、图形上下文」四节由 `LogDigest.front` 挪到最前面；别处加新的节要算在总长里，不要再加长。放不下时谁先缩在 `LogDigest.squeeze`，加了可能变长的节就补进去；「出错行」「最后」任何时候都要在（`CrowdedDigestTest`）。
 - **界面**（v149 的样子，v168 按样稿重排；v168 的没在真机看过）。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角，动效的时长在 `Theme.kt` 的 `Motion`；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
   - 叫法：底栏是「设备、系统、设置」。没有「系统库」「实验室」「引擎与性能」「开发者选项」这几个名字了，对应「系统」「开发与测试」「设置 → 运行方式」「开发与测试」；「附加内核参数」在界面里叫「启动参数」，引擎的日志里还是老名字。说到手机自己的开发者选项时写明是「手机的」。老位置到新位置的表在 `android/README.md` 的 v168。
@@ -191,7 +192,8 @@
   - 改了 `vmvib.c`、`vibrator()` 或换了 vendor 后跑 `bash android/vinit/vmvib-test.sh [aidl 目录 [vendor.img]]`（要 root，几秒，不开虚拟机）和 `sel-test.sh`；协议、限量在 `VibHubTest`。vinit、`libvmgfx.so`、App 要一起出。
   - 虚拟机里谁都能连这条通道，时长、次数在 App 这边限，不要信那边说的。画面不在前台一律不振。
   - 安卓每一下都是先 `on`、紧接着 `setAmplitude`：`vmvib.c` 把 `on` 压最多 8 毫秒，两句并成一句。拆开的话每一下开头用的是上一下的强弱。
-  - 带不带 `vm.vib=` 只问 `VibHub.whyNot`：厂商系统的 `doctor.once()` 一直是真的，不能拿它当条件（v169 就错在这里）。加新的原因要写进去，摘要和「试震动」靠它说断在哪。
+  - 厂商系统用安全模式开时不带（v169 就没有，安全模式要一字不差），这一条在 `bootKernel`。
+  - 别的带不带 `vm.vib=` 只问 `VibHub.whyNot`：厂商系统的 `doctor.noRetry()` 一直是真的，不能拿它当条件（v169 就错在这里）。加新的原因要写进去，摘要和「试震动」靠它说断在哪。
   - 一加自己的触感（v170，没在手机上跑过）：清单里的 `haptics` 一行（`RomSlot.HAPTICS`、`rom.h` 的 `rom_waves*`）登记三个功能，`vmvib` 第二个参数是从 `/my_product/etc/vibrator/effect_waveform.xml` 读出来的「编号:毫秒」。
     **登记和 `vmvib` 认厂商的编号要一起有、一起没有**：只登记，系统会改用 `setAmplitude(1–2)` + `perform(波形编号)`，不认的话现在能振的也不振。所以由 vinit 在换上 `vmvib` 以后才登记，不能写进普通的功能文件。`vm.vib_rom=0` 退回。
     编号和安卓的 `Effect` 重着，只能靠紧挨着的那句强度分；所以有波形表时总要报能调强弱。厂商不看 `perform` 的返回值，也不等回调，自己按表里的时长叫 `off`。登记以后来电、通知要 `vibrate_when_ringing`=1，`VmEngine.RING_BUZZ` 每台打开一次。
@@ -206,7 +208,7 @@
 - **虚拟电池**（v143，默认关）没在真机试过。`vmbatt=` 的格式和文件路径在三处要一致：补丁 0125 的 `battery_kern.c`、`GuestDefaults.java`、`android/vinit/kcheck.c`。不要加 `capacity_level`，电量不要低于 2%，不然安卓会自己关机。不要和 `cmd battery set` 一起用。剩余容量（`PhoneSync.charge`）要等系统服务回答，不要在界面线程上调。
 - vinit 里新建设备节点要在 `umask(0)` 之后：10–13 的 ueventd 不改已有节点的权限。
 - 内核自己的 dma-buf 堆（`DMABUF_HEAPS`）和 `UML_KGSLPT` 要同时编进去，开机时二选一，见补丁 0124；改了 `hostdev.c` 的 `dma_heap_wanted()` 或 `dma-heap.c` 就跑 `bench/uml/tests/dmaheap`。
-- **开不到桌面时的自动恢复（`BootVerdict` 看原因，`BootDoctor` 定怎么再开）没在真机试过**，规则见 `android/README.md` 的 v141 和 v142（反复崩溃）。还没到桌面的虚拟机，只有三种情况由 App 自己重启，都只一次：带着模拟的 Wi-Fi 没开到，去掉它（v167，`wifiEnded`）；带着 GPU 直通、每次都崩在图形库里，换成兼容图形；SELinux 选了严格，反复崩溃，或者开了 10 分钟而且步骤 3 分钟没往前走，换成宽容（`SelinuxMode`，先于直通判断，不算自动恢复的次数，也不怪直通和厂商系统的加速）。它只改那一次怎么开：不能写 userdata、init_boot 和用户的设置，不能自己停掉开得慢的虚拟机。加了新的「App 自己打开的东西」，要不要能去掉也在 `BootDoctor.Remedy` 里定。
+- **开不到桌面时的自动恢复（`BootVerdict` 看原因，`BootDoctor` 定怎么再开）没在真机试过**，规则见 `android/README.md` 的 v141 和 v142（反复崩溃）。还没到桌面的虚拟机，只有五种情况由 App 自己重启，都只一次：厂商系统头一次带着 `MakerExtras` 那几个开关没开成（v170）；用户同意「用快速模式开」以后的第一次（v170，`QuickStart`、`VmEngine.quickEnded`，排在最前面）没开成，连运行方式和七项加速一起换回安全模式；带着模拟的 Wi-Fi 没开到，去掉它（v167，`wifiEnded`）；带着 GPU 直通、每次都崩在图形库里，换成兼容图形；SELinux 选了严格，反复崩溃，或者开了 10 分钟而且步骤 3 分钟没往前走，换成宽容（`SelinuxMode`，先于直通判断，不算自动恢复的次数，也不怪直通和厂商系统的加速）。它只改那一次怎么开：不能写 userdata、init_boot 和用户的设置，不能自己停掉开得慢的虚拟机（快速模式那一种例外：它换回的是刚才那个弹窗替用户打开的几项，停住 3 分钟没往前走才重启）。换回去以后安全模式的命令行要和从来没试过的一字不差，`QuickStartTest` 比着。加了新的「App 自己打开的东西」，要不要能去掉也在 `BootDoctor.Remedy` 里定。
 - **`GuestShell` 在官方 A14 上从 v126 到 v129 一直不通**（toybox 0.8.9 的 `nsenter -t` 有错），v130 改了写法，主力机上已确认能用。所以 v126、v127 的功能以前就算点过也不会成功。客户机命令别只用假工具测：`VMBENCH_GUEST_TOOLS` 指到真的 mksh + toybox 0.8.9。
 - **v126 全部新功能没在真机验证过**（传文件、剪贴板、快照、声音、横屏、录屏、adb、安全模式等），测法见 `android/README.md` 的 v126。最没把握的：剪贴板助手能不能用 app_process 起来、声卡和音频 HAL 能不能协商、转屏方向、国产系统上重开 App。
 - **v121 的改动没在真机验证过**：补丁 0074（A16 GSI 在约 27 秒时因为 netbpfload 重启）、`vm.bpf_skip` 开关、0075–0078 的 fork 相关开关。
@@ -221,8 +223,9 @@
   - 带直通开不了机时，先看日志里最早的 `cohost: fault #`，再看「开发与测试 → 测试 → GPU 直通测试」的结果。
   - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
   - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
+- **自动选择（v170，没在手机上跑过）**：内存「自动」在安全模式是 `VmStore.autoMemMb`（不能改，命令行要和以前一样），快速模式是 `autoFast`；改数字时和 `MemAuto`、`MemGive.Gate` 的 45% 一起看，表在 `MemAutoTest.byPhoneSize`。刷新率自动封顶 `RefreshRate.AUTO_MAX`；安卓 13 走「重启后生效」，自动是 60。这两样都只在同址模式，安全模式照 v169。
 - **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。一加的系统自己按应用把 120 换成 90，v169 起默认不让它换（`romFpsHold`，`GuestRefresh.held`，没在真机试过，§2.7）。
 - **GSI 哪些版本能开机**（手机上的结果见上面「主力机上确认能开机的」，下面是当初读镜像得出的原因）：14 在云端开完过机；15 没发现挡路的；16 靠补丁 0074，还要补丁 0121（它的 libcutils 要 memfd 答得出 ASHMEM_GET_SIZE，否则 system_server 起不来）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，后面它的 libui 又不认 API 34 vendor 的 gralloc 3，v139 由 vinit 改掉那个判断（`libui_patch()`），v142 在手机上确认（放视频用的媒体模块里还有一份，v167 改，没在手机上试过）；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），这几版改用下一条的官方模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节（带谷歌套件的要单独说时写 `gmsBoot`、`gmsWhy`，两个一起）。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
-- **安卓 10 到 13 用官方模拟器镜像**（13 在主力机上开过机，v142；10、11、12、12L 没开过）：system 和 vendor 是同一套，不要 Android 14 原版。目录里有 `API` 文件就是这种（`SystemImport.ownVendor`、`VmStore.apiOf` / `needsStock`）；vinit 里对应 `old_api`（29 到 33，别的是 0，走原来的路）。内核要带补丁 0120：没有 `vm.mmap_rnd_compat_bits`，这几版的 init 会一直重启。改 vinit 或内核配置后用真镜像跑 `KCONFIG=内核的.config android/vinit/old-test.sh`（也查 init 写不成就重启的 /proc/sys 文件），改 `sdcard.c` 后跑 `sdcard-test.sh`。GPU 直通和改刷新率在它们上不可用。
+- **安卓 10 到 13 用官方模拟器镜像**（13 在主力机上开过机，v142；10、11、12、12L 没开过）：system 和 vendor 是同一套，不要 Android 14 原版。目录里有 `API` 文件就是这种（`SystemImport.ownVendor`、`VmStore.apiOf` / `needsStock`）；vinit 里对应 `old_api`（29 到 33，别的是 0，走原来的路）。内核要带补丁 0120：没有 `vm.mmap_rnd_compat_bits`，这几版的 init 会一直重启。改 vinit 或内核配置后用真镜像跑 `KCONFIG=内核的.config android/vinit/old-test.sh`（也查 init 写不成就重启的 /proc/sys 文件），改 `sdcard.c` 后跑 `sdcard-test.sh`。GPU 直通在它们上不可用；改刷新率只有 13 可以，要重启（v170，没在手机上试过）。
 - 其他还开着的：zygote 偶发 "poll failed"（#64）。
 - v126 有意没做：录音、两边共用的文件夹、能点的悬浮小窗、手机输入法直接打进虚拟机、录屏带声音、开着机拍快照。

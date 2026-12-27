@@ -386,10 +386,10 @@ public final class LogDigest {
   private static final String UM_WIFI = WifiDrops.KERNEL;
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
-    "同址加速：", BOOST, CommonTune.TAG, MakerExtras.TAG, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, UM_WIFI, "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
-    "vinit: swcodec libui patch ",
+    Carried.TAG, "同址加速：", BOOST, CommonTune.TAG, MakerExtras.TAG, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, UM_WIFI, "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
+    "vinit: swcodec libui patch ", "vinit: bg ",
   };
-  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160, 160};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, Carried.MAX, 300, 300, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160, 160, 160};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
   private static final int INFO_OPTIONAL = 9;
   private static final int INFO_START = 2;
@@ -879,7 +879,7 @@ public final class LogDigest {
       String g2sec = g2.section();
       if (g2sec != null) out.append(g2sec);
       int air = 0;  // 带着 Wi-Fi 的多两行：别把排在后面的（亮度补丁、厂商叠加）挤掉
-      for (int i = 0; i < info.length; i++) if (info[i] != null && (INFO_KEYS[i].equals(GuestWifi.TAG) || INFO_KEYS[i].equals(UM_WIFI))) air += info[i].length() + 1;
+      for (int i = 0; i < info.length; i++) if (info[i] != null && (INFO_KEYS[i].equals(GuestWifi.TAG) || INFO_KEYS[i].equals(UM_WIFI) || INFO_KEYS[i].equals(Carried.TAG))) air += info[i].length() + 1;
       section(out, "启动信息", infoLines(), 2400 + air);
       // 开机慢：这一节紧跟在启动信息后面（fit 和下面的超长截断都是从后面去的，去不到它），后面几节让出篇幅。
       // 没开完机又有明确的崩溃：崩溃线索更要紧，它们一个字不让，这一节只拿最少的
@@ -2763,7 +2763,7 @@ public final class LogDigest {
       {"crashcount", "崩溃计数", "H"}, {"main", "main/system 相关行", "T"}, {"dmesg", "内核日志", "T"},
     };
     // 手动抓的脚本（vmscene.sh）每段输出的上限和这里对齐：多出来的反正放不进摘要
-    private static final int[] CAP = {1400, 600, 250, 3000, 800, 1500, 450, 600, 350, 900, 700};
+    private static final int[] CAP = {1400, 600, 250, 3000, 800, 1500, 450, 750, 350, 900, 700};
     /** 只有自动诊断跑过时，预期有的段 */
     private static final String AUTO = "vintf meta focus crashcount";
     private static final int MAX_RAW = 12000;

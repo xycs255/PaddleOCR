@@ -112,6 +112,33 @@ public class RefreshEngineTest {
     assertTrue(has(boot(), "vm.fps.modes=1"));
   }
 
+  /** 144 的手机：自动到 120，开机时定的也一样；自己选 144 就是 144。以前自动记过 144 的，也按 120 */
+  @Test public void automaticStopsAt120() throws Exception {
+    e.setRunMode(1);
+    RefreshShadow.modes(60, 90, 120, 144);
+    kernel("echo 'vinit: fps patch skipped (unknown hwc3 1234 bytes)'; echo sys.boot_completed=1");
+    boot();
+    assertTrue(has(boot(), "androidboot.qemu.vsync=120"));
+    store.prefs().edit().putInt("fpsNext." + c.id, 144).commit();
+    assertTrue(has(boot(), "androidboot.qemu.vsync=120"));
+    store.prefs().edit().putInt("fpsNext." + c.id, 90).commit();
+    assertTrue("手机上次只给 90", has(boot(), "androidboot.qemu.vsync=90"));
+    e.setRefresh(c, 144);
+    assertTrue(has(boot(), "androidboot.qemu.vsync=144"));
+  }
+
+  /** 安全模式和 v169 一样，不封顶：命令行一字不差 */
+  @Test public void safeModeIsNotCapped() throws Exception {
+    RefreshShadow.modes(60, 90, 120, 144);
+    kernel("echo 'vinit: fps patch skipped (unknown hwc3 1234 bytes)'; echo sys.boot_completed=1");
+    boot();
+    assertTrue(has(boot(), "androidboot.qemu.vsync=144"));
+    assertEquals(144, e.refreshView(c).want);
+    e.setRunMode(1);
+    assertEquals(120, e.refreshView(c).want);
+    assertTrue(has(boot(), "androidboot.qemu.vsync=120"));
+  }
+
   @Test public void theUsersOwnArgumentWins() throws Exception {
     store.prefs().edit().putString("extraArgs", "androidboot.qemu.vsync=90").commit();
     kernel("echo sys.boot_completed=1");

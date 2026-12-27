@@ -140,6 +140,10 @@ final class GuestRefresh {
   private int trial;
   /** 是厂商系统；要不要锁定 */
   private boolean maker, pin, adopt, hold;
+  /** 安卓 13：开机时定，自动是 60 */
+  private boolean plain;
+  /** {@link RefreshRate.View#needFast} */
+  private boolean needFast;
   /** {@link #HOLD_PREF} 最近一次怎么样：ours 定住了、theirs 虚拟机里自己选过、low 开着省电；空的 = 没做 */
   private String held = "";
   /** 画面在前台时看见虚拟机和手机不是同一档几次，最近一次的情况 */
@@ -172,7 +176,7 @@ final class GuestRefresh {
 
   /** 新的一次开机（虚拟机还没起来）。table 是这次给渲染器的，hz 是开机时的刷新率 */
   synchronized void boot(String vm, int setting, int[] table, int how, int hz) {
-    maker = pin = adopt = hold = peeked = rawSaid = wrote = follow = false;
+    plain = needFast = maker = pin = adopt = hold = peeked = rawSaid = wrote = follow = false;
     seen = paint = drifts = fixes = looks = apart = 0;
     driftSaid = apartSaid = null;
     held = "";
@@ -188,6 +192,22 @@ final class GuestRefresh {
     dirty = true;
     rate.setting(setting);
     rate.boot(table, hz);
+  }
+
+  /** 自动就是 60（{@link RefreshRate#plain}）。在 {@link #boot} 之后说 */
+  synchronized void plain() {
+    plain = true;
+    rate.plain(true);
+  }
+
+  /** 是安卓 13，这次用安全模式开的。在 {@link #boot} 之后说 */
+  synchronized void needFast() {
+    needFast = true;
+  }
+
+  /** 自动封不封顶（{@link RefreshRate#cap}）。在 {@link #boot} 之后说 */
+  synchronized void cap(boolean on) {
+    rate.cap(on);
   }
 
   /** 这次开的是一加、OPPO、realme 的系统；pin = {@link #PIN_PREF}，adopt = {@link #ADOPT_PREF}。在 {@link #boot} 之后说，不说就不是 */
@@ -292,6 +312,8 @@ final class GuestRefresh {
     v.booted = booted;
     v.visible = rate.visible();
     v.how = how;
+    v.plain = plain;
+    v.needFast = needFast;
     v.patched = patched;
     v.problem = problem;
     v.table = table;
@@ -801,10 +823,10 @@ final class GuestRefresh {
     int from;
     synchronized (this) {
       if (how == RefreshRate.OLD) return new Object[] {SelfCheck.SKIP, "这个安装包里的图形渲染器太旧，换不了"};
-      if (how == RefreshRate.GUEST) return new Object[] {SelfCheck.SKIP, "这个系统只有 60 Hz（安卓 14 以上才能换）"};
+      if (how == RefreshRate.GUEST) return new Object[] {SelfCheck.SKIP, needFast ? "安卓 13 用安全模式开时只有 60 Hz" : "这个系统只有 60 Hz（安卓 13 以上才能换）"};
       if (how == RefreshRate.FIXED) return new Object[] {SelfCheck.SKIP, "附加内核参数里写死了 " + hz() + " Hz"};
       if (table.length < 2) return new Object[] {SelfCheck.SKIP, "手机只有 60 Hz，不用换"};
-      if (how == RefreshRate.REBOOT) return new Object[] {SelfCheck.WARN, "这个系统不能边开边换（合成服务没打上补丁），要重启虚拟机才能换；现在 " + hz() + " Hz"};
+      if (how == RefreshRate.REBOOT) return new Object[] {SelfCheck.WARN, "这个系统不能边开边换" + (plain ? "" : "（合成服务没打上补丁）") + "，要重启虚拟机才能换；现在 " + hz() + " Hz"};
       if (problem != null) return new Object[] {SelfCheck.FAIL, "没换成：" + problem};
       t = table;
     }

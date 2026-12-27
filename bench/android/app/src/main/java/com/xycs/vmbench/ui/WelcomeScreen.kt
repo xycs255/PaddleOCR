@@ -121,7 +121,7 @@ private fun Preparation(f: Prep) {
       )
       val off = f.phantomOff == true
       ListRow(
-        "停用子进程限制", "不然可能在后台被关掉", if (off) "已停用" else null, icon = Ic.ShieldCheck,
+        "停用子进程限制", "不然可能在后台被关掉，也用不了快速模式", if (off) "已停用" else null, icon = Ic.ShieldCheck,
         valueColor = p.green, minHeight = 60.dp, divider = false,
         trailing = if (off) null else ({ PillButton("去设置", { AppState.host.openDevSettings() }, kind = PillKind.Outline) }),
       )

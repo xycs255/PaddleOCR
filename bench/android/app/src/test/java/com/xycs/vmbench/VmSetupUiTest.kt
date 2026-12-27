@@ -408,7 +408,7 @@ class VmSetupUiTest {
     throw AssertionError("没建出来：${Setup.createError}")
   }
 
-  /** 安卓 13 及以下换不了刷新率：只有 60 Hz，不能点，下面写原因 */
+  /** 安卓 12L 及以下换不了刷新率：只有 60 Hz，不能点，下面写原因 */
   @Test fun oldSystemsOnlyHave60() {
     val s = StoreFixture.gsi(store, "Android 11 官方镜像")
     File(s.dir, "API").writeText("30")
@@ -423,6 +423,24 @@ class VmSetupUiTest {
     assertEquals(listOf("60 Hz"), l.map { words(it).first() })
     assertFalse(usable(l.single()))
     has("这个系统只有 60 Hz")
+    // 安卓 13：安全模式和以前一样固定 60，说清楚用快速模式才能选
+    File(s.dir, "API").writeText("33")
+    AppState.draft.use(VmConfig.STOCK, store)
+    idle()
+    AppState.draft.use(c.system, store)
+    AppState.refresh()
+    idle(); tall()
+    assertFalse(usable(radios(group("刷新率")).single()))
+    has("用快速模式开才能选")
+    // 快速模式能选，开机时定
+    store.prefs().edit().putInt("runMode", 1).commit()
+    AppState.draft.use(VmConfig.STOCK, store)
+    idle()
+    AppState.draft.use(c.system, store)
+    AppState.refresh()
+    idle(); tall()
+    assertTrue(radios(group("刷新率")).size > 1)
+    has("自动是 60 Hz，要更高就自己选")
   }
 
   /** 选了复制哪一台，系统和硬件都收起来；开着的不能选 */

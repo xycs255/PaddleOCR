@@ -37,7 +37,11 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
   }
   AppState.autoEnterOnce = null  // 「开好后自动进入画面」只管这一次开机，上次没用掉的不带过来
   if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id))
-  if (engine.trialAsk(c)) askTrial(c) else engine.start(c)  // 刚导入的厂商系统：第一次开先问要不要自己试
+  when {
+    engine.trialAsk(c) -> askTrial(c)  // 刚导入的厂商系统：第一次开先问要不要自己试
+    engine.quickAsk(c) -> askQuick(c)  // 第一台：问一次用不用快速模式
+    else -> engine.start(c)
+  }
 }
 
 /** 关机（先确认）。正在关 = 强制停止；还没开完 = 停止开机 */
@@ -79,7 +83,7 @@ fun defaultDraft() {
   d.reset(store)
   d.name = "我的虚拟手机"
   d.cpus = minOf(6, VmStore.maxCpus())
-  d.memMb = VmStore.autoMemMb(store.totalRamMb()).toInt()
+  d.memMb = 0
 }
 
 fun phantomLimitOff(): Boolean? = HostFacts.phantomLimitOff()
@@ -322,6 +326,7 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
 
 /** 选运行方式（0 安全模式 / 1 快速模式）：全局的，所有虚拟手机共用，下次开机生效 */
 fun setRunModeUi(mode: Int) {
+  engine.quickSettled()
   engine.setRunMode(mode)
   AppState.refresh()
 }

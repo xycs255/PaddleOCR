@@ -190,6 +190,8 @@ private fun sayNow(f: CreateFacts, step: Int, c: VmConfig?): CreateSay {
     e.isRunning(c) && e.booted() -> CreateSay("开好了", "可以进去用了。", PillKind2.Running, "运行中")
     e.isRunning(c) -> CreateSay("正在第一次开机", nth + "第一次要几分钟，以后快一些。可以先去做别的。", PillKind2.Booting, "开机中")
     e.current?.id == c.id && e.level == VmEngine.ERR -> CreateSay("没开起来", failReason(e.status), PillKind2.Failed, failWord(e.stage))
+    // 问用不用快速模式的弹窗正开着
+    !e.busy && !e.running() && e.quickAsk(c) -> CreateSay("建好了", "选好用哪种方式就开机。", PillKind2.Stopped, "已关机")
     other != null && !waitingToStart(c) -> CreateSay("建好了", "${other.name}开着，关掉它才能开这台。", PillKind2.Stopped, "已关机")
     other != null -> CreateSay("建好了", "正在关${other.name}，关好自动开这台。", PillKind2.Booting, "等着开机")
     else -> CreateSay("正在第一次开机", nth + "第一次要几分钟，以后快一些。可以先去做别的。", PillKind2.Booting, "开机中")

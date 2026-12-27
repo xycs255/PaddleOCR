@@ -207,6 +207,43 @@ public class OldSystemTest {
     until(() -> e.job == null && !e.busy && !e.running());
   }
 
+  /** 安卓 13：开机时定。自动还是 60、命令行和以前一样；自己选了才带上，自动恢复换着方式再开时不带 */
+  @Test public void android13PicksItsRateAtBoot() throws Exception {
+    VmConfig c = vm(install("emulator-33-r02", A11));
+    assertEquals(33, e.store.apiOf(c));
+    // 安全模式和 v169 一样：固定 60，以前选过更高的也不带
+    e.setRefresh(c, 120);
+    assertEquals(RefreshRate.GUEST, e.refreshView(c).how);
+    assertTrue(RefreshRate.text(e.refreshView(c)), RefreshRate.text(e.refreshView(c)).contains("安卓 13 用安全模式开时只有 60 Hz"));
+    kernel("init: starting service 'servicemanager'...");
+    e.start(c);
+    until(() -> new File(lib, "boots").length() > 0 && e.running());
+    String safe = new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
+    assertFalse(safe, safe.contains("qemu.vsync") || safe.contains("cohost="));
+    assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@60"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("安卓 13 用安全模式开，固定 60"));
+    e.forceStop();
+    until(() -> e.job == null && !e.busy && !e.running());
+    e.setRunMode(1);
+    e.setRefresh(c, 0);
+    RefreshRate.View v = e.refreshView(c);
+    assertTrue(v.how == RefreshRate.REBOOT && v.plain && v.want == 60);
+    kernel("init: starting service 'servicemanager'...");
+    for (int hz : new int[] {0, 60, 90, 120}) {
+      e.setRefresh(c, hz);
+      new File(lib, "boots").delete();
+      e.start(c);
+      until(() -> new File(lib, "boots").length() > 0 && e.running());
+      List<String> cmd = Arrays.asList(new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8).trim().split("\\s+"));
+      assertEquals("" + hz, hz > 60, cmd.contains("androidboot.qemu.vsync=" + hz));
+      assertEquals("" + cmd, hz > 60, cmd.toString().contains("qemu.vsync"));
+      assertFalse(cmd.toString().contains("vm.fps.modes"));
+      assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@" + Math.max(60, hz)));
+      e.forceStop();
+      until(() -> e.job == null && !e.busy && !e.running());
+    }
+  }
+
   /** 老 init 的说法只对老系统算数 */
   @Test public void stagesOfNewSystemsStayTheSame() {
     String old = "init: starting service 'zygote'...";

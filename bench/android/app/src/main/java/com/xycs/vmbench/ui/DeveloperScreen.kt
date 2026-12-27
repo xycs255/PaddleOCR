@@ -197,7 +197,7 @@ private fun Folded(s: DevSection) {
 private fun AccelTop() {
   val e = engine
   Column {
-    Txt("都还没在手机上验证过，先跑一遍「${CohostCheck.TITLE}」再开。带着加速开机出了问题，会自动全部关掉。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(bottom = 4.dp))
+    Txt("七项一起开只在一加 13（骁龙 8 Elite）上用过，别的手机先跑一遍「${CohostCheck.TITLE}」再开。带着加速开机出了问题，会自动全部关掉。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(bottom = 4.dp))
     e.guardNote()?.let { n ->
       Callout("${relTime(n.time)}：${n.text}", Tone.Warn, Ic.Warn, CalloutStyle.Box, action = "知道了" to {
         e.clearGuardNote()

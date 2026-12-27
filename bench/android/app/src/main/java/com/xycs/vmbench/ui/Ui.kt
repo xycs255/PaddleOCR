@@ -144,6 +144,8 @@ class DialogSpec(
   val extra: String? = null,
   val extraDanger: Boolean = false,
   val onExtra: () -> Unit = {},
+  /** 点了取消、点了外面、按了返回 */
+  val onCancel: () -> Unit = {},
   val check: DialogCheck? = null,
 )
 

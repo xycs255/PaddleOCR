@@ -249,6 +249,52 @@ public class RefreshRateTest {
     assertEquals("90 Hz", RefreshRate.name(90));
   }
 
+  /** 手机支持的 × 自动 / 手动 / 安卓 13：向手机要多少、虚拟机跑多少 */
+  @Test public void whatEachPhoneGets() {
+    int[][] phones = {{60}, {60, 90}, {60, 90, 120}, {60, 90, 120, 144}, {60, 120, 165}, {60, 144}, {60, 144, 165}, {60, 90, 120, 144, 240}};
+    int[] auto = {60, 90, 120, 120, 120, 144, 144, 120};
+    for (int i = 0; i < phones.length; i++) {
+      int[] p = phones[i];
+      int top = p[p.length - 1];
+      assertEquals(RefreshRate.join(p), auto[i], RefreshRate.auto(p));
+      float[] f = new float[p.length];
+      for (int j = 0; j < p.length; j++) f[j] = p[j];
+      for (int set : new int[] {0, 60, 90, 120, 144, 165, 240}) {
+        RefreshRate x = new RefreshRate();
+        x.setting(set);
+        x.boot(p, 60);
+        x.phone(f, top, true, 0);
+        int want = set == 0 ? auto[i] : RefreshRate.pick(p, set);
+        String at = RefreshRate.join(p) + " 选 " + set;
+        assertEquals(at, want, x.want());
+        assertEquals(at + "：手机停在最高的一档，虚拟机也不越过", want, x.target());
+        x.phone(f, 60, true, 1);
+        assertEquals(at, set == 0 ? 60 : want, x.target());
+        x.plain(true);
+        assertEquals("安卓 13 的自动是 60：" + at, set == 0 ? 60 : want, x.want());
+        x.phone(f, top, true, 2);
+        assertEquals(at, set == 0 ? 60 : want, x.target());
+        RefreshRate.View v = new RefreshRate.View();
+        v.setting = set;
+        v.choices = v.table = p;
+        x.plain(false);
+        v.want = x.want();
+        assertEquals(at, set == 0 && top > want, v.capped());
+        assertEquals(at, v.capped(), RefreshRate.text(v).endsWith("。自动最高 " + want + " Hz，要更高就自己选"));
+        assertFalse(at, RefreshRate.text(v).contains("。。"));
+        v.guest = want;
+        v.booted = v.visible = true;
+        v.granted = top;
+        assertEquals(at, v.capped(), RefreshRate.text(v).endsWith("虚拟机现在 " + want + " Hz。自动最高 " + want + " Hz，要更高就自己选"));
+        v.plain = true;
+        v.how = RefreshRate.REBOOT;
+        v.guest = 0;
+        assertFalse(v.capped());
+        if (p.length > 1) assertEquals("这个系统开机时定刷新率，开着不能换。" + (set == 0 ? "自动是 60 Hz，要更高就自己选" : "刷新率越高越费电"), RefreshRate.text(v));
+      }
+    }
+  }
+
   @Test public void wordsForAMakersSystem() {
     RefreshRate.View v = new RefreshRate.View();
     v.want = v.guest = 60;

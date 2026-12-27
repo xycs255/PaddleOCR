@@ -140,7 +140,7 @@ final class VibHub {
     return can == null ? null : can.arg();
   }
 
-  /** 这次开机为什么不带那个参数，每种情况各说各的；null = 可以带。厂商系统平常开机也要带，所以不能问 doctor.once() */
+  /** 这次开机为什么不带那个参数，每种情况各说各的；null = 可以带。厂商系统平常开机也要带，所以不能问 doctor.noRetry() */
   static String whyNot(boolean selftest, boolean trial, boolean measured, boolean recovering, boolean gfx, boolean channel, int api) {
     return selftest ? "GPU 自检那次不带" : trial ? "自己试的那几次不带，关机再开就有" : measured ? "测速、对比的那几次不带" : recovering ? "自动恢复的那几次不带"
         : !gfx ? "图形渲染器没起来" : !channel ? "渲染器没有这条通道" : api == 29 ? "安卓 10 的振动服务是另一种，换不了" : null;

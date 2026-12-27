@@ -60,6 +60,11 @@ final class CommonTune {
         + "原版系统带着它还没在手机上跑过；开不到桌面，App 会自动不带它再开。厂商系统一直带着，不归它管。下次开机生效" + (off == null ? "" : "。" + off);
   }
 
+  /** 是出过错自动关掉的，不是用户关的 */
+  boolean autoOff() {
+    return bad.off() != null;
+  }
+
   /** 正开着的这次带着它 */
   boolean active() {
     return bad.now() != 0;

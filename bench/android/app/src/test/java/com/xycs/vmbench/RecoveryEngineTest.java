@@ -194,6 +194,14 @@ public class RecoveryEngineTest {
     return words(b).containsAll(RunMode.TUNE_ARGS) && words(b).containsAll(java.util.Arrays.asList(RunMode.TUNE_PARK, CommonTune.WATERMARK, CommonTune.BG));
   }
 
+  /** 诊断摘要里最近一次开机的「这次带没带」 */
+  private String carried() {
+    String d = e.digestNow(c);
+    int at = d.indexOf(Carried.TAG);
+    assertTrue(d, at >= 0);
+    return d.substring(at + Carried.TAG.length(), d.indexOf('\n', at));
+  }
+
   /** 一个都没有 */
   private static boolean plain(String b) {
     for (String w : words(b)) {
@@ -215,6 +223,8 @@ public class RecoveryEngineTest {
     String[] b = boots();
     assertTrue(b[0], tuned(b[0]) && words(b[0]).containsAll(java.util.Arrays.asList(HEAP4)));
     assertTrue(log(), log().contains("通用加速：带着。Java 堆用 AOSP 给 4 GB 手机的那组（虚拟机内存 4096 MB）"));
+    String say = carried();
+    assertTrue(say, say.startsWith("带了 通用加速") && say.contains("自动内存（自己选了 4096 MB）") && say.contains("传感器、相机（这台没打开）") && say.contains("震动（图形渲染器没起来）"));
     assertTrue("还在试的一样都不带", !b[0].contains("cohost_pin") && !b[0].contains("zram") && !b[0].contains("um_mem_flow"));
     memory(6144);
     boot();
@@ -237,6 +247,7 @@ public class RecoveryEngineTest {
     e.tune.set(false);
     boot();
     assertTrue(boots()[5], plain(boots()[5]) && boots()[5].contains("cohost=all"));
+    assertTrue(carried(), carried().contains("通用加速（开关关着）"));
   }
 
   /** 安全模式：命令行和 v169 一字不差。下面这一串是在 v169 的代码上跑出来的 */
@@ -252,6 +263,7 @@ public class RecoveryEngineTest {
     put("commonTune", false);
     boot();
     assertEquals("开关开不开都一样", boots()[0], boots()[1]);
+    assertTrue(carried(), carried().contains("没带 通用加速、同址加速、新加速（只在同址模式里带）"));
   }
 
   private static final String SAFE = "mem=4096M ncpus=4 initrd=F/boot-ramdisk.img reboot_exit ubd0rd=F/android14/system.img ubd1rd=F/android14/vendor.img ubd2rd=F/android14/product.img ubd3rd=F/android14/system_ext.img "
@@ -270,6 +282,7 @@ public class RecoveryEngineTest {
     assertTrue("厂商系统上选的档，原版没打开就不带", tuned(b[0]) && !b[0].contains("cohost_pin") && !b[0].contains("vm.zram") && tuned(b[1]));
     assertTrue(b[2], plain(b[2]) && b[2].contains("cohost=all"));
     assertEquals("不带同址加速", e.recoveryWay(c));
+    assertTrue(carried(), carried().contains("通用加速、同址加速、新加速、震动（自动恢复让这台这样开，点「按原来的方式再试」才会再带）"));
     assertTrue("开关不动，别的虚拟机照带", e.tune.on() && e.boost.level() == MakerBoost.MAX);
     boot();
     assertTrue("记住了", boots().length == 4 && plain(boots()[3]));
