@@ -277,8 +277,8 @@ static void sel_rebind(void) {
     if (k) { umount2(DIR_, MNT_DETACH); rmdir(DIR_); }
 }
 
-// sel_home_dir：vmsel、单子，和 bpf_maps_rc()、rom_soc() 原来绑在这里的程序。这层 tmpfs 会盖住它们，BPF_DIR 里加了新的也要写进来
-static const char *const SEL_PROGS[] = { "bpfmaps", "romsoc" };
+// sel_home_dir：vmsel、单子，和 bpf_maps_rc()、rom_soc()、swcodec_ui_rc() 原来绑在这里的程序。这层 tmpfs 会盖住它们，BPF_DIR 里加了新的也要写进来
+static const char *const SEL_PROGS[] = { "bpfmaps", "romsoc", "swcodecui" };
 static void sel_home(void) {
     char home[64], src[128], dst[128];
     int had[sizeof SEL_PROGS / sizeof *SEL_PROGS];

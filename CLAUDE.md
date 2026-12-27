@@ -55,6 +55,7 @@
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
 - 内核能力自测（`android/vinit/kcheck.c`）的离线检查：`bash android/vinit/kcheck-test.sh`（要 root，不开虚拟机，半分钟）。改 `KC` 开头那几种行时，`KernelCheck.java` 要一起改。要带参数才测得到的项，参数加在 `KernelCheck.STEP`，那里带了不等于平常开机带。
 - 安卓 15 起缺的 bpf 表由 `android/vinit/bpfmaps.c` 补空的，离线检查：`bash android/vinit/bpfmaps-test.sh`（要 root）。安卓 10–13 的 vinit 检查：`bash android/vinit/old-test.sh <解开的镜像目录>`，不带参数只查 `main()` 建 /dev 的顺序。
+- 安卓 17 的 libui 不认 gralloc 3：系统那份由 `vinit.c` 的 `libui_patch()` 改，媒体模块里的由 `android/vinit/swcodecui.c` 改（init 在 post-fs-data 末尾起它），判断在 `libui.h`，两边共用。出了新的 17 版本，取两份 libui 跑 `libui-test.sh` 和 `swcodecui-test.sh`（用法在脚本头部，要 root）。`swcodec libui patch` 那行改了，`LogDigest` 和 `Tombstones` 要一起改。
 - v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
@@ -175,7 +176,7 @@
   - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
   - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
 - **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。
-- **GSI 哪些版本能开机**（手机上的结果见上面「主力机上确认能开机的」，下面是当初读镜像得出的原因）：14 在云端开完过机；15 没发现挡路的；16 靠补丁 0074，还要补丁 0121（它的 libcutils 要 memfd 答得出 ASHMEM_GET_SIZE，否则 system_server 起不来）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，后面它的 libui 又不认 API 34 vendor 的 gralloc 3，v139 由 vinit 改掉那个判断（`libui_patch()`），v142 在手机上确认；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），这几版改用下一条的官方模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节（带谷歌套件的要单独说时写 `gmsBoot`、`gmsWhy`，两个一起）。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
+- **GSI 哪些版本能开机**（手机上的结果见上面「主力机上确认能开机的」，下面是当初读镜像得出的原因）：14 在云端开完过机；15 没发现挡路的；16 靠补丁 0074，还要补丁 0121（它的 libcutils 要 memfd 答得出 ASHMEM_GET_SIZE，否则 system_server 起不来）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，后面它的 libui 又不认 API 34 vendor 的 gralloc 3，v139 由 vinit 改掉那个判断（`libui_patch()`），v142 在手机上确认（放视频用的媒体模块里还有一份，v167 改，没在手机上试过）；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），这几版改用下一条的官方模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节（带谷歌套件的要单独说时写 `gmsBoot`、`gmsWhy`，两个一起）。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
 - **安卓 10 到 13 用官方模拟器镜像**（13 在主力机上开过机，v142；10、11、12、12L 没开过）：system 和 vendor 是同一套，不要 Android 14 原版。目录里有 `API` 文件就是这种（`SystemImport.ownVendor`、`VmStore.apiOf` / `needsStock`）；vinit 里对应 `old_api`（29 到 33，别的是 0，走原来的路）。内核要带补丁 0120：没有 `vm.mmap_rnd_compat_bits`，这几版的 init 会一直重启。改 vinit 或内核配置后用真镜像跑 `KCONFIG=内核的.config android/vinit/old-test.sh`（也查 init 写不成就重启的 /proc/sys 文件），改 `sdcard.c` 后跑 `sdcard-test.sh`。GPU 直通和改刷新率在它们上不可用。
 - 其他还开着的：zygote 偶发 "poll failed"（#64）。
 - v126 有意没做：录音、两边共用的文件夹、能点的悬浮小窗、手机输入法直接打进虚拟机、录屏带声音、开着机拍快照。
