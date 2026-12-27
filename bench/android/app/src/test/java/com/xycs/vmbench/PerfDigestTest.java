@@ -18,7 +18,7 @@ public class PerfDigestTest {
   }
 
   /** 前六行是 v159 真机日志里 60 秒那次，后四行是 v160 起多的，数字照补丁 0149 的格式填 */
-  private static void report(List<String> l, int t, boolean v160) {
+  static void report(List<String> l, int t, boolean v160) {
     l.add(at(t + .2, "cohost: profile ticks " + t + "s/15005ms cpus 8: idle 3851 kproc 4410 bkern 20186 guest 2184 hand 2742; added 738 cut 0; irqs_off 9073 ms 3600 max_us 149245; late 917 avg_us 172 max_us 99282; slept_ms 12628 in 18593; handed 137310 ms 9579 slow 9412; lost fn 0 page 0 proc 0; unknown 21"));
     l.add(at(t + .2, "cohost: profile procs system_server/838 k7630 g382, [kernel] k4410 g0 cpu 10.4+3.1s, gle.android.gms/3067 k1049 g142"));
     l.add(at(t + .2, "cohost: profile kernel user_ptl_lock 4608, page_vma_mapped_walk! 4181, cohost_shoot~@k 3633, os_map_memory~ 2082"));

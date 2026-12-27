@@ -127,15 +127,50 @@ public final class LogDigest {
       if (nl >= 0 && nl < end) {
         String body = d.substring(nl + 1, end);
         int over = d.length() - MAX_CHARS + 40;
-        int keepFrom = Math.min(body.length(), over);
-        int cut = body.indexOf('\n', keepFrom);
         int minKeep = 800;
+        int cut = body.indexOf('\n', Math.min(over, Math.max(0, body.length() - minKeep - 200)));  // 不够让的也先让到只剩最少，别的再由 squeeze 让
         if (cut >= 0 && body.length() - cut - 1 >= minKeep) {
           d = d.substring(0, nl + 1) + "（为了总长不超限，前面的行略）\n" + body.substring(cut + 1) + d.substring(end);
         }
       }
     }
+    d = squeeze(d, MAX_CHARS);
     if (d.length() > MAX_CHARS) d = d.substring(0, MAX_CHARS - 12) + "\n…（超长截断）\n";
+    return d;
+  }
+
+  private static final String YIELDED = "（篇幅不够，后面的略）\n";
+
+  /**
+   * 压到 max 字以内：按先后从这几节里去掉后面的整行，每节最少留数字那么多，够了就停；都让完还超的，由调用方截断。
+   * 「最后」「出错行」「崩溃线索」不在里面：它们最要紧，又都排在后面，别的不让的话先被截掉的就是它们。加新的节要写进来
+   */
+  private static String squeeze(String d, int max) {
+    Object[][] yield = {{"重复最多的行", 100}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
+        {PHONE_NET, 250}, {"手机内存", 300}, {"滑动", 500}, {STALL_NAME, 100}};
+    for (Object[] y : yield) {
+      int over = d.length() - max;
+      if (over <= 0) return d;
+      String head = "\n==" + y[0] + "==\n";
+      int from = d.indexOf(head);
+      if (from < 0) continue;
+      from += head.length();
+      int end = d.indexOf("\n==", from - 1);
+      end = end < 0 ? d.length() : end + 1;
+      String body = d.substring(from, end), b;
+      if (y[0].equals("里程碑")) {
+        b = body.replaceAll(" \\| .*", "");  // 时间都留着，只去掉原文
+      } else if (y[0].equals("启动信息")) {
+        b = body.replaceAll("(Kernel command line:.{100}).+", "$1…");  // 和「启动：」那行说的一样
+      } else {
+        int keep = Math.max((Integer) y[1], body.length() - over - YIELDED.length());
+        int runs = y[0].equals("同址统计") ? body.indexOf("runs co-hosted 共") : -1;
+        if (runs >= 0) keep = Math.max(keep, body.indexOf('\n', runs) + 1);  // 前面的几行映射账不能少
+        if (keep >= body.length()) continue;
+        b = body.substring(0, Math.max(body.lastIndexOf('\n', keep - 1), body.indexOf('\n')) + 1) + YIELDED;
+      }
+      if (b.length() < body.length()) d = d.substring(0, from) + b + d.substring(end);
+    }
     return d;
   }
 
@@ -348,9 +383,10 @@ public final class LogDigest {
   /** 运行模式和附加内核参数放在最前面；每一项都取最后一次出现的（中途重启换了模式，说的是最后一次开机） */
   /** {@link MakerBoost} 写的一行：带着哪一档，或者为什么自动关掉了 */
   static final String BOOST = "厂商新加速：";
+  private static final String UM_WIFI = "um_wifi: ";
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
-    "同址加速：", BOOST, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, "um_wifi: ", "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
+    "同址加速：", BOOST, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, UM_WIFI, "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
   };
   private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
@@ -838,7 +874,9 @@ public final class LogDigest {
       section(out, "谁引起的重启", reboots.lines(skipped > 0), Reboots.MAX);
       String g2sec = g2.section();
       if (g2sec != null) out.append(g2sec);
-      section(out, "启动信息", infoLines(), 2400);
+      int air = 0;  // 带着 Wi-Fi 的多两行：别把排在后面的（亮度补丁、厂商叠加）挤掉
+      for (int i = 0; i < info.length; i++) if (info[i] != null && (INFO_KEYS[i].equals(GuestWifi.TAG) || INFO_KEYS[i].equals(UM_WIFI))) air += info[i].length() + 1;
+      section(out, "启动信息", infoLines(), 2400 + air);
       // 开机慢：这一节紧跟在启动信息后面（fit 和下面的超长截断都是从后面去的，去不到它），后面几节让出篇幅。
       // 没开完机又有明确的崩溃：崩溃线索更要紧，它们一个字不让，这一节只拿最少的
       boolean sl = slow.show(), tight = sl && slow.hasContent(hostScans) && !(slow.neverBooted() && evStrong.total > 0);
@@ -858,9 +896,9 @@ public final class LogDigest {
       section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
       if (small) cap += out.length() - before;  // 地方够时由「最后」那一节让，总长不变；不够时那里也没什么可让的了
-      section(out, "手机网络解析不了的域名", names.lines(), Names.MAX);
+      section(out, NAMES, names.lines(), Names.MAX);
       section(out, "手机内存", mem.lines(small), mem.max());  // 每份摘要都有，算在总长里
-      section(out, "手机的网络", net.lines(), NetSteps.MAX);
+      section(out, PHONE_NET, net.lines(), NetSteps.MAX);
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;
@@ -879,11 +917,8 @@ public final class LogDigest {
       int room = cap - out.length() - errLen - 200;
       section(out, "最后 " + TAIL_SHOW + " 行", tailLines(Math.max(tailMin - 100, room - 80)), Math.max(tailMin, room));
       section(out, "出错行", errSec, errMax);
-      if (out.length() > cap) {
-        out.setLength(cap - 12);
-        out.append("\n…（超长截断）\n");
-      }
-      return out.toString();
+      String d = squeeze(out.toString(), cap);
+      return d.length() <= cap ? d : d.substring(0, cap - 12) + "\n…（超长截断）\n";
     }
 
     private List<String> infoLines() {
@@ -3785,7 +3820,7 @@ public final class LogDigest {
     return title + cut(cause.replace('\n', ' '), 400) + "\n" + digest.substring(title.length());
   }
 
-  private static final String STALL_NAME = "虚拟机整台停住";
+  private static final String STALL_NAME = "虚拟机整台停住", NAMES = "手机网络解析不了的域名", PHONE_NET = "手机的网络";
 
   /** 看卡顿最先要看的几节，按这个先后放在最前面：摘要从后面截，截不到它们 */
   static final String[] FIRST = {"滑动", STALL_NAME, "手机内存", PERF_NAME, "图形上下文"};
