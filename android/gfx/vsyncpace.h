@@ -19,21 +19,30 @@ class VsyncPace {
   public:
     explicit VsyncPace(int64_t target = 3000000) : mTarget(target) {}
 
-    // 交了一帧
+    // 交了一帧，显卡已经画完了
     void posted(int64_t now) {
+        mHanded = 0;
         if (mPeriod && mPosts.size() < 512) mPosts.push_back(now);
+    }
+    // 交了一帧，显卡还在画：要赶上期限的是画完的时刻，等 drawn() 说了才算
+    void handed(int64_t now) { mHanded = now; }
+    // 上一次 handed() 的那一帧画完了。画面停着时要到下一次交帧才知道，隔太久的不要（手机的格子可能已经挪了）
+    void drawn(int64_t at) {
+        const int64_t handed = mHanded;
+        if (handed && std::max(at, handed) > mDeadline - 2000000000) posted(std::max(at, handed));
+        mHanded = 0;
     }
 
     // 又有虚拟机连上了：上一台量到的相位和它没关系，从头量
     void restart() {
-        mPeriod = 0;
+        mPeriod = mHanded = 0;
         mPosts.clear();
     }
 
     // 手机报了一次。返回该告诉客户机的 vsync 时刻；周期不合理返回 0（不要发）
     int64_t tick(int64_t deadline, int64_t period) {
         if (period < 2000000 || period > 50000000 || deadline <= 0) {
-            mPeriod = 0;
+            mPeriod = mHanded = 0;
             mPosts.clear();
             return 0;
         }
@@ -41,6 +50,7 @@ class VsyncPace {
         if (llabs(period - mPeriod) > mPeriod / 50) {
             mPhase = 0;
             mSettled = mFar = 0;
+            mHanded = 0;
             mPosts.clear();
         }
         mPeriod = period;
@@ -92,6 +102,7 @@ class VsyncPace {
     static constexpr int64_t kFar = 1500000;
     const int64_t mTarget;
     int64_t mPeriod = 0, mDeadline = 0, mPhase = 0, mMargin = -1;
+    int64_t mHanded = 0;  // 交出去了、还没画完的那一帧，0 = 没有
     int mSettled = 0, mFar = 0;  // mFar：连着几次差得远，正负是哪一边
     std::vector<int64_t> mPosts;
 };

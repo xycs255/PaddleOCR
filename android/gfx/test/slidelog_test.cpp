@@ -25,6 +25,7 @@ constexpr int64_t MS = 1000000, T0 = 5000 * 1000 * MS, F = 1000 * MS / 60;
 // 一帧平时各段花多久（纳秒）；测试里改其中一帧的
 struct Cost {
     int64_t app = 4 * MS, compose = 8 * MS, queue = MS / 5, draw = MS, window = MS / 2, gpu = 3 * MS, phone = 0;
+    int64_t buffer = 0, card = 0;  // draw 里等空缓冲、等显卡的
     bool lost = false, same = false, unknown = false;
 };
 struct Sim {
@@ -57,6 +58,7 @@ struct Sim {
             if (flush) x.flush = drawn;
             x.start = std::max(x.arrive + c.queue, thread);
             x.swap = x.start + c.draw;
+            x.buffer = c.buffer, x.card = c.card;
             x.handed = thread = x.swap + c.window;
             x.gpu = x.handed + c.gpu;
             x.hash = c.same ? 7000 + i - 1 : 7000 + i;
@@ -143,6 +145,25 @@ static void blame() {
         CHECK(!r.late || whyOf(r) == kDraw);
     }
     CHECK(seen > 1);
+}
+
+// 渲染器画一帧的三份：所有变了的帧都算，不只是迟到的
+static void parts() {
+    Sim m;
+    m.edit = [](int i, Cost& c) {
+        c.draw = 8 * MS, c.card = 6 * MS;               // 平时：等显卡 6，自己 2
+        if (i % 5 == 0) c.draw = 14 * MS, c.buffer = 5 * MS, c.card = 6 * MS;  // 五帧里有一帧还要等空缓冲：5 + 3 + 6
+        if (i == 30) c.same = true, c.draw = 90 * MS, c.card = 80 * MS;        // 没变的不算
+    };
+    m.guest = 30;
+    SlideReport r = m.run();
+    CHECK(r.late <= 1);
+    CHECK(r.part[0].p50 == 0 && r.part[0].p90 == 5 && r.part[1].p50 == 2 && r.part[1].p90 == 3 && r.part[2].p50 == 6 && r.part[2].p90 == 6);
+    CHECK(slideLine(1, m.s, r).find(" part=0.0/5.0,2.0/3.0,6.0/6.0 why=") != std::string::npos);
+    // 等的比整段还多（两头的钟不是同一次读的）：不许出负数
+    m.edit = [](int, Cost& c) { c.buffer = 3 * MS, c.card = 3 * MS; };
+    r = m.run();
+    CHECK(r.part[0].p50 == 1 && r.part[1].p50 == 0 && r.part[2].p50 == 0);
 }
 
 static void app() {
@@ -324,7 +345,7 @@ static void recorder() {
     d.t += 3000 * MS;
     d.swipe(20, 10), d.t += 1400 * MS;
     l = d.drain();
-    CHECK(field(l, "got") == 30 && field(l, "late") == 0 && l.find("/120 why=-") != std::string::npos);
+    CHECK(field(l, "got") == 30 && field(l, "late") == 0 && l.find("/120 part=") != std::string::npos && l.find(" why=-") != std::string::npos);
     // 按着的时候关掉
     d.touch(0, 20000), d.g->set(0, 0, 0), d.touch(1, 9000);
     CHECK(d.frame() == 0);
@@ -335,6 +356,24 @@ static void recorder() {
     d.g->shown(1, 1, 1, 1), d.g->shown(1u << 30, 1, 1, 1);
 }
 
+// 等的时间记到正在画的那一帧头上；不在画的时候（重画、停着换窗口）不记
+static void waits() {
+    Drive d;
+    d.g->set(1, 120000, 60), d.g->timer(60);
+    d.touch(0, 20000);
+    for (int i = 1; i <= 20; i++) {
+        d.t += F, d.touch(1, 20000 - i * 400);
+        d.g->waited(true, 50 * MS);  // 上一帧已经交出去了
+        d.g->come(d.t), d.g->begin(d.t, ++d.hash);
+        d.g->waited(true, 2 * MS), d.g->waited(false, MS), d.g->waited(true, 2 * MS);
+        d.g->handing(d.t + 7 * MS);
+        d.g->waited(true, 50 * MS);  // 正在交：是 window 那一段的事
+        d.g->handed(d.t + 8 * MS);
+    }
+    d.touch(2, 0), d.t += 1400 * MS;
+    CHECK(d.drain().find(" part=1.0/1.0,2.0/2.0,4.0/4.0 ") != std::string::npos);
+}
+
 static void line() {
     Sim m = one(20, [](Cost& c) { c.gpu += 30 * MS; });
     const SlideReport r = m.run();
@@ -342,7 +381,7 @@ static void line() {
     const std::string l = slideLine(3, m.s, r);
     const std::string want =
         "n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 late=1 "
-        "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
+        "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
     if (l != want) fprintf(stderr, "%s\n", l.c_str());
     CHECK(l == want);
     CHECK(l.size() < 600);
@@ -362,6 +401,7 @@ static void threads() {  // 给 TSAN：触摸、合成到达、渲染、手机�
     th.emplace_back([&] { while (!stop) g->flushed(t), g->come(t); });
     th.emplace_back([&] { for (uint32_t h = 0; !stop; h++) {
         g->begin(t, h);
+        g->waited(h % 2, h);
         const uint64_t k = g->handing(t);
         g->handed(t), g->shown(k, t, t, t);
     } });
@@ -373,7 +413,7 @@ static void threads() {  // 给 TSAN：触摸、合成到达、渲染、手机�
 }
 
 int main() {
-    smooth(), blame(), app(), beat(), phoneSaysNothing(), still(), percentiles(), recorder(), line(), threads();
+    smooth(), blame(), parts(), app(), beat(), phoneSaysNothing(), still(), percentiles(), recorder(), waits(), line(), threads();
     fprintf(stderr, "slidelog_test：%d 项通过，%d 项失败\n", gPass, gFail);
     return gFail ? 1 : 0;
 }

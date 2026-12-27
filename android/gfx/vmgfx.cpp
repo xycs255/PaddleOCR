@@ -67,6 +67,7 @@
 
 #include "camframe.h"
 #include "modem_at.h"
+#include "post_async.h"
 #include "tap_probe.h"
 #include "vmgfx.h"
 #include "vmshader.h"
@@ -568,12 +569,25 @@ const gfxstream::host::VmgfxFrames kSlideHooks = {
     },
     [] { return gSlides.handing((int64_t)nowNs()); },
     [](uint64_t frame, int64_t gpu, int64_t latch, int64_t present) { gSlides.shown(frame, gpu, latch, present); },
+    [](gfxstream::host::VmgfxFrames::Wait what, int64_t ns) { gSlides.waited(what == gfxstream::host::VmgfxFrames::kGpu, ns); },
 };
-void framePosted() {
+void framePosted(bool late) {
     const int64_t now = (int64_t)nowNs();
     gSlides.handed(now);
     std::lock_guard<std::mutex> lock(gPaceLock);
-    pace().posted(now);
+    if (late) pace().handed(now);
+    else pace().posted(now);
+}
+void frameDrawn(int64_t at) {
+    std::lock_guard<std::mutex> lock(gPaceLock);
+    pace().drawn(at);
+}
+// 送显还等不等显卡画完（gl/post_async.h）
+void logPostAsync() {
+    const std::string off = gfxstream::host::gl::postAsync().off() ?: "";
+    logf("送显不等显卡画完：%s%s%s", off.empty() ? "开" : "没开（",
+         off.empty() ? "" : off == "env" ? "VMGFX_POST_ASYNC=0" : off == "direct" ? "没有直接送手机的合成器" : off == "export" ? "导不出原生栅栏" : "连着三次等不到",
+         off.empty() ? "" : "）");
 }
 
 // 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
@@ -594,6 +608,7 @@ void applyDirectLocked(bool on) {
         gfxstream::host::vmgfxSetDirectWindow(nullptr, 0, 0, &why);
     } else if (gfxstream::host::vmgfxSetDirectWindow(gWin, gWinW, gWinH, &why)) {
         logf("直接送手机的合成器：已接上");
+        logPostAsync();
     } else {
         logf("直接送手机的合成器：用不了（%s），照原来的送", why);
     }
@@ -1656,6 +1671,8 @@ void serve(int fd) {
         pace().restart();
     }
     gSlides.reset();
+    gfxstream::host::gl::postAsync().restart();
+    logPostAsync();
     g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);
@@ -1818,10 +1835,11 @@ bool initRenderer(int width, int height) {
     g->lib->setDmaOps({dmaGet, dmaDone});
     g->lib->setGrallocImplementation(GOLDFISH_GRALLOC);  // 不说的话 YV12 的步长按 32 对齐，客户机是 16
     gfxstream::host::g_vmgfx_dma_fits = dmaFits;
-    gfxstream::host::g_vmgfx_posted = [] {
+    gfxstream::host::g_vmgfx_posted = [](bool late) {
         gTap.posted(nowNs());
-        framePosted();
+        framePosted(late);
     };
+    gfxstream::host::g_vmgfx_drawn = frameDrawn;
     gfxstream::host::g_vmgfx_frames = &kSlideHooks;
     gfxstream::host::ctxguard::gReport = ctxEvent;
     gfxstream::host::ctxguard::gNeed = ctxNeed;

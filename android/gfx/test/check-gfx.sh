@@ -63,8 +63,11 @@ broken 's/            mPhase = 0;/            ;/'                     # 换了�
 broken 's/abs(mFar) >= 3/false/'                                      # 差得远也慢慢挪
 broken 's/std::max(mFar, 0) + 1/abs(mFar) + 1/; s/std::min(mFar, 0) - 1/abs(mFar) + 1/'  # 忽左忽右也跳
 broken 's/<= kFar ? 0/<= kFar ? mFar/'                                # 不连着也跳
-broken '/void restart/,/}/s/mPeriod = 0;//'                           # 又连上一台不重来
-echo "  11 种改坏的都看得出来"
+broken '/void restart/,/}/s/mPeriod = mHanded = 0;//'                 # 又连上一台不重来
+broken 's/void handed(int64_t now) { mHanded = now; }/void handed(int64_t now) { posted(now); }/'  # 没画完就按交出去的时刻算
+broken 's/posted(std::max(at, handed))/posted(at)/'                   # 画完了还没交也算赶上了
+broken 's/handed \&\& std::max(at, handed) > mDeadline - 2000000000/handed/'  # 停了很久以后才知道的也算
+echo "  14 种改坏的都看得出来"
 echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
 sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
 for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done
@@ -86,7 +89,10 @@ sbroken 's/std::max<int64_t>(2 \* kMs, P \* 3 \/ 20)/0/'                    # �
 sbroken 's/max_element(over, over + 5)/max_element(over, over + 4)/'        # 不看 GPU
 sbroken 's/mUntil = at + kAfter/mUntil = at/'                               # 松手就不记了
 sbroken 's/if (mSlide \&\& slide().end > at) slide().end = at;/{}/'         # 两次滑动混在一起
-echo "  12 种改坏的都看得出来"
+sbroken 's/draw - buffer - card), part/draw), part/'                        # 等的也算成 CPU 在画
+sbroken 's/mOpen \&\& !last().swap) (card/mOpen) (card/'                    # 交缓冲时等的也算进来
+sbroken 's/std::min(o.f.card, draw - buffer)/o.f.card/'                     # 等的比整段还多就出负数
+echo "  15 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 
@@ -134,6 +140,56 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
            FAKE_AHB_FAIL=dup FAKE_AHB_FAIL=image; do
     echo "== 送显：退回 $f"; present "p-$(echo "$f" | tr -c 'A-Za-z\n' _)" fail $f
   done
+  echo "== 送显：直接送，每一帧都等显卡画完"; present direct0 on VMGFX_POST_ASYNC=0
+  # 客户机的 GPU 画的整屏：不等显卡画完就回话。开、关各一遍，送上去的每一幅和次序都要一样
+  late() {  # 名字 程序 [环境变量=值 …]
+    local n=$1 p=$2
+    shift 2
+    env DISPLAY=:$XN LIBGL_ALWAYS_SOFTWARE=1 vblank_mode=0 LP_NUM_THREADS=1 LD_LIBRARY_PATH="$T/lib" "$@" \
+      timeout 120 "$p" async > "$T/$n.out" 2> "$T/$n.err"
+  }
+  lateOk() {  # 名字 开机日志里要有的话 [环境变量=值 …]
+    local n=$1 say=$2 rc=0
+    shift 2
+    late $n "$W/build-host/present_gl_test" "$@" || rc=$?
+    grep -a -E '^失败|^present_gl_test' "$T/$n.err" || true
+    [ $rc = 0 ] || { echo "$n：退出码 $rc"; tail -30 "$T/$n.err"; exit 1; }
+    grep -a -q "$say" "$T/$n.err" "$T/$n.out" || { echo "失败 日志里没有「$say」"; exit 1; }
+    grep -a '^画面' "$T/$n.out" > "$T/$n.shown"
+  }
+  echo "== 送显：不等显卡画完"; lateOk late "送显不等显卡画完：开"
+  echo "== 送显：不等显卡画完，关着"; lateOk late0 "送显不等显卡画完：没开（VMGFX_POST_ASYNC=0）" VMGFX_POST_ASYNC=0
+  cmp "$T/late.shown" "$T/late0.shown"
+  echo "== 送显：不等显卡画完，栅栏一直不响"; lateOk stuck "连着三次，以后每一帧都等" STUCK=1
+  echo "== 送显：不等显卡画完，栅栏导不出来"; lateOk nodup "送显不等显卡画完：没开（导不出原生栅栏）" FAKE_AHB_FAIL=dup
+  # gfxstream 里的也故意改坏：只重编那一个文件，排在库的前面链上
+  worse() {  # 文件 sed [环境变量=值 …]
+    local src="$W/gfxstream/host/gl/$1" how=$2 obj cc ld
+    shift 2
+    sed "$how" "$src" > "$T/worse.cpp"
+    ! cmp -s "$T/worse.cpp" "$src" || { echo "失败 没改成：$how"; exit 1; }
+    obj=$(ninja -C "$W/build-host" -t targets all | sed -n "s|^\(.*/$(basename "$src")\.o\): .*|\1|p" | head -1)
+    cc=$(ninja -C "$W/build-host" -t commands "$obj" | tail -1)
+    cc=${cc//"$obj"/"$T/worse.o"}
+    cc=${cc//"$(readlink -f "$src")"/"$T/worse.cpp"}
+    cc=${cc//"$src"/"$T/worse.cpp"}
+    ld=$(ninja -C "$W/build-host" -t commands present_gl_test | tail -1)
+    ld=${ld//"-o present_gl_test"/"-o $T/worse $T/worse.o"}
+    (cd "$W/build-host" && eval "$cc -I$W/gfxstream/host/gl" && eval "$ld") > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
+    [ -x "$T/worse" ] || { echo "失败 没链上"; exit 1; }
+    ! late worse "$T/worse" "$@" || { echo "失败 改坏了没看出来：$how"; exit 1; }
+    grep -a -q '^失败' "$T/worse.err" || { echo "失败 改坏以后没跑起来：$how"; tail -30 "$T/worse.err"; exit 1; }
+    rm -f "$T/worse" "$T/worse.o"
+  }
+  worse post_async.cpp 's/const bool rang = was || wait(fd, start + ms \* 1000000ll);/const bool rang = true;/'  # 不等上一帧
+  worse direct_present.cpp 's/(\*late = fcntl(fence, F_DUPFD_CLOEXEC, 0)) < 0/(*late = fence) < 0/'               # 不另存一份
+  worse post_async.cpp 's/int64_t at = rang ? fenceTime(fd) : 0;/int64_t at = mKept;/'                            # 不记画完的时刻
+  worse post_async.cpp 's/^    close(fd);$/    if (fd < 0) close(fd);/'                                            # 漏 fd
+  worse post_async.cpp 's/const bool again = handle == mHandle/const bool again = false/'                         # 同一个编号连着来也不等
+  worse post_async.cpp 's/if (stop) mOff = "timeout";//' STUCK=1                                                  # 一直等不到也不停用
+  worse direct_present.cpp 's/const bool all = .*/const bool all = true;/'                                        # 每帧都说位置、层级
+  worse display_gl.cpp 's/noteHandedOver(start, fence >= 0)/noteHandedOver(start)/'                               # 没画完当画完了
+  echo "  8 种改坏的都看得出来"
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
   mkdir "$T/full"
