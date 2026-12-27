@@ -94,12 +94,14 @@ final class SfTiming {
   static final class Watch {
     /** 两次至少隔这么久：一次要叫醒合成服务几毫秒 */
     static final long EVERY_MS = 30_000, FIRST_MS = 60_000;
+    /** 平时滑完问的，一次开机最多这么多次：它要合成服务把所有图层写一遍，够比就不再打扰。滑动测试自己问的不算 */
+    static final int MOST = 10;
     private final VmEngine e;
     /** 第几次开机：以前排着的不算 */
     private int turn;
     private Seen old;
     private long oldAt;
-    private int slides;
+    private int slides, asks;
     private boolean waiting;
     private String vinit, last;
 
@@ -111,7 +113,7 @@ final class SfTiming {
       turn++;
       old = null;
       vinit = last = null;
-      slides = 0;
+      slides = asks = 0;
       waiting = false;
     }
 
@@ -132,7 +134,7 @@ final class SfTiming {
     /** 又滑了 n 下（{@link SlideWatch#drain}） */
     synchronized void slid(int n) {
       slides += n;
-      if (!waiting) later(old == null ? 0 : Math.max(0, oldAt + EVERY_MS - SystemClock.elapsedRealtime()));
+      if (!waiting && asks < MOST) later(old == null ? 0 : Math.max(0, oldAt + EVERY_MS - SystemClock.elapsedRealtime()));
     }
 
     private synchronized void later(long ms) {
@@ -149,6 +151,7 @@ final class SfTiming {
         if (w <= 0) {
           waiting = false;
           if (old != null && slides == 0) return;
+          asks++;
         }
       }
       if (w > 0) e.ui.postDelayed(() -> idle(t), w);

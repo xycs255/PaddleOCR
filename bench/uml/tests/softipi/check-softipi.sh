@@ -6,7 +6,7 @@
 #
 # Not covered: the assembly of cohost_svc= (a C function stands for it, the C code it calls is here), how a new borrower or
 # host thread starts, the shootdown and watchdog signals, arm64's own memory order, a real guest. For those there is
-# um_soft_ipi=2 on the phone. How an idle CPU sleeps (um_idle_sig, 0203) is tried both ways here; more of that in tests/idlewake. Nor what the compiler makes of TPIDR_EL0: read_tp() and write_tp() stand for it here, and v146
+# um_soft_ipi=2 on the phone. How an idle CPU sleeps (um_idle_sig, 0197) is tried both ways here; more of that in tests/idlewake. Nor what the compiler makes of TPIDR_EL0: read_tp() and write_tp() stand for it here, and v146
 # did not boot for that very reason (patch 0138). android/tools/check-entry-tls.sh looks at the compiled code.
 #
 # usage: bash bench/uml/tests/softipi/check-softipi.sh [outdir]     (default: a mktemp -d); a minute and a half

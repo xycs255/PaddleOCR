@@ -1,5 +1,5 @@
 #!/bin/bash
-# check-gfxdirty.sh - host unit test of um_gfas_dirty= (patches 0206 and 0207), cloud only: graphics buffers are writable in the host as
+# check-gfxdirty.sh - host unit test of um_gfas_dirty= (patches 0198 and 0199), cloud only: graphics buffers are writable in the host as
 #   soon as they are mapped, so writing one takes no fault. gfxdirty_test.c says what is real and what is not. Fixed cases (a frame of
 #   1080p with and without it, read-only, private, mprotect(), past the end, no page table to be had, fork(), the counters), then
 #   random mappings, writes, forks, flushes and unmappings with every page, reference and right checked against a model, then the code
@@ -11,7 +11,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="${KSRC:-$HERE/../../.work/src}"; OUT="${1:-$(mktemp -d)}"; MS="${RUN_MS:-2000}"
-[ -s "$S/arch/um/include/asm/um_gfas.h" ] || { echo "FAIL: $S is without patch 0207 (KSRC= names a kernel tree)" >&2; exit 1; }
+[ -s "$S/arch/um/include/asm/um_gfas.h" ] || { echo "FAIL: $S is without patch 0199 (KSRC= names a kernel tree)" >&2; exit 1; }
 build() {
 	mkdir -p "$OUT/$1"
 	python3 -I "$HERE/gfxdirty_cut.py" "$S" "$OUT/$1" ${2:-}

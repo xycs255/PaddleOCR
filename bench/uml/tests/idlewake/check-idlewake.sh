@@ -1,5 +1,5 @@
 #!/bin/bash
-# check-idlewake.sh - host unit test of um_idle_sig (patch 0203): how an idle CPU sleeps in the host, and who else a signal to it wakes.
+# check-idlewake.sh - host unit test of um_idle_sig (patch 0197): how an idle CPU sleeps in the host, and who else a signal to it wakes.
 # Cloud only, never boots anything. The code of arch/um/os-Linux for interrupts off and on, the handlers, IPIs and the idle sleep is
 # cut out as it is and runs in 8 host threads with the machine's real signals and timers; idlewake_test.c says what is checked.
 # Then ways to break it, each of which must be noticed.

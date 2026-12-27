@@ -30,7 +30,7 @@ index 2f95ff575..e9752f376 100644
  extern unsigned long os_prof_libc(unsigned long start, unsigned long end);
  /* the function in which ticks hit that an interrupt of guest code has held back */
  extern unsigned long os_prof_irq_work(void);
-+/* 0203: what the host counts for the kernel process's own thread of a CPU; 0 or -errno */
++/* 0197: what the host counts for the kernel process's own thread of a CPU; 0 or -errno */
 +struct os_cpu_thread {
 +	unsigned long vol, nonvol;		/* context switches */
 +	unsigned long long run_ns, wait_ns;	/* on a host CPU, and ready but not on one */
@@ -48,7 +48,7 @@ index 144060b33..44c3838ce 100644
  enum os_idle_why { OS_IDLE_NONE, OS_IDLE_TIMER, OS_IDLE_IPI, OS_IDLE_IO };
  extern int os_idle_sleep(void);
 +/*
-+ * 0203: um_idle_sig=1: an idle CPU sleeps with its signals let in, and one to it wakes
++ * 0197: um_idle_sig=1: an idle CPU sleeps with its signals let in, and one to it wakes
 + * nobody else. Sleeps since boot: that way, with the signalfd, and of the first those
 + * that ended for nothing.
 + */
@@ -66,7 +66,7 @@ index 503fde862..88f8ef486 100644
   */
  core_param(um_soft_ipi, um_soft_ipi, int, 0644);
 +/*
-+ * 0203: um_idle_sig=1 (default): with um_soft_ipi an idle CPU sleeps with its signals
++ * 0197: um_idle_sig=1 (default): with um_soft_ipi an idle CPU sleeps with its signals
 + * let in, not on a signalfd, where every signal to the kernel process woke all idle
 + * CPUs; os-Linux/time.c. 0: the signalfd. Writable at run time, to compare the two.
 + */
@@ -78,7 +78,7 @@ index 503fde862..88f8ef486 100644
  		else
  			seq_puts(m, "unchecked\n");
  	}
-+	/* 0203: idle CPUs' sleeps in the host, each way; empty: of sig, those that ended for nothing */
++	/* 0197: idle CPUs' sleeps in the host, each way; empty: of sig, those that ended for nothing */
 +	{
 +		unsigned long sig, fd, empty;
 +
@@ -107,7 +107,7 @@ index 8b375ae59..6dd46b5bc 100644
  }
  
 +/*
-+ * 0203: how idle CPUs slept in this interval, and what the host says of their
++ * 0197: how idle CPUs slept in this interval, and what the host says of their
 + * threads in the kernel process, which also run the kernel's threads: switches that
 + * a thread asked for (it slept) and that it did not, the time on a host CPU, and
 + * ready but not on one. A sleep on the signalfd that another CPU's signal broke is
@@ -193,7 +193,7 @@ index eb80cb5c6..70782c171 100644
 +}
 +
 +/*
-+ * 0203: a CPU's thread in the kernel process, where that CPU idles: a thread that
++ * 0197: a CPU's thread in the kernel process, where that CPU idles: a thread that
 + * a signal to another woke for nothing has slept once more, and only the host saw
 + * it. Not every kernel has schedstat: the times are 0 then. The watchdog's thread only.
 + */
@@ -248,7 +248,7 @@ index 2513fcd5f..e9d35e1f6 100644
  	       __atomic_load_n(&ipi_noted, __ATOMIC_RELAXED);
  }
  
-+/* 0203: the same word, for what ended an idle sleep. Interrupts are off, so it stays */
++/* 0197: the same word, for what ended an idle sleep. Interrupts are off, so it stays */
 +int irq_signals_which(void)
 +{
 +	unsigned int m = __atomic_load_n(&signals_pending, __ATOMIC_RELAXED);
@@ -269,7 +269,7 @@ index 62d06dcce..875442b56 100644
  static __thread int wake_signals;
  
 +/*
-+ * 0203: um_idle_sig=1: an idle CPU's thread sleeps with the timer's signal and
++ * 0197: um_idle_sig=1: an idle CPU's thread sleeps with the timer's signal and
 + * the IPI let in, and one of them ends the sleep as SIGIO always did, with EINTR.
 + * 0: they stay blocked and a signalfd shows them.
 + *

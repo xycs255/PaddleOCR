@@ -1,4 +1,4 @@
-// See check-gfxdirty.sh. um_gfas_dirty= (patch 0206): the PTEs of a graphics buffer that is mapped to be written are dirty
+// See check-gfxdirty.sh. um_gfas_dirty= (patch 0198): the PTEs of a graphics buffer that is mapped to be written are dirty
 // from the start, so the host maps the pages writable at once and no write to them faults.
 // Real, cut out by gfxdirty_cut.py: gfas_mmap() and the rest of the driver's blocks, remap_vmalloc_range(), vm_insert_page()
 // and insert_page(), UML's PTEs, protection_map, update_pte_range() and pte_host_prot(), the copy of a PTE for fork(), its

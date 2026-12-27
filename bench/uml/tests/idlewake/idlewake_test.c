@@ -1,5 +1,5 @@
 /*
- * idlewake_test.c - um_idle_sig (patch 0203) on the machine's own signals: see check-idlewake.sh.
+ * idlewake_test.c - um_idle_sig (patch 0197) on the machine's own signals: see check-idlewake.sh.
  *
  * Eight host threads are the CPUs of a kernel process and go round an idle loop with the kernel's own code:
  * interrupts off, os_idle_sleep(), interrupts on. Checked are:
