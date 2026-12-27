@@ -62,12 +62,12 @@ public class GpuPassTest {
     assertEquals(GpuPass.TURNIP, GpuPass.mode("turnip"));
   }
 
-  /** v169、v170 时填的 gmem,resolvecntl 升级后原样传给驱动；说明只加在后面 */
+  /** 填的词原样传给驱动，说明只加在后面。不说「和默认一样」：别的显卡默认不是这样 */
   @Test public void debugWordsAboutGmem() {
     assertEquals("gmem,resolvecntl", GpuPass.debug("gmem,resolvecntl"));
     for (String same : new String[] {"gmem", "gmem,resolvecntl", "resolvecntl,gmem"})
-      assertTrue(same, GpuPass.debugShown(same).startsWith(same + "（分块渲染；Adreno 830 从 v171 起默认就这样"));
-    assertTrue(GpuPass.debugShown("sysmem").contains("和 v170 的默认一样"));
+      assertTrue(same, GpuPass.debugShown(same).startsWith(same + "（强制分块渲染；看到花字"));
+    assertEquals("sysmem（不分块，直接画到内存）", GpuPass.debugShown("sysmem"));
     assertTrue("sysmem 比 gmem 优先", GpuPass.debugShown("gmem,resolvecntl,sysmem").contains("不分块"));
     assertTrue(GpuPass.debugShown("noresolvecntl").contains("对照"));
     assertTrue(GpuPass.debugShown("gmem,resolvefull").contains("故意画坏"));

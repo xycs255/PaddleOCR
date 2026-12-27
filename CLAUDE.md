@@ -225,10 +225,10 @@
 - **fork 太慢**：cohost 模式下创建进程比手机原生慢约 24 倍，宿主 clone 要拷贝约 1935 个 VMA。v128 写了两个默认关的开关（模板进程 `cohost_tmpl`、按需映射 `cohost_lazy`），效果没测过；进程池仍只有设计，见 `android/docs/cohost-fork-pool.md`。
 - **画面卡顿（#82）**：说好要做的 gfxinfo / SurfaceFlinger 帧统计还没做。
 - **GPU 直通（v134 起，Turnip 路线）能开进安卓了**：v135 在主力机上 2026-12-24 开了四次，都到桌面（第一次 13.1 秒）。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`。
-  - **分块渲染（GMEM）**：v171 起只有 Adreno 830（`chip_id` 0x44050001）默认分块，每块写回前往 `RB_RESOLVE_GMEM_BUFFER_CNTL` 写 0（Turnip 补丁 0009，没在手机上跑过）；凭的是 v169 填 `gmem,resolvecntl` 在主力机上开真的界面 198 秒没有错位。别的多片 A8xx 仍按补丁 0004 直接画到内存，**0004 不能去掉**。退路：驱动调试选项 `sysmem`，和 v170 一样。
-    - 给别的型号放开，要那台手机上用真的界面填 `gmem` 开过机、有人看着画面没错位；`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：A830 错位的那一版 `tiles.gmem` 就是 clean，`tiles.matrix` 也从来没重现过。一次只加一个 `chip_id`，不按系列放开。条件和步骤在 `android/gpu/turnip/README.md` 最后一节；升级 Mesa 后 A830 也要重看一遍。
+  - **分块渲染（GMEM）默认不开**：A830 上 v136 画出来是错位的，直接画到内存（`TU_DEBUG=sysmem`）就正常，所以多片的 A8xx 默认都这样（Turnip 补丁 0004），**不能去掉**。填 `gmem,resolvecntl` 在主力机上没再看到错位（v169、v170），但 v170 有人看到个别字偶尔花掉，原因没查到，分块最可疑、没有证实；而且只看过「界面用 Vulkan 画」的，默认的 OpenGL 界面没看过。v171 的补丁 0009（没在手机上跑过）只是强制分块时每块多写一次 `RB_RESOLVE_GMEM_BUFFER_CNTL` = 0，默认没变。
+    - A830 也好、别的型号也好，要改成默认分块，先照 `android/gpu/turnip/README.md` 最后一节在那台手机上看过（两种界面各一次、看字、用 `sysmem` 对照），一次只加一个 `chip_id`。`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：错位从来没重现过，也不画字。
     - 根因没找到，不能写成「就是那一位的功劳」：v136 单独填 `gmem` 是错的，后来没再单独试过，中间内核、渲染器、屏幕大小也变过。对照用 `noresolvecntl`。
-    - 默认是一律分块，不交给驱动自己挑（autotune），没量过以前别换。改了默认就跑 `bash android/gpu/turnip/check.sh`（几分钟，不开虚拟机，第 2.5 步查哪些芯片放开了）。
+    - 改了默认或那个写，跑 `bash android/gpu/turnip/check.sh`（几分钟，不开虚拟机，第 2.5 步查各种芯片默认走哪种画法）。
   - 系统界面崩过一次（Vulkan 界面 + 分块渲染，HWUI「device lost」），原因没查到。再出现先看摘要的「原生崩溃」、`kgslpt: hosterr` 和 `kgslpt: note of pid`。
   - 改 `cohost: fault #`、`cohost: lost`、`kgslpt: lost/all/hosterr/note` 这些行时，`LogDigest.Faults` 和 `GpuPass.java` 要一起改。
   - 只在主力机（A830）上开过；备用机的 A740 没试过。

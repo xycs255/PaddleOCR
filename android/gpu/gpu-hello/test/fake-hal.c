@@ -139,9 +139,9 @@ static VkImage lin;
 static VkDeviceMemory lin_mem;
 static uint32_t *lin_px, lin_w, lin_h;
 static int tu(const char *w) { return word(getenv("TU_DEBUG"), w); }
-/* 装作 A830 的驱动：对照表里不写 gmem 也分块（补丁 0009）；defsysmem = 装作没验证过的芯片，只有写了 gmem 才分块。
+/* 装作 A830 的驱动：只有写了 gmem 才分块（补丁 0004）；defgmem = 装作默认就分块的芯片，对照表里不写 gmem 也分块。
    对照表以外的步骤只有写了 gmem 才画错，不然每次都停在 tiles 那步 */
-static int gmem(void) { return !fault("nogmem") && (tu("gmem") || (tu("rplog") && !fault("defsysmem"))); }
+static int gmem(void) { return !fault("nogmem") && (tu("gmem") || (tu("rplog") && fault("defgmem"))); }
 /* 最近开始的渲染通道是什么样的。n = 分几块，th = 一块多高：A830 上带深度模板分三块、四倍采样分五块（照驱动的算法算的，没在手机上看过） */
 static struct pass { VkRenderPass rp; VkAttachmentLoadOp load; VkAttachmentStoreOp store; int stencil, ms; uint32_t n, th; VkRect2D part; } passes[32], *now;
 /* 哪些图是线性的、每个 framebuffer 多大：日志里要说 */

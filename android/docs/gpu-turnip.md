@@ -126,8 +126,8 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 ## 5. Turnip（`android/gpu/turnip`）
 - 源码：Mesa 26.2.8 上游原始包，从 `archive.ubuntu.com/ubuntu/pool/main/m/mesa/mesa_26.2.8.orig.tar.xz` 下载，SHA-256 `58878dbad3a4bf7ec29639f5db8e2905631a52169729282a2f2614adf3cecbcf`。源码不进仓库，只存补丁和 `build.sh`。
 - 补丁：`u_gralloc_vm`（认 ranchu 的 `cb_handle_30`，经 `/dev/vmbuf` 换成 dma-buf）；kgsl 同步对象合并和等待的错误修正。v136 加了 0004–0007，v140 加了 0008，v171 加了 0009，见 `gpu/turnip/README.md`。
-- **A830 默认走分块渲染（v171，补丁 0009）**，每块写回前往 `RB_RESOLVE_GMEM_BUFFER_CNTL` 写 0；别的多片 A8xx 照旧默认不走。凭的是 v169 填 `gmem,resolvecntl` 在主力机上的一次开机（1296x2852，198 秒，没有错位、没有报错）。退路是驱动调试选项 `sysmem`。证据、为什么不让驱动自己挑、怎么给别的型号放开，都在 `gpu/turnip/README.md`。
-- **以前为什么不走（v136，补丁 0004）**：主力机上带直通开机，画面在 OpenGL 和 Vulkan 两种界面下都错位，`TU_DEBUG=sysmem` 后都正常。从截图量出来：分块是 1152×1216，竖着两块，下面一块（从第 1216 行起）贴到了第 0 行，盖住上面一块；同时 32 像素的竖条三条一组转了一格：第 k 条显示的是第 `3*(k/3) + {1,2,0}[k%3]` 条。这正好是「第二块写回内存时不知道自己的偏移，按第 0 行的分片次序取」的样子；只分一块的窗口（状态栏、导航栏）没事。写回时为什么没有偏移，没查到；v171 默认做的那个写是不是它的解药，也没有对照过。条件是 A8xx 而且 `tile_align_w > 32`（多片）；`TU_DEBUG=gmem` 优先于它。
+- **多写一个寄存器（v171，补丁 0009）**：强制分块（`gmem`）时，多片的 A8xx 每一块之前往 `RB_RESOLVE_GMEM_BUFFER_CNTL` 写 0。默认画法没变，A830 仍直接画到内存：v170 填 `gmem,resolvecntl` 有人看到花字，原因没查到；而且只看过「界面用 Vulkan 画」的。证据、要看过什么才放开，都在 `gpu/turnip/README.md`。
+- **A830 默认不走分块渲染（v136，补丁 0004）**：主力机上带直通开机，画面在 OpenGL 和 Vulkan 两种界面下都错位，`TU_DEBUG=sysmem` 后都正常。从截图量出来：分块是 1152×1216，竖着两块，下面一块（从第 1216 行起）贴到了第 0 行，盖住上面一块；同时 32 像素的竖条三条一组转了一格：第 k 条显示的是第 `3*(k/3) + {1,2,0}[k%3]` 条。这正好是「第二块写回内存时不知道自己的偏移，按第 0 行的分片次序取」的样子；只分一块的窗口（状态栏、导航栏）没事。写回时为什么没有偏移，没查到；填 `gmem,resolvecntl` 时没再看到这种错位，是不是那个写的功劳没有对照过。条件是 A8xx 而且 `tile_align_w > 32`（多片）；`TU_DEBUG=gmem` 优先于它，留给测试用。
 - **按需显存（补丁 0006）**：kgsl 转发层不提供稀疏的虚拟缓冲，`GPUOBJ_ALLOC` 带这个标志会回 `EINVAL`。每个用 GPU 的进程启动时探测一次，被拒绝一次是正常的；0006 之前，MSRTSS 的每个颜色临时缓冲都会再被拒绝一次。
 - 产物 `libvulkan_vm.so`，随 APK 的 jniLibs 走；同时放进客户机。
 
@@ -138,14 +138,14 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 `tiles`：整屏线性图，每个像素的颜色就是自己的坐标，清屏画一遍、留着内容再画两遍（其中一遍渲染区域不对齐），逐个像素核对，连着 4 帧（Turnip 要看过前面几帧才会自己挑分块渲染）。不对时写：`strip` 条宽、`period` 隔几条重复一次、`move1..3=dx:dy` 错位最多的三种（这里显示的内容本来在 x+dx, y+dy）、`n1..3` 各多少像素、`rows` 坏的行范围、`first` 第一个坏像素的 x、`blank` 认不出来的、`layer` 位置对但盖错层的。
 
-`tiles.gmem`：最后另起一个进程，用 `TU_DEBUG=gmem` 强制分块渲染再测一遍。驱动平时可以不走分块，所以这行只报情况，不算失败（A830 从 v171 起默认就走，`tiles` 那步测的就是分块，画错了算没过）：`PASS info=clean`、`SKIP info=corrupt …`（字段同上）、`SKIP info=failed step=…`、`SKIP info=hang`。
+`tiles.gmem`：最后另起一个进程，用 `TU_DEBUG=gmem` 强制分块渲染再测一遍。驱动平时可以不走分块，所以这行只报情况，不算失败：`PASS info=clean`、`SKIP info=corrupt …`（字段同上）、`SKIP info=failed step=…`、`SKIP info=hang`。
 
 `tiles.matrix`（`gpu-hello/matrix.h`）：`tiles.gmem` 重现不了真界面上的错位，所以再用 `TU_DEBUG=gmem,rplog` 画一张对照表，每格只比 `base`（1080×2376 线性图，清屏、画满、写回）多一样东西。同样只报情况，不算失败。总共不超过 4.5 秒（`--matrix-ms`）；一格卡死或崩溃，杀掉它的进程，从下一格接着来，三次以后不再试。
 
 | 格 | 多了什么 |
 | --- | --- |
 | `proof` | 不写回内存。内存里原来的内容还在（`store=skipped`）= 真的画在分块内存里；`info=sysmem store=written` = 没走分块，下面都不算数 |
-| `default` | 不强制分块，由驱动自己挑，就是装出去的样子：真界面的大小（1296×2852，A830 上 1x2 块，每块 1344×1440），三张图轮着连续提交。`info=sysmem` = 这块芯片默认不分块，不算错 |
+| `default` | 不强制分块，由驱动自己挑，就是装出去的样子：真界面的大小（1296×2852，A830 上 1x2 块，每块 1344×1440），三张图轮着连续提交。`info=sysmem` = 这块芯片默认不分块，不算错；多片的 A8xx（A830 在内）都是这样 |
 | `ui` | 真界面的大小，清屏、画满、写回 |
 | `part` | 真界面的大小，只重画 `96:2520+1104x152`，全在第二块里：读回、画、写回，别处要原样留着。画错时最多坏两条，`bad` 很小 |
 | `ubwc` | 1344×2880，不是线性图，驱动会压缩；抄出来核对（写 `at=ubwc`）。没压缩（比如选项里有 `noubwc`）写 `skip reason=not_ubwc` |
@@ -159,7 +159,7 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 | `mixed` | `dontcare`、`s8`、`clearatt`、`blend`、`second`、`tex`、`pre`、`burst` 一起上，最像真界面，所以紧跟着 `base` 跑 |
 | `vmbuf` | 画进宿主的缓冲（只在有 `--vmbuf` 时） |
 | `twin`、`other` | 同时有另一个进程在画：同一个驱动；手机原厂的 `libvulkan.so`（虚拟机里没有，`reason=vm`）。`frames=自己/对方` |
-| `old` | 对照：和 `default` 一样画，但 `noresolvecntl`，不做 v171 默认的那个写。画错 = 那个写真的有用；画对了不说明没用（寄存器里可能还留着上一格写的 0）。不计入结论 |
+| `old` | 对照：和 `ui` 只差一样：`noresolvecntl`，不做补丁 0009 的那个写。画错 = 那个写真的有用；画对了不说明没用（寄存器里可能还留着上一格写的 0）。不计入结论 |
 | `full` | 反过来试：`resolvefull` 故意把「整张都在分块内存里」那一位设成 1，看是不是就成了截图的样子。不计入结论 |
 
 每格一行：`GPU tiles.<格> PASS info=clean bins=1x2 frames=3 ms=…` 或 `SKIP info=corrupt|sysmem|hang|crash|failed|skip …`。`bins` 是驱动自己说的（几列 x 几行，补丁 0008 的 `rplog`），每块的大小和 `base` 不一样时另写 `tile=`（按驱动的算法算，A830 上 `d24s8` 是 1x3，`msaa` 是 1x5，没在手机上看过）。只分了一块的写 `skip reason=one_bin`，说明不了第二块。画错时写 `bad` 坏了多少像素、`rows`、错位最多的一种 `move`、没人写过或认不出来的 `blank`，以及 `sig`：
@@ -168,7 +168,7 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 - `row0`：也是低了整数块，但竖条的次序不是那种。块高是 96 的倍数时（`msaa` 的 480，真界面大小的 1440）两种分不出来，写 `store0`。
 - `other`：别的样子。
 
-有画错的：拿最简单的一个（第一个画错的；是 `mixed` 或 `default` 而且后面只多一样东西的格也有画错的，就用那一格），先原样再跑一次（`tiles.again`；它要是好了，说明时有时无，后面修法的结果不能信），再逐个开补丁 0008 里默认关着的修法重画，最可疑的 `resolvecntl` 最先（v171 起多片的 A8xx 默认就做，这一项等于原样再跑，多写的只有不分块的通道）。`tiles.fix.<修法> PASS info=clean cell=<格>` 就是它修好了。改寄存器的修法之后还不带它再跑一次：`after=corrupt` = 每次都得写；`after=clean` = 寄存器里原来留着别人的值，写过一次就好了，这时后面的修法怎么试都是好的，不再试（`reason=cured`）。
+有画错的：拿最简单的一个（第一个画错的；是 `mixed` 或 `default` 而且后面只多一样东西的格也有画错的，就用那一格），先原样再跑一次（`tiles.again`；它要是好了，说明时有时无，后面修法的结果不能信），再逐个开补丁 0008 里默认关着的修法重画，最可疑的 `resolvecntl` 最先（v171 起多片的 A8xx 分块时总是做，这一项等于原样再跑，多写的只有不分块的通道）。`tiles.fix.<修法> PASS info=clean cell=<格>` 就是它修好了。改寄存器的修法之后还不带它再跑一次：`after=corrupt` = 每次都得写；`after=clean` = 寄存器里原来留着别人的值，写过一次就好了，这时后面的修法怎么试都是好的，不再试（`reason=cured`）。
 
 用户填的 `resolvecntl`、`noresolvecntl`、`resolvefull` 在这张表里不算，由各格自己定，不然两格对照就不是对照了；别的选项照带。
 

@@ -97,9 +97,10 @@ int main(void)
 	const V none, zero = { 0 }, one = { 1 };
 	for (unsigned g = 0; g < ARRAY_SIZE(gpus); g++) {
 		const char *n = gpus[g].name;
-		const bool a8 = gpus[g].info.chip == 8, sliced = a8 && gpus[g].info.tile_align_w > 32, known = !strcmp(n, "a830");
+		const bool a8 = gpus[g].info.chip == 8, sliced = a8 && gpus[g].info.tile_align_w > 32;
 		struct result r = ask(g, 0);
-		CHECK(r.mode == (known ? GM : sliced ? SYS : TUNE), "%s：默认的模式是 %d", n, r.mode);
+		/* 多片的 A8xx 一个都没放开，Adreno 830 也没有：填 gmem,resolvecntl 时有人看到花字，原因没查到 */
+		CHECK(r.mode == (sliced ? SYS : TUNE), "%s：默认的模式是 %d", n, r.mode);
 		CHECK(r.bin == (sliced ? zero : none) && r.direct == none, "%s：默认写的不对", n);
 		/* 退路：和没有 0009 时一样，什么都不多写 */
 		r = ask(g, TU_DEBUG_SYSMEM);

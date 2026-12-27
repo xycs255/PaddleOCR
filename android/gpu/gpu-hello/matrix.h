@@ -26,7 +26,7 @@ enum {
 	C_UI = 1 << 17,      /* 1296x2852 */
 	C_PART = 1 << 18,    /* 跟 C_UI | C_LOAD 一起：只重画第二块里的一条，别处原样留着 */
 	C_UBWC = 1 << 19,    /* 1344x2880，不是线性图：驱动自己会压缩。抄出来核对 */
-	C_DEF = 1 << 20,     /* 不强制分块，由驱动自己挑：装出去就是这样 */
+	C_DEF = 1 << 20,     /* 不强制分块，由驱动自己挑：装出去就是这样（多片的 A8xx，Adreno 830 在内，是直接画进内存） */
 };
 #define UI_PART ((VkRect2D){ { 96, 2520 }, { 1104, 152 } })
 
@@ -56,8 +56,8 @@ static const struct cell { const char *name; unsigned f; const char *tu; } cells
 	{ "twin", C_OTHER | C_TWIN | C_DC, "" },
 	{ "other", C_OTHER | C_DC, "" },
 	/* 下面两格是对照，在修法后面跑，不计入结论 */
-	/* 和 default 一样地画，但不写补丁 0009 默认每块写 0 的那个寄存器：它画错 = 那个写真的有用；没画错不说明没用 */
-	{ "old", C_UI | C_BURST, "noresolvecntl" },
+	/* 和 ui 只差一样：不写补丁 0009 分块时每块写 0 的那个寄存器。它画错 = 那个写真的有用；没画错不说明没用 */
+	{ "old", C_UI, "noresolvecntl" },
 	/* 反过来试：故意把「整张都在分块内存里」那一位设成 1，看是不是就成了手机上那个样子 */
 	{ "full", 0, "resolvefull" },
 };
@@ -1090,7 +1090,7 @@ static int st_matrix(void)
 			if (cells[m->cell].f & C_DEF) {
 				def = verdicts[v];
 				if (v == V_SYSMEM)
-					continue; /* 驱动自己不挑分块，不算错（没验证过的芯片默认就是这样） */
+					continue; /* 驱动自己不挑分块，不算错（多片的 A8xx 默认就是这样） */
 			}
 			ran++;
 			clean_n += v == V_CLEAN;

@@ -1,0 +1,101 @@
+tu: a8xx with sliced GMEM: RB_RESOLVE_GMEM_BUFFER_CNTL = 0 before every bin
+
+No default changes: the sliced a8xx parts, the Adreno 830 too, still render
+straight to memory (patch 0004). This is about the passes that are told to use
+GMEM (TU_DEBUG=gmem): the write that TU_DEBUG=resolvecntl adds now goes before
+each bin and into the binning pass without asking. Passes that render straight
+to memory do not get it, so their commands are the same as before this patch.
+
+Seen on an Adreno 830 (chip_id 0x44050001) with TU_DEBUG=gmem,resolvecntl and
+the UI drawn with Vulkan: 1296x2852, 198 seconds, nothing misplaced, no GPU
+fault. Not seen: the UI drawn with OpenGL. And later, with the same options,
+some text came out garbled now and then. GMEM is the first suspect, nothing is
+proven. That is why GMEM is not the default there.
+
+Not proven either: that this register cures the misplaced bins of patch 0004.
+TU_DEBUG=gmem alone was wrong with patches 0001-0007 (v136, 1080x2376, bins of
+1152x1216), but the kernel, the renderer and the size of the screen have
+changed since, too, and it was not tried again. For that comparison:
+
+  noresolvecntl  does not write the register, also not with resolvecntl
+
+resolvecntl and resolvefull mean the same as in patch 0008.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -936,6 +936,15 @@
+    bool force_lrz_dis;
+ };
+ 
++/* a8xx parts that split GMEM over several slices: tile_align_w is 32 pixels
++ * per slice.
++ */
++static bool
++tu8_has_sliced_gmem(const struct tu_physical_device *phys_dev)
++{
++   return phys_dev->info->chip == A8XX && phys_dev->info->tile_align_w > 32;
++}
++
+ /* Registers of the a8xx resolve engine and of the bin offsets that nothing
+  * else in this driver writes: it runs with what the previous context left.
+  * Each group is a separate debug option, to find out which one matters.
+@@ -943,12 +952,18 @@
+ static void
+ tu8_emit_leftover_regs(struct tu_cs *cs, uint32_t bin_w, uint32_t bin_h)
+ {
+-   if (TU_DEBUG(RESOLVE_CNTL)) {
+-      tu_cs_emit_pkt4(cs, 0x88e6, 1); /* RB_RESOLVE_GMEM_BUFFER_CNTL */
+-      tu_cs_emit(cs, 0);
+-   } else if (TU_DEBUG(RESOLVE_FULL)) {
++   /* RB_RESOLVE_GMEM_BUFFER_CNTL. Sliced GMEM gets FULL_IN_GMEM = 0 before
++    * every bin (bin_w is 0 for sysmem). TU_DEBUG=noresolvecntl leaves the
++    * register alone, to compare.
++    */
++   if (TU_DEBUG(RESOLVE_FULL) && !TU_DEBUG(RESOLVE_CNTL)) {
+       tu_cs_emit_pkt4(cs, 0x88e6, 1);
+       tu_cs_emit(cs, bin_w ? 1 : 0); /* FULL_IN_GMEM */
++   } else if (!TU_DEBUG(NO_RESOLVE_CNTL) &&
++              (TU_DEBUG(RESOLVE_CNTL) ||
++               (bin_w && tu8_has_sliced_gmem(cs->device->physical_device)))) {
++      tu_cs_emit_pkt4(cs, 0x88e6, 1);
++      tu_cs_emit(cs, 0);
+    }
+ 
+    if (TU_DEBUG(RESOLVE_DIM)) {
+@@ -1480,12 +1495,13 @@
+    /* a8xx parts that split GMEM over several slices (tile_align_w is 32 pixels
+     * per slice): on A830 with kgsl a window that takes two bins comes out with
+     * the second bin on top of the first one, and every third 32 pixel column
+-    * from the wrong place. Until that is understood render straight to memory.
++    * from the wrong place. TU_DEBUG=gmem,resolvecntl drew the UI there without
++    * that, but some text came out garbled now and then, and it is not known yet
++    * whether GMEM is to blame. Until that is understood render straight to memory.
+     * Everything below only weighs speed, so nothing after this may pick GMEM.
+     * TU_DEBUG=gmem, above, still does, for the test (gpu-hello, tiles.gmem).
+     */
+-   if (fd_dev_gen(&cmd->device->physical_device->dev_id) == 8 &&
+-       cmd->device->physical_device->info->tile_align_w > 32) {
++   if (tu8_has_sliced_gmem(cmd->device->physical_device)) {
+       cmd->state.rp.gmem_disable_reason = "GMEM is broken on multi-slice a8xx";
+       return true;
+    }
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -66,6 +66,7 @@
+    { "storesync", TU_DEBUG_STORE_SYNC },
+    { "plainstore", TU_DEBUG_PLAIN_STORE },
+    { "resolvefull", TU_DEBUG_RESOLVE_FULL },
++   { "noresolvecntl", TU_DEBUG_NO_RESOLVE_CNTL },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -84,6 +84,7 @@
+    TU_DEBUG_STORE_SYNC               = BITFIELD64_BIT(44),
+    TU_DEBUG_PLAIN_STORE              = BITFIELD64_BIT(45),
+    TU_DEBUG_RESOLVE_FULL             = BITFIELD64_BIT(46),
++   TU_DEBUG_NO_RESOLVE_CNTL          = BITFIELD64_BIT(47),
+ };
+ 
+ struct tu_env {

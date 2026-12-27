@@ -114,7 +114,7 @@ internal fun askGpuDebug() {
   AppState.ask(
     "GPU 直通驱动的调试选项", engine.gpuDebug(), "比如 sysmem",
     "画面花、卡死时按别人的要求填，平时留空。几个词用逗号隔开，写进 TU_DEBUG。对所有开了 GPU 直通的虚拟手机和「${GpuCheck.TITLE}」生效，下次开机起。\n\n" +
-      "从 v171 起，Adreno 830（骁龙 8 至尊版）默认分块渲染。画面错位、缺块时填 sysmem，就和以前一样不分块。以前填的 gmem,resolvecntl 还能用，和现在的默认一样，可以清空。",
+      "Adreno 830（骁龙 8 至尊版）留空时不分块，直接画到内存。填 gmem,resolvecntl 是强制分块，v170 上有人这样用时看到个别字偶尔花掉，是不是它引起的还没查清。看到花字、错位就换成 sysmem，用同样的应用比一比。",
   ) {
     val v = GpuPass.debug(it)
     if (v == null) AppState.host.toast("只能写小写字母、数字、下划线，用逗号隔开") else engine.setGpuDebug(v)
