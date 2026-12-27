@@ -1000,7 +1000,9 @@ public class RomTrialEngineTest {
       until("到桌面", () -> e.booted());
       pass(30_000);
       until("别的照常", () -> typed().contains("KSU_LOADED"));
-      assertEquals(!on, typed().contains("==自动诊断=="));
+      // 发出去了，假内核记下来还要一会儿（机器忙的时候赶不上）：钟停在这里等它，不往前走
+      if (on) assertFalse(typed().contains("==自动诊断=="));
+      else until("关掉开关：30 秒以内就做", () -> typed().contains("==自动诊断=="));
       until("诊断", () -> {  // 测试里的钟走得比真的快，头一次可能赶上 KernelSU 还没装完：第二次时补做
         pass(5000);
         return typed().contains("==自动诊断==");
