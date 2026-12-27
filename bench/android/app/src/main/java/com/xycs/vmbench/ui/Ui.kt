@@ -26,9 +26,9 @@ sealed interface Route {
   data object Preparing : Route
   /** 新建虚拟手机（名字、系统、引擎、Root、硬件摘要合在一页） */
   data object NewSystem : Route
-  /** 新建时「调整」硬件（草稿） */
+  /** 和 NewSystem 是同一页（硬件直接在那一页选） */
   data object NewHardware : Route
-  /** 新建 → 更多设置（Root、屏幕、机型、运行方式）。现在先指到「调整硬件」 */
+  /** 和 NewSystem 是同一页（更多设置就地展开） */
   data object NewMore : Route
   /** 详情：运行中 / 已关机 / 开机中 / 开机失败，页面里按状态分 */
   data class Detail(override val id: String) : VmRoute

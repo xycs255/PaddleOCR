@@ -47,7 +47,7 @@ fun AppSettingsScreen() {
       }
     }
     item("run") {
-      Column {
+      Column(Modifier.padding(bottom = 12.dp)) {
         SectionTitle("运行方式", hint = "所有虚拟手机共用")
         RunModeCards(null)
       }
