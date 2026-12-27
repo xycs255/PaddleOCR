@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.view.View
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -328,7 +329,7 @@ class DevTableTest {
     assertTrue("不是厂商系统，没有这一页", all.none { it.title == "App 自己改的地方" })
     assertEquals(listOf(Route.Adapt(c.id)), settingsIndex(c, true).find("停用名单").filter { it.title == "App 自己改的地方" }.map { it.route })
     c.net = false
-    assertTrue("没开上网，那几行也没有", settingsIndex(c).none { it.at.startsWith("net/link") || it.at == VmAt.WIFI })
+    assertTrue("没开上网，那几行也没有", settingsIndex(c).none { it.at.startsWith("net/link") || it.at == VmAt.SSID })
     c.net = true
     assertEquals(emptyList<Hit>(), all.find("洗衣机"))
     assertEquals(emptyList<Hit>(), all.find("  "))
@@ -387,6 +388,33 @@ class DevTableTest {
       lay()
       val title = when (h.at) { RUN_AT -> "快速模式"; "look/look" -> "主题色"; "ask/sensors" -> "传感器"; else -> DEV.firstNotNullOfOrNull { s -> s.rows.firstOrNull { s.route == h.route && s.at(it) == h.at }?.let(s::name) } ?: h.title }
       runCatching { waitSeen(title) }.onFailure { bad += "${h.where}「${h.title}」→ ${h.at}" }
+    }
+    assertEquals(bad.joinToString("\n"), 0, bad.size)
+  }
+
+  /** 这台的设置里的也一样，还真的闪了。Wi-Fi 那几行要等后台读完才有；用以太网时没有名字、计费这两行，闪「联网方式」 */
+  @Test fun everyHitInVmSettingsFlashesItsRow() {
+    val names = mapOf("屏幕刷新率" to "刷新率", "换系统" to "系统", "Wi-Fi 名字和密码" to "Wi-Fi 名字")
+    val bad = ArrayList<String>()
+    val wash = Pal(false).violetWash.toArgb()
+    fun washed(): Int {
+      val b = Bitmap.createBitmap(a.resources.configuration.screenWidthDp * 2, a.resources.configuration.screenHeightDp * 2, Bitmap.Config.ARGB_8888)
+      root.draw(Canvas(b))
+      return (0 until b.height step 6).count { b.getPixel(30, it) == wash } * 6
+    }
+    for (eth in listOf(false, true)) {
+      store.editWifi(c) { it.mode = if (eth) WifiSet.ETH else WifiSet.AUTO }
+      for (h in settingsIndex(c)) {
+        if ('/' !in h.at || h.route != Route.VmSettings(c.id) || eth && !h.at.startsWith("net/")) continue
+        go(Route.AppSettings)
+        AppState.jump(h.route, h.at)
+        val title = if (eth && h.at in listOf(VmAt.SSID, VmAt.METER)) "联网方式" else names[h.title] ?: h.title
+        runCatching {
+          waitSeen(title)
+          val n = washed()
+          assertTrue("闪了 $n 像素高", n >= 48 && (n < 300 || !h.at.startsWith("net/")))
+        }.onFailure { bad += "「${h.title}」→ ${h.at}${if (eth) "（以太网）" else ""}：${it.message!!.take(60)}" }
+      }
     }
     assertEquals(bad.joinToString("\n"), 0, bad.size)
   }

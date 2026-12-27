@@ -5593,12 +5593,13 @@ public final class VmEngine {
 
   volatile WifiAt wifiAt;
 
-  /** 开着时改过、下次开机才用的 Wi-Fi 设置：写成几个字；没改是空串。按流量计费当场就改，不算 */
+  /** 开着时改过、下次开机才用的 Wi-Fi 设置：写成几个字；没改是空串。按流量计费当场就改，不算。这次因为老连不上用了以太网、点过「再试一次」的也算 */
   String wifiStale(VmConfig c) {
     WifiAt at = wifiAt;
     WifiSet now = c.wifi;
     if (at == null || now == null || !isRunning(c) || !c.id.equals(at.vm) || !c.after().net) return "";
     if (at.on(now) != at.on(at.set)) return at.on(now) ? "联网方式 Wi-Fi" : "联网方式 以太网";
+    if (at.on(now) && at.set.gaveUp(appCode()) && !now.gaveUp(appCode())) return "再试一次 Wi-Fi";
     return !at.on(now) || now.sameNet(at.set) ? "" : now.ssid.equals(at.set.ssid) ? "Wi-Fi 密码" : "Wi-Fi 名字";
   }
 
@@ -5606,7 +5607,7 @@ public final class VmEngine {
   void wifiUndo(VmConfig c) {
     WifiAt at = wifiAt;
     if (at == null || wifiStale(c).isEmpty()) return;
-    store.editWifi(c, w -> w.back(at.set));
+    store.editWifi(c, w -> w.back(at.set, appCode()));
     changed();
   }
 

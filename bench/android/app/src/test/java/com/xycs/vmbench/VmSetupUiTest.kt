@@ -295,6 +295,31 @@ class VmSetupUiTest {
     assertEquals(VmConfig(c.id, c.dir).sensors, c.sensors)
   }
 
+  /** 开着时换一套编号（连 Wi-Fi 名字一起换）：不等引擎来消息，那一条当场就滑出来；撤销两样都换回去 */
+  @Test fun renewingNumbersShowsTheBarAtOnce() {
+    boot()
+    set("bootIdVm", c.id)
+    set("bootId", c.ident!!.copy())
+    engine.wifiAt = VmEngine.WifiAt(c.id, store.wifi(c).copy(), true, 0)
+    try {
+      val (name, mac) = c.wifi.ssid to c.ident!!.get(Identity.Field.MAC)
+      show(Route.Detail(c.id), Route.DeviceInfo(c.id))
+      for (i in 0 until 200) if ("换一套编号" !in text()) { Thread.sleep(10); idle(1); tall() }  // 厂商不厂商在后台读
+      not("撤销")
+      tap("换一套编号")
+      AppState.dialog!!.let { d -> AppState.dialog = null; d.onConfirm("") }
+      for (i in 0 until 200) if ("撤销" !in text()) { Thread.sleep(10); idle(1); tall() }
+      has("手机信息、Wi-Fi 名字", "重启后生效")
+      assertTrue(c.wifi.ssid != name && c.ident!!.get(Identity.Field.MAC) != mac)
+      tap("撤销")
+      for (i in 0 until 200) if ("撤销" in text()) { Thread.sleep(10); idle(1); tall() }
+      not("撤销")
+      assertEquals(name + mac, c.wifi.ssid + c.ident!!.get(Identity.Field.MAC))
+    } finally {
+      engine.wifiAt = null
+    }
+  }
+
   /** 换系统和数据那几样开着时不能点，写着先关机；顶上点着能跳；去别的页回来还在原处 */
   @Test fun groupsJumpsAndComingBack() {
     boot()

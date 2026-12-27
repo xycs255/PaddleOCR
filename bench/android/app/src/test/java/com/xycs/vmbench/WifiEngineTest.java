@@ -186,6 +186,32 @@ public class WifiEngineTest {
     assertEquals("关了机就没有等着这回事", "", e.wifiStale(c));
   }
 
+  /** 老连不上、这次用了以太网：开着时点「再试一次」，也算要重启才生效的；撤销就把那笔账放回去 */
+  @Test public void tryingAgainWhileRunningWaitsToo() throws Exception {
+    int ver = RuntimeEnvironment.getApplication().getPackageManager().getPackageInfo(RuntimeEnvironment.getApplication().getPackageName(), 0).versionCode;
+    store.editWifi(c, w -> w.failed("虚拟机里没有连上它", ver, true));
+    kernelIs("echo sys.boot_completed=1\nwhile [ ! -f " + lib + "/go ]; do sleep 0.05; done\nexit 0");
+    e.start(c);
+    for (int i = 0; i < 1500 && !e.booted(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue(e.booted());
+    assertFalse(cmd(1).toString(), cmd(1).toString().contains("wifi=1"));
+    assertTrue(e.wifiGaveUp(c));
+    assertEquals("", e.wifiStale(c));
+    store.editWifi(c, WifiSet::again);
+    assertEquals("再试一次 Wi-Fi", e.wifiStale(c));
+    e.wifiUndo(c);
+    assertEquals("", e.wifiStale(c));
+    assertTrue(e.wifiGaveUp(c) && disk().lost && disk().why.equals("虚拟机里没有连上它"));
+    e.forceStop();
+    for (int i = 0; i < 1500 && e.running(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+  }
+
   /** 带着 Wi-Fi 死在桌面之前：下一次先不带；再一次还这样，以后就用以太网 */
   @Test public void dyingBeforeTheDesktopLeavesItOutNextTime() throws Exception {
     kernelIs("echo '[    1.0] init: init first stage started!'\n[ $n = 1 ] && exit 1\necho sys.boot_completed=1\nexit 0");

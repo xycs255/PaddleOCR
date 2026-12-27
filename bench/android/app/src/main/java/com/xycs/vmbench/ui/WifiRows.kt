@@ -39,20 +39,22 @@ internal fun WifiSection(c: VmConfig, net: Boolean) {
     rev++
     AppState.refresh()  // 底部那条「重启后生效」也要跟着变
   }
-  Column(Modifier.flash("net/wifi")) {
+  // 用以太网时名字、计费这几行不在：搜到它们跳过来，闪「联网方式」
+  val link = Modifier.flash("net/link").let { if (f.on) it else it.flash("net/ssid").flash("net/meter") }
+  Column {
     HwTitle(Ic.Wifi, "Wi-Fi", null, small = true)
     ListGroup {
       ListRow(
-        "联网方式", if (f.can) null else "安卓 10 只能用以太网", value = if (f.on) "Wi-Fi" else "以太网", chevron = f.can, divider = f.on, modifier = Modifier.flash("net/link"),
+        "联网方式", if (f.can) null else "安卓 10 只能用以太网", value = if (f.on) "Wi-Fi" else "以太网", chevron = f.can, divider = f.on, modifier = link,
         onClick = if (f.can) ({ chooseLink(f, edit) }) else null,
       )
       if (f.on) {
-        ListRow("Wi-Fi 名字", value = f.set.ssid, chevron = true, onClick = { askWifi("Wi-Fi 名字", f.set.ssid, NAME_NOTE, WifiSet::badName) { s -> edit { rename(it) { w -> w.ssid = s } } } })
+        ListRow("Wi-Fi 名字", value = f.set.ssid, chevron = true, modifier = Modifier.flash("net/ssid"), onClick = { askWifi("Wi-Fi 名字", f.set.ssid, NAME_NOTE, WifiSet::badName) { s -> edit { rename(it) { w -> w.ssid = s } } } })
         ListRow(
           "密码", if (plain) f.set.pass else "••••••••", trailing = { SideLink(if (plain) "藏起来" else "显示", { plain = !plain }) },
           onClick = { askWifi("Wi-Fi 密码", f.set.pass, "8 到 63 位的字母、数字或符号。虚拟机会自己连，平时用不到。", WifiSet::badPass) { s -> edit { rename(it) { w -> w.pass = s } } } },
         )
-        ListRow("按流量计费", METER_SUB[f.set.meter], value = METER_NAMES[f.set.meter], chevron = true, divider = false, onClick = { chooseMeter(c, f.set.meter, edit) })
+        ListRow("按流量计费", METER_SUB[f.set.meter], value = METER_NAMES[f.set.meter], chevron = true, divider = false, modifier = Modifier.flash("net/meter"), onClick = { chooseMeter(c, f.set.meter, edit) })
       }
     }
     if (f.say.isNotEmpty()) Txt(

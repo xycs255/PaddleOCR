@@ -40,6 +40,7 @@ fun DeviceInfoScreen(c: VmConfig) {
     if (x.resetIds && listOf(Identity.Field.SERIAL, Identity.Field.MAC).all { was.get(it) != x.get(it) }) c.wifi = store.newWifi(c, c.wifi)
     c.save()
     rev++
+    AppState.refresh()  // 底部那条「重启后生效」也要当场跟着变
   }
   val x = rev.let { c.ident ?: Identity.legacy(c.id) }
   AppPage(header = { BackHeader("手机信息", sub = "应用看到的是什么手机，你说了算", who = c.name) }, float = { PendingBar(c) }) {

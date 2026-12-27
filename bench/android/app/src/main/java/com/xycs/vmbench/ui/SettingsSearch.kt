@@ -47,7 +47,8 @@ internal object VmAt {
   const val SELINUX = "sys/selinux"
   const val NET = "net/net"
   const val LINK = "net/link"
-  const val WIFI = "net/wifi"
+  const val SSID = "net/ssid"
+  const val METER = "net/meter"
   const val AUTO_BOOT = "net/boot"
   const val ENTER = "net/enter"
   const val ADB = "net"
@@ -78,8 +79,8 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm("上网", "网络 wifi 联网 断网", VmAt.NET)
     if (c.after().net) {
       vm("联网方式", "wifi wi-fi 以太网 网卡 模拟", VmAt.LINK)
-      vm("Wi-Fi 名字和密码", "wifi ssid 热点 改名", VmAt.WIFI)
-      vm("按流量计费", "wifi wi-fi 移动数据 省流量 计费", VmAt.WIFI)
+      vm("Wi-Fi 名字和密码", "wifi ssid 热点 改名", VmAt.SSID)
+      vm("按流量计费", "wifi wi-fi 移动数据 省流量 计费", VmAt.METER)
     }
     vm("打开 App 时自动开机", "自启动 开机", VmAt.AUTO_BOOT)
     vm("开好后进入画面", "自动进入", VmAt.ENTER)
