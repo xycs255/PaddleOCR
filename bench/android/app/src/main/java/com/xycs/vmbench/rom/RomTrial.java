@@ -67,6 +67,8 @@ public final class RomTrial {
     public final boolean system;
     /** 不怪它的整机原因，没有是 null */
     public String machine;
+    /** 占着桌面位置的开机引导：不用改系统，用户点一下就能跳过。不算进好坏的比较 */
+    public boolean guide;
     public int n = 1;
 
     public Crash(String proc, String pkg, String cls, String what, String say, boolean system, String machine) {
@@ -130,7 +132,7 @@ public final class RomTrial {
     /** 几处不同的崩溃，不算整机原因的和系统服务自己的（那个另外数） */
     int spots() {
       int k = owed;
-      for (Crash c : crashes) if (c.machine == null && !c.system) k++;
+      for (Crash c : crashes) if (c.machine == null && !c.system && !c.guide) k++;
       return k;
     }
 
@@ -197,8 +199,33 @@ public final class RomTrial {
   public static final class Known {
     public String plan = "";
     public final Set<String> typed = new HashSet<>(), home = new HashSet<>(), own = new HashSet<>();
+    /** 正占着桌面位置的开机引导，不在 {@link #home} 里：它崩了不是桌面崩了。一样不能停 */
+    public final Set<String> guide = new HashSet<>();
     /** 在虚拟机里问到过桌面、输入法和装了哪些应用。没问到时按 {@link #GUARD_WORD} 猜 */
     public boolean asked;
+
+    /** 不能动的：桌面、输入法、开机引导 */
+    Set<String> keep() {
+      Set<String> s = new HashSet<>(home);
+      s.addAll(guide);
+      return s;
+    }
+  }
+
+  // ---- 开机引导 ----
+
+  /** 在哪点。界面上搬了地方，这里也要改 */
+  public static final String SKIP_AT = "这台的「设置 → 系统 → 跳过开机引导」";
+  private static final Pattern GUIDE = Pattern.compile("(?i)setup(?:wizard|guide)?(?:\\..*)?$|setupwizard|startupguide|provision|\\boobe|bootreg|bootwizard|\\bwizard");
+
+  /** 包名像不像开机引导。只用在占着桌面位置的那个上，或者反复崩的时候决定要不要去问 */
+  public static boolean guideName(String pkg) {
+    return GUIDE.matcher(pkg).find();
+  }
+
+  /** 是引导的记上。日志里认出来的（谁占着桌面位置）RomWhy 已经记过了 */
+  private static void mark(Boot b, Known k) {
+    for (Crash c : b.crashes) c.guide |= k.guide.contains(base(c.proc));
   }
 
   /** 看这次开机，有哪些值得试：症状够不够、能不能动。seen = 上一次开机（不是这一次）里崩过的 */
@@ -209,9 +236,9 @@ public final class RomTrial {
       if (b.still(a) && !k.typed.contains(r[2]) && !already(k.plan, a)) l.put(a, "指到一个没有的文件，程序打不开它就退出");
     }
     for (Crash c : b.crashes) {
-      if (c.machine != null || c.system || c.cls.isEmpty() || c.n < 2 && !seen.contains(c.key())) continue;
+      if (c.machine != null || c.system || c.guide || c.cls.isEmpty() || c.n < 2 && !seen.contains(c.key())) continue;
       Act a = Act.stop(c.pkg, c.cls);
-      if (!allowed(a) || guarded(c.pkg, c.cls, k.home) || k.own.contains(c.pkg) || already(k.plan, a)) continue;
+      if (!allowed(a) || guarded(c.pkg, c.cls, k.keep()) || k.own.contains(c.pkg) || already(k.plan, a)) continue;
       l.put(a, (c.n < 2 ? "连着两次开机一起来就崩：" : "一起来就崩，这次 " + c.n + " 回：") + c.say);
     }
     return l;
@@ -230,6 +257,7 @@ public final class RomTrial {
    */
   public static int observe(RomAdapt a, Boot b, Known k, boolean full) {
     if (!b.read()) return 0;  // 什么也看不出来，上次的症状也留着
+    mark(b, k);
     synchronized (a) {
       for (Item i : a.on()) if (!i.fresh) proof(i, b, full);  // 这次开着的时候才停的：日志里那几次崩溃在停它以前
       int n = 0;
@@ -412,7 +440,7 @@ public final class RomTrial {
   private void recheck() {
     for (Item i : adapt.both()) {
       boolean own = known.own.contains(i.act.pkg());
-      if (!i.act.kind.equals(Act.STOP) || i.byUser || !own && !guarded(i.act.pkg(), i.act.cls(), known.home)) continue;
+      if (!i.act.kind.equals(Act.STOP) || i.byUser || !own && !guarded(i.act.pkg(), i.act.cls(), known.keep())) continue;
       adapt.state(i, State.HINT, own ? "撤掉了：是你自己装的应用" : "撤掉了：是桌面、输入法这类不能停的");
       fresh.remove(i);
       base.owed++;
@@ -427,6 +455,7 @@ public final class RomTrial {
    */
   public synchronized Step judge(Boot b) {
     if (end != null) return end;
+    mark(b, known);
     tries++;
     killed = 0;
     adapt.broke = 0;
@@ -474,6 +503,7 @@ public final class RomTrial {
   /** 到桌面满 {@link #LAST_MS}，或者看的中间虚拟机停了 */
   public synchronized Step settle(Boot b) {
     if (end != null) return end;
+    mark(b, known);
     boolean back = false;
     recheck();
     for (Item i : fresh) {
@@ -534,6 +564,10 @@ public final class RomTrial {
     if (b.sysDied > 0) l.add("系统服务重来过 " + b.sysDied + " 次");
     for (Crash c : b.crashes) {
       if (c.machine != null || c.system) continue;
+      if (c.guide) {
+        if (c.n >= 2) l.add("开机引导 " + c.proc + " 自己崩了 " + c.n + " 次，卡在引导里（不用改系统，在" + SKIP_AT + "跳过）");
+        continue;
+      }
       if (core(c.proc, known) || c.n >= 3) l.add(c.proc + " 崩了 " + c.n + " 次");
     }
     if (!b.machines().isEmpty()) l.add("虚拟机的缺口：" + b.machines());

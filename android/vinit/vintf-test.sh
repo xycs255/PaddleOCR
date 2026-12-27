@@ -85,8 +85,8 @@ PY
     B='{0x2e60c, 0x52800100, 0x52800000}'
     mut none "$B" "$B"
     mut from "$B" '{0x2e60c, 0x52800120, 0x52800000}' & mut to "$B" '{0x2e60c, 0x52800100, 0x52800020}' &
-    mut jump '0x54000205, 0x14000010' '0x54000205, 0x1400000f' & mut rom 'if (rom_on && !(cmdline_get("vm.hwc.bright"' 'if (!(cmdline_get("vm.hwc.bright"' &
-    mut never 'if (rom_on && !(cmdline_get("vm.hwc.bright"' 'if (rom_on && (cmdline_get("vm.hwc.bright"' & mut switch '!strcmp(v, "0"))) want |= HWC_WANT_BRIGHT' "v[0] == '0')) want |= HWC_WANT_BRIGHT" &
+    mut jump '0x54000205, 0x14000010' '0x54000205, 0x1400000f' & mut rom 'if (rom_on && !rom_std && !(cmdline_get("vm.hwc.bright"' 'if (!(cmdline_get("vm.hwc.bright"' &
+    mut never 'if (rom_on && !rom_std && !(cmdline_get("vm.hwc.bright"' 'if (rom_on && !rom_std && (cmdline_get("vm.hwc.bright"' & mut switch '!strcmp(v, "0"))) want |= HWC_WANT_BRIGHT' "v[0] == '0')) want |= HWC_WANT_BRIGHT" &
     mut skip3 'k < HWC_KINDS' 'k < 3' 1 & mut patch3 'k < HWC_KINDS' 'k < 3' 2 & mut ok3 'k < HWC_KINDS' 'k < 3' 3 &
     n=0; for p in $(jobs -p); do wait "$p" || exit 1; n=$((n + 1)); done
     echo "  ok   亮度的 $n 种写坏的都抓得到"

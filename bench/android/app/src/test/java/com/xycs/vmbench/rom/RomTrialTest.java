@@ -713,4 +713,17 @@ public class RomTrialTest {
     b.fix("prop:x.y", true);
     assertTrue(RomAdapt.of(b.text(), "rom1", 163).skipped().isEmpty());
   }
+
+  /** 开机引导自己崩：不当成要改系统，也不算变好变差；最后说在哪跳过 */
+  @Test public void aCrashingGuideIsNotAReasonToChangeTheSystem() {
+    k.guide.add("com.meizu.setup");
+    Boot b = boot(8, true, "com.meizu.setup com.meizu.setup.GuideService");
+    begin().boot();
+    assertEquals(Do.WATCH, t.judge(b).go);
+    assertTrue(a.all().isEmpty());
+    assertTrue(b.crashes.get(0).guide && b.spots() == 0);
+    Step s = t.settle(boot(8, true, "com.meizu.setup com.meizu.setup.GuideService"));
+    assertEquals(Do.END, s.go);
+    assertTrue(s.text, s.text.contains("开机引导 com.meizu.setup 自己崩了 2 次") && s.text.contains(RomTrial.SKIP_AT));
+  }
 }

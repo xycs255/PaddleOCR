@@ -104,16 +104,18 @@
 - **测试进程中途退出（退出码 10）**：找到一种原因（2026-12-26）：engine 说「没在开着」以后，虚拟机线程还要存日志、发通知，测试先收了场它就崩，后面的测试全没跑，而「失败」还是 0。凡是开假虚拟机的测试都要带 `VmDone` 这条规则。12-25 那次 `MemGiveTest.aKnockDuringBootWaits` 先卡了 114 秒，卡住的原因仍不清楚。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
 - **SELinux 严格**（每台自己选，默认宽容；没在手机上跑过，见 `android/README.md`）：vinit 加了新的盖文件、节点、程序，或者让别的域去做新的事，都要想严格时会不会被拦，跑一遍 `android/vinit/sel-test.sh`（放行、拒绝两边都加一行）。`/postinstall` 里加程序要写进 `sel.h` 的 `SEL_PROGS`。规则写在 `sel/gen.py`，生成 `vm.cil`；不给 `shell`、`untrusted_app` 加规则。
-- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包，v171 起也收「标准布局」的，后一种没在真机上试过；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；PLR110（一加 Ace 6T）的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
+- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包，v171 起也收「标准布局」的，后一种在真机上只进到过开机引导；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；PLR110（一加 Ace 6T）的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan`，三栏和报告画在 `RomCheckScreen.kt`，v168 起没有单独的页，就在导入页（`ImportScreen.kt`）里。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
   - 我们缺什么写在 `RomKnow.GAPS` 一张表（v166）：哪一栏、缺了会怎样、我们怎么办、依据（只有三种写法）。写「已经补上」要真有那一行：`RomNeeds` 的「处理了」由 `RomNeedsTest` 对着开机清单查，加一条就要填对应的行。「补不了」的一栏不单为它拦导入（`RomSlot.TOLD`），但结果至少是黄，文字里也不写能不能导入，那只由最上面一句说；按版本认的要加上是哪家的，原版没碰到过的不说；表里有的接口，`hal.known`、`hal.refs` 不再重复说。
   - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
   - 导入：`RomSlot` 判断能不能导入，并把包里的事实写成系统目录里的 `ROM` 文件；开机要的挂载清单（`/rom/plan`，格式见 `android/vinit/rom.h`）每次开机由它现拼，所以改做法不用让用户重新导入。绝不能给厂商系统写 `API` 文件，那表示自带 vendor。
-  - **两种布局**，按分区认、不按牌子（`RomSlot.oplus()`）：有 `my_*` 的是一加、OPPO、realme；系统这边只有 system、system_ext、product 的是标准布局（v171，还没有在手机上开到过桌面）。清单第二行 `layout standard` 告诉 vinit（`rom_std`），只给 OPLUS 的动词在它后面会让整份清单作废。
+  - **两种布局**，按分区认、不按牌子（`RomSlot.oplus()`）：有 `my_*` 的是一加、OPPO、realme；系统这边只有 system、system_ext、product 的是标准布局（v171；魅族 22 的 Flyme 在手机上进到过开机引导，还没有到过桌面）。清单第二行 `layout standard` 告诉 vinit（`rom_std`），只给 OPLUS 的动词在它后面会让整份清单作废。
     - 写死给 OPLUS 的东西（`com.oplus.*`、`my_*`、`oplus-feature`、它自己的设置和属性）只能放在 `oplus()` 或 `!rom_std` 后面；`SystemImport.maker()`、`isMaker`、`rom != null` 是「任何厂商系统」，别拿来当「是一加」。
     - 属性：一加写 `my_company/build.prop`，标准布局接在 `/product/etc/build.prop` 后面。AOSP 13–16 的 init 最后读 product，读完才一起设。停用组件都用安卓自己的 `component-override`，标准布局放 `/product/etc/sysconfig/com.vm.*.xml`，vinit 只许这个名字。
+    - **在标准布局上删功能声明会让厂商程序崩**：vinit 在 /vendor 里写 `unavailable-feature`，标准布局真的删得掉，对应的管理器就是 null，厂商的程序不检查就用（v171：指纹没了，Flyme 的开机引导反复崩）。一加的常常删不掉，所以在一加上没事不能说明别家没事。要「没有硬件」，先想能不能留着声明、让服务答「一个都没有」；指纹就是这样（`rom.h` 的 `rom_keeps_fp`，`vm.rom.fp=0` 退回）。蓝牙只能删，碰它就崩、又没用的服务写进 `RomSlot.STANDARD_OFF`（要有真机日志，`RomFixes` 里写来由）。
+      指纹 HAL 和它的 VINTF 声明要一起留着；它不空转靠的是渲染器接住 `fingerprintlisten` 不断开（`vmgfx.cpp` 的 `isQemudService`），别把那一条去掉。
     - 一加的清单一个字都不能因为别家变：`RomPlanOldTest` 拿 v170 的存样逐字比。真要改一加的，先改代码，看清楚差在哪，再更新 `src/test/resources/rom/v170/`。
   - 新认一家：先看它是不是标准布局。不是的（小米 `mi_ext`、三星 `prism` / `optics`、传音 `tr_*`、不认识的分区）现在由 `RomSlot.other` 拦下并说为什么；要做就改它和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `holes` / `why`），再看 `HANDLED`（哪些「要处理」不拦着导入），然后查它的 init 最后读哪份属性文件。没有真机日志不要写 `BOOTED`。
   - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。`persist.sys.*` 写在清单里也管用，不会被 /data 里存的盖掉，除非系统自己 `setprop` 过。加属性前先对一遍，写了没用是最容易犯的错。
@@ -144,6 +146,10 @@
     - 先存 `adapt.json` 再 `pm disable`。`pm` 记的留在 /data 里，所以记在 `RomAdapt.live`，下次到桌面由 `CrashWatch.clean` 清回默认；新加别的「开着就改 /data」的做法也要这样能收回来。
     - 刚停的（`RomAdapt.fresh`）头一次从头开没到桌面，归在「学到的改动」那一档里先放回；到桌面后两分钟里系统界面、桌面反复崩也放回。
     - 收日志的 logcat 一直开着，只许收 events、crash 两份：标签是在 logcat 自己那边筛的，收 main、system 等于把全部日志都搬一遍。
+  - **跳过开机引导**（`SkipGuide.java`，v172，没在手机上跑过）：每台的「设置 → 系统」里，任何系统都能用，只由用户自己点。先问（`look`）再判断（`plan`）再做；做以前重新问一遍，和说明里写的不一样就不做。只停引导占着桌面位置的界面，改以前的样子先记进 `/data/.vm-guide`，每一步失败都放回。
+    - 绝不能用它绕过恢复出厂保护、激活锁、账号锁：看到一点样子就不做，宁可错认。`LOCKED` 的名字认不全，见到新的就加，并在 `SkipGuideTest` 两边都加一行。
+    - 引导不算桌面：`Known.guide` 和 `Known.home` 分开，不停它（`Known.keep`），它崩了不算系统变差，也不当成要改系统。按名字认引导（`RomTrial.guideName`）只能用在占着桌面位置的包上，或者用来决定要不要去问。
+    - 改了那一行在界面上的位置，`RomTrial.SKIP_AT` 一起改。
   - **不在虚拟机里错开开机启动**，理由和数据在 `android/README.md` v169。要做先看 `diag-starts.txt` 里「谁要的」。
 - **系统文件直接映射**（v164，开发与测试 → 内存，`directMap`，默认 0，没在手机上跑过）：App 把常用的系统文件从镜像里解开、对齐，写成系统目录里的 `direct.bin`（一个系统最多 1.5 GB），内核用 `um_direct=1|2 um_direct_store=路径` 从手机存储直接映射。挑什么在 `rom/DirectPick`，写和核对在 `rom/DirectBuild`、`rom/DirectStore`，什么时候做、开机带不带在 `DirectMap`；电脑上用 `tools/DirectCli.java` 跑同一份。
   - 绝不能读到错的内容：镜像文件的大小、时间、inode 对不上就整份不用；任何一步不对都不带参数，照老路开机。只有直接只读挂上的盘标「可靠」，APEX 不标。

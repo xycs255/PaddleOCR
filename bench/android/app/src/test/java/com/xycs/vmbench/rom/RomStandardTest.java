@@ -99,9 +99,9 @@ public class RomStandardTest {
     // 没有挂的照实写；手机芯片那边的、哪个系统都有的不提
     assertEquals(Arrays.asList("/product/vm-system", "/mnt/product/vm-persist", "/logfs", "/mzlogfs"), s.all("unmounted"));
     assertTrue(item("pkg.unmounted"), item("pkg.unmounted").contains("有 4 处 App 不会挂"));
-    assertTrue(s.note(), s.note().contains("3 个分区，标准布局（还没有在手机上开到过桌面）") && s.note().contains("挂载表里没有照做的 /product/vm-system、"));
+    assertTrue(s.note(), s.note().contains("3 个分区，标准布局（在手机上只进到过开机引导，还没有到过桌面）") && s.note().contains("挂载表里没有照做的 /product/vm-system、"));
     // 结论照实说
-    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && rep.conclusion().contains("还没有在手机上开到过桌面，不保证能到桌面。") && !rep.conclusion().contains("开到过桌面，还有不好用"));
+    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && rep.conclusion().contains("在手机上只进到过开机引导，还没有到过桌面，不保证能到桌面。") && !rep.conclusion().contains("开到过桌面，还有不好用"));
     RomSlot r = RomSlot.parse(s.text());
     assertEquals(s.text(), r.text());
     assertFalse(r.oplus());
@@ -117,18 +117,21 @@ public class RomStandardTest {
         + "prop dalvik.vm.heapstartsize=16m\nprop dalvik.vm.heapgrowthlimit=256m\nprop dalvik.vm.heaptargetutilization=0.5\nprop dalvik.vm.heapminfree=8m\nprop dalvik.vm.heapmaxfree=16m\n"
         + "prop ro.kernel.watermark_scale_factor=100\nprop ro.setupwizard.mode=DISABLED\nprop ro.hwui.use_vulkan=false\nprop debug.renderengine.backend=skiaglthreaded\n"
         + "prop debug.sf.enable_hwc_vds=false\nprop ro.logd.size=4M\nprop debug.hwui.renderer=skiagl\n";
-    assertEquals("vmrom 1\nlayout standard\n" + props + "end\n", s.plan(false));
+    // 魅族的两个组件，见 RomSlot.STANDARD_OFF
+    String off = "file /product/etc/sysconfig/com.vm.components.xml <config><component-override package=\"com.meizu.earphone\"><component class=\"com.meizu.earphone.biz.devicecontrol.TWSControlService\" enabled=\"false\"/></component-override>"
+        + "<component-override package=\"com.meizu.smarthome\"><component class=\"com.meizu.smarthome.AndroidDevicesService\" enabled=\"false\"/></component-override></config>\n";
+    assertEquals("vmrom 1\nlayout standard\n" + props + off + "end\n", s.plan(false));
     String boot = s.plan(true).substring(("vmrom 1\nlayout standard\n" + props).length());
-    assertTrue(boot, boot.startsWith("prop ro.radio.noril=true\n"));
-    boot = boot.substring(boot.indexOf('\n') + 1);
+    assertTrue(boot, boot.startsWith("prop ro.radio.noril=true\n" + off));
+    boot = boot.substring(boot.indexOf(off) + off.length());
     assertTrue(boot, boot.startsWith("file /product/etc/sysconfig/com.vm.boot.xml <config><component-override package=\"com.mediatek.omacp\">") && boot.endsWith("</config>\nend\n") && boot.split("\n").length == 2);
     assertTrue(s.plan(false, true).contains("\nprop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\n"));
     for (boolean lean : new boolean[] {false, true}) for (boolean few : new boolean[] {false, true}) {
       String p = s.plan(lean, few, Collections.emptySet(), Arrays.asList("com.a.b com.a.b.C"), Arrays.asList("ro.a.b=1"));
       assertFalse(p, p.matches("(?s).*(oplus|heytap|my_|saupwk|vsoc|wallpaper|haptics|feature-off|blank |empty |bind |disk ).*"));
       assertTrue(p, p.endsWith("\nprop ro.a.b=1\nfile /product/etc/sysconfig/com.vm.adapt.xml <config><component-override package=\"com.a.b\"><component class=\"com.a.b.C\" enabled=\"false\"/></component-override></config>\nend\n"));
-      // 开发者选项里的「不带停用名单」：标准布局本来就没有那一份
-      assertEquals(s.plan(lean, few), s.plan(lean, few, Collections.singleton(RomSlot.NO_STOPS)));
+      // 开发者选项里的「不带停用名单」：只少那一行
+      assertEquals(s.plan(lean, few).replace(off, ""), s.plan(lean, few, Collections.singleton(RomSlot.NO_STOPS)));
     }
   }
 
@@ -201,7 +204,7 @@ public class RomStandardTest {
     // 一加的机型刷了标准布局的系统：不能说这个机型开到过桌面
     t.parts.put("product", new RomKit.MemFs().put("etc/build.prop", "ro.product.product.model=CPH2649\n").put("etc/sysconfig/x.xml", "<config/>"));
     good();
-    assertTrue(rep.conclusion(), rep.conclusion().contains("这种布局（系统这边只有 system、system_ext、product）还没有在手机上开到过桌面"));
+    assertTrue(rep.conclusion(), rep.conclusion().contains("这种布局（系统这边只有 system、system_ext、product）在手机上只进到过开机引导，还没有到过桌面"));
     for (String[] b : RomKnow.BOOTED) assertFalse(b[0], b[0].toLowerCase(java.util.Locale.ROOT).contains("meizu"));
   }
 

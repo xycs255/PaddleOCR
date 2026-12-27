@@ -101,6 +101,7 @@ int main(int argc, char **argv) {
     // 后面 setup_root() 里 id.h 还会在同一个 build.prop 上再绑一层，这里先自己绑一次代替
     static const char SP[] = "/product/etc/build.prop", SA[] = "/product/etc/sysconfig/com.vm.a.xml", SB[] = "/product/etc/sysconfig/com.vm.b.xml";
     if (std) {
+        rom_std = 1;
         static const char T1[] = "ro.vm.std=1\n", T2[] = "ro.vm.std=2\n";
         rom_props_std(T1, sizeof T1 - 1, "1 条");
         rom_do_file_std(SA, "<config>a</config>");
@@ -152,6 +153,8 @@ int main(int argc, char **argv) {
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
     if (std) CHECK(has("system_file", SP) && has("system_file", SA) && has("system_file", SB) && has("system_file", "/product/etc/sysconfig"), "%s", list);
+    // 标准布局留着「有指纹」：vendor 自己那份没有盖，标签也就不用改
+    if (!old) CHECK(!!strstr(list, "/android.hardware.fingerprint.xml\n") == !std && slurp(NEWROOT "/vendor/etc/permissions/android.hardware.fingerprint.xml", props, sizeof props) > 0 && !!strstr(props, "unavailable-feature") == !std, "指纹功能");
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/romsoc") && access(NEWROOT "/postinstall/romsoc", X_OK) == 0, "romsoc");

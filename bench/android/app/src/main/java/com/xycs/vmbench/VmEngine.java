@@ -2525,7 +2525,7 @@ public final class VmEngine {
         List<RomAdapt.Item> with = rom == null ? new ArrayList<>() : adaptBoot(c);
         if (with == null) return "（自己试：手机存不进去，没有开）";
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
-        if (rom != null && rom.oplus() && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
+        if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
         String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
@@ -4533,7 +4533,8 @@ public final class VmEngine {
   /** 问虚拟机：桌面和输入法是哪个包，用户自己装了什么。没问到就按名字猜 */
   private void known(RomTrial.Known k) {
     try {
-      for (String l : guest.run(ADAPT_ASK, 30_000).outText().split("\n")) {
+      String out = guest.run(ADAPT_ASK + SkipGuide.look(), 30_000).outText();
+      for (String l : out.split("\n")) {
         String p = l.length() > 2 ? l.substring(2).trim() : "";
         int cut = p.indexOf('/');
         if (cut > 0) p = p.substring(0, cut);
@@ -4542,6 +4543,14 @@ public final class VmEngine {
         else if (l.startsWith("H ") || l.startsWith("I ")) k.home.add(p);
         if (l.startsWith("H ")) k.asked = true;
       }
+      // 占着桌面位置的是开机引导：它不是桌面，真的那个另外记
+      SkipGuide.State s = SkipGuide.read(out);
+      java.util.Set<String> guides = SkipGuide.guides(s);
+      guides.retainAll(k.home);
+      if (guides.isEmpty()) return;
+      k.guide.addAll(guides);
+      k.home.removeAll(guides);
+      k.home.addAll(SkipGuide.desks(s));
     } catch (Exception e) {
       note("自己试：没问到桌面和输入法是哪个，按名字认（" + e.getMessage() + "）");
     }
@@ -7340,6 +7349,82 @@ public final class VmEngine {
   public void ksuRestoreRunning() {
     if (!ksuReady()) return;
     ksuRun("恢复原厂 init_boot", true, "f=/mnt/vmshare/ksu/init_boot.img; " + FLASH_CHECK);
+  }
+
+  // ---- 跳过开机引导（SkipGuide） ----
+
+  /** 在界面线程回来。plan 是 null = 没问到，error 是原因 */
+  interface GuideAsked {
+    void got(SkipGuide.Plan plan, String error);
+  }
+
+  /** 正在问或者正在做 */
+  private volatile boolean guideBusy;
+
+  /** 这台现在不能跳过的原因，null = 可以点 */
+  String guideCannot(VmConfig c) {
+    if (!isRunning(c)) return "开机后可用";
+    if (trialBoot) return "正在自己试，等它试完";
+    if (guideBusy) return "正在做，等一下";
+    return guestBusy();
+  }
+
+  /** 问虚拟机：引导是哪个、以后的桌面是哪个、能不能跳过。什么也不改 */
+  void guideAsk(VmConfig c, GuideAsked to) {
+    guideRun(c, () -> {
+      SkipGuide.Plan p = SkipGuide.plan(guideLook());
+      ui.post(() -> to.got(p, null));
+    }, e -> to.got(null, e));
+  }
+
+  private SkipGuide.State guideLook() throws IOException {
+    return SkipGuide.read(guest.run(SkipGuide.look(), 60_000).outText());
+  }
+
+  /** 用户看过说明、点了确定。做以前重新问一遍：和说明里写的不一样了就不做 */
+  void guideGo(VmConfig c, SkipGuide.Plan said) {
+    guideRun(c, () -> {
+      SkipGuide.State s = guideLook();
+      SkipGuide.Plan p = SkipGuide.plan(s);
+      if (p.why != null || p.back != said.back || !p.off.equals(said.off) || !p.desk.equals(said.desk)) throw new IOException(p.why != null ? p.why : "它变了样子，再点一次看看");
+      GuestShell.Res r = guest.run(p.back ? SkipGuide.back(s) : SkipGuide.skip(s, p), 120_000);
+      if (r.rc != 0) throw new IOException(r.errText().isEmpty() ? "代码 " + r.rc : r.errText());
+      note(SkipGuide.TITLE + "：" + (p.back ? "放回去了，引导重新启用" : "停了 " + (p.guide.isEmpty() ? "（没有要停的）" : p.guide + " 的 " + p.off.size() + " 个界面") + "，桌面用 " + p.desk));
+      String end = p.back ? "引导放回去了" : "已经跳过";
+      if (!p.back) {
+        try {
+          Thread.sleep(3000);
+        } catch (InterruptedException ignored) {
+        }
+        SkipGuide.State now = guideLook();
+        if (!SkipGuide.desks(now).contains(now.now.substring(0, Math.max(0, now.now.indexOf('/'))))) end = "引导停了，桌面还没有出来。按一下主屏幕键试试";
+      }
+      toast(end);
+      changed();
+    }, e -> toast((said.back ? "没放回去：" : "没跳过：") + e));
+  }
+
+  private interface GuideWork {
+    void run() throws IOException;
+  }
+
+  private void guideRun(VmConfig c, GuideWork w, java.util.function.Consumer<String> bad) {
+    String no = guideCannot(c);
+    if (no != null) {
+      bad.accept(no);
+      return;
+    }
+    guideBusy = true;
+    new Thread(() -> {
+      try {
+        w.run();
+      } catch (IOException e) {
+        note(SkipGuide.TITLE + "：没做成（" + e.getMessage() + "）");
+        ui.post(() -> bad.accept(e.getMessage()));
+      } finally {
+        guideBusy = false;
+      }
+    }, "skip-guide").start();
   }
 
   /** 在虚拟机里打开管理器 */

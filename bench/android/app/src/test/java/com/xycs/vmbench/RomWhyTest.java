@@ -679,4 +679,35 @@ public class RomWhyTest {
     assertEquals("1 com.a.b com.a.b/com.a.b.R null\n", seen(b));
     assertEquals("{activity=6000}", b.waits.toString());
   }
+
+  /** v171 的 Flyme：引导占着桌面的位置，走到指纹那页就崩。照真机日志抄的 */
+  private static String[] flyme(String home) {
+    List<String> l = new ArrayList<>(Arrays.asList(
+        l(1, 417, "I boot_progress_start: 4489"), l(1, 417, "I Zygote  : System server process 749 has been created"),
+        l(2, 749, "I ActivityTaskManager: START u0 {act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10000100 cmp=" + home + " (has extras)} with LAUNCH_MULTIPLE from uid 0 pid 0 callingPackage (BAL_ALLOW_PERMISSION) result code=0")));
+    String npe = "java.lang.NullPointerException: Attempt to invoke virtual method 'boolean android.hardware.fingerprint.FingerprintManager.hasEnrolledFingerprints()' on a null object reference";
+    for (int i = 0; i < 3; i++) {
+      int p = 5000 + i;
+      l.add(l(10 + i, 749, "I am_proc_start: [0," + p + ",10069,com.meizu.setup,top-activity,{com.meizu.setup/com.meizu.setup.activity.SetupFingerprintActivity}]"));
+      l.addAll(Arrays.asList(l(10 + i, p, "E AndroidRuntime: FATAL EXCEPTION: main"), l(10 + i, p, "E AndroidRuntime: Process: com.meizu.setup, PID: " + p),
+          l(10 + i, p, "E AndroidRuntime: java.lang.RuntimeException: Unable to start activity ComponentInfo{com.meizu.setup/com.meizu.setup.activity.SetupFingerprintActivity}: " + npe),
+          l(10 + i, p, "E AndroidRuntime: \tat android.app.ActivityThread.performLaunchActivity(ActivityThread.java:4333)"), l(10 + i, p, "E AndroidRuntime: Caused by: " + npe)));
+    }
+    l.addAll(Arrays.asList(l(20, 1625, "E AndroidRuntime: FATAL EXCEPTION: main"), l(20, 1625, "E AndroidRuntime: Process: com.android.settings, PID: 1625"),
+        l(20, 1625, "E AndroidRuntime: java.lang.IllegalStateException: other")));
+    return l.toArray(new String[0]);
+  }
+
+  @Test public void aStuckGuideIsTheFirstThingSaid() throws Exception {
+    String t = why(flyme("com.meizu.setup/.activity.SetupLanguageActivity"));
+    assertTrue(t, t.startsWith(RomWhy.TITLE + "\n【引导卡住】开机引导 com.meizu.setup 占着桌面的位置，一到 SetupFingerprintActivity 就崩，一共 3 次，所以到不了桌面。系统服务没有崩。开着时能在" + SkipGuide.AT + "跳过\n"
+        + "【应用自己崩】1 个：com.android.settings 1 次。系统服务没有崩\n14:56:10 起 3 次"));
+    // 占着桌面位置的是真桌面：一样的崩溃不叫引导卡住
+    t = why(flyme("com.meizu.flyme.launcher/.Launcher"));
+    assertTrue(t, !t.contains("引导卡住") && t.contains("【应用自己崩】2 个：com.meizu.setup 3 次、com.android.settings 1 次。系统服务没有崩\n"));
+    File f = dir.newFile();
+    Files.write(f.toPath(), Arrays.asList(flyme("com.meizu.setup/.activity.SetupLanguageActivity")), StandardCharsets.UTF_8);
+    com.xycs.vmbench.rom.RomTrial.Boot b = RomWhy.look(Collections.singletonList(f));
+    assertTrue(b.crashes.size() == 2 && b.crashes.get(0).guide && !b.crashes.get(1).guide);
+  }
 }

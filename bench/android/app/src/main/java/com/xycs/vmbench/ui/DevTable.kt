@@ -148,7 +148,7 @@ internal val DEV: List<DevSection> = listOf(
   )),
   DevSection(DevPart.Boot, "maker", "厂商系统", listOf(
     toggle(VmEngine.NO_STOPS_PREF, VmEngine.NO_STOPS_TITLE, false, "自己试 停用名单 组件 oplus") {
-      "只给测试「自己试」用，只对一加、OPPO、realme 的系统有用。App 里给它们写死了三个不启动的组件；打开后，自己试的那几次开机让它们照常启动，看 App 能不能自己找出来。平常开机不受影响"
+      "只给测试「自己试」用，只对厂商系统有用。App 里给它们写死了几个不启动的组件；打开后，自己试的那几次开机让它们照常启动，看 App 能不能自己找出来。平常开机不受影响"
     },
   )),
   // ---------------- 加速 ----------------

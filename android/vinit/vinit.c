@@ -1826,13 +1826,15 @@ static void setup_root(int turnip) {
     // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL。
     // 这只对原版安卓成立（读完所有文件后才删，和顺序无关）。OPLUS 的 SystemConfig 分高低档：/vendor 最低，my_stock 更高，
     // my_company 几乎最高，低档的删不掉高档声明的。一加的指纹由 my_stock 声明，这里就删不掉（v166 日志：
-    // can't remove unavailable feature android.hardware.fingerprint），指纹服务照样起来。要删得由 RomSlot 写进 my_company
+    // can't remove unavailable feature android.hardware.fingerprint），指纹服务照样起来，指纹 HAL 也照样被拉起来。
+    // 它现在已经不空转了（见 rom.h 的 rom_keeps_fp），原版和 GSI 仍然删，是为了少起一个服务
     if (!old_api) {
         camera_hals(camera_lens());
         if (!with_modem) disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
     }
     static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
         "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
+    if (!rom_keeps_fp())
     cover_file("/vendor/etc/permissions/android.hardware.fingerprint.xml", "no-fingerprint.xml", NO_FP);
     // 基带 HAL 停掉以后，vendor 的 VINTF 清单里还声明着 IRadioModem/slot1 等 9 个基带接口。
     // 电话服务等声明过的服务会一直等（libbinder 每秒重问一次，servicemanager 每次都去拉起，init 每次都找不到），

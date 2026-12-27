@@ -38,6 +38,8 @@ public class CrashWatchTest {
   private int sec, pid;
   private boolean asked, busy, full;
   private CrashWatch w;
+  private int asks;
+  private String guide;
 
   private final CrashWatch.Io io = new CrashWatch.Io() {
     @Override public GuestShell.Res run(String s) throws IOException {
@@ -55,6 +57,8 @@ public class CrashWatchTest {
       RomTrial.Known k = new RomTrial.Known();
       k.asked = asked;
       k.home.add("com.android.launcher");
+      asks++;
+      if (guide != null) k.guide.add(guide);
       return k;
     }
 
@@ -315,5 +319,20 @@ public class CrashWatchTest {
     }
     assertEquals("[-b events,crash -v threadtime -f " + d + "/crash.txt -r 1024 -n 1 am_crash:I am_anr:I am_proc_start:I boot_progress_start:I AndroidRuntime:E *:S]",
         Files.readAllLines(new File(b, "args").toPath()).toString());
+  }
+
+  /** 不是厂商系统：平时不往虚拟机里敲命令，崩的名字像开机引导时才去问，问到了说在哪跳过 */
+  @Test public void aLoopingGuideOnAnySystem() {
+    open(null);
+    demo(5);
+    tick();
+    assertEquals("没去问", 0, asks);
+    guide = "com.google.android.setupwizard";
+    for (int i = 0; i < 4; i++) put(crash(guide, guide + ".X", "null object"));
+    tick();
+    assertEquals(1, asks);
+    assertEquals(2, told.size());
+    assertTrue(told.get(1), told.get(1).contains(guide + "：5 分钟里崩了 4 回。它是开机引导") && told.get(1).contains("跳过开机引导"));
+    assertTrue(ran.isEmpty());
   }
 }

@@ -47,6 +47,7 @@ internal object VmAt {
   const val NAME = "sys/name"
   const val SYSTEM = "sys/system"
   const val SELINUX = "sys/selinux"
+  const val GUIDE = "sys/guide"
   const val NET = "net/net"
   const val LINK = "net/link"
   const val SSID = "net/ssid"
@@ -88,6 +89,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     }
     vm("打开 App 时自动开机", "自启动 开机", VmAt.AUTO_BOOT)
     vm("开好后进入画面", "自动进入", VmAt.ENTER)
+    vm(SkipGuide.TITLE, "开机向导 引导 卡住 进不了桌面 setup wizard 一直崩", VmAt.GUIDE)
     vm("SELinux", "宽容 严格 permissive enforcing", VmAt.SELINUX)
     vm("用电脑 adb 连", "adb 调试 无线调试 usb", VmAt.ADB)
     vm("名字", "改名 重命名", VmAt.NAME)

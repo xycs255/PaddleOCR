@@ -34,6 +34,8 @@ public final class RomGuard {
   public static final long WINDOW_MS = 5 * 60_000L;
   /** 提示的结尾是这一句：停过它、又放回了，用户已经知道，不用再通知 */
   public static final String KNOWN = "没有再停";
+  /** 崩的是占着桌面位置的开机引导：App 不替用户跳过，告诉他在哪点 */
+  static final String GUIDE = "它是开机引导，占着桌面的位置，所以卡在引导里。要进桌面，在" + RomTrial.SKIP_AT + "点一下";
   /** 一次开机最多停几样：比这还多，多半是整台有别的毛病 */
   public static final int MOST = 3;
   /** 停了以后看多久 */
@@ -102,6 +104,14 @@ public final class RomGuard {
     return false;
   }
 
+  /** 反复崩的里面有没有名字像开机引导的：不是厂商系统时，有才去问虚拟机 */
+  public static boolean guideLoops(Log g) {
+    Set<String> procs = new LinkedHashSet<>();
+    for (Event e : g.events) procs.add(e.proc);
+    for (String p : procs) if (RomTrial.guideName(RomTrial.base(p)) && loops(g, p) >= TIMES) return true;
+    return false;
+  }
+
   /** 这个进程同一句话在 {@link #WINDOW_MS} 里最多崩了几回；没有响应的不算 */
   static int loops(Log g, String proc) {
     int most = 0;
@@ -137,13 +147,14 @@ public final class RomGuard {
   private static String no(Crash c, Known k) {
     if (c.machine != null) return "是虚拟机的缺口（" + c.machine + "），不是它的错";
     String pkg = RomTrial.base(c.proc);
+    if (k.guide.contains(pkg)) return GUIDE;
     if (k.own.contains(pkg)) return "是你自己装的应用，没有动它";
-    if (c.system || RomTrial.core(c.proc, k) || RomTrial.guarded(pkg, c.cls, k.home)) return "系统离不开它，没有停";
+    if (c.system || RomTrial.core(c.proc, k) || RomTrial.guarded(pkg, c.cls, k.keep())) return "系统离不开它，没有停";
     if (c.cls.isEmpty()) return "看不出是它的哪个组件，没有停";
     // 要找的程序死了、等超时了：该怪的是那一个，或者是虚拟机太慢，停它治不了
     if (VICTIM.matcher(c.what + " " + c.say).find()) return "是别的程序死了或者太慢，连累它的，没有停";
     Act a = Act.stop(c.pkg, c.cls);
-    return !RomTrial.allowed(a) || RomTrial.guarded(c.pkg, c.cls, k.home) ? "系统离不开它，没有停" : RomTrial.already(k.plan, a) ? "已经停过，还在崩" : null;
+    return !RomTrial.allowed(a) || RomTrial.guarded(c.pkg, c.cls, k.keep()) ? "系统离不开它，没有停" : RomTrial.already(k.plan, a) ? "已经停过，还在崩" : null;
   }
 
   /**
@@ -160,10 +171,11 @@ public final class RomGuard {
       String why = null;
       Crash best = null;
       for (Crash c : b.crashes) if (c.proc.equals(p) && (best == null || c.n > best.n)) best = c;
-      if (a == null) why = "";
+      if (k.guide.contains(RomTrial.base(p))) why = GUIDE;
+      else if (a == null) why = "";
       else if (!k.asked) why = "没问到哪些是你自己装的，没有停";
       else if (best != null) why = no(best, k);
-      else why = RomTrial.core(p, k) || RomTrial.guarded(RomTrial.base(p), "", k.home) ? "系统离不开它，没有停" : k.own.contains(RomTrial.base(p)) ? "是你自己装的应用，没有动它" : "看不出是它的哪个组件，没有停";
+      else why = RomTrial.core(p, k) || RomTrial.guarded(RomTrial.base(p), "", k.keep()) ? "系统离不开它，没有停" : k.own.contains(RomTrial.base(p)) ? "是你自己装的应用，没有动它" : "看不出是它的哪个组件，没有停";
       if (why == null) {
         RomAdapt.Item i = a.find(Act.stop(best.pkg, best.cls));
         // 正停着的不用说；停过又放回的、用户要留着的，不再停
@@ -185,6 +197,7 @@ public final class RomGuard {
     Map<String, Integer> now = new LinkedHashMap<>();
     int same = 0;
     for (Event e : g.events) {
+      if (k.guide.contains(RomTrial.base(e.proc))) continue;  // 用户走到那一页才崩，和停了谁没关系
       String key = e.proc + "|" + e.what;
       boolean mine = off.contains(RomTrial.base(e.proc));
       if (e.at <= from) old.add(key);

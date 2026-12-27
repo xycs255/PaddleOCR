@@ -497,6 +497,7 @@ rom bg cpus=0-3
 rom $P
 rom ok group /vendor/etc/group 1 行
 rom done $E fail=0
+rom fingerprint 标准布局：功能声明留着（没有录入）
 L
     if grep -qE 'brightness patch|rom perf|rom soc|vmvib' "$T/log"; then no "[${w%:*}] 给 OPLUS 的也做了"; else ok "[${w%:*}] 给 OPLUS 的都没做"; fi
 done
@@ -513,7 +514,10 @@ rom bg cpus=0-3
 rom warn prop /product/etc/build.prop 添不进去（No such file or directory）
 rom ok group /vendor/etc/group 1 行
 rom done ok=3 warn=3 fail=0
+rom fingerprint 标准布局：功能声明留着（没有录入）
 L
+ARGS=vm.rom.fp=0 expect std-nofp 0 "system=sysq vendor=vendor system_ext=extq product=prodstd"   # 退回 v171：照旧换掉
+if grep -q '^vinit: rom fingerprint' "$T/log"; then no "[std-nofp] 日志"; else ok "[std-nofp] 日志"; fi
 
 echo "== 叠加"
 # 依次是：三层加一个不在的；只有它自己；只剩别处的一层；要叠的地方不在；来源都不在；整个 system_ext；外面套里面；

@@ -59,6 +59,12 @@ ALLOW = [
     ("hal_vibrator_default", "qemu_device", "chr_file", "open read write", "振动服务连 App"),
     ("hal_vibrator_default", "system_server", "binder", "call", "振完了告诉系统"),
     ("system_server", "vm_vendor_service", "service_manager", "add find", "厂商框架自己注册的服务"),
+    # 标准布局留着指纹功能：连不上 App 那头它就又空转了
+    ("hal_fingerprint_default", "qemu_device", "chr_file", "open read write", "指纹 HAL 连 App"),
+    ("hal_fingerprint_default", "hal_fingerprint_service", "service_manager", "add", "指纹 HAL 登记"),
+    ("system_server", "hal_fingerprint_service", "service_manager", "find", "指纹服务找 HAL"),
+    ("system_server", "hal_fingerprint_default", "binder", "call", "指纹服务问录过没有"),
+    ("system_server", "fingerprint_service", "service_manager", "add", "登记指纹服务"),
 ]
 DENY = [
     (UNTRUSTED + ["shell", "platform_app", "priv_app", "system_app", "radio", "mediaserver", "cameraserver"], "vm_hostfs", "file", "open read write execute", "读写和手机共用的目录"),
@@ -83,6 +89,7 @@ DENY = [
     (UNTRUSTED + ["shell", "system_app", "platform_app", "priv_app", "system_server"], "system_file", "file", "write append unlink", "改换过的 product/etc/build.prop、组件名单"),
     (UNTRUSTED, "selinuxfs", "file", "write", "改 SELinux 的状态"),
     (UNTRUSTED, "vm_vendor_service", "service_manager", "add find", "厂商框架的服务"),
+    (UNTRUSTED, "hal_fingerprint_service", "service_manager", "add find", "绕过系统直接找指纹 HAL"),
     (UNTRUSTED, "postinstall_mnt_dir", "dir", "search", "/postinstall"),
     (["shell", "untrusted_app"], "kernel", "system", "syslog_read", "内核日志"),
     (["shell"], "shell", "capability", "sys_admin sys_ptrace dac_override", "shell 没有多出来的权限"),

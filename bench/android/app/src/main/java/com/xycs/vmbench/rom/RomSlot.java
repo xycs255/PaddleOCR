@@ -328,10 +328,13 @@ public final class RomSlot {
     return fact("sdk").matches("\\d{1,4}") ? Integer.parseInt(fact("sdk")) : 0;
   }
 
+  /** 标准布局在手机上走到过哪：v171 的一份真机日志（魅族 22 的 Flyme，安卓 16）。到了桌面再改这一句，和 {@link RomKnow#BOOTED} 一起 */
+  static final String SEEN = "在手机上只进到过开机引导，还没有到过桌面";
+
   /** 开机日志里写的一行，看日志时知道是什么包 */
   public String note() {
     List<String> left = new ArrayList<>(all("unmounted")), todo = overlays(left);
-    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (oplus() ? "" : "，标准布局（还没有在手机上开到过桌面）") + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
+    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (oplus() ? "" : "，标准布局（" + SEEN + "）") + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
         + "，检查结果 " + fact("result").toLowerCase(Locale.ROOT) + "（" + fact("fix") + "），包里的 VNDK " + fact("vndk")
         + (facts.containsKey("special") ? "，有 my_product/special（我们写的属性可能被它盖掉）" : "")
         + (facts.containsKey("product-overlay") ? "，有 " + fact("product-overlay") + "（由它自己的 init 叠）" : "")
@@ -388,7 +391,7 @@ public final class RomSlot {
     return plan(lean, few, Collections.emptySet());
   }
 
-  /** 放进 skip 里：不带 {@link #COMPONENTS_OFF}。只给开发者选项用，看「自己试」能不能自己找回来 */
+  /** 放进 skip 里：不带 {@link #COMPONENTS_OFF}、{@link #STANDARD_OFF}。只给开发者选项用，看「自己试」能不能自己找回来 */
   public static final String NO_STOPS = "component:*";
 
   /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用；另外只认 {@link #NO_STOPS} */
@@ -413,7 +416,7 @@ public final class RomSlot {
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     for (String f : DISPLAY_OFF) b.append("feature-off ").append(DISPLAY_TABLE).append(' ').append(f).append('\n');
     b.append("haptics ").append(WAVES).append(' ').append(String.join(" ", HAPTICS)).append('\n');
-    if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
+    if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components(COMPONENTS_OFF)).append('\n');
     if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(off(APPS_OFF)).append('\n');
     b.append("file /mnt/vendor/my_company/etc/config/com.vm.net.xml ").append(off(new String[] {PORTAL_OVERLAY})).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
@@ -459,6 +462,7 @@ public final class RomSlot {
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     for (String l : all("group")) b.append("group ").append(l).append('\n');
     for (String l : all("passwd")) b.append("passwd ").append(l).append('\n');
+    if (!sysconfig().isEmpty() && !skip.contains(NO_STOPS)) b.append("file ").append(sysconfig()).append("/com.vm.components.xml ").append(components(STANDARD_OFF)).append('\n');
     RomCalm.plan(b, lean, few, sysconfig(), RomCalm.standard());
     return b.append("end\n").toString();
   }
@@ -541,9 +545,16 @@ public final class RomSlot {
       "com.oplus.battery com.oplus.battery.OplusBatteryService", "com.oplus.battery com.oplus.performance.EapConfigReceiver",
       "com.oplus.gesture com.oplus.gesture.server.ScreenOffGestureService"};
 
-  private static String components() {
+  /**
+   * 标准布局的那一份，只收真机日志里崩过、又不用它的（同一份清单给各家用，没有这个包就不起作用）。
+   * 魅族的耳机和智能家居：控制中心的设备控制一去连它们，进程一建就碰到空的蓝牙适配器，每次开机各崩两回。包留着，点图标打开照样会崩。
+   */
+  static final String[] STANDARD_OFF = {
+      "com.meizu.earphone com.meizu.earphone.biz.devicecontrol.TWSControlService", "com.meizu.smarthome com.meizu.smarthome.AndroidDevicesService"};
+
+  private static String components(String[] off) {
     StringBuilder b = new StringBuilder("<config>");
-    for (String c : COMPONENTS_OFF) {
+    for (String c : off) {
       int at = c.indexOf(' ');
       b.append("<component-override package=\"").append(c, 0, at).append("\"><component class=\"").append(c, at + 1, c.length()).append("\" enabled=\"false\"/></component-override>");
     }

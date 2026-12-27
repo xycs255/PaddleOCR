@@ -53,6 +53,8 @@ final class RomFixes {
       {"oplus.software.radio.", "没有蓝牙，电话进程一建它就碰到空的蓝牙适配器"},
       {"com.oplus.battery com.oplus.battery.OplusBatteryService", "拿到空的蓝牙适配器不检查就用，一起来就崩（真机日志）"},
       {"com.oplus.battery com.oplus.performance.EapConfigReceiver", "也会用到空的蓝牙适配器，起来就崩（真机日志）"},
+      {"com.meizu.earphone", "没有蓝牙。控制中心一去连它，就碰到空的蓝牙适配器崩掉（真机日志）"},
+      {"com.meizu.smarthome", "没有蓝牙。控制中心一去连它，就碰到空的蓝牙适配器崩掉（真机日志）"},
       {"com.oplus.gesture", "去读解锁以后才能读的设置，一起来就崩（真机日志）"},
       {"org.codeaurora.ims", "没有基带"},
       {"com.qualcomm.qti.telephonyservice", "没有基带"},
@@ -111,6 +113,7 @@ final class RomFixes {
       add(l, Kind.ADD, From.ROM, "group", "", "补上厂商自己的用户组", "权限表里用到它们，认不出的组会让应用起不来；只要名字和编号");
     if (!s.oplus()) {
       props(l, From.BASE, RomSlot.standardProps().toArray(new String[0]));
+      if (!s.sysconfig().isEmpty()) components(l, From.BASE, RomSlot.STANDARD_OFF);
       if (lean) props(l, From.LEAN, RomSlot.STANDARD_LEAN);
       if (lean && !s.sysconfig().isEmpty()) components(l, From.LEAN, RomCalm.standard());
       if (few) props(l, From.FEW, RomCalm.FEW);

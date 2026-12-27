@@ -34,6 +34,7 @@
 static const char *which = "";
 static char outer[256 * 1024];   // 切换根目录之前的挂载表：临时的收掉没有，有没有挂到新根外面去
 
+#define FP_XML "/vendor/etc/permissions/android.hardware.fingerprint.xml"
 static int t_ncpu(void);   // 几个核：命令行里的 test.ncpu
 static void readall(const char *path, char *b, size_t cap) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -230,6 +231,7 @@ static int t_exec(const char *path, char *const argv[]) {
             if (sscanf(l, "%*s %*s %*s %299s %599[^\n]", root, rest) == 2) printf("M %s %s\n", root, rest);
         }
     } else if (!strcmp(which, "full")) {
+        CHECK(at(mounts, FP_XML, m) == 1 && strstr(cat(FP_XML), "<unavailable-feature name=\"android.hardware.fingerprint\" />"), "一加的照旧换掉：%s", cat(FP_XML));
         CHECK(at(mounts, "/mnt/vendor/my_product", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs "), "%s", m);
         CHECK(at(mounts, "/my_product", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs "), "%s", m);
         CHECK(at(mounts, "/mnt/vendor/my_stock", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- ext4 "), "%s", m);
@@ -317,7 +319,7 @@ static int t_exec(const char *path, char *const argv[]) {
         const char *P = "/product/etc/build.prop", *add = "ro.product.first_api_level=34\nro.two=a b=c\n" OURS;
         char want[1000];
         // init 按名字后读的算：我们的在最后，用户用 vm.prop 给的又在我们后面。别的分区那两份和原版一样
-        if (!strcmp(which, "std")) {
+        if (!strcmp(which, "std") || !strcmp(which, "std-nofp")) {
             snprintf(want, sizeof want, "p=1\nro.two=maker\nro.product.first_api_level=36\n%s", add);
             CHECK(same(P, want) && at(mounts, P, m) == 1 && !at(mounts, "/product/etc", m), "%s", m);
         } else if (!strcmp(which, "std-old")) {   // 多了一个文件，那个目录另搭了一层，别的都还在
@@ -327,6 +329,8 @@ static int t_exec(const char *path, char *const argv[]) {
             CHECK(!at(mounts, P, m) && !at(mounts, "/product/etc", m) && !lstat(P, &st) && S_ISLNK(st.st_mode), "跟着链接写到别处了：%s", m);
         }
         if (strcmp(which, "std-link")) CHECK(!stat(P, &st) && (st.st_mode & 07777) == 0644 && !st.st_uid && !st.st_gid, "%o", st.st_mode);
+        // 指纹的功能声明留着：删了 FingerprintManager 就是 null，厂商的开机引导会崩。别的（蓝牙、相机）还是删
+        CHECK(at(mounts, FP_XML, m) == !strcmp(which, "std-nofp") && !!strstr(cat(FP_XML), "unavailable-feature") == !strcmp(which, "std-nofp"), "指纹功能：%s", cat(FP_XML));
         CHECK(same("/product/etc/x", "X\n") && !strcmp(ls("/product/etc/sysconfig"), "a.xml com.vm.adapt.xml com.vm.boot.xml"), "%s", ls("/product/etc/sysconfig"));
         CHECK(same("/product/etc/sysconfig/a.xml", "<config/>\n") && same("/product/etc/sysconfig/com.vm.adapt.xml", "<config/>"), "小文件");
         CHECK(!stat("/product/etc/sysconfig/com.vm.boot.xml", &st) && (st.st_mode & 07777) == 0644 && ro("/product/etc/sysconfig"), "%o", st.st_mode);

@@ -191,7 +191,7 @@ public final class RomReport {
 
   /** 开到过桌面的才说开到过，别的照实说不保证。{@link RomKnow#BOOTED} 里的都是一加的布局，标准布局的先说：同一个机型也可能刷了别的系统 */
   String promise() {
-    if (slot != null && slot.why == null && !slot.oplus()) return "这种布局（" + RomSlot.STANDARD + "）还没有在手机上开到过桌面，不保证能到桌面。";
+    if (slot != null && slot.why == null && !slot.oplus()) return "这种布局（" + RomSlot.STANDARD + "）" + RomSlot.SEEN + "，不保证能到桌面。";
     for (String[] b : RomKnow.BOOTED) {
       if (!(" " + model + " ").contains(" " + b[0] + " ")) continue;
       return java.util.regex.Pattern.compile("(^|[^0-9.])" + java.util.regex.Pattern.quote(b[1]) + "($|[^0-9])").matcher(system).find()

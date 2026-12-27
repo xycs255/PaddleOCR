@@ -227,4 +227,21 @@ public class RomGuardTest {
     RomGuard.line(g, at(50, "boot_progress_start: 55000"));
     assertEquals("整个系统又重来了一次", worse(0, true));
   }
+
+  /** 占着桌面位置的开机引导一直崩：说在哪点，不停它；停了别的以后它崩也不算变差。不是厂商系统时一样说 */
+  @Test public void aLoopingGuideSaysWhereToTap() {
+    k.guide.add("com.meizu.setup");
+    loop("com.meizu.setup", "com.meizu.setup", "com.meizu.setup.SomeService", 5, 3);
+    assertTrue(RomGuard.due(g, b, k, a).isEmpty());
+    assertEquals("{com.meizu.setup=5 分钟里崩了 5 回。" + RomGuard.GUIDE + "}", hint());
+    assertTrue(RomGuard.GUIDE.contains("设置 → 系统 → 跳过开机引导"));
+    assertEquals(hint(), RomGuard.hints(g, new Boot(), k, null).toString());
+    assertTrue(RomGuard.guideLoops(g));
+    assertNull(RomGuard.worse(g, RomGuard.clock("12-27 11:00:00"), Collections.singleton(DEMO), k, false));
+    k.guide.clear();
+    assertNotNull(RomGuard.worse(g, RomGuard.clock("12-27 11:00:00"), Collections.singleton(DEMO), k, false));
+    g = new RomGuard.Log();
+    loop(DEMO, DEMO, CLS, 5, 3);
+    assertFalse(RomGuard.guideLoops(g));
+  }
 }

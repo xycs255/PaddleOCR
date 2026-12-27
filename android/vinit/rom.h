@@ -77,6 +77,26 @@ static struct rom_line rom[ROM_LINES];
 static int rom_std;   // 标准布局
 static int rom_on, rom_n, rom_ok, rom_warn, rom_fail, rom_root = -1;
 
+// 标准布局留着「有指纹」这条功能声明，原版、GSI 和一加的那份照旧换掉（一加的 my_stock 另有一份，换了也删不掉）。
+//
+// 为什么留：vinit 在 /vendor 里把功能声明成不可用，标准布局上真的删得掉，系统就不注册 fingerprint，FingerprintManager 是 null，
+// 厂商的程序不检查就用。魅族 22 的 Flyme 走到开机引导的指纹那页就崩，设置的开机广播也崩（v171 真机日志）。
+// 留着以后指纹服务照常起来，问「录过没有」答没有，和一加的系统一样。不伪造已经录入的指纹。
+//
+// 指纹 HAL 和它在 VINTF 里的声明都不动，要留就一起留：
+//   空转早就在 App 那头治好了。它要连宿主的 qemud:fingerprintlisten，以前我们一连上就断，它马上再连，占满一个核；
+//   现在渲染器接着、什么都不说（vmgfx.cpp 的 isQemudService），它停在 epoll_wait 里，每 250 毫秒醒一次。
+//   一加的系统一直这样跑：v168、v169 的三份日志里它报出「一个都没录」以后再没有出过声，也不在内核采样到的程序里。
+//   停掉 HAL、留着声明：指纹服务用 waitForDeclaredService 等它，没有超时，每秒还去拉它一次。
+//   连声明也去掉：安卓 16 的指纹服务总会再加一个 virtual 的实例，只剩它时怎么走没有真机日志，不碰。
+// 附加内核参数 vm.rom.fp=0 退回 v171 的样子。
+static int rom_keeps_fp(void) {
+    char v[8];
+    if (!rom_std || (cmdline_get("vm.rom.fp", v, sizeof v) && !strcmp(v, "0"))) return 0;
+    say("rom fingerprint 标准布局：功能声明留着（没有录入）");
+    return 1;
+}
+
 // ---- 读计划 ----
 
 static int rom_chars(const char *s, const char *more, size_t max) {

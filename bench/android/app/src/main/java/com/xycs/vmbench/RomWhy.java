@@ -155,6 +155,16 @@ final class RomWhy {
   /** 安卓自己说的「哪个组件没起来」：只认这两句 */
   private static final Pattern UNABLE = Pattern.compile("java\\.lang\\.RuntimeException: Unable to (?:create service|start receiver) ([\\w.$]{3,200}): (.*)");
 
+  /** 系统自己起桌面的那一行：谁占着桌面的位置。引导走完、换成真桌面时会再有一行，后来的算 */
+  private static final Pattern HOME = Pattern.compile("START u\\d+ \\{act=android\\.intent\\.action\\.MAIN cat=\\[[\\w., ]*android\\.intent\\.category\\.HOME\\b[^}]{0,200} cmp=([\\w.]{3,150})/.*");
+  private static final Pattern ACTIVITY = Pattern.compile("Unable to start activity ComponentInfo\\{[\\w.]+/([\\w.$]{1,200})\\}");
+  private String desk = "";
+
+  /** 占着桌面位置的开机引导，不是就是空串 */
+  private String guide() {
+    return RomTrial.guideName(desk) ? desk : "";
+  }
+
   /** 我们缺的一样东西：几次、谁、看到它以后怎么样 */
   private static final class Gap {
     final String name;
@@ -309,6 +319,10 @@ final class RomWhy {
         started.clear();
         trusted.clear();
       }
+    }
+    if (tag.equals("ActivityTaskManager") && (sys.isEmpty() || pid.equals(sys))) {
+      Matcher q = HOME.matcher(msg);
+      if (q.matches()) desk = q.group(1);
     }
     if (tag.equals("SystemServerTiming")) name(pid, "system_server");
     if (tag.equals("ShutdownThread")) down = true;
@@ -671,7 +685,9 @@ final class RomWhy {
       }
       String text = what;
       for (String s : i.text) if (s.startsWith("Caused by: ")) what = s.substring(11);
-      b.add(new RomTrial.Crash(proc, pkg, cls, flat(what), say(text, 160), i.rank == SYSTEM, m));
+      RomTrial.Crash c = new RomTrial.Crash(proc, pkg, cls, flat(what), say(text, 160), i.rank == SYSTEM, m);
+      c.guide = i.rank == APP && !guide().isEmpty() && (proc + ":").startsWith(guide() + ":");
+      b.add(c);
     }
     b.sysDied = Math.max(sysDead, runs - 1);
     b.runs = runs;
@@ -781,6 +797,40 @@ final class RomWhy {
     b.append(l.size() > 6 ? " 等 " + l.size() + " 个\n" : "\n");
   }
 
+  /**
+   * 放在最前面、一眼看出是哪一种：开机引导卡住了，还是几个应用自己崩（系统没事）。整机原因带出来的不在里面，那个在下面另有一行。
+   * 占着桌面位置的是谁，看系统自己起桌面的那一行；名字不像引导就不说是引导
+   */
+  private String gist(List<Item> rest) {
+    Map<String, Integer> who = new LinkedHashMap<>();
+    int stuck = 0;
+    boolean dead = false;
+    String page = "", guide = guide();
+    for (Item i : rest) {
+      dead |= dead(i);
+      if (i.rank != APP) continue;
+      Matcher m = PROCESS.matcher(i.text.get(0));
+      String p = m.find() ? m.group(1) : "";
+      if (p.isEmpty()) continue;
+      if (guide.isEmpty() || !(p + ":").startsWith(guide + ":")) {
+        who.merge(p, i.n, Integer::sum);
+        continue;
+      }
+      stuck += i.n;
+      Matcher a = ACTIVITY.matcher(i.text.size() > 1 ? i.text.get(1) : "");
+      if (a.find()) page = a.group(1).substring(a.group(1).lastIndexOf('.') + 1);
+    }
+    StringBuilder b = new StringBuilder();
+    if (stuck > 1) b.append("【引导卡住】开机引导 ").append(guide).append(" 占着桌面的位置，").append(page.isEmpty() ? "自己崩了 " : "一到 " + LogDigest.cut(page, 80) + " 就崩，一共 ").append(stuck).append(" 次，所以到不了桌面")
+        .append(dead ? "" : "。系统服务没有崩").append("。开着时能在").append(SkipGuide.AT).append("跳过\n");
+    if (who.isEmpty() || dead) return b.toString();  // 系统服务自己死过：它本来就排在最前面，应用的先不提
+    List<Map.Entry<String, Integer>> l = new ArrayList<>(who.entrySet());
+    l.sort((x, y) -> y.getValue() - x.getValue());
+    b.append("【应用自己崩】").append(who.size()).append(" 个：");
+    for (int i = 0; i < l.size() && i < 8; i++) b.append(i == 0 ? "" : "、").append(l.get(i).getKey()).append(' ').append(l.get(i).getValue()).append(" 次");
+    return b.append(l.size() > 8 ? " 等" : "").append("。系统服务没有崩\n").toString();
+  }
+
   String section() {
     for (String k : new ArrayList<>(open.keySet())) finish(k);
     StringBuilder b = new StringBuilder();
@@ -788,6 +838,7 @@ final class RomWhy {
     l.sort((x, y) -> x.rank != y.rank ? x.rank - y.rank : x.seq - y.seq);
     List<String> all = new ArrayList<>();
     l = fold(l, all);
+    b.append(gist(l));
     for (String s : all) b.append(s).append('\n');
     int left = 0;
     for (Item i : l) {

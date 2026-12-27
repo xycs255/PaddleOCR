@@ -400,11 +400,11 @@ class RomCheckShotTest {
     page().let { assertTrue(it, it.contains("选一个文件") && !it.contains("导入好了")) }
   }
 
-  /** 标准布局的：能导入，写明还没有在手机上开到过桌面 */
+  /** 标准布局的：能导入，写明在手机上走到过哪 */
   @Test fun importStandardLayout() {
     show(RomSamples.standardReport(RomSamples.standardOta()))
     set(s, "uri", uri)
-    page().let { assertTrue(it, it.contains("可以导入") && it.contains("还没有在手机上开到过桌面，不保证能到桌面") && it.contains("先不导入") && !it.contains("只能导入一加")) }
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("在手机上只进到过开机引导，还没有到过桌面，不保证能到桌面") && it.contains("先不导入") && !it.contains("只能导入一加")) }
     shot("17-standard", 1100)
   }
 

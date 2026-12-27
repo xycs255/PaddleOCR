@@ -122,7 +122,30 @@ private fun SystemRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
       )
       ListRow("手机信息", value = who, chevron = true, modifier = Modifier.flash("sys/info"), onClick = { AppState.go(Route.DeviceInfo(c.id)) })
       ListRow("Root", "看生效没有、打开管理器、停用模块、装上和还原", value = st, chevron = true, modifier = Modifier.flash("sys/root"), onClick = { AppState.go(Route.Ksu(c.id)) })
+      GuideRow(c)
       SelinuxRow(c) { rev.intValue++ }
+    }
+  }
+}
+
+/** 跳过开机引导：先问虚拟机，说清楚要做什么，用户点了确定才做；已经跳过的，点了是放回去 */
+@Composable
+private fun GuideRow(c: VmConfig) {
+  AppState.tick
+  val no = engine.guideCannot(c)
+  ListRow(
+    SkipGuide.TITLE, "开机引导走不下去、一直崩时用。什么系统都能用", value = no, chevron = no == null, enabled = no == null,
+    modifier = Modifier.flash("sys/guide"), onClick = { askGuide(c) },
+  )
+}
+
+internal fun askGuide(c: VmConfig) {
+  engine.guideAsk(c) { p, error ->
+    when {
+      p == null -> AppState.alert("没问到", error ?: "")
+      p.why != null -> AppState.alert("现在不能跳过", p.why)
+      p.back -> AppState.confirm("已经跳过了，放回去？", SkipGuide.SAY_BACK, "放回去") { engine.guideGo(c, p) }
+      else -> AppState.confirm(SkipGuide.TITLE + "？", SkipGuide.say(p), "跳过") { engine.guideGo(c, p) }
     }
   }
 }

@@ -122,7 +122,7 @@ final class CrashWatch {
     read();
     worse();
     if (!dirty) return;
-    if (adapt != null && !known.asked && loops()) {
+    if (!known.asked && (adapt != null ? loops() : RomGuard.guideLoops(log))) {
       known = io.known();
       if (!known.asked && ++asks < 3) return;  // 刚开机时命令通道常占着：下回再问，先别急着说「没停」
     }
