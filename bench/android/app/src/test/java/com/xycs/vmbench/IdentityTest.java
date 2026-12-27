@@ -162,6 +162,10 @@ public class IdentityTest {
     assertTrue(all, all.contains("\nimei " + x.get(Field.IMEI) + "\n") && !all.contains("gsm.version") && all.contains("\nreset-ssaid\n") && all.contains("\nfpr-keep\n"));
     assertTrue(noModem, !noModem.contains("imei") && noModem.contains("prop gsm.version.baseband=v9\n"));
     assertTrue(maker, maker.contains("prop ro.product.bootimage.model=23113RKC6C\n") && maker.contains("prop ro.vendor.oplus.market.name=Redmi K70\n"));
+    // 别家的厂商系统：只少一加才认的那一条
+    assertEquals(maker.replace("prop ro.vendor.oplus.market.name=Redmi K70\n", ""), x.props(true, VmEngine.identTyped("", true), false));
+    assertEquals(maker, x.props(true, VmEngine.identTyped("", false), false));
+    assertTrue(VmEngine.identTyped("vm.prop.ro.serialno=A", true).contains("ro.serialno"));
     assertTrue(all.contains("prop ro.serialno=" + x.get(Field.SERIAL) + "\nprop ro.boot.serialno=" + x.get(Field.SERIAL) + "\n"));
     assertFalse("引导程序版本走命令行", all.contains("bootloader"));
     assertFalse("自己写了序列号", x.props(false, Identity.typedProps(Arrays.asList("androidboot.serialno=ABC123")), false).contains("serialno"));

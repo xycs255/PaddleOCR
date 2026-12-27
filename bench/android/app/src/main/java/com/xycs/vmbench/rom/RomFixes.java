@@ -28,6 +28,7 @@ final class RomFixes {
       {"ro.setupwizard.mode", "默认不联网，开机向导走不完"},
       {"ro.oplus.display.enable_skiavk", "兼容图形没有 Vulkan，一用就崩"},
       {"ro.hwui.use_vulkan", "兼容图形没有 Vulkan，一用就崩"},
+      {"debug.hwui.renderer", "兼容图形没有 Vulkan，一用就崩。安卓先看这一条，再看 ro.hwui.use_vulkan"},
       {"debug.renderengine.backend", "兼容图形没有 Vulkan，一用就崩"},
       {"debug.sf.enable_hwc_vds", "虚拟屏不走硬件合成，底座的画面合成做不了"},
       {"ro.logd.", "厂商给日志限了量，查问题要全的"},
@@ -106,7 +107,15 @@ final class RomFixes {
     for (String x : s.all("stop32")) if (RomMounts.script(x)) add(l, Kind.SERVICE, From.ROM, x, "", "不启动 " + x.substring(x.indexOf(' ') + 1), "它是 32 位的程序，虚拟机只能跑 64 位的");
     if (s.needsVndk()) add(l, Kind.ADD, From.ROM, "vndk", RomKnow.VNDK, "从安卓 14 原版补上 VNDK " + RomKnow.VNDK, "包里没有这一版，底座的显存和声音程序要它");
     if (!s.fact("need-vendor-ndk").isEmpty()) add(l, Kind.ADD, From.ROM, "vendor-ndk", RomKnow.VNDK, "在清单里写上 VNDK " + RomKnow.VNDK, "包里的清单没写这一版");
-    add(l, Kind.ADD, From.ROM, "group", "", "补上厂商自己的用户组", "权限表里用到它们，认不出的组会让应用起不来；只要名字和编号");
+    if (s.oplus() || !s.all("group").isEmpty() || !s.all("passwd").isEmpty())
+      add(l, Kind.ADD, From.ROM, "group", "", "补上厂商自己的用户组", "权限表里用到它们，认不出的组会让应用起不来；只要名字和编号");
+    if (!s.oplus()) {
+      props(l, From.BASE, RomSlot.standardProps().toArray(new String[0]));
+      if (lean) props(l, From.LEAN, RomSlot.STANDARD_LEAN);
+      if (lean && !s.sysconfig().isEmpty()) components(l, From.LEAN, RomCalm.standard());
+      if (few) props(l, From.FEW, RomCalm.FEW);
+      return l;
+    }
     props(l, From.MAKER, RomSlot.PROPS);
     for (String x : RomSlot.FEATURES_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "关掉功能 " + x, why(NAMES, x));
     for (String x : RomSlot.DISPLAY_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "画面合成里不装 " + x + "（表里有才关）", why(NAMES, x));

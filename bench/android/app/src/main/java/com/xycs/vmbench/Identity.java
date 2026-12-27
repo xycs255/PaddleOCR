@@ -308,6 +308,8 @@ public final class Identity {
 
   // ---- 开机 ----
 
+  /** 只有一加、OPPO、realme 的系统看；别家的由引擎放进 typed，不写 */
+  static final String OPLUS_MARKET = "ro.vendor.oplus.market.name";
   private static final String[] PARTS = {"product", "odm", "vendor", "system_ext"};
 
   /**
@@ -319,7 +321,7 @@ public final class Identity {
     spread(p, "model", Field.MODEL);
     if (maker) {
       put(p, "ro.product.bootimage.model", Field.MODEL);
-      put(p, "ro.vendor.oplus.market.name", Field.MARKET);
+      put(p, OPLUS_MARKET, Field.MARKET);
     } else {
       spread(p, "brand", Field.BRAND);
       spread(p, "manufacturer", Field.MAKER);

@@ -23,9 +23,9 @@ set +e   # 下面每一步自己看结果
 FIRST=
 [ $# -gt 0 ] && FIRST="$(cd "$1" && pwd)"
 
-run() {   # 目录 vendor镜像 strict|none 输出目录
+run() {   # 目录 vendor镜像 strict|std|none 输出目录。std = 严格，照标准布局的厂商系统换文件（rom.h 的 rom_std）
     mkdir -p "$4"
-    printf 'androidboot.hardware=ranchu vm.sensors=1 vm.vib=1,27,1:12 %s\n' "$([ "$3" = strict ] && echo vm.selinux=strict)" > "$T/cmdline"
+    printf 'androidboot.hardware=ranchu vm.sensors=1 vm.vib=1,27,1:12 %s\n' "$([ "$3" != none ] && echo vm.selinux=strict)" > "$T/cmdline"
     D="$1" V="$2" S="$3" O="$4" SEL="$HERE/sel" X="$T" unshare -m bash -ec '
         mount -o ro,loop "$D/system.img" /media
         for p in system_ext product; do [ -f "$D/$p.img" ] && [ -d "/media/$p" ] && [ ! -L "/media/$p" ] && mount -o ro,loop "$D/$p.img" "/media/$p"; done
@@ -62,6 +62,12 @@ one() {   # 目录 vendor
     run "$1" "$2" strict "$o" > "$T/strict.log" 2>&1 && ok 0 "$(grep -a 'VMSEL on' "$T/strict.log" | sed 's/.*VMSEL/VMSEL/')，$(grep -a 'VMSEL labels' "$T/strict.log" | sed 's/.*VMSEL/VMSEL/')" ||
         { ok 1 "sel_setup"; grep -a 'FAIL\|漏了\|errno\|rror' "$T/strict.log" | head -20; }
     for f in "$o"/vendor/etc/selinux/precompiled_sepolicy.*.sha256; do [ -f "$f" ] && { [ "$(cat "$f")" = vinit ]; ok $? "${f##*/} 盖掉了，init 会现编"; }; done
+    # 标准布局：product 是单独的分区才有这一说
+    if [ -f "$1/product.img" ]; then
+        run "$1" "$2" std "$T/std" > "$T/std.log" 2>&1 && ok 0 "标准布局的厂商系统：$(grep -a 'VMSEL labels' "$T/std.log" | sed 's/.*VMSEL/VMSEL/')" ||
+            { ok 1 "标准布局的厂商系统"; grep -a 'FAIL\|漏了\|errno\|rror' "$T/std.log" | head -20; }
+        rm -rf "$T/std"
+    fi
     local t0=$(date +%s%N)
     compile "$o" "$T/pol" -N > "$T/c.log" 2>&1; ok $? "照 init 的参数编过（$((($(date +%s%N) - t0) / 1000000)) 毫秒，$(stat -c %s "$T/pol") 字节）"
     "$PY" -I "$HERE/sel-check.py" "$T/pol" "$o" || bad=1

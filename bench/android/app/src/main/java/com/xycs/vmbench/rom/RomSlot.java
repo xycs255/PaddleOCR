@@ -13,7 +13,10 @@ import java.util.TreeMap;
  * 一个厂商包导入后要记住的事。写成系统目录里的 ROM 文件，只记从包里读到的事实（分区、校验、包里有没有某样东西），
  * 不记做法：开机时要怎么挂、写哪些属性，由 {@link #plan} 每次开机现拼，以后改了做法不用重新导入。
  *
- * <p>现在只认 OPLUS 的样子（一加、OPPO、realme）：system、system_ext、product 和一组 my_*，my_* 先挂到 /mnt/vendor 再绑定到根目录。
+ * <p>认的是分区怎么摆，不看牌子。现在会两种：
+ * <br>一加、OPPO、realme 的：system、system_ext、product 和一组 my_*，my_* 先挂到 /mnt/vendor 再绑定到根目录（{@link #oplus}）；
+ * <br>标准布局：系统这边只有 system、system_ext、product 三个，挂载表里没有做不到的叠加。
+ * 别的样子（小米的 mi_ext、三星的 prism、传音的 tr_*……）在 {@link #refuse} 里说清楚差在哪。
  */
 public final class RomSlot {
   private static final String HEAD = "vmrom-facts 1";
@@ -54,8 +57,41 @@ public final class RomSlot {
   /** 别的事实。同一个名字可以有几行（group、passwd） */
   final Map<String, List<String>> facts = new LinkedHashMap<>();
 
+  /** 标准布局在界面和日志里怎么说 */
+  static final String STANDARD = "系统这边只有 system、system_ext、product";
+  /** 安卓自己读组件名单（component-override）的目录：OPLUS 的写在 my_company 里，标准布局的写在找得到的第一个里，记成 sysconfig */
+  static final String OPLUS_SYSCONFIG = "/mnt/vendor/my_company/etc/sysconfig";
+  private static final String[] SYSCONFIG = {"/product/etc/sysconfig", "/system_ext/etc/sysconfig", "/system/etc/sysconfig"};
+
   private RomSlot(String why) {
     this.why = why;
+  }
+
+  /**
+   * 一加、OPPO、realme 的布局。不是的就是标准布局：只写安卓自己认的东西，写死给 OPLUS 的（功能开关、停包名单、触感、壁纸……）一样也不带。
+   * 从分区的名字看，不另外记：以前导入的 ROM 文件里没有布局这一行，它们都是 my_* 的。
+   */
+  public boolean oplus() {
+    if (!blank.isEmpty()) return true;
+    for (Part p : parts) if (p.name.startsWith("my_")) return true;
+    return false;
+  }
+
+  /**
+   * 厂商系统的内核命令行另外加的。密度：一加的系统我们写了 ro.soc.model=vsoc_arm64，它的画面合成就改看 androidboot.lcd_density，不给会按 280 算。
+   * 中间两个是一加自己留的，别家的不给：第一次开机不先把应用都编译一遍，不进开机向导。堆：模拟器的 vendor 开机时把 Java 堆压到 192 MB，厂商系统是按 512 MB 做的。
+   * 最后一个（补丁 0143）：一加的系统服务要列 cpufreq 目录，没有就崩；别家的多一个目录也没有坏处。这个数只用来显示
+   */
+  public List<String> bootArgs(int dpi) {
+    List<String> l = new ArrayList<>();
+    l.add("androidboot.lcd_density=" + dpi);
+    if (oplus()) {
+      l.add("androidboot.skip_dex2oat=1");
+      l.add("androidboot.oplus_skipguide=true");
+    }
+    l.add("androidboot.dalvik.vm.heapsize=512m");
+    l.add("um_cpu_policy=4320000");
+    return l;
   }
 
   // ---- 从检查结果来 ----
@@ -101,6 +137,10 @@ public final class RomSlot {
     for (String l : f.initOverlays) s.put("init-overlay", l);
     if (f.props.containsKey("ro.oplus.pipeline.region")) s.put("region", f.props.get("ro.oplus.pipeline.region"));
     for (String l : m.left) s.put("unmounted", l);
+    if (!s.oplus()) {
+      for (String l : m.plain) s.put("unmounted", l);
+      for (String d : SYSCONFIG) if (!s.facts.containsKey("sysconfig") && !f.tree.list(d).isEmpty()) s.put("sysconfig", d);
+    }
     for (String l : f.stop32) s.put("stop32", l);
     for (String l : RomProps.scan(f)) s.put("prop-path", l);
     s.ids("group", f.tree.text("/vendor/etc/group"), 3);
@@ -143,34 +183,53 @@ public final class RomSlot {
     return l.isEmpty() ? null : RomFacts.some(l, 6);
   }
 
-  private static String refuse(RomFacts f, RomReport r) {
+  private static String refuse(RomFacts f, RomReport r) throws IOException {
     if (!f.pkg.ota) return "现在只能导入 OTA 完整包（里面有 payload.bin）";
-    String no = blocked(r.items, RomReport.State.CANNOT);
+    String no = other(f);
+    if (no != null) return no;
+    no = blocked(r.items, RomReport.State.CANNOT);
     if (no != null) return "有补不了的东西，导入了也开不了机：" + no;
+    if (!f.unknown.isEmpty() && !f.oplus()) return "有不认识的分区 " + RomFacts.some(f.unknown, 6) + "，不知道开机要不要用，不敢导入";
     no = blocked(r.items, RomReport.State.UNSURE);
     if (no != null) return "要紧的地方没读出来或者没找到，不敢导入：" + no;
     int n = 0;
-    boolean my = false;
     for (RomPackage.Part p : f.pkg.parts.values()) {
       if (!RomKnow.isSystemPart(p.name)) continue;
       n++;
-      if (p.name.matches("my_[a-z0-9_]{1,37}")) my = true;
-      else if (!p.name.matches("system|system_ext|product")) return OTHERS;
       if (p.fs == null || p.src == null || p.size == 0) return "分区 " + p.name + " 读不出来";
       if (p.sha == null) return "包里没写分区 " + p.name + " 的校验，解出来对不对没法核对";
     }
-    if (!my) return OTHERS;
     for (String x : new String[] {"system_ext", "product"}) if (!f.pkg.parts.containsKey(x)) return "包里没有 " + x + " 分区";
     if (!f.lack.isEmpty() || !f.away.isEmpty()) return "包里缺分区：" + RomFacts.some(f.lack.isEmpty() ? f.away : f.lack, 6);
     if (!f.tableRead() || f.fstabs.isEmpty()) return "没有读到挂载表，不知道要怎么挂";
-    String odd = f.layers().why;
-    if (odd != null) return "挂载表里有一处现在做不到（" + odd + "）";
+    RomMounts m = f.layers();
+    if (m.why != null) return "挂载表里有一处现在做不到（" + m.why + "）";
+    if (!f.oplus()) {
+      if (!m.holes.isEmpty()) return "挂载表里有一处现在做不到（" + RomReport.plain(m.holes.get(0)) + "）";
+      if (f.tree.list("/product/etc").isEmpty()) return "product 里没有 etc 目录，要改的属性没有地方写";
+    }
     if (n + OUR_DISKS > RomKnow.DISKS) return "分区太多：要 " + (n + OUR_DISKS) + " 块盘，现在最多 " + RomKnow.DISKS + " 块";
     no = blocked(r.items, RomReport.State.values());
     return no == null ? null : "有要处理的地方，App 还不会：" + no;
   }
 
-  private static final String OTHERS = "现在只能导入一加、OPPO、realme 的包，别家的还没有做";
+  /** {分区名字的样子, 谁的, 差在哪}。只按分区认，不看牌子 */
+  private static final String[][] LAYOUTS = {
+      {"mi_ext", "小米", "它的东西要叠到 product、system_ext 上"},
+      {"prism|optics", "三星", "里面是运营商和地区的那部分"},
+      {"tr_.*", "传音", "它的东西要叠到系统上"},
+  };
+
+  /** 系统这边多出我们不会摆的分区：哪几个、像谁的、差在哪；都会摆是 null。没见过的名字不在这里，见 RomRules.parts */
+  private static String other(RomFacts f) {
+    List<String> odd = new ArrayList<>();
+    for (RomPackage.Part p : f.pkg.parts.values())
+      if (RomKnow.isSystemPart(p.name) && !p.name.matches("system|system_ext|product|my_[a-z0-9_]{1,37}")) odd.add(p.name);
+    if (odd.isEmpty()) return null;
+    String who = "";
+    for (String[] k : LAYOUTS) if (who.isEmpty()) for (String n : odd) if (n.matches(k[0])) who = "（像是" + k[1] + "的布局，" + k[2] + "）";
+    return "系统这边另有分区 " + RomFacts.some(odd, 6) + who + "，怎么挂、怎么叠还没有做";
+  }
 
   /**
    * 厂商给自己加的用户组（vendor_*，编号在安卓留给 vendor 的 2900–2999、5000–5999 里）。system 里的权限表会用到，
@@ -234,6 +293,7 @@ public final class RomSlot {
   }
 
   List<String> overlays(List<String> left) {
+    if (!oplus()) return RomMounts.asWritten(all("overlay"));
     return RomMounts.todo(all("overlay"), all("init-overlay"), fact("region"), left);
   }
 
@@ -271,7 +331,7 @@ public final class RomSlot {
   /** 开机日志里写的一行，看日志时知道是什么包 */
   public String note() {
     List<String> left = new ArrayList<>(all("unmounted")), todo = overlays(left);
-    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
+    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (oplus() ? "" : "，标准布局（还没有在手机上开到过桌面）") + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
         + "，检查结果 " + fact("result").toLowerCase(Locale.ROOT) + "（" + fact("fix") + "），包里的 VNDK " + fact("vndk")
         + (facts.containsKey("special") ? "，有 my_product/special（我们写的属性可能被它盖掉）" : "")
         + (facts.containsKey("product-overlay") ? "，有 " + fact("product-overlay") + "（由它自己的 init 叠）" : "")
@@ -313,6 +373,8 @@ public final class RomSlot {
    * <p>属性写进 my_company/build.prop：OPLUS 的 init 在 system、vendor、product 之后还要读一串 my_*，my_company 差不多最后，
    * 官方 OTA 包里又没有它。命令行里的 vm.prop.* 由 vinit 接在最后，比这里的还大。
    *
+   * <p>标准布局另有一份，见 {@link #standard}。
+   *
    * <p>挂载表里的叠加只写它自己的 init 不会做的（{@link RomMounts#todo}），排在 my_* 挂好以后、改别的东西以前，先后照表里的。
    *
    * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
@@ -331,6 +393,7 @@ public final class RomSlot {
 
   /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用；另外只认 {@link #NO_STOPS} */
   public String plan(boolean lean, boolean few, java.util.Set<String> skip) {
+    if (!oplus()) return standard(lean, few, skip);
     StringBuilder b = new StringBuilder("vmrom 1\n");
     List<String> my = new ArrayList<>();
     for (Part p : parts) if (p.name.startsWith("my_")) {
@@ -343,12 +406,7 @@ public final class RomSlot {
     }
     Collections.sort(my);
     for (String n : my) b.append("bind /mnt/vendor/").append(n).append(" /").append(n).append('\n');
-    for (String l : overlays(new ArrayList<>())) b.append("overlay ").append(l).append('\n');
-    for (String l : all("stop32")) if (RomMounts.script(l)) b.append("disable ").append(l).append('\n');
-    if (facts.containsKey("need-vndk"))
-      b.append("apex ").append(VNDK_DISK).append(" /system/apex/com.android.vndk.current.apex ").append(fact("apexdir").equals("/system/apex") ? "/system/apex" : "/system_ext/apex")
-          .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");
-    if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
+    common(b);
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
     if (lean) for (String p : LEAN_PROPS) b.append("prop ").append(p).append('\n');
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
@@ -375,6 +433,41 @@ public final class RomSlot {
     return b.append("end\n").toString();
   }
 
+  /** 两种布局都一样的：叠加、停掉 32 位的服务、补 VNDK */
+  private void common(StringBuilder b) {
+    for (String l : overlays(new ArrayList<>())) b.append("overlay ").append(l).append('\n');
+    for (String l : all("stop32")) if (RomMounts.script(l)) b.append("disable ").append(l).append('\n');
+    if (facts.containsKey("need-vndk"))
+      b.append("apex ").append(VNDK_DISK).append(" /system/apex/com.android.vndk.current.apex ").append(fact("apexdir").equals("/system/apex") ? "/system/apex" : "/system_ext/apex")
+          .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");
+    if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
+  }
+
+  /**
+   * 标准布局的清单。三个分区由 vinit 照原版的办法挂，这里只写改动；第二行 layout standard 让 vinit 换一套做法（rom.h 的 rom_std）：
+   *
+   * <p>属性接在 /product/etc/build.prop 的一份拷贝后面，再绑回去。安卓 13 到 16 的 init（PropertyLoadBootDefaults）把各分区的 build.prop
+   * 依次读进一张表再一起设，同名的后读的算，ro.* 也一样；product 是最后一个。厂商自己改过 init、在它后面还读别的，就可能盖过我们的，开机后 getprop 看得出来。
+   *
+   * <p>小文件只有组件名单一种（{@link #SYSCONFIG}，安卓自己的格式）。OPLUS 专用的一行也没有，vinit 也不做亮度补丁、性能库替身那几样。
+   */
+  private String standard(boolean lean, boolean few, java.util.Set<String> skip) {
+    StringBuilder b = new StringBuilder("vmrom 1\nlayout standard\n");
+    common(b);
+    for (String p : standardProps()) b.append("prop ").append(p).append('\n');
+    if (lean) for (String p : STANDARD_LEAN) b.append("prop ").append(p).append('\n');
+    for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
+    for (String l : all("group")) b.append("group ").append(l).append('\n');
+    for (String l : all("passwd")) b.append("passwd ").append(l).append('\n');
+    RomCalm.plan(b, lean, few, sysconfig(), RomCalm.standard());
+    return b.append("end\n").toString();
+  }
+
+  /** 组件名单放哪；没有地方放是空串 */
+  String sysconfig() {
+    return oplus() ? OPLUS_SYSCONFIG : java.util.Arrays.asList(SYSCONFIG).contains(fact("sysconfig")) ? fact("sysconfig") : "";
+  }
+
   /**
    * 再带上自己试出来的改动（{@link RomAdapt}）：off = 不启动的组件「包名 类名」，props = 「名字=值」，接在最后，盖得过前面写的。
    * 两个都空就和上面的一字不差。skip 同上。名字不对的跳过；放不下（rom.h 的 ROM_LINES、ROM_BYTES）就都不带，不能让清单整份作废。
@@ -386,7 +479,7 @@ public final class RomSlot {
     for (String o : off)
       if (o.matches("[A-Za-z0-9_.]{1,150} [A-Za-z0-9_.$]{1,200}"))
         c.append("<component-override package=\"").append(o.replace(" ", "\"><component class=\"")).append("\" enabled=\"false\"/></component-override>");
-    if (c.length() > 0) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.adapt.xml <config>").append(c).append("</config>\n");
+    if (c.length() > 0 && !sysconfig().isEmpty()) b.append("file ").append(sysconfig()).append("/com.vm.adapt.xml <config>").append(c).append("</config>\n");
     String s = b.append("end\n").toString();
     return s.split("\n").length > 256 || s.length() > 64 << 10 ? base : s;
   }
@@ -569,4 +662,27 @@ public final class RomSlot {
       "ro.oplus.display.enable_skiavk=false", "ro.hwui.use_vulkan=false", "debug.renderengine.backend=skiaglthreaded", "debug.sf.enable_hwc_vds=false",
       // 厂商给日志限了流，查问题时要全的
       "ro.logd.flowctrl.on=0", "persist.logd.flowctrl.on=0", "ro.logd.log.load.on=0", "persist.logd.log.load.on=0", "ro.logd.size=4M"};
+
+  /**
+   * 上面这些里只有 OPLUS 的系统认、或者照它的样子写的（属性名的开头），标准布局不带。ro.soc.model 是厂商自己留给虚拟机的开关，
+   * 别家没有这个意思，写了只会让框架认错芯片；后备壁纸、调试日志、日志限流那几样也是照 OPLUS 的代码定的。
+   */
+  private static final String[] OPLUS_PROPS = {"ro.soc.model=", "ro.config.wallpaper_component=", "persist.sys.assert.panic=", "persist.sys.saupwk_test=",
+      "ro.oplus.", "ro.logd.flowctrl.", "persist.logd.", "ro.logd.log."};
+
+  /** 标准布局的减负：没有基带这一条是安卓自己的，来由见 {@link #LEAN_PROPS} */
+  static final String[] STANDARD_LEAN = {"ro.radio.noril=true"};
+
+  /** 标准布局要写的属性：{@link #PROPS} 里安卓自己的那些，再加一条 */
+  static List<String> standardProps() {
+    List<String> l = new ArrayList<>();
+    for (String p : PROPS) {
+      boolean theirs = false;
+      for (String o : OPLUS_PROPS) theirs |= p.startsWith(o);
+      if (!theirs) l.add(p);
+    }
+    // 厂商自己写死了走 Vulkan 的话，上面的 ro.hwui.use_vulkan 不算数：安卓先看这一条，没有才看那一条
+    l.add("debug.hwui.renderer=skiagl");
+    return l;
+  }
 }

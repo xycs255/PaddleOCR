@@ -76,7 +76,7 @@ class RomTrialUiTest {
   private fun maker(name: String): VmConfig {
     val g = StoreFixture.gsi(engine.store, "厂商包")
     // 有一条指到没有的文件、App 会改指到同类文件的属性
-    StoreFixture.put(File(g.dir, "ROM"), *("vmrom-facts 1\npart system 1 " + "a".repeat(64) + "\nmodel PKX110\nname ColorOS 16.0.7\nprop-path ro.demo.codecs=/vendor/etc/media_codecs_demo.xml\nend").toByteArray())
+    StoreFixture.put(File(g.dir, "ROM"), *("vmrom-facts 1\npart system 1 " + "a".repeat(64) + "\nblank my_company\nmodel PKX110\nname ColorOS 16.0.7\nprop-path ro.demo.codecs=/vendor/etc/media_codecs_demo.xml\nend").toByteArray())
     return engine.store.create(name).apply {
       system = VmConfig.gsi(g.id())
       net = false
@@ -194,7 +194,7 @@ class RomTrialUiTest {
   @Test fun fromTheQuestionToTheSwitches() {
     kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; fine; $desk")
     var t = page(Route.Detail(c.id))
-    has(t, "App 自己改的地方\n开机前 73 处")
+    has(t, "App 自己改的地方\n开机前 74 处")
     tap("开机")
     val d = AppState.dialog!!
     assertEquals("要不要让它自己试？", d.title)
@@ -267,9 +267,9 @@ class RomTrialUiTest {
     has(page(), "你关掉了")
     tap("把 ro.demo.codecs 指到 /vendor/etc/media_codecs.xml")
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
-    has(page(), "有同一类的 media_codecs.xml。\n你关掉了", "别的 72 处")
+    has(page(), "有同一类的 media_codecs.xml。\n你关掉了", "别的 73 处")
     AppState.back()
-    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 72 处")
+    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 73 处")
     tap("知道了")
     not(page(), "知道了", "看改了什么")
 
@@ -423,7 +423,7 @@ class RomTrialUiTest {
   @Test @Config(fontScale = 1.6f) fun bigLetters() {
     kernel("while read x; do :; done")
     val t = page(Route.Detail(c.id), Route.Adapt(c.id))
-    has(t, "还没有让 App 自己试过", "让它自己试", "别的 72 处")
+    has(t, "还没有让 App 自己试过", "让它自己试", "别的 73 处")
     shot("7-big-list", 1200)
     tap("让它自己试")
     until { engine.trialOn(c) && engine.hasConsole() }

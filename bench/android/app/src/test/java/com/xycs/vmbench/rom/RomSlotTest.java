@@ -739,14 +739,11 @@ public class RomSlotTest {
     refused("要紧的地方没读出来或者没找到，不敢导入：显存接口", slot());
   }
 
+  /** 多一个小米的 mi_ext：不管有没有 my_*，都说清楚差在哪。没有 my_* 的见 RomStandardTest */
   @Test
   public void otherMakersAreRefused() throws Exception {
-    for (String n : "my_product my_manifest my_bigball".split(" ")) t.parts.remove(n);
-    for (String n : "my_product my_manifest my_bigball my_company my_preload".split(" ")) t.sys.rm(n);
-    fstab = "system /system erofs ro wait,logical\n";
-    refused("别家的还没有做", slot());
     t.parts.put("mi_ext", new RomKit.MemFs().put("etc/build.prop", "c=1\n"));
-    refused("别家的还没有做", slot());
+    refused("系统这边另有分区 mi_ext（像是小米的布局", slot());
   }
 
   /** 记录里写不下的名字：导进来以后系统库里看不到、也删不掉 */
@@ -755,7 +752,7 @@ public class RomSlotTest {
     for (String n : new String[] {"my_Region", "my_a.b", "my_" + "a".repeat(38)}) {
       String was = fstab;
       add(n);
-      refused("别家的还没有做", slot());
+      refused("系统这边另有分区 " + n + "，怎么挂、怎么叠还没有做", slot());
       t.parts.remove(n);
       t.sys.rm(n);
       fstab = was;

@@ -2,6 +2,58 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## v171：「标准布局」的厂商包也能导入、试着开机（只在电脑上测过，没有在手机上跑过）
+
+### 哪些包现在能导入
+
+以前只收有 `my_*` 分区的包（一加、OPPO、realme），别家的一律拦下。现在多收一种，**按布局认，不看牌子**：系统这边只有 `system`、`system_ext`、`product`，挂载表里没有做不到的叠加。魅族 22 的 Flyme（安卓 16）报上来的检查结果就是这个样子。
+
+- **这种布局还没有在手机上开到过桌面**，我们手上也没有这样的真包，测试用的是照它的挂载表自己编的最小包。能导入不等于能开机，导入页上也是这么写的。`RomKnow.BOOTED` 没有加它。
+- 挂载表里有、我们不挂的（`/product/vm-system`、`/mnt/product/vm-persist`、`/logfs`、`/mzlogfs` 这类单独的盘），包里没有它们。只记下来写在报告和日志里，不拦导入。系统真的离不开它们的话会开不成。
+- 仍然不能导入的，原因照实说：
+
+| 样子 | 说什么 |
+|---|---|
+| 有 `mi_ext`（像小米）、`prism` / `optics`（像三星）、`tr_*`（像传音）、`cust` | 系统这边另有分区，怎么挂、怎么叠还没有做 |
+| 有不认识的分区 | 不知道开机要不要用，不敢导入 |
+| 挂载表要往系统这边叠或绑我们没有的东西 | 写明是哪一处、缺什么 |
+| `product` 里没有 `etc` | 要改的属性没有地方写 |
+
+### 属性写在哪
+
+一加的写进 `my_company/build.prop`，因为它自己的 init 差不多最后才读那份。标准布局没有它，改成接在 `/product/etc/build.prop` 的后面。
+
+- **盖得过谁**：对过 AOSP 安卓 13、14、15、16 的 `PropertyLoadBootDefaults`（14 到 16 这个函数一样，13 的先后也一样）：system → system_ext → system_dlkm → vendor → vendor_dlkm → odm_dlkm → odm → **product**，全读进一张表，后读的盖先读的，`ro.*` 也一样，读完才一次设好。所以写在 product 那份的末尾，盖得过所有分区。
+  只有解锁的手机才读的 `adb_debug.prop` 比它还晚，那要伪造锁状态，不用。厂商自己改过 init、多读了别的文件的话，可能盖过我们的：看下面「开机以后看什么」。
+- **不改分区**：vinit 在内存盘上做一份「原文 + 我们的」，只读绑在原来的文件上。
+- **原来没有这个文件**：安卓 10 及以前的写法是 `product/default.prop` 和 `product/build.prop`。init 只要读得到 `etc/build.prop` 就不再看那两份，所以先把它们抄进来，再加我们的，另搭一层只读的 `etc` 把文件添进去，目录里别的文件照旧。原来那个文件是链接的不跟着走，只写一行警告。
+- **会不会被后来的挂载盖掉**：不会。product 是 vinit 替 init 的第一阶段挂好的；接着跑的 init 只有 `selinux_setup` 和第二阶段。前者的 `MountMissingSystemPartitions` 看到 `/proc/mounts` 里已经有 product、system_ext 就跳过，后者只往 `/vendor` 上叠（`fs_mgr_vendor_overlay_mount_all`）。
+- **SELinux 严格**：标签照被盖住的那个文件给。官方安卓 14 的 product 里，`etc/build.prop` 和 `etc/sysconfig` 都是 `system_file`，`sel-test.sh` 拿真镜像核对过我们的那几份也是。「手机信息」和「合成多留一个周期」也往同一份后面接，先后不变。
+
+### 带什么、不带什么
+
+清单第二行多了 `layout standard`，vinit 看到它就只做安卓自己认的事；清单里要是混进只给一加的行，整份不认、停机，不会半途写错地方。
+
+- **照做**：补 VNDK 34、清单里写上 vendor-ndk、挂载表里三个分区之间的叠加、厂商自己的用户组、指到没有的文件的属性、停掉 32 位的服务；属性只写安卓自己认的那 18 条（用不用 Vulkan、Java 堆、跳过救援重启、开机不重新编译应用……）。
+  其中 `debug.hwui.renderer=skiagl` 是这次给标准布局新加的：安卓先看它，再看 `ro.hwui.use_vulkan`，厂商自己写死了走 Vulkan 时，光有后一条不管用。
+- **停用组件**：用安卓自己的 `component-override`，放在 `/product/etc/sysconfig/com.vm.*.xml`（没有这个目录就放 system_ext、system 的）。减负只停几个不带 `com.oplus` 的、告诉系统没有基带；「自己试」试出来的也写在这里。
+- **不带，日志里只说一句**：OPLUS 的功能开关和停包名单、`saupwk`、静态壁纸、`my_company` 里的各种文件、`ro.soc.model`、触感的波形和登记、画面功能表、高通性能库的替身、亮度补丁、开机后关毛玻璃、锁定和跟随刷新率（那两个设置是 OPLUS 的，标准布局和原版一样只写安卓的那两条）、`androidboot.oplus_skipguide`、手机信息里的 `ro.vendor.oplus.market.name`。
+  振动仍然换成我们的服务，只是不登记一加自己的触感。
+- **高通手机的包可能碰到的事**：一加的系统服务缺 `libqti_performance` 会崩，所以有替身；别家的框架用不用它没有查过，标准布局先不带。崩了日志里看得到。
+- 默认断网、不装 Root、只用兼容图形、传感器和相机不给，都和一加的一样。
+
+**一加的一个字都没变**：把 v170 的开机清单、报告里的改动单子存成了对照（CPH2649、PLR110，和要由 vinit 替它叠目录的那种），`RomPlanOldTest` 逐字比，减负、同时收广播、「自己试」的各种组合都比。以前导入的 ROM 文件照样读，不用重新导入。
+
+### 请你这样试
+
+1. 选那个魅族的完整包 → 应该写「可以导入」，并说明这种布局还没有在手机上开到过桌面。不是的话，点「复制检查报告」发来。
+2. 导入 → 用它新建一台 → 先不上网、SELinux 用宽容、别的都用默认，开机。问要不要「自己试」就让它试。
+3. 不管到没到桌面，发诊断摘要和完整日志。
+
+**开机以后看什么**：`vinit: rom layout standard` 是认成了标准布局；`rom ok prop /product/etc/build.prop …` 是属性写上了；`rom done` 那行的 `warn`、`fail` 应该是 0。能进控制台的话，`getprop persist.sys.disable_rescue` 应该是 `true`、`getprop debug.hwui.renderer` 应该是 `skiagl`；不是就说明这家的 init 后面又读了别的文件，属性要另找地方写。
+
+测试：`RomStandardTest`（能导入的、不能导入的、整份清单、每处改动的来由）、`RomPlanOldTest`、`RomImportTest`（导入到开机的命令行）；vinit 的 `rom-test.sh`、`sel-test.sh`、`id-test.sh`、`sftiming-test.sh` 都加了标准布局的几种。**没有开过虚拟机，没有在手机上跑过。**
+
 ## v170：原版安卓和 GSI 也用上厂商系统那几样加速；厂商系统里打开了没生效的开关真的生效；厂商系统也真的会震（只在电脑上测过，没有在手机上跑过）
 
 ### 通用加速：原版安卓、GSI 用同址模式开时也带

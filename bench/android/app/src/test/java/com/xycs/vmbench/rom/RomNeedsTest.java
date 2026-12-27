@@ -38,7 +38,7 @@ public class RomNeedsTest {
     }
     for (String k : new String[] {"ICryptoeng", "IOplusProject", "IRadioConfig", "ocenter"}) assertEquals(k, RomNeeds.Tier.HANDLED, RomNeeds.of(k).tier);
     // 说处理了的，开机清单里就要有那一行；多说一条这里也会红
-    String plan = RomSlot.parse("vmrom-facts 1\npart system 4096 " + "0".repeat(64) + "\nend\n").plan(true);
+    String plan = RomSlot.parse("vmrom-facts 1\npart system 4096 " + "0".repeat(64) + "\nblank my_company\nend\n").plan(true);
     java.util.Map<String, String[]> did = new java.util.HashMap<>();
     did.put("ICryptoeng", new String[] {"\nblank /system/lib64/lib_oplus_security.so\n"});
     did.put("IOplusProject", new String[] {"\nblank /system_ext/bin/minidumpreader\n", "\nprop persist.sys.saupwk_test=true\n"});

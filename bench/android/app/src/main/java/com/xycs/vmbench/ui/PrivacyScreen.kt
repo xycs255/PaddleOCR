@@ -172,7 +172,7 @@ private fun PermNote(text: String, warn: Boolean = false, action: Pair<String, (
 }
 
 /** 厂商系统有意先不带的：选了也不起作用，说清楚 */
-private fun makerNot(what: String) = "导入的一加、OPPO、realme 系统先不给${what}：还没在这些系统上试过，免得多一个开不了机的原因"
+private fun makerNot(what: String) = "导入的厂商系统先不给${what}：还没在这些系统上试过，免得多一个开不了机的原因"
 
 private const val TOO_OLD = "安卓 13 及以前的系统还不支持"
 private val toSettings = "去系统设置打开" to { AppState.host.openAppInfo() }

@@ -630,7 +630,7 @@ public class RomTrialTest {
   @Test public void intoThePlan() {
     StringBuilder x = new StringBuilder("vmrom-facts 1\npart system 4096 ");
     for (int i = 0; i < 64; i++) x.append('a');
-    RomSlot s = RomSlot.parse(x + "\nend");
+    RomSlot s = RomSlot.parse(x + "\nblank my_company\nend");
     List<String> none = Collections.emptyList();
     assertEquals("没有改动就一字不差", s.plan(true, false), s.plan(true, false, Collections.emptySet(), none, none));
     String p = s.plan(true, false, Collections.emptySet(), Arrays.asList(A, B, "坏 的", "a b\"/><x"), Arrays.asList("media.settings.xml=", "a b=c", "x=\n1"));
@@ -648,7 +648,7 @@ public class RomTrialTest {
   @Test public void withoutTheBuiltInStops() {
     StringBuilder sha = new StringBuilder();
     for (int i = 0; i < 64; i++) sha.append('a');
-    RomSlot s = RomSlot.parse("vmrom-facts 1\npart system 1 " + sha + "\nend");
+    RomSlot s = RomSlot.parse("vmrom-facts 1\npart system 1 " + sha + "\nblank my_company\nend");
     String all = s.plan(true, false), less = s.plan(true, false, Collections.singleton(RomSlot.NO_STOPS));
     StringBuilder cut = new StringBuilder();
     for (String l : all.split("\n")) if (!l.contains("com.vm.components.xml")) cut.append(l).append('\n');

@@ -109,7 +109,9 @@ private fun tryVibrate() {
   }, "try-vibrate").start()
 }
 
-private const val ONLY_MAKER = "只管导入的一加、OPPO、realme 系统。"
+/** 哪家的都管 / 只有一加、OPPO、realme 认的：别家的开着也不写 */
+private const val ONLY_MAKER = "只管导入的厂商系统。"
+private const val ONLY_OPLUS = "只管导入的一加、OPPO、realme 系统。"
 
 /** 同址加速的一句话说明（比 RunMode.ACCEL 里的短）；没写的用那边的 */
 private val ACCEL_SAY = mapOf(
@@ -218,13 +220,13 @@ internal val DEV: List<DevSection> = listOf(
     toggle(VmGfx.DIRECT_PREF, "直接送手机的合成器", false, "延迟 拷贝 帧", trial = true) { "每帧少拷贝一次。要安卓 10 以上，出了错会自动退回原来的办法。重开 App 后生效" },
     toggle(VmGfx.POST_ASYNC_PREF, "直接送时不等显卡画完", true, "延迟 卡顿 帧 gpu 直通 撕裂 花屏", trial = true) { "要开着上面那个，只管 GPU 直通的画面：交给手机时不再等显卡画完，等不到会自动退回。画面撕裂、花屏就关掉。重开 App 后生效" },
     toggle(GuestRefresh.PIN_PREF, GuestRefresh.PIN_TITLE, true, "一加 oppo realme 120hz 高刷 帧率 卡顿", trial = true) {
-      "只管导入的一加、OPPO、realme 系统。它们会自己换刷新率，滑动就一顿一顿的；开着时一直用这台设置里选的那一档。关掉就放回系统原来的设置。下次开机生效"
+      ONLY_OPLUS + "它们会自己换刷新率，滑动就一顿一顿的；开着时一直用这台设置里选的那一档。关掉就放回系统原来的设置。下次开机生效"
     },
     toggle(GuestRefresh.ADOPT_PREF, GuestRefresh.ADOPT_TITLE, true, "一加 oppo realme 120hz 高刷 帧率 fpsadopt", trial = true) {
-      ONLY_MAKER + "多用几种办法看系统实际的刷新率。开机时画面不在前台就不改它，画面跟着它；没换成会记下来，过一会儿再试。关掉就和以前一样。下次开机生效"
+      ONLY_OPLUS + "多用几种办法看系统实际的刷新率。开机时画面不在前台就不改它，画面跟着它；没换成会记下来，过一会儿再试。关掉就和以前一样。下次开机生效"
     },
     toggle(GuestRefresh.HOLD_PREF, GuestRefresh.HOLD_TITLE, true, "一加 oppo realme 120hz 90hz 高刷 帧率 卡顿 应用 romfpshold", trial = true) {
-      ONLY_MAKER + "它会按打开的是哪个应用换到 90，手机的屏还是 120，滑动就一步长一步短。开着时和手机用同一档，更流畅，也多费一点电；虚拟机里自己选过刷新率、开着省电时不动。关掉就放回去。下次开机生效"
+      ONLY_OPLUS + "它会按打开的是哪个应用换到 90，手机的屏还是 120，滑动就一步长一步短。开着时和手机用同一档，更流畅，也多费一点电；虚拟机里自己选过刷新率、开着省电时不动。关掉就放回去。下次开机生效"
     },
   )),
   DevSection(DevPart.Graphics, "smooth", "测流畅度", listOf(
@@ -281,10 +283,10 @@ internal val DEV: List<DevSection> = listOf(
       "切到后台、手机内存不多时，把虚拟手机空着的内存还给手机。马上生效" + if (pref(MemGive.PREF_OFF)) "。上次归还后不到一分钟虚拟机就出错停了，自动关掉了" else ""
     },
     toggle(VmEngine.LEAN_PREF, VmEngine.LEAN_TITLE, true, "一加 oppo realme 卡顿 动画 毛玻璃 后台应用", trial = true) {
-      ONLY_MAKER + "关掉毛玻璃和部分动画，停掉十几个用不上的后台应用，并告诉系统没有基带。关掉这个开关，停掉的应用会回来，但它们自己的数据是空的。下次开机生效"
+      ONLY_MAKER + "一加、OPPO、realme 的：关掉毛玻璃和部分动画，停掉十几个用不上的后台应用，并告诉系统没有基带。别家的只停几个安卓自带的组件，并告诉系统没有基带。关掉这个开关，停掉的应用会回来，但它们自己的数据是空的。下次开机生效"
     },
     toggle(CrashWatch.PREF, CrashWatch.TITLE, true, "一加 oppo realme 崩溃 重启 服务 停用 卡顿 发热 crashstop", trial = true) {
-      "到桌面以后，五分钟里崩了四回、每次又被拉起来的后台服务，一加、OPPO、realme 系统里自动停掉，停了更糟就放回；别的系统只提示。系统离不开的和你自己装的都不停。停了谁在「App 自己改的地方」，能一个个放回。下次开机生效"
+      "到桌面以后，五分钟里崩了四回、每次又被拉起来的后台服务，导入的厂商系统里自动停掉，停了更糟就放回；别的系统只提示。系统离不开的和你自己装的都不停。停了谁在「App 自己改的地方」，能一个个放回。下次开机生效"
     },
   )),
 )

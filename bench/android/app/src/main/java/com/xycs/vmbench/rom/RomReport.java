@@ -126,7 +126,7 @@ public final class RomReport {
 
   /** 页面上必须一直看得到的几句 */
   public static final String NOT_PROMISE = "这里只读了包，没有开过机。能导入不等于一定能开机。";
-  public static final String ONLY_CHECK = "导入厂商的系统还在试验：现在只能导入一加、OPPO、realme 的 OTA 完整包，没试过的机型和版本很可能到不了桌面。";
+  public static final String ONLY_CHECK = "导入厂商的系统还在试验：只收 OTA 完整包，能不能导入看上面那一句。没试过的机型和版本很可能到不了桌面。";
   public static final String DONT_FLASH = "不要把这个包刷进真手机：版本不对可能刷坏，资料也会丢。";
   public static final String MAKER_DATA = "厂商的系统自带厂商的数据收集，装进虚拟机也会一起带进来。";
   public static final List<String> NOTICES =
@@ -189,8 +189,9 @@ public final class RomReport {
     return verdict() + (canImport() ? "，" : "：") + because();
   }
 
-  /** 开到过桌面的才说开到过，别的照实说不保证 */
+  /** 开到过桌面的才说开到过，别的照实说不保证。{@link RomKnow#BOOTED} 里的都是一加的布局，标准布局的先说：同一个机型也可能刷了别的系统 */
   String promise() {
+    if (slot != null && slot.why == null && !slot.oplus()) return "这种布局（" + RomSlot.STANDARD + "）还没有在手机上开到过桌面，不保证能到桌面。";
     for (String[] b : RomKnow.BOOTED) {
       if (!(" " + model + " ").contains(" " + b[0] + " ")) continue;
       return java.util.regex.Pattern.compile("(^|[^0-9.])" + java.util.regex.Pattern.quote(b[1]) + "($|[^0-9])").matcher(system).find()

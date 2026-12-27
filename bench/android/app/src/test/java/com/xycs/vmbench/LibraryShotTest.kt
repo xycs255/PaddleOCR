@@ -415,7 +415,7 @@ class LibraryShotTest {
     AppState.reset(Route.Library)
     var t = page()
     has(t, "已装好", "共 5.8 GB", "Android 17 QPR2 GSI", "官方 · 3.2 GB", "主力机在用", "Android 14 原版", "没在用", "Android 16 QPR2 GSI", "已下 362 / 863 MB",
-      "暂停下载 Android 16 QPR2 GSI", "取消下载 Android 16 QPR2 GSI", "可以下载", "全部", "能开机", "没试过", "第三方 · ", "导入系统", "选一个文件", "一加、OPPO、realme 的 OTA 完整包")
+      "暂停下载 Android 16 QPR2 GSI", "取消下载 Android 16 QPR2 GSI", "可以下载", "全部", "能开机", "没试过", "第三方 · ", "导入系统", "选一个文件", "厂商包只收 OTA 完整包")
     not(t, "Bootloader", "要解锁", "Android 16 首个", "内核", "ROM 检查")
     // 装好的、正在下的不在「可以下载」里再列一遍
     assertEquals(1, t.lines().count { it == "Android 17 QPR2 GSI" })

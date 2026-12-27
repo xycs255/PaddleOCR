@@ -56,7 +56,7 @@ public class RomTrialEngineTest {
     SystemImport g = StoreFixture.gsi(e.store, "厂商包");
     StringBuilder rom = new StringBuilder("vmrom-facts 1\npart system 1 ");
     for (int i = 0; i < 64; i++) rom.append('a');
-    StoreFixture.put(new File(g.dir, "ROM"), (rom + "\nend").getBytes(StandardCharsets.UTF_8));
+    StoreFixture.put(new File(g.dir, "ROM"), (rom + "\nblank my_company\nend").getBytes(StandardCharsets.UTF_8));
     c = e.store.create("一加");
     c.system = VmConfig.gsi(g.id());
     c.net = false;

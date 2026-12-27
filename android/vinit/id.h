@@ -14,6 +14,7 @@
 //
 // 为什么是「最后读的那份」：init 把各分区的 build.prop 依次读进一张表，同名的后读的算，ro.* 也一样。顺序是
 // system → system_ext → vendor → odm → product，一加、OPPO 的 system 后面还有 my_*，我们的 my_company 差不多最后。
+// 标准布局的厂商系统（rom_std）没有 my_*，和 GSI 一样写 product：rom_props_std() 已经绑过一份，这里接在它后面再绑一层。
 // 读这些文件的是 system 里的 init，所以路径看 system 的版本：30 及以前 /product/build.prop，31 起 /product/etc/build.prop。
 // 不写进 vendor 那份：那里按 vendor_init 查权限，被拒时 init 会把名字和值一起打进日志。
 #ifndef ID_PROPS
@@ -275,7 +276,7 @@ static void id_props(const char *extra, size_t used) {
     memcpy(all + a, extra, used);
     memcpy(plain + o, extra, used);
 
-    if (rom_on && id_company(plain, o + used) == 0) last = COMPANY "/build.prop", r = 0;
+    if (rom_on && !rom_std && id_company(plain, o + used) == 0) last = COMPANY "/build.prop", r = 0;
     if (!last) {
         const char *const F[] = { "/product/etc/build.prop", "/product/build.prop", "/product_services/build.prop" };
         int i = sdk && sdk <= 30 ? 1 : 0;

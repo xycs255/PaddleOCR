@@ -2,6 +2,7 @@
 // 没有这个文件时，下面的函数除了找一次文件什么也不做。由 vinit.c 包含，离线测试 rom-test.sh。
 //
 //   vmrom 1                                第一行，版本
+//   layout standard                        只能是第二行。标准布局：系统这边只有 system、system_ext、product，没有 my_*。换一套做法，见下面
 //   disk <名字> /mnt/vendor/my_X           这块盘不在 main() 的循环里挂（那时 /mnt 还没有，挂上也会被盖住），之后只读挂到这里
 //   empty /mnt/vendor/my_X                 建个空目录
 //   bind /mnt/vendor/my_X /my_Y
@@ -18,6 +19,17 @@
 //   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
+//
+// 标准布局（rom_std）和上面不同的：
+//   · disk、empty、bind、blank、feature-off、haptics 都是给 OPLUS 的，写了就算计划不对。
+//   · prop 没有 my_company 可写，接在 /product/etc/build.prop 的一份拷贝后面，再绑回去。安卓 13 到 16 的 init（PropertyLoadBootDefaults）
+//     把各分区的 build.prop 依次读进一张表再一起设，同名的后读的算，ro.* 也一样；顺序是 system → system_ext → vendor → odm → product，
+//     product 最后。没有这个文件就往 /product/etc 里添一个（老式的 /product/default.prop、/product/build.prop 先抄进来：有了新的，init 就不读它们）。
+//   · file 只能是 /product、/system_ext、/system 的 etc/sysconfig 里我们自己的 com.vm.*.xml，用 rom_add() 往那个目录里添。
+//   · 不做亮度补丁、性能库替身、sysrq、opex、romsoc、触感：都是照 OPLUS 的代码定的。后台只用一半的核照做。
+//   绑上去的不会再被盖掉：第一阶段的活是我们自己干的，后面跑的是 init selinux_setup，它的 MountMissingSystemPartitions() 看到 /proc/mounts 里
+//   已经有 /product、/system_ext 就跳过；第二阶段只在 /vendor 上叠（fs_mgr_vendor_overlay_mount_all），读属性在这以后。SELinux 严格时
+//   sel.h 按挂载表给绑上去的文件写上原来那个文件（新添的跟着目录）的标签，都是 system_file。
 //
 // 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
@@ -47,6 +59,7 @@
 #define ROM_BYTES (64 * 1024)
 #define ROM_LAYERS 32            // 一处最多叠几层
 #define COMPANY "/mnt/vendor/my_company"
+#define PRODUCT_PROP "/product/etc/build.prop"
 #define ROM_FEATURES "/my_product/vendor/etc/multimedia_display_feature_config.xml"
 #define ROM_WAVES "/my_product/etc/vibrator/effect_waveform.xml"
 #define ROM_WAVES_MORE "/my_product/etc/vibrator/effect_waveform_override.xml"   // 系统自己也读：有的话盖过上面那份
@@ -61,6 +74,7 @@
 
 struct rom_line { char *verb, *w[4]; };   // prop、group、passwd 后面的整段都在 w[0]
 static struct rom_line rom[ROM_LINES];
+static int rom_std;   // 标准布局
 static int rom_on, rom_n, rom_ok, rom_warn, rom_fail, rom_root = -1;
 
 // ---- 读计划 ----
@@ -134,10 +148,22 @@ static int rom_name(const char *s) {
     return rom_chars(s, "", 60);
 }
 
+// 标准布局能添的小文件：安卓自己读的那几个目录，名字是我们的，不会和系统带的撞上
+static int rom_sysconfig(const char *p) {
+    static const char *const DIRS[] = { "/product/etc/sysconfig/", "/system_ext/etc/sysconfig/", "/system/etc/sysconfig/" };
+    size_t n = strlen(p);
+    for (size_t i = 0; i < sizeof DIRS / sizeof *DIRS; i++) {
+        size_t k = strlen(DIRS[i]);
+        if (!strncmp(p, DIRS[i], k)) return !strncmp(p + k, "com.vm.", 7) && !strchr(p + k, '/') && rom_path(p) && n > k + 11 && !strcmp(p + n - 4, ".xml");
+    }
+    return 0;
+}
+
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
-    static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
-        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "overlay", 2 }, { "disable", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "feature-off", 2 }, { "haptics", 4 }, { "group", 0 }, { "passwd", 0 },
+    static const struct { const char *verb; int words, oplus; } V[] = {   // words：0 = 后面整段算一个；oplus：标准布局不认
+        { "disk", 2, 1 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
+        { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "group", 0, 0 }, { "passwd", 0, 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -147,6 +173,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     if (!V[i].words && s) l->w[n++] = s;
     while (V[i].words && s && n < 4) l->w[n++] = strsep(&s, " ");
     if (n != (V[i].words ? V[i].words : 1) || (V[i].words && s)) return "字数不对";
+    if (rom_std && V[i].oplus) return "标准布局没有这一行";
     char **w = l->w;
     int good;
     switch (l->verb[0]) {
@@ -172,7 +199,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
         w[1] = strchr(w[0], ' ');
         if (!w[1] || !w[1][1]) return "字数不对";
         *w[1]++ = 0;
-        good = !strncmp(w[0], COMPANY "/", sizeof COMPANY) && rom_path(w[0]) && strcmp(w[0], COMPANY "/build.prop");
+        good = rom_std ? rom_sysconfig(w[0]) : !strncmp(w[0], COMPANY "/", sizeof COMPANY) && rom_path(w[0]) && strcmp(w[0], COMPANY "/build.prop");
     }
     return good ? NULL : "不在允许的范围";
 }
@@ -193,6 +220,7 @@ static void rom_load(void) {
         const char *why = ++no > ROM_LINES ? "太多行" : end ? "end 后面还有东西" : NULL;
         if (!why && no == 1) why = strcmp(s, "vmrom 1") ? "版本不认识" : NULL;
         else if (!why && !strcmp(s, "end")) end = 1;
+        else if (!why && no == 2 && !strcmp(s, "layout standard")) rom_std = 1;
         else if (!why && *s && *s != '#') {
             char copy[120];   // rom_parse 会把空格换掉
             snprintf(copy, sizeof copy, "%.119s", s);
@@ -203,6 +231,7 @@ static void rom_load(void) {
     if (!end || *s) die("rom plan 没有 end，文件不全（%d 行）", no);
     rom_on = 1;
     say("rom plan lines=%d", rom_n);
+    if (rom_std) say("rom layout standard（只给一加、OPPO、realme 的几处改动不做）");
 }
 
 static int rom_is(int i, const char *verb) { return !strcmp(rom[i].verb, verb); }
@@ -486,8 +515,24 @@ static int rom_put(const char *path, const char *text) {
     return bad || rom_write(path, -1, text, strlen(text)) < 0 ? -1 : 0;
 }
 
+// 标准布局：文件写在 /debug_ramdisk 里，再往只读的目录里添。目录要本来就有
+static void rom_do_file_std(const char *path, const char *text) {
+    static int turn;
+    char copy[60], dir[204], *name;
+    snprintf(copy, sizeof copy, "/debug_ramdisk/rom-file%d", turn++);
+    snprintf(dir, sizeof dir, "%s", path);
+    *(name = strrchr(dir, '/')) = 0;
+    int c = rom_write(copy, -1, text, strlen(text)) < 0 ? -1 : rom_open(copy, O_PATH);
+    if (c < 0) rom_bad("file", path, "写不了", errno);
+    else if (rom_add(dir, name + 1, c) == 0) rom_good("file", path, "");
+    else if (errno == EEXIST) rom_bad("file", path, "本来就有同名的，没有动", 0);
+    else rom_bad("file", path, "添不进去", errno);
+    if (c >= 0) close(c);
+}
+
 static void rom_do_file(const char *path, const char *text) {
-    if (rom_company()) rom_bad("file", path, "包里有 my_company，没有放", 0);
+    if (rom_std) rom_do_file_std(path, text);
+    else if (rom_company()) rom_bad("file", path, "包里有 my_company，没有放", 0);
     else if (rom_put(path, text) < 0) rom_bad("file", path, "写不了", errno);
     else rom_good("file", path, "");
 }
@@ -764,6 +809,11 @@ static void rom_rc(int qperf) {
         "\non property:init.svc.zygote=restarting && property:vm.qperf=0\n    umount " QPERF_RT "\n    umount " QPERF_RT "\n    umount " QPERF_QTI "\n"
         "    setprop vm.qperf 2\n    write /dev/kmsg \"vinit: rom perf undone\"\n";
     char rc[sizeof RC + sizeof UNDO + 1000];
+    if (rom_std) {
+        size_t k = rom_bg(rc, sizeof rc);
+        if (k) append_file("/system/etc/init/hw/init.rc", "init-rom.rc", rc, k);
+        return;
+    }
     memcpy(rc, RC, sizeof RC);
     size_t n = sizeof RC - 1;
     if (qperf) { memcpy(rc + n, UNDO, sizeof UNDO); n += sizeof UNDO - 1; }
@@ -797,7 +847,7 @@ static void rom_run(char *const names[], int nnames) {
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
     // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
     // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
-    if (!rom_fail) rom_rc(rom_qperf());
+    if (!rom_fail) rom_rc(!rom_std && rom_qperf());
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;
@@ -812,6 +862,36 @@ static int rom_collect(const char *verb, char *out, size_t *n) {
     return k;
 }
 
+// 标准布局：接在 product 的 build.prop 后面，见开头
+static void rom_props_std(const char *text, size_t n, const char *note) {
+    static const char COPY[] = "/debug_ramdisk/rom-product.prop", *const OLD[] = { "/product/default.prop", "/product/build.prop" };
+    static char all[256 * 1024];
+    char p[32];
+    int old = rom_file(rom_root, PRODUCT_PROP), c = -1;
+    if (old < 0 && errno != ENOENT) { rom_bad("prop", PRODUCT_PROP, "打不开", errno); return; }
+    if (old >= 0) {
+        if (rom_write(COPY, old, text, n) == 0) c = rom_open(COPY, O_PATH);
+        if (rom_mount(c, rom_open(PRODUCT_PROP, O_PATH)) < 0) rom_bad("prop", PRODUCT_PROP, "盖不上", errno);
+        else rom_good("prop", PRODUCT_PROP, note);
+        close(old);
+    } else {
+        size_t k = 0;
+        for (size_t i = 0; i < 2; i++) {
+            int f = rom_file(rom_root, OLD[i]);
+            ssize_t r = f < 0 ? -1 : slurp(rom_fd(f, p), all + k, sizeof all - k - n - 2);
+            if (f >= 0) close(f);
+            if (r > 0) { k += r; all[k++] = '\n'; }
+        }
+        memcpy(all + k, text, n);
+        if (rom_write(COPY, -1, all, k + n) == 0) c = rom_open(COPY, O_PATH);
+        char more[80];
+        snprintf(more, sizeof more, "%s，本来没有这个文件", note);
+        if (c < 0 || rom_add("/product/etc", "build.prop", c) < 0) rom_bad("prop", PRODUCT_PROP, "添不进去", errno);
+        else rom_good("prop", PRODUCT_PROP, more);
+    }
+    if (c >= 0) close(c);
+}
+
 // prop_overrides() 拼好它那一段以后调。计划里的在前，那一段在后：同名的后写的算，用户用 vm.prop 给的要能盖过我们的
 static void rom_props(const char *extra, size_t used) {
     static char text[ROM_BYTES + 4096];
@@ -824,6 +904,7 @@ static void rom_props(const char *extra, size_t used) {
     memcpy(text + n, extra, used);
     n += used;
     snprintf(note, sizeof note, "%d 条", k);
+    if (rom_std) { rom_props_std(text, n, note); return; }
     if (!rom_company()) {   // 包里没有这个分区，/mnt 的 tmpfs 里是我们建的空目录：直接写
         if (rom_write(COMPANY "/build.prop", -1, text, n) < 0) rom_bad("prop", COMPANY "/build.prop", "写不了", errno);
         else rom_good("prop", COMPANY "/build.prop", note);

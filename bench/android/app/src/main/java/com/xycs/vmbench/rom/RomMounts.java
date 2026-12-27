@@ -26,6 +26,13 @@ final class RomMounts {
   final List<String> at = new ArrayList<>();
   /** 没有照做的，写给人看 */
   final List<String> left = new ArrayList<>();
+  /**
+   * 要叠到系统上、来源或者去处我们却没有的：「到哪：为什么」。一加的包里这种是给特别版手机留的，少了照样进桌面，只记在 left 里；
+   * 标准布局没有别的例子可以照，叠不全就是系统不全，有一处就不导入（{@link RomSlot#refuse}）。
+   */
+  final List<String> holes = new ArrayList<>();
+  /** 系统这边另外挂着、我们没有也不挂的普通分区挂在哪（固件、日志、保护虚拟机的数据）。只给标准布局用 */
+  final List<String> plain = new ArrayList<>();
   /** 做不到的第一处；null = 没有 */
   String why;
 
@@ -41,11 +48,18 @@ final class RomMounts {
       boolean my = RomPackage.bare(n).startsWith("my_") && !m.overlay;
       if (my && (to.equals("/" + RomPackage.bare(n)) || to.equals("/mnt/vendor/" + RomPackage.bare(n)))) add(at, RomPackage.bare(n) + " " + to);
       else if (to.equals("/") && m.overlay) stop(to, "要换掉整个根目录");
-      else if (!m.layers() && !my) continue;  // 普通的分区
+      else if (!m.layers() && !my) plain(to, top);  // 普通的分区
       else if (!RomKnow.isSystemPart(top)) {
         if (m.overlay || my) add(left, to);  // 挂到系统外面去的
       } else layers(to, m, my && !m.bind ? java.util.Collections.singletonList("/" + RomPackage.bare(n)) : m.from);
     }
+  }
+
+  /** 哪个系统都有的、属于芯片那边的不提 */
+  private static final Pattern USUAL = Pattern.compile("/|/(system|system_ext|product|system_root)|/(data|metadata|cache|persist|efs|storage|sdcard|dev|sys|proc|tmp|boot|recovery|misc|firmware)(/.*)?|/mnt/(vendor|media_rw|runtime|user)(/.*)?");
+
+  private void plain(String to, String top) {
+    if (!to.equals("/" + top) && RomKnow.isSystemPart(top) || !USUAL.matcher(to).matches() && !RomKnow.isSystemPart(top)) add(plain, to.length() > 100 ? to.substring(0, 100) + "…" : to);
   }
 
   private void layers(String to, RomText.Mount m, List<String> from) {
@@ -60,6 +74,7 @@ final class RomMounts {
     }
     if (!to.matches(PART) || (to + "/").startsWith("/my_company/")) {  // 我们的属性和小文件都写在 my_company 里
       add(left, to);
+      if (!to.startsWith("/my_")) add(holes, to + "：不知道这个分区怎么挂");
       return;
     }
     List<String> l = new ArrayList<>();
@@ -69,6 +84,7 @@ final class RomMounts {
       String in = s.startsWith("/mnt/vendor/my_") ? s.substring(11) : s;
       if (!in.matches(PART)) {  // 芯片那边的、/data 里的：我们没有
         if (m.overlay) add(left, to + " 里的 " + s);
+        add(holes, to + "：要叠的 " + s + " 我们没有");
         continue;
       }
       if (!good(s)) {
@@ -161,6 +177,13 @@ final class RomMounts {
       if (region.matches("[A-Za-z0-9_-]{1,20}")) all = "/my_product/cust/" + region + "/overlay:" + all;
       if (fits("/product/overlay " + all)) l.add(++i, "/product/overlay " + all);
     }
+    return l;
+  }
+
+  /** 标准布局要由 vinit 叠的：表里写了什么就是什么。上面替 /product/overlay 补一条、让给它自己的 init，都是照 OPLUS 的样子来的 */
+  static List<String> asWritten(List<String> over) {
+    List<String> l = new ArrayList<>();
+    for (String s : over) if (fits(s)) l.add(s);
     return l;
   }
 

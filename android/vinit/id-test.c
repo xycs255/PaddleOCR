@@ -309,6 +309,12 @@ static void one(void) {
         run(MAKER "end\n");
         SAID("id ok props=9 file=/product/etc/build.prop fpr=none");
         IS("ro.product.model", "Pixel 8"); IS("ro.serialno", SER);
+    } else if (!strncmp(which, "maker-std", 9)) {   // 标准布局：rom.h 已经在 product 上绑过一份，身份接在它后面
+        run(MAKER "imei " IMEI "\nend\n");
+        SAID("id ok props=9 file=/product/etc/build.prop fpr=none"); SAID("modem skipped (rom)");
+        SAID(!strcmp(which, "maker-std") ? "rom ok prop /product/etc/build.prop 2 条" : "rom ok prop /product/etc/build.prop 2 条，本来没有这个文件");
+        IS("ro.product.model", "Pixel 8"); IS("ro.serialno", SER); IS("ro.two", "ours"); IS("ro.build.display.id", "fromvmprop"); KEEP(FP); KEEP("ro.product.brand");
+        CHECK(mode_of("/product/etc/build.prop") == 0600 && access(NEWROOT "/mnt/vendor/my_company", F_OK), "%o", mode_of("/product/etc/build.prop"));   // 里面有序列号
     } else if (!strcmp(which, "maker-bad")) {   // 厂商系统不许改品牌
         run(FULL "end\n");
         SAID("id skipped (name ro.product.brand)");

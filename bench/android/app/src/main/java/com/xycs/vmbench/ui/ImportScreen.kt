@@ -374,7 +374,7 @@ internal fun importLabel(): String {
 /** 导入走了百分之几；不知道是 null */
 internal fun importPct(): Int? = engine.let { if (it.sysAll > 0) (it.sysDone * 100 / it.sysAll).toInt().coerceIn(0, 100) else null }
 
-internal const val IMPORT_ABOUT = "通用系统（GSI）和厂商刷机包都从这里选，App 自己认。厂商包现在只认一加、OPPO、realme 的 OTA 完整包。只读文件，不改它。"
+internal const val IMPORT_ABOUT = "通用系统（GSI）和厂商刷机包都从这里选，App 自己认。厂商包只收 OTA 完整包，能不能导入查完会说。只读文件，不改它。"
 
 // ---------------- 页面 ----------------
 
