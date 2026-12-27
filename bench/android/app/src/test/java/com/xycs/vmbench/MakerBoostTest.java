@@ -124,7 +124,7 @@ public class MakerBoostTest {
     }
     assertEquals(1, b.level());
     boot();
-    ShadowSystemClock.advanceBy(Duration.ofMillis(MakerBoost.WAITED_MS));
+    ShadowSystemClock.advanceBy(Duration.ofMillis(BadBoots.WAITED_MS));
     assertNull(b.ended(false, true, false, false));
     boot();
     b.reached();

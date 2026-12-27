@@ -116,6 +116,20 @@ private fun BootSection(changed: () -> Unit) {
           changed()
         }
       })
+    val direct = rememberOff("", p.getInt(RunMode.DIRECT_PREF, 0), e.direct.percent, e.direct.active(), e.runMode(), e.running(), e.busy) { e.direct.status() }
+    val kept = rememberOff(0L, p.getInt(RunMode.DIRECT_PREF, 0), e.direct.active()) { if (e.direct.mode() == 0) e.direct.bytes() else 0L }
+    ListRow(RunMode.DIRECT_TITLE, "实验，默认关，还没在手机上跑过。把常用的系统文件（库、应用、字体）解开存一份在手机里，虚拟机直接用，想省的是它自己的内存和反复解压的时间。" +
+      "每个在用的系统多占最多 1.5 GB 存储（几台用同一个系统只存一份），虚拟机关着时在后台准备；手机空间不够就不做，照以前的方式开机。先选「${RunMode.DIRECT_NAME[1]}」。" +
+      "连着 ${BadBoots.MAX} 次没开起来会自动关掉。只在同址模式有效，下次开机生效" + listOf(direct, e.direct.last()).filter { it.isNotEmpty() }.joinToString("") { "。$it" },
+      value = RunMode.DIRECT_NAME[e.direct.mode()], chevron = true, onClick = {
+        AppState.choose(RunMode.DIRECT_TITLE, RunMode.DIRECT_NAME.toList(), e.direct.mode()) {
+          e.direct.setMode(it)
+          changed()
+        }
+      })
+    if (kept > 0) ListRow("删掉「${RunMode.DIRECT_TITLE}」准备好的文件", "这个功能关着，它们用不上。以后再打开会重新准备", value = VmStore.sizeText(kept), chevron = true, onClick = {
+      Thread({ e.direct.deleteAll() }, "direct-delete").start()
+    })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {
         p.edit().putString("extraArgs", it.trim()).apply()

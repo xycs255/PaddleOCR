@@ -1,7 +1,6 @@
 package com.xycs.vmbench;
 
 import android.content.SharedPreferences;
-import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -12,16 +11,12 @@ import java.util.List;
  * 高的档带着低的档，从稳到猛；每一档只多一样，哪一档变坏了就知道是谁。
  *
  * <p>后两档就是 {@link MemFlow} 和压缩内存（{@link RunMode#injectZram}）自己的开关，选档时一起改（{@link #set}）。
- * 连着 {@link #MAX_BAD} 次没开到桌面，或者开着时内核出错停了，整个关掉，每次开机在日志和摘要里说一声。
+ * 连着 {@link BadBoots#MAX} 次没开到桌面，或者开着时内核出错停了，整个关掉，每次开机在日志和摘要里说一声。
  */
 final class MakerBoost {
   static final String PREF = "makerBoost", TITLE = "厂商系统：新加速（试验）";
   /** 日志里的开头，摘要的「启动信息」收它 */
   static final String TAG = LogDigest.BOOST;
-  private static final String BAD = "makerBoostBad", OFF = "makerBoostOff", BOOTING = "makerBoostBooting";
-  static final int MAX_BAD = 2;
-  /** 用户自己停的：等了这么久还没到桌面，也算没开起来 */
-  static final long WAITED_MS = 90_000;
   static final int FLOW = 4, ZRAM = 5, MAX = 5;
 
   static final String[] NAME = {"关", "第 1 档", "第 2 档", "第 3 档", "第 4 档", "第 5 档"};
@@ -39,19 +34,16 @@ final class MakerBoost {
       Arrays.<String>asList(), Arrays.asList("cohost_pin=1", "binder.wake_here=1"), Arrays.asList("um_mremap_lazy=1"), Arrays.asList("um_file_order=4"));
 
   private final SharedPreferences prefs;
-  /** 这次开机带的是哪一档；0 = 没带 */
-  private int now;
-  /** 到桌面以前记着的坏次数：好好停了就作废，又出错停了接着数 */
-  private int before;
-  private long began;
+  private final BadBoots bad;
 
   MakerBoost(SharedPreferences prefs) {
     this.prefs = prefs;
+    bad = new BadBoots(prefs, PREF);
   }
 
   /** 正开着的这次带着它 */
   boolean active() {
-    return now != 0;
+    return bad.now() != 0;
   }
 
   int level() {
@@ -60,12 +52,13 @@ final class MakerBoost {
 
   /** 这次开机带着哪一档，不是设置里选的；0 = 没带 */
   int now() {
-    return now;
+    return bad.now();
   }
 
   /** 用户选的：以前自动关掉的事也不提了 */
   void set(int level) {
-    put(level).remove(BAD).remove(OFF).remove(MemFlow.BAD_PREF).apply();
+    put(level).remove(MemFlow.BAD_PREF).apply();
+    bad.forget();
   }
 
   private SharedPreferences.Editor put(int level) {
@@ -82,10 +75,10 @@ final class MakerBoost {
   /** 选项下面的说明：现在这一档都做了什么 */
   String desc() {
     int n = level();
-    StringBuilder sb = new StringBuilder("默认关，都还没在手机上跑过。只管用同址模式开的厂商系统。一次只加一档，好了再加，每一档带着前面几档；下次开机生效。连着 " + MAX_BAD + " 次没开起来会自动关掉");
+    StringBuilder sb = new StringBuilder("默认关，都还没在手机上跑过。只管用同址模式开的厂商系统。一次只加一档，好了再加，每一档带着前面几档；下次开机生效。连着 " + BadBoots.MAX + " 次没开起来会自动关掉");
     for (int i = 1; i <= n; i++) sb.append(i == 1 ? "。现在：" : "；").append(MORE[i]);
     if (n >= FLOW && !prefs.getBoolean(MemFlow.PREF, false)) sb.append("。第 " + FLOW + " 档那一样以前连着两次刚还过内存就出错停了，单独关掉了，重新选一次就打开");
-    String off = prefs.getString(OFF, null);
+    String off = bad.off();
     return off == null ? sb.toString() : sb + "。" + off;
   }
 
@@ -100,15 +93,13 @@ final class MakerBoost {
    * 开机时补参数，附加内核参数里写了的以它为准。on = 是厂商系统，这次也没有别的原因不能带。返回要写进日志的一行；没什么可说是 null。
    */
   String boot(boolean on, List<String> cmd, List<String> extra) {
-    now = on && "all".equals(RunMode.finalPolicy(cmd, extra)) ? level() : 0;
+    int now = on && "all".equals(RunMode.finalPolicy(cmd, extra)) ? level() : 0;
     if (now == 0) {
-      prefs.edit().remove(BOOTING).apply();
-      String off = on ? prefs.getString(OFF, null) : null;
+      bad.without();
+      String off = on ? bad.off() : null;
       return off == null ? null : TAG + off;
     }
-    before = 0;
-    began = SystemClock.elapsedRealtime();
-    prefs.edit().putInt(BOOTING, now).commit();  // 手机可能跟着一起重启，不等
+    bad.begin(now);
     List<String> a = args(now);
     RunMode.injectKnobs(true, a, cmd, extra);
     StringBuilder sb = new StringBuilder(TAG).append(NAME[now]).append("（");
@@ -120,8 +111,7 @@ final class MakerBoost {
     if (now >= FLOW) sb.append("，加上随时归还").append(now >= ZRAM ? "、压缩内存" : "");
     sb.append("）");
     if (now >= 2 && lazy(RunMode.knobValue(cmd, "cohost_around"), RunMode.knobValue(extra, "cohost_around")) < 2) sb.append("。「新进程按需映射」没开，第 2 档那一样不起作用");
-    int bad = prefs.getInt(BAD, 0);
-    if (bad > 0) sb.append("。上一次带着它没开好，再有一次就自动关掉");
+    if (bad.warned()) sb.append("。上一次带着它没开好，再有一次就自动关掉");
     return sb.toString();
   }
 
@@ -133,45 +123,28 @@ final class MakerBoost {
     }
   }
 
-  /** 到桌面了：前面没开好的先不算了，除非这次接着内核出错停 */
+  /** 到桌面了 */
   void reached() {
-    if (now == 0) return;
-    before = prefs.getInt(BAD, 0);
-    prefs.edit().remove(BOOTING).remove(BAD).apply();
+    bad.reached();
   }
 
-  /**
-   * 虚拟机停了。desktop = 到过桌面；asked = 用户停的；crash = 内核自己出错停的；host = 手机杀的。
-   * 返回自动关掉时要说的话，没关是 null
-   */
-  String ended(boolean desktop, boolean asked, boolean crash, boolean host) {
-    int n = now;
-    now = 0;
-    if (n == 0) return null;
-    prefs.edit().remove(BOOTING).commit();
-    if (host) return null;
-    if (!desktop) return asked && SystemClock.elapsedRealtime() - began < WAITED_MS ? null : count(n, "没开到桌面");
-    if (!crash || asked) return null;
-    prefs.edit().putInt(BAD, before).apply();
-    return count(n, "开着时内核出错停了");
+  /** 虚拟机停了，参数和 {@link BadBoots#ended} 一样。返回自动关掉时要说的话，没关是 null */
+  String ended(boolean desktop, boolean asked, boolean crash, boolean innocent) {
+    int n = bad.now();
+    return off(n, bad.ended(desktop, asked, crash, innocent));
   }
 
-  /** App 刚起来：上次带着它开机，还没到桌面整个 App 就没了。innocent = 用户划掉的、装新版本的 */
+  /** App 刚起来：上次带着它开机，还没到桌面整个 App 就没了。innocent = 用户划掉的、装新版本的、先怪了别的 */
   String killed(boolean innocent) {
-    int n = prefs.getInt(BOOTING, 0);
-    if (n == 0) return null;
-    prefs.edit().remove(BOOTING).apply();
-    return innocent ? null : count(n, "没开到桌面，整个 App 就没了");
+    int n = bad.left();
+    return off(n, bad.killed(innocent));
   }
 
-  private String count(int level, String how) {
-    int bad = prefs.getInt(BAD, 0) + 1;
-    if (bad < MAX_BAD) {
-      prefs.edit().putInt(BAD, bad).apply();
-      return null;
-    }
-    String t = NAME[level] + "连着 " + bad + " 次没开好（这次" + how + "），自动关掉了，不确定是不是它的错。可以换低一档再试";
-    put(0).remove(BAD).putString(OFF, t).apply();
+  private String off(int level, String how) {
+    if (how == null) return null;
+    String t = NAME[level] + how + "。可以换低一档再试";
+    put(0).apply();
+    bad.off(t);
     return TITLE + "：" + t;
   }
 }

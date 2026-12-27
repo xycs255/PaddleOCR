@@ -139,7 +139,7 @@ final class RomExtract {
     notifyAll();
   }
 
-  private static MessageDigest digest() throws IOException {
+  static MessageDigest digest() throws IOException {
     try {
       return MessageDigest.getInstance("SHA-256");
     } catch (NoSuchAlgorithmException e) {

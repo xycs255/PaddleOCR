@@ -296,6 +296,7 @@ fun deleteVmConfirm(c: VmConfig) {
   AppState.confirm("删除「${c.name}」？", "应用、文件${snaps}都会删掉，找不回来。导出的备份还在。", "删除", danger = true) {
     if (refuse()) return@confirm
     store.delete(c)
+    engine.direct.poke()  // 它的系统没人用了，准备好的那份也删掉
     AppState.reset()
   }
 }

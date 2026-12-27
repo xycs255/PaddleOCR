@@ -2,6 +2,7 @@ package com.xycs.vmbench;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import com.xycs.vmbench.rom.DirectStore;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
@@ -41,6 +42,8 @@ public final class VmStore {
   private static volatile boolean hostFrozen;
 
   public final Context ctx;
+  /** 要删一个系统的目录了（null = 全部）：引擎让正在后台读它的先停下 */
+  volatile java.util.function.Consumer<File> release;
   public final File root;
   public final AndroidImage image;
   /** 导入的系统都在这下面，每个一个目录 */
@@ -223,6 +226,7 @@ public final class VmStore {
    */
   void deleteGsi(String id) {
     File d = new File(gsiRoot, id), sys = new File(d, "system.img"), api = new File(d, "API");
+    if (release != null) release.accept(d);
     sys.delete();
     if (sys.exists()) return;  // 删不掉就都留着
     File[] fs = d.listFiles();
@@ -315,6 +319,7 @@ public final class VmStore {
 
   /** 上次 App 被杀时没做完的：建到一半的、删到一半的清掉，恢复到一半的快照接着换完。只在进程刚起来、还没有后台活时调 */
   private void cleanUp() {
+    DirectStore.deleteTemp(image.dir);  // 「系统文件直接映射」做到一半的，一份 1 GB 多
     File[] ds = root.listFiles((d, n) -> n.startsWith(NEW) || n.startsWith(DEL));
     if (ds != null) for (File d : ds) deleteTree(d);
     // 导入系统做到一半的：INFO 最后才写，没有它就是没做完（只剩 INFO 的是删掉的系统，要留）
@@ -324,6 +329,7 @@ public final class VmStore {
       for (File d : gs)
         if (!new File(d, "INFO").exists()) deleteTree(d);
         else if (!new File(d, "system.img").exists()) deleteGsi(d.getName());
+        else DirectStore.deleteTemp(d);
     for (VmConfig c : list()) SnapshotStore.recover(c);
   }
 
@@ -618,6 +624,7 @@ public final class VmStore {
 
   /** 删除全部虚拟手机和系统镜像（回到第一次使用） */
   public synchronized void deleteAll() {
+    if (release != null) release.accept(null);
     deleteTree(root);
     image.deleteAll();
     deleteTree(gsiRoot);

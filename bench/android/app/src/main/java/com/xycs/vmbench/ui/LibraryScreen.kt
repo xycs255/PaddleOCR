@@ -412,6 +412,7 @@ internal fun redownloadImageConfirm(bytes: Long) {
           return@confirm
         }
         Thread({
+          engine.direct.release(store.image.dir)
           store.image.deleteAll()
           android.os.Handler(android.os.Looper.getMainLooper()).post { go() }
         }, "image-reset").start()

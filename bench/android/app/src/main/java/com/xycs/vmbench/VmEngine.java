@@ -115,7 +115,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：|系统文件直接映射：|um_direct: ");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -136,7 +136,7 @@ public final class VmEngine {
   public final VmStore store;
   /** 这次开的安卓是哪个 API 级别；只有自带 vendor 的老系统（安卓 10 到 13）知道，别的是 0 */
   private volatile int guestApi;
-  private final Handler ui = new Handler(Looper.getMainLooper());
+  final Handler ui = new Handler(Looper.getMainLooper());
   private final List<Listener> listeners = new CopyOnWriteArrayList<>();
 
   // ---- 状态（界面直接读） ----
@@ -383,6 +383,7 @@ public final class VmEngine {
       }
     }, null);
     boost = new MakerBoost(store.prefs());
+    direct = new DirectMap(this);
     memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
       private PhoneMem mem;
       private int memPid;
@@ -559,7 +560,10 @@ public final class VmEngine {
     AppExit gone = appGone();
     boolean byGpu = gpuKilled(gone);
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
-    boost.killed(byGpu || gone != null && gone.innocentBoot());
+    boolean innocent = byGpu || gone != null && gone.innocentBoot(), byDirect = !innocent && direct.left();
+    direct.killed(innocent);  // 关掉了的话，设置里和以后每次开机都会说
+    if (byDirect) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 也是一次只怪一样，它最新，先怪它
+    boost.killed(innocent || byDirect);
     gpuLeft(gone);
     accelKilled(gone);
     for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
@@ -571,6 +575,8 @@ public final class VmEngine {
     rom = new RomScan(this);
     romImport = new RomImport(this);
     romLog = new RomLog(shareDir());
+    store.release = direct::release;
+    ui.postDelayed(direct::poke, 20_000);  // 上次没做完的接着做；刚打开 App 时不抢
     if (gone != null) {
       memHintKeep(gone);
       appGoneKeep(gone);
@@ -772,7 +778,12 @@ public final class VmEngine {
 
   /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
   public boolean working() {
-    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy() || gap.busy;
+    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy() || gap.busy || direct.active();
+  }
+
+  /** 没有虚拟机开着，也没有别的活、没在测速、没在自己试（两次开机之间也不行）：能在后台慢慢准备「系统文件直接映射」 */
+  boolean quiet() {
+    return vm == null && !busy && retry == null && trialing(trialVm) == null && !downloading && !importingSys && job == null && !gsi.active && !romImport.active && !rom.busy() && !GpuProbe.busy() && !measuring();
   }
 
   /**
@@ -1050,6 +1061,9 @@ public final class VmEngine {
   private File lastDigest;
   private Process lastDigestOwner;
 
+  /** 「系统文件直接映射」的仓库 */
+  final DirectMap direct;
+
   /** 正在跑（或刚跑过）的那台的诊断摘要。要读日志文件，别在界面线程调。 */
   public String digestNow() {
     return digestNow(current);
@@ -1092,8 +1106,10 @@ public final class VmEngine {
     if (!gap.busy) co += gap.section(GAP_BUDGET);
     if (!kperf.busy) co += kperf.section(KPERF_BUDGET);
     if (c != null) co = selinuxSection(c) + co;
-    String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
+    String ds = mine ? direct.section(vm != null ? vmPid : 0) : "";
+    String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - ds.length() - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
+    co = ds + co;
     if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
     co = cs + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
@@ -1308,6 +1324,8 @@ public final class VmEngine {
   private String crashSettings(VmConfig c) {
     StringBuilder b = new StringBuilder("运行模式：" + bootModeLabel + "\n图形方式：" + (gpuNow ? "GPU 直通" : "兼容图形") + (bootGpuNote == null ? "" : bootGpuNote)
         + "\n同址加速：" + (bootAccel == null ? "都没开" : bootAccel) + "\n");
+    String dn = direct.bootNote();
+    if (dn != null) b.append(dn).append('\n');
     if (c.id.equals(refreshVm)) b.append("屏幕刷新率：").append(RefreshRate.digest(refresh.view(vm != null)).split("\n")[1]).append('\n');
     return b.toString();
   }
@@ -1618,11 +1636,13 @@ public final class VmEngine {
       toast("新的系统镜像下好了，虚拟机关机后换上");
       return;
     }
+    direct.cancel();
     try {
       store.image.commit();
       dlError = null;
       dlDone = 0;
       post("系统镜像换好了");
+      direct.swapped(store.image.dir);
       new Thread(store.image::dropOld, "image-old").start();
     } catch (IOException e) {
       dlError = e.getMessage();
@@ -1723,6 +1743,7 @@ public final class VmEngine {
         post("导入系统完成：" + line);
         store.relinkGsis();  // 删掉过又导回来的：原来用它的虚拟手机接着用，/data 不动
         importingSys = false;
+        direct.poke();
         changed();
         if (done != null) ui.post(() -> done.done(slot.id()));
       } catch (Exception | OutOfMemoryError e) {
@@ -1766,6 +1787,7 @@ public final class VmEngine {
     gsiImport = false;
     sysSlot = null;
     importingSys = false;
+    ui.post(direct::poke);  // 等叫的那边也收完尾
   }
 
   /** 取消正在做的导入（读到下一块时停，删掉没做完的这份） */
@@ -1843,6 +1865,7 @@ public final class VmEngine {
         ui.removeCallbacks(fgLater);  // 要在 job 清空之前：清空之后别的活可能已经开始、排了它自己的
         jobCancelable = false;
         job = null;
+        direct.poke();
         VmService.update(ctx);
         changed();
       }
@@ -2180,6 +2203,7 @@ public final class VmEngine {
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
       }
+      if (nr == null) direct.poke();
       VmService.update(ctx);  // 要接着开的也算有活，前台服务不会停（停了再请求时 App 可能在后台，安卓 12 起会被拒绝）
       changed();
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
@@ -2269,6 +2293,7 @@ public final class VmEngine {
   /** r 是停掉马上再开的（重启没反应、换个方式再开）：上一次的崩溃要带到这一次的记录里。换一台的（next）不用 */
   private String runVm(VmConfig c, File kernel, Retry r) throws Exception {
     File dir = c.dir;
+    direct.stopAndWait();
     appGoneWait();
     openLogFile(c);
     if (r == null || r.next) AppExit.age(exitFile(c));
@@ -2654,7 +2679,7 @@ public final class VmEngine {
     return c != null && runMode() == 1 && RunMode.policy(Arrays.asList(extraArgs().split("\\s+"))) == null && recoveryNow(c).contains(BootDoctor.Remedy.SAFE);
   }
 
-  private boolean wantsCohostAll() {
+  boolean wantsCohostAll() {
     return RunMode.wantsCohostAll(runMode(), Arrays.asList(extraArgs().split("\\s+")));
   }
 
@@ -2803,6 +2828,9 @@ public final class VmEngine {
     RunMode.injectKnobs(jit > 0, Arrays.asList(RunMode.JIT_ARG + "=" + RunMode.JIT_VALUES[jit]), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
+    // 系统文件直接映射（开发者选项，默认关）：准备好了、核对过了才带。放进 accel 是给同址保护看的：到了桌面却丢过进程，和加速一起关
+    if (direct.inject(c, gpuSelftest ? "GPU 转发自检不带它" : trialBoot ? "自己试的这几次不带还在试的加速"
+        : doctor.off.contains(BootDoctor.Remedy.DIRECT) ? "自动恢复这次没带它" : noAccel ? "自动恢复这次不带同址加速" : null, cmd, ex)) accel.add(RunMode.DIRECT_TITLE);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
     // 跟着手机的 vsync（开发者选项，默认关）：自动恢复、自检、测速那几次不带，和平时开机一样；自己写了 vm.vsync= 的听他的
     boolean vsyncGiven = false;
@@ -2916,6 +2944,11 @@ public final class VmEngine {
     if (jn != null) {
       writeLog(jn);
       post(jn);
+    }
+    String dn = direct.bootNote();
+    if (dn != null) {
+      writeLog(dn);
+      post(dn);
     }
     if (RunMode.bpfSkipOn(cmd)) {
       String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
@@ -3067,10 +3100,21 @@ public final class VmEngine {
     changed();
   }
 
+  /** 还在试的两样，一次只怪一个：带着系统文件直接映射的先怪它（最新），没带的才怪厂商系统的新加速 */
   private void boostEnded(boolean asked, boolean host) {
-    String t = boost.ended(stage >= DONE, asked, !sawPowerDown && !explained(), host || bootTest || selBlamed);
+    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed, mapped = direct.used();
+    directOff(direct.ended(stage >= DONE, asked, crash, innocent));
+    String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped);
     if (t == null) return;
     note(MakerBoost.TAG + t);
+    toast(t);
+    changed();
+  }
+
+  /** t = 系统文件直接映射自动关掉了要说的话，没关是 null */
+  private void directOff(String t) {
+    if (t == null) return;
+    note(t);
     toast(t);
     changed();
   }
@@ -3079,6 +3123,7 @@ public final class VmEngine {
     List<String> all = new ArrayList<>();
     for (RunMode.Accel a : RunMode.ACCEL) all.add(a.pref);
     all.add(RunMode.TLB_BATCH_PREF);
+    store.prefs().edit().remove(RunMode.DIRECT_PREF).apply();
     setAccel(false, all);
   }
 
@@ -3108,7 +3153,9 @@ public final class VmEngine {
     CohostGuard g = new CohostGuard(test ? new ArrayList<>() : accel);
     guard = g;
     runMark(c);
-    if (!g.accel.isEmpty()) store.prefs().edit().putString(ACCEL_BOOT, CohostGuard.join(g.accel)).apply();
+    List<String> old = new ArrayList<>(accel);  // 系统文件直接映射自己数（BadBoots），自动恢复也单独怪它
+    boolean mapped = old.remove(RunMode.DIRECT_TITLE);
+    if (!old.isEmpty() && !test) store.prefs().edit().putString(ACCEL_BOOT, CohostGuard.join(old)).apply();
     GpuGuard gg = gpu && !test ? new GpuGuard() : null;
     gpuGuard = gg;
     // 手机可能跟着 GPU 一起重启，apply 的那一点点延迟也不留
@@ -3116,7 +3163,8 @@ public final class VmEngine {
     gpuArmedAt = SystemClock.elapsedRealtime();
     java.util.EnumSet<BootDoctor.Remedy> on = java.util.EnumSet.noneOf(BootDoctor.Remedy.class);
     if (gg != null) on.add(BootDoctor.Remedy.GPU);
-    if (!accel.isEmpty()) on.add(BootDoctor.Remedy.ACCEL);
+    if (mapped) on.add(BootDoctor.Remedy.DIRECT);
+    if (!old.isEmpty()) on.add(BootDoctor.Remedy.ACCEL);
     if (mode == 1 && RunMode.policy(ex) == null) on.add(BootDoctor.Remedy.SAFE);  // 手写了 cohost= 的，改模式管不了它
     if (!bootExtra.isEmpty()) on.add(BootDoctor.Remedy.ARGS);
     if (RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) && !RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) on.add(BootDoctor.Remedy.BATTERY);
@@ -3142,6 +3190,7 @@ public final class VmEngine {
   }
 
   private void guardLine(VmConfig c, String line, double sec) {
+    direct.line(line);
     selLine(c, line, sec);
     BootVerdict v = verdict;
     if (v != null && !v.stuck()) {
@@ -3452,9 +3501,9 @@ public final class VmEngine {
       toast("「" + c.name + "」" + pl.text);
     } else if (!bootTest || restart) {
       pl = d.next(v, reached, restart, bootOn, at);
-      // 新加速开着就先怪它（boostEnded）
+      // 系统文件直接映射、新加速开着就先怪它们（boostEnded）
       boolean plain = v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED && v.kind != BootVerdict.Kind.DATA_ERROR && v.kind != BootVerdict.Kind.WIPE_REQUEST;
-      String back = reached || d.measured ? "" : adaptBooted(c, false, plain && !hostKilled && !boost.active());
+      String back = reached || d.measured ? "" : adaptBooted(c, false, plain && !hostKilled && !direct.used() && !boost.active());
       if (!back.isEmpty()) pl = new BootDoctor.Plan(pl.again, pl.remedy, pl.text + "。" + back);
       note(BootDoctor.TAG + pl.text);
       if (!reached && !d.measured) recoveryNote(c, d, v, pl);
@@ -3561,6 +3610,14 @@ public final class VmEngine {
     if (m != null && m.has(BootDoctor.Remedy.RAMDISK)) recoveryForget(c);
   }
 
+  /** 用户重新打开了这一样：记着「不带它」的那几台，按原来的方式再试 */
+  void recoveryAllow(BootDoctor.Remedy r) {
+    for (VmConfig c : store.list()) {
+      BootDoctor.Memory m = recovery(c);
+      if (m != null && m.has(r)) recoveryForget(c);
+    }
+  }
+
   /** 下次开机照记着的办法开时，哪些不带 */
   private java.util.Set<BootDoctor.Remedy> recoveryOff(VmConfig c) {
     BootDoctor.Memory m = recovery(c);
@@ -3632,6 +3689,7 @@ public final class VmEngine {
     for (RunMode.Accel a : RunMode.ACCEL) accel |= store.prefs().getBoolean(a.pref, false);
     if (!c.gpuPass()) off.remove(BootDoctor.Remedy.GPU);
     if (!accel || !wantsCohostAll()) off.remove(BootDoctor.Remedy.ACCEL);
+    if (direct.mode() == 0 || !wantsCohostAll() || RunMode.hasKey(ex, RunMode.DIRECT_ARG)) off.remove(BootDoctor.Remedy.DIRECT);
     if (runMode() != 1 || RunMode.policy(ex) != null) off.remove(BootDoctor.Remedy.SAFE);
     if (!c.hasRoot()) off.remove(BootDoctor.Remedy.RAMDISK);
     if (extraArgs().isEmpty()) off.remove(BootDoctor.Remedy.ARGS);
@@ -4719,6 +4777,7 @@ public final class VmEngine {
       if (i == DONE) {
         bootedAfter = (int) sec;
         bootDoneAt = SystemClock.elapsedRealtime();
+        direct.reached();
         boost.reached();
         BootVerdict v = verdict;
         if (v != null) v.booted();

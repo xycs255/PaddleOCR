@@ -33,7 +33,7 @@ final class ErofsFs extends RomFs {
   private final Cache cache;
   private final Guard g;
   private final int bits, blk, dirBlk, feature;
-  private final long meta, xattrAt, root, packedNid;
+  private final long meta, xattrAt, root, packedNid, blocks;
   /** 压缩文件的索引放在 {@link #keep} 里，用它当主人，和目录分开 */
   private final Object maps = new Object();
 
@@ -54,6 +54,7 @@ final class ErofsFs extends RomFs {
     meta = Src.u32(s, 40) << bits;
     xattrAt = Src.u32(s, 44) << bits;
     packedNid = Src.le64(s, 96);
+    blocks = Src.u32(s, 36);
   }
 
   @Override
@@ -64,6 +65,17 @@ final class ErofsFs extends RomFs {
   @Override
   int blockSize() {
     return blk;
+  }
+
+  @Override
+  long fsBytes() {
+    return blocks << bits;
+  }
+
+  @Override
+  int inodeCrc(Node n) throws IOException {
+    int len = ((N) n).isize;
+    return DirectStore.crc(in.bytes(((N) n).at, len), 0, len);
   }
 
   @Override

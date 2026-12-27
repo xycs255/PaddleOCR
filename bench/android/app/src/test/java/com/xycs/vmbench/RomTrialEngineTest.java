@@ -362,6 +362,55 @@ public class RomTrialEngineTest {
     assertTrue(e.boost.level() < 5);
   }
 
+  /** 系统文件直接映射：自己试的时候不带、不怪，两次开机之间也不在后台做；平常开机没开成两次先怪它，它关了才轮到新加速 */
+  @Test public void theMappedFilesWaitAndAreBlamedFirst() throws Exception {
+    e.setRunMode(1);
+    e.boost.set(2);
+    for (com.xycs.vmbench.rom.DirectBuild.Disk d : e.direct.target(c).disks)
+      try (java.io.InputStream i = new org.tukaani.xz.XZInputStream(getClass().getResourceAsStream("/rom/" + (d.name.equals("system") ? "direct-system.img.xz" : "erofs.img.xz")))) {
+        Files.copy(i, d.file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      }
+    File dir = new File(e.store.gsiRoot, c.gsiId()), facts = new File(dir, "ROM");  // 分区的大小要和导入时记的一样
+    Files.write(facts.toPath(), new String(Files.readAllBytes(facts.toPath()), StandardCharsets.UTF_8).replace("system 1 ", "system " + new File(dir, "system.img").length() + " ").getBytes(StandardCharsets.UTF_8));
+    e.direct.setMode(1);
+    until("做好", () -> !e.direct.active());
+    assertTrue(e.direct.status(), e.direct.status().startsWith("准备好了，占 "));
+    kernel(UP + "crash; exit 3");
+    VmService.visible = false;
+    trial();
+    until("第一次停了，等着", () -> e.status.contains("App 在后台，回来以后接着试"));
+    com.xycs.vmbench.rom.DirectStore.delete(dir);
+    e.busy = false;  // 就算别处没拦住
+    e.direct.poke();
+    assertFalse("两次开机之间不做", e.direct.active());
+    e.busy = true;
+    assertTrue(e.direct.status(), e.direct.status().contains("等自己试完再做"));
+    VmService.visible = true;
+    pass(5000);
+    off();
+    for (String s : boots()) assertFalse(s, s.contains("um_direct"));
+    assertTrue(log(), log().contains(RunMode.DIRECT_TITLE + "：开着，这次没用上：自己试的这几次不带还在试的加速"));
+    assertEquals(1, e.direct.mode());
+    until("试完了补上", () -> !e.direct.active() && new File(dir, com.xycs.vmbench.rom.DirectStore.FILE).exists());
+
+    kernel(UP + "exit 3");
+    for (int i = 0; i < 4; i++) {
+      e.start(c);
+      off();
+      until("查完", () -> !e.direct.active());
+      assertEquals(i + "：" + e.direct.status(), i < 1 ? 1 : 0, e.direct.mode());
+      assertEquals(i + "", i < 3 ? 2 : 0, e.boost.level());
+    }
+    String[] b = boots();
+    assertEquals("厂商系统没开成就停下，不自动再开", 4, b.length);
+    for (int i = 0; i < 4; i++) {
+      assertEquals(b[i], i < 2, b[i].contains(" um_direct=1 "));
+      assertTrue(b[i], b[i].contains(" cohost_pin=1 "));
+    }
+    assertTrue(e.direct.status(), e.direct.status().contains("「只映射数据」连着 2 次没开好（这次没开到桌面），自动关掉了"));
+    assertTrue("以后每次开机都说一声", log().contains(RunMode.DIRECT_TITLE + "：关着，「只映射数据」连着 2 次没开好"));
+  }
+
   /** 严格 + 新加速 + 手机杀 + 系统自己重启 + 反复崩，全凑在一起：开机次数有上限，最后一定停下 */
   @Test public void allTogetherStillStops() throws Exception {
     e.setRunMode(1);

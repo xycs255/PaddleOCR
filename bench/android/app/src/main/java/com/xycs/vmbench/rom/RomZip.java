@@ -81,11 +81,16 @@ final class RomZip {
     }
   }
 
-  /** 这一项存着的原始字节 */
-  private Src raw(Entry e) throws IOException {
+  /** 这一项的数据在 zip 里从哪开始 */
+  long offset(Entry e) throws IOException {
     byte[] h = in.bytes(e.local, 30);
     if (Src.le32(h, 0) != 0x04034b50) throw RomException.broken("zip 里的文件头");
-    return in.slice(e.local + 30 + Src.le16(h, 26) + Src.le16(h, 28), e.packed);
+    return e.local + 30 + Src.le16(h, 26) + Src.le16(h, 28);
+  }
+
+  /** 这一项存着的原始字节 */
+  private Src raw(Entry e) throws IOException {
+    return in.slice(offset(e), e.packed);
   }
 
   /** 直接存着的才行 */

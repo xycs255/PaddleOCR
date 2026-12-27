@@ -58,6 +58,16 @@ abstract class RomFs {
   /** 扩展属性，没有是 null */
   abstract byte[] xattr(Node n, String name) throws IOException;
 
+  /** 超级块里写的大小，字节。不知道是 0 */
+  long fsBytes() {
+    return 0;
+  }
+
+  /** 磁盘上那个 inode 的 CRC-32，只有 EROFS 有（{@link DirectStore} 的文件表要） */
+  int inodeCrc(Node n) throws IOException {
+    return 0;
+  }
+
   /** 目录里的东西，没有 . 和 .. */
   final List<Ent> list(long ino) throws IOException {
     @SuppressWarnings("unchecked")

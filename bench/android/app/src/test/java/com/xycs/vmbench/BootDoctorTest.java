@@ -14,9 +14,9 @@ import org.junit.Test;
 
 /** 原因 → 先不带哪一样 → 什么时候停 */
 public class BootDoctorTest {
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.JIT, Remedy.MODEM)), NONE = EnumSet.noneOf(Remedy.class);
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM)), NONE = EnumSet.noneOf(Remedy.class);
   /** 没开虚拟电池、虚拟基带：默认就是这样 */
-  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.JIT, Remedy.MODEM));
+  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM));
   private static final String LATE = "图形服务（手机 GPU）", EARLY = "内核";
 
   private static BootVerdict v(Kind k, String service) {
@@ -69,6 +69,17 @@ public class BootDoctorTest {
     assertEquals("AGAIN JIT BATTERY", order(Kind.PANIC, EnumSet.of(Remedy.JIT, Remedy.BATTERY, Remedy.RAMDISK), EARLY));
     assertEquals("GPU JIT ACCEL", order(Kind.STALLED, on, LATE));
     for (String s : new String[] {"bpfloader", "netbpfload", "netd1shot"}) assertEquals(s, "JIT ACCEL", order(new BootDoctor(null), v(Kind.SERVICE, s), on, LATE));
+  }
+
+  /** 系统文件直接映射：最新的，默认关，开着就最先怪它，而且只去掉它，加速先留着 */
+  @Test public void theMappedFilesAreBlamedBeforeTheOthers() {
+    Set<Remedy> on = EnumSet.copyOf(ALL);
+    on.addAll(EnumSet.of(Remedy.DIRECT, Remedy.JIT));
+    assertEquals("GPU DIRECT JIT", order(Kind.CRITICAL, on, LATE));
+    assertEquals("GPU DIRECT JIT", order(Kind.STALLED, on, LATE));
+    assertEquals("AGAIN DIRECT ACCEL", order(Kind.PANIC, EnumSet.of(Remedy.DIRECT, Remedy.ACCEL, Remedy.SAFE), LATE));
+    assertEquals("AGAIN DIRECT ACCEL", order(Kind.PANIC, EnumSet.of(Remedy.DIRECT, Remedy.ACCEL, Remedy.SAFE), EARLY));
+    assertEquals("DIRECT ACCEL", order(new BootDoctor(null), v(Kind.SERVICE, "bpfloader"), EnumSet.of(Remedy.DIRECT, Remedy.ACCEL), LATE));
   }
 
   /** 虚拟基带也是默认关的新功能：系统起来以后的毛病先怪它，自检没过不怪它 */

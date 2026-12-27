@@ -170,6 +170,32 @@ class SwitchRedrawTest {
     assertEquals(bad.joinToString("\n"), 0, bad.size)
   }
 
+  /** 「系统文件直接映射」：选了马上变，说明里现在怎样也跟着变；关掉、再打开都一样，不用退出去再进来 */
+  @Test fun theMappedFilesRowMovesAtOnce() {
+    show(Route.AppSettings, Route.Developer)
+    fun row() = nodes().last { it.config.contains(SemanticsActions.OnClick) && name(it) == RunMode.DIRECT_TITLE }
+    fun wait(want: String) {
+      for (i in 0 until 200) {
+        if (words(row()).any { want in it }) return
+        Thread.sleep(10)
+        idle(); lay()
+      }
+      throw AssertionError("该说「$want」，还是 ${words(row())}")
+    }
+    assertTrue(words(row()).toString(), words(row()).any { it == "关" } && words(row()).any { "默认关" in it && "1.5 GB" in it })
+    for (i in listOf(1, 2, 0, 1, 0)) {
+      click0(row())
+      val d = AppState.dialog!!
+      AppState.dialog = null
+      assertEquals(RunMode.DIRECT_NAME.toList(), d.items)
+      d.onPick(i)
+      idle(); lay()
+      assertTrue("点了「${RunMode.DIRECT_NAME[i]}」，还是 ${words(row())}", words(row()).any { it == RunMode.DIRECT_NAME[i] })
+      assertEquals(i, engine.direct.mode())
+      if (i > 0) wait("没做成：")  // 这里的系统镜像是空文件：为什么没做要写出来
+    }
+  }
+
   private fun click0(n: SemanticsNode) {
     n.config[SemanticsActions.OnClick].action!!()
     idle()

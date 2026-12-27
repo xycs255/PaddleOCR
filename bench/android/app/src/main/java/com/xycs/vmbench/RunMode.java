@@ -247,6 +247,17 @@ final class RunMode {
     return v == null || v.equals("0") ? null : JIT_TITLE + "：" + JIT_NAME[jitMode(v)] + "（" + JIT_ARG + "=" + v + "）。结果看内核日志里 um_bpf_jit: 开头的行";
   }
 
+  // ---- 系统文件直接映射（内核补丁 um_direct，仓库见 DirectMap；默认关） ----
+
+  /** 设置项的值（整数）就是内核参数的值：0 = 关（不带参数）、1 = 只映射数据、2 = 数据和程序 */
+  static final String DIRECT_PREF = "directMap", DIRECT_TITLE = "系统文件直接映射", DIRECT_ARG = "um_direct", DIRECT_STORE_ARG = "um_direct_store";
+  static final String[] DIRECT_NAME = {"关", "只映射数据", "数据和程序"};
+
+  /** 认不出来的算关 */
+  static int directMode(int pref) {
+    return pref == 1 || pref == 2 ? pref : 0;
+  }
+
   /** 日志里写的一行：最终命令行里哪些加速是开着的（值不是 0），不管是开关带的还是手写的；一项都没有返回 null */
   static String accelNote(List<String> cmd) {
     StringBuilder sb = new StringBuilder();

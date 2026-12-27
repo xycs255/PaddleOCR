@@ -52,6 +52,11 @@ final class Ext4Fs extends RomFs {
   }
 
   @Override
+  long fsBytes() {
+    return blocks * blk;
+  }
+
+  @Override
   long rootIno() {
     return 2;
   }

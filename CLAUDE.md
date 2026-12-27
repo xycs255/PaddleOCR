@@ -107,17 +107,24 @@
   - **自己试**（没在真机试过）：`rom/RomTrial`（规矩，纯逻辑）、`rom/RomAdapt`（`vms/编号/adapt.json`），引擎里是 `trial*`、`adapt*`。这两个用了 org.json，`romcheck.sh` 不编它们。只有两种改动：停一个反复崩的组件、清空让程序一打开就退出的属性（`RomTrial.ABORTS`）；只在刚建的那台上自动试，用过的只给建议。
     - 界面在 `ui/RomTrialUi.kt`：询问、试的时候的详情页（`DetailMode.Trying`）、试完那张卡、短报告、`Route.Adapt`（每处一个开关）。凡是会开机的入口都要先看 `engine.trialAsk(c)`：平常开过一次就不算新的，再也不能自动试。要重开 App 的，用偏好 `trialNext` 带过去（`startOnOpen`）。
     - 开发者选项「不带写死的停用名单」（`NO_STOPS_PREF`，默认关）是拿已经调好的一加出「知道答案的题」用的。
-    - 一次开机只怪一个，先后写死：用户停的、手机杀的 → SELinux 严格 → 自己试。自己试的几次不带加速、新加速、还内存，所以轮不到怪它们；平常开机先怪新加速，再怪学到的改动。加新的自动重启时要归到这个次序里，并在 `RomTrialEngineTest` 加一条组合。
+    - 一次开机只怪一个，先后写死：用户停的、手机杀的 → SELinux 严格 → 自己试。自己试的几次不带加速、新加速、还内存，所以轮不到怪它们；平常开机先怪系统文件直接映射（最新的），没带它才怪新加速，最后才是学到的改动。加新的自动重启、新的试验开关时要归到这个次序里，并在 `RomTrialEngineTest` 加一条组合。
     - 算数的最多 3 次，连不算数的最多 6 次（`RomTrial.STARTS`），什么原因的再开都算在里面。自己试的开机不走 `runVm` 里的循环，每次都回到 `start()` 末尾。
     - 能停谁由 `RomTrial.allowed` 和保护名单说了算，存着的文件读回来也要过一遍。崩在哪个组件只信系统服务自己记过的进程（`RomWhy.look`），改日志解析时 `RomWhyTest` 里冒充的几种要一起过。子进程能冒充 zygote：以前的系统服务又说话了，那次「重来」就不算（`RomWhy.fooled`）。
     - 什么时候能说「有效」「能用了」：`Boot.read()`（收到了系统日志）和 `Boot.watched`（到桌面后看了多久）都够才行。`mine` 只由 `RomTrial.handOver` 清掉，也就是虚拟机留着给用户用的那一刻；中途停下的一律是 `PAUSED`。
     - 正在试的那台不能进画面，`Routes.kt` 的 `Route.Screen` 统一挡；加新的入口不用另外判断，但按钮上要说明原因。
     - 备份的头里带 `adapt`（`RomAdapt.backup`、`restore`），只有能用的和用户关掉的，读回来照样过名单、对指纹。
+- **系统文件直接映射**（v164，开发者选项，`directMap`，默认 0，没在手机上跑过）：App 把常用的系统文件从镜像里解开、对齐，写成系统目录里的 `direct.bin`（一个系统最多 1.5 GB），内核用 `um_direct=1|2 um_direct_store=路径` 从手机存储直接映射。挑什么在 `rom/DirectPick`，写和核对在 `rom/DirectBuild`、`rom/DirectStore`，什么时候做、开机带不带在 `DirectMap`；电脑上用 `tools/DirectCli.java` 跑同一份。
+  - 绝不能读到错的内容：镜像文件的大小、时间、inode 对不上就整份不用；任何一步不对都不带参数，照老路开机。只有直接只读挂上的盘标「可靠」，APEX 不标。
+  - 仓库跟着系统目录走，不属于哪一台：不进快照、备份、克隆；没有虚拟手机在用的系统，`DirectMap.prune` 会删掉它的那份。改了换镜像、删系统的流程，先调 `release` 或 `swapped`。
+  - 只在 `VmEngine.quiet()` 时做。加新的后台活、新的测试，要让 `quiet()`（或 `measuring()`）知道，不然它会在旁边抢 CPU 和存储。次序：`stopAndWait` 在 `runVm` 最前面；`inject` 在 `injectAccel` 之后、拼附加内核参数之前；关机收尾里 `poke` 在 `VmService.update` 之前。
+  - 命中数靠认内核 `cohost: profile` 里 `direct ptes …` 那一段（`DirectMap.STAT`）。内核那行改了写法，这里一起改；认不出只是少几个数。
+  - 还在试的功能怎么自动关：数次数统一用 `BadBoots`，别再各写一套。用户自己重新选了就从头数。
 - **厂商系统：新加速（试验）**（v162，全都没在手机上跑过）：`MakerBoost.java`，开发者选项「厂商系统」一节，默认关，五档，高的带着低的：`cohost_pin=1 binder.wake_here=1` → `um_mremap_lazy=1` → `um_file_order=4` → `MemFlow`（空闲的内存随时还）→ 压缩内存（`vm.zram`）。连着两次没开起来自动全关，写进日志和摘要的「厂商新加速：」那行。
   - 规矩：动内存管理、没上过手机的不能默认开；新参数加在单子最后一档，一档只多一样。`um_compact`、`erofs.bounce`、`ubd=merge`、`um_file_order_rw`、`um_erofs_cache=0` 没放进单子，要试写在附加内核参数里。
   - 厂商系统现在默认带 `cohost_park_us=0`（`RunMode.MAKER_PARK`，真机探针量过），盖过「少睡多等」的 150；普通系统没改。
   - 摘要里「滑动、手机内存、桌面性能账、图形上下文」四节由 `LogDigest.front` 挪到最前面；别处加新的节要算在总长里，不要再加长。
 - **新界面**（v149）没在真机试过。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
+  - 开关点了要马上变：改完调 `AppState.refresh()`，那一块放在 `LiveTick` 里（参数没变的组件会被 Compose 跳过，停在旧样子）。选一项的行，标题加进 `SwitchRedrawTest`。
   - 读文件、问系统的放 `rememberOff`；跟着引擎走的值用 `derivedStateOf`，算出来一样就不重画。
   - 首页小图（`PhoneStill`）借渲染器的显示窗口取一帧：`VmGfx.hasSurface()` 不算它，摘要的「画面窗口」也跳过它（`VmEngine.realWindows`）。改 `vmgfx.cpp` 里「显示窗口」那两行日志时这里要一起改。
 - **信号栈不够**（补丁 0139，v148，待真机验证）：v147 关机最后一刻内核停了，「faults in the fault handler, its stack is full」。每个核 16 KB 的信号栈放不下第三层信号现场（一层约 4.7 KB）。`/proc/cohost` 的 `irqstack used` 是用过的最大值，接近 65536 就要再查。在信号处理路径上（`ipi_sig_handler`、`segv`、`um_tlb_sync`）加栈上的大变量前先看它。

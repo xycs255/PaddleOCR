@@ -266,7 +266,7 @@ public final class SlideTest {
     SharedPreferences p = e.store.prefs();
     return "合成和送显一次做完 " + on(VmGfx.oneGo) + "、直接送手机的合成器 " + on(VmGfx.direct)
         + "、触摸不攒批 " + on(p.getBoolean(VmScreen.TOUCH_NOW_PREF, true)) + "、触摸带上真实的时间 " + on(p.getBoolean(VmScreen.TOUCH_AGE_PREF, true))
-        + "、虚拟机 " + e.guestVsyncHz() + " Hz；" + e.bootSlide;
+        + "、虚拟机 " + e.guestVsyncHz() + " Hz；" + e.bootSlide + e.direct.slideNote();
   }
 
   /**

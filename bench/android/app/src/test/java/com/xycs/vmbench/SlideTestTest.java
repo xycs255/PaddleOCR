@@ -112,6 +112,7 @@ public class SlideTestTest {
     assertFalse(now.add(e.slideTest.settings()));
     e.bootSlide = base;
     assertTrue(e.slideTest.settings(), e.slideTest.settings().endsWith(base));
+    assertEquals("没带系统文件直接映射就不提，和以前存的结果还能比", "", e.direct.slideNote());
   }
 
   /** 每一帧都走的新路，没在手机上跑过：不自己打开 */

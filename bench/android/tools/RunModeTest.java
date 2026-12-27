@@ -188,6 +188,14 @@ public final class RunModeTest {
     eq(RunMode.injectSyncOff(false, l("mem=1M"), l("")), false, "安全模式不带");
     eq(RunMode.injectSyncOff(false, l("mem=1M cohost=all"), l("cohost_sync=1")), false, "附加参数优先");
 
+    // 系统文件直接映射（默认关）：认不出来的算关；附加参数优先；它和加速一起关，但不在加速的清单里（逐项测试不会打开它）
+    eq(RunMode.directMode(0) + " " + RunMode.directMode(1) + " " + RunMode.directMode(2) + " " + RunMode.directMode(3) + " " + RunMode.directMode(-1), "0 1 2 0 0", "directMode");
+    eq(RunMode.DIRECT_NAME.length, 3, "每个值一个名字");
+    c = l("mem=1M");
+    eq(RunMode.injectKnobs(true, l("um_direct=1 um_direct_store=/x"), c, l("um_direct=0")), 1, "写了 um_direct=0 就是关");
+    eq(c, "[mem=1M, um_direct_store=/x]", "附加参数里写的不补");
+    for (RunMode.Accel x : RunMode.ACCEL) eq(RunMode.hasKey(x.args, RunMode.DIRECT_ARG), false, "不在加速里：" + x.title);
+
     if (fail == 0) System.out.println("RunModeTest: all passed");
     else System.exit(1);
   }
