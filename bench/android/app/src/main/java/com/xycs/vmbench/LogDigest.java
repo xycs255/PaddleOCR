@@ -147,7 +147,7 @@ public final class LogDigest {
    */
   private static String squeeze(String d, int max) {
     Object[][] yield = {{"重复最多的行", 100}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
-        {PHONE_NET, 250}, {"手机内存", 300}, {"滑动", 500}, {STALL_NAME, 100}};
+        {PHONE_NET, 250}, {"手机内存", 300}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}};
     for (Object[] y : yield) {
       int over = d.length() - max;
       if (over <= 0) return d;

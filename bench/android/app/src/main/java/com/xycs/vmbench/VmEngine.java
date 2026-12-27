@@ -207,6 +207,8 @@ public final class VmEngine {
   private volatile GuestDefaults.BatteryBy batteryBy = GuestDefaults.BatteryBy.COMMAND;
   /** 手机内存紧张时让虚拟机还一些内存 */
   final MemGive memGive;
+  /** 给没编过的应用补编译，一次开机一个；没到过桌面是 null */
+  volatile AppCompile apps;
   final MemFlow memFlow;
   /** 开发者选项「厂商系统：新加速（试验）」 */
   final MakerBoost boost;
@@ -1107,7 +1109,7 @@ public final class VmEngine {
     if (dr != null && !dr.running) co += dr.section();
     if (!gap.busy) co += gap.section(GAP_BUDGET);
     if (!kperf.busy) co += kperf.section(KPERF_BUDGET);
-    if (c != null) co = selinuxSection(c) + co;
+    if (c != null) co = selinuxSection(c) + AppCompile.section(this, c) + co;
     String ds = mine ? direct.section(vm != null ? vmPid : 0) : "";
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - ds.length() - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
@@ -4852,6 +4854,7 @@ public final class VmEngine {
         if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
         identBooted(c);
         wifiBooted(c);
+        apps = trialBoot || labBoot ? null : AppCompile.booted(this, c);
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
         failedGone();
