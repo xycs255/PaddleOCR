@@ -16,7 +16,7 @@ if [ "${1:-}" != --inside ]; then
     CF=(-std=gnu11 -Wall -Wextra -Werror -DROOT='"/mnt"')
     # 程序：正常的一份、带检查的一份；再改坏几处，下面的测试每一处都要红
     build() {   # 目录：里面有 swcodecui.c、vinit.c 等
-        gcc "${CF[@]}" -O2 -static -o "$1/swcodecui" "$1/swcodecui.c"
+        gcc "${CF[@]}" -O2 -static -o "$1/swcodecui" "$1/swcodecui.c" || return 1   # 在 || 前面调用时 set -e 不管用
         gcc -std=gnu11 -iquote "$HERE" -Wall -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
             -DNEWROOT='"/mnt"' -DBPF_DIR='"/mnt/tmp/bpf"' -DCMDLINE_PATH='"/mnt/tmp/cmdline"' -o "$1/t" "$1/swcodecui-test.c"
     }
@@ -39,7 +39,7 @@ if [ "${1:-}" != --inside ]; then
         rm -rf "$T/bad$n"
     }
     bad libui.h 's/NOP = 0xd503201f/NOP = 0xd503203f/' "写成别的指令"
-    bad libui.h 's/if (hits == LIBUI_MAX || (hits \&\& to != callee)) return -1;/callee = to;/' "不核对调的是同一个函数"
+    bad libui.h 's/hits \&\& to != callee/hits \&\& to == 0 \&\& to != callee/' "不核对调的是同一个函数"
     bad swcodecui.c 's/fchmod(out, st->st_mode & 07777) == 0/1/' "不抄权限"
     bad swcodecui.c 's/fchown(out, st->st_uid, st->st_gid) == 0/1/' "不抄属主"
     bad swcodecui.c 's/if (l > 0) ok = /if (0) ok = /' "不抄标签"
@@ -107,6 +107,8 @@ is "$(cmp -l "$NEW" $L | awk '{print ($1 - 1) % 4 ":" $3}' | sort | uniq -c | aw
 is "$(stat -c '%u:%g %a' $L)" "0:2000 604" "属主、权限"
 is "$(python3 -I -c 'import os, sys; print(os.getxattr(sys.argv[1], "security.selinux").decode())' $L 2>&1 | tail -1)" "$LABEL" "标签"
 is "$(ls -A /mnt/dev)" kmsg "/dev 里留了东西"
+# 链接器按打开的文件反查出来的路径判断准不准加载（模块的命名空间只认 /apex/…/lib64）：临时盘摘掉以后也得还是原来的路径
+exec 3< $L; is "$(readlink /proc/self/fd/3)" "$L" "链接器看到的路径"; exec 3<&-
 cmp -s "$NEW" "$M@1/lib64/libui.so" && [ "$sum" = "$(sha256sum < "$W/m.img")" ] || fail "模块自己被改了"
 unshare -m cmp -s "$NEW" $L && fail "后来抄过去的命名空间（应用）看到的还是旧的"
 echo "ok   17 的模块：改了 $k 条，属主、权限、标签照抄，模块本身没动，/dev 里不留东西"

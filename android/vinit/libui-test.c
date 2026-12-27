@@ -39,8 +39,10 @@ int main(int argc, char **argv) {  // libui-test <17 的 libui> [没有这个判
     memcpy(c, a, n); memcpy(c + 0x1000, a + at[0] - 8, 16);  // 搬了地方，bl 的目标就不是那个函数了
     #define KEPT(what) do { unsigned char *k = malloc(n); memcpy(k, c, n); CHECK(libui_fix(c, n) == -1 && !memcmp(k, c, n), "不动：%s", what); free(k); } while (0)
     KEPT("调的是别的函数");
-    memcpy(c, a, n); memset(c + at[0] + 4, 0, 4);
-    KEPT("跳转后面不认识");
+    for (int k = 0; k < want; k++) {  // 每一处都试：只弄坏第一处时，QPR1、QPR2 还有「一个构造函数都没有」那条挡着，看不出这条查没查
+        memcpy(c, a, n); memset(c + at[k] + 4, 0, 4);
+        KEPT("跳转后面不认识");
+    }
     for (size_t k = 0; k < 20; k++) libui_fix(c, k);  // 短文件不越界（ASan 看着）
     for (int i = 2; i < argc; i++) {
         size_t k; unsigned char *o = get(argv[i], &k);
