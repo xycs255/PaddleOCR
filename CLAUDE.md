@@ -61,6 +61,7 @@
   - `vm.net=0|1|2` 是 App 认的附加内核参数（`VmEngine.netLevel`）：0 = v166 的收发方式；不写和 1 = 网络程序自己切段、攒批；2 = 再给网卡带 `vnet=1`。没在手机上开过机以前，2 不能当默认。
   - Wi-Fi 每台虚拟机自己选（这台的设置 → 连接 →「联网方式」，`WifiSet`）。App 带的是 `wifi=1` 和 `um_wifi.ssid=`、`um_wifi.bssid=`；`/sys/module/um_wifi/parameters/rescue` 写 1 多一块以太网卡 `eth2`，只有 `GuestWifi` 在连不上时写。
   - App 自己定时跑的诊断走 `VmEngine.whenIdle`，给滑动让路；`GuestWifi` 定时看的那几眼走 `Io.busy`，还等别的测试跑完。加新的定时动作要走这两条之一；用户点的、开机后头一回连 Wi-Fi 不让。
+  - 厂商系统刚到桌面时，自动诊断、网络诊断、两份摘要一起晚 35 秒（`diagLate`，`VmEngine.LATE_PREF`，默认开，没在手机上跑过）。新加的开机后动作不急的也加上它，并要在 `MemGive.SETTLE_MS` 以前做完。
   - Wi-Fi 断开时 `VmEngine.wifiDropped` 存一小段系统日志（`WifiDrops`，每次开机前三次，以后十分钟最多一次），在完整日志里；摘要有「Wi-Fi 断开」一节。
   - 分享厂商系统的日志时，`LogFlood` 把同一个线程一秒里重复 50 遍以上的话略去，再留前后各 5 MB；摘要「谁在空转」点名一秒 500 行以上的。虚拟机里收的原文不动。
 - 模拟 Wi-Fi 的内核部分（`um_wifi.c`，补丁 0186–0188、0192；v167 在主力机上连得上，但一分钟断一次，0192 修，没在手机上跑过）：`KSRC=<内核树> bash bench/uml/tests/wifi/check-wifi.sh`（几秒，不开虚拟机；带着 `vnet=1` 的也在里面，改了 `vector_*.c` 就跑它和 `tests/vnet`）。`op_get_channel` 报的频道，每一个 20 MHz 都要在 `band5` 里登记：cfg80211 在第一次看到一个频道 60 秒后会查，查不过就自己断开（reason 3）。`vec0` 带 `wifi=1` 才是 `wlan0`；不带的网卡名和收发路径不变，但这几样总在：网卡关掉再打开能用（0186）、`net_device` 的布局、开机时 cfg80211 找一次 regulatory.db、nl80211 在所以 wificond 比以前多走几步。换内核以后要用真手机不带 `wifi=1` 开一次，和上一版比。名字和 BSSID 走 `um_wifi.ssid=`、`um_wifi.bssid=`；内核自己的日志不写这两样，但开机时会把整条命令行打出来，存日志的一方要盖掉。
@@ -127,6 +128,12 @@
     - 算数的最多 3 次，连不算数的最多 6 次（`RomTrial.STARTS`），什么原因的再开都算在里面。自己试的开机不走 `runVm` 里的循环，每次都回到 `start()` 末尾。
     - 能停谁由 `RomTrial.allowed` 和保护名单说了算，存着的文件读回来也要过一遍。崩在哪个组件只信系统服务自己记过的进程（`RomWhy.look`），改日志解析时 `RomWhyTest` 里冒充的几种要一起过。子进程能冒充 zygote：以前的系统服务又说话了，那次「重来」就不算（`RomWhy.fooled`）。
     - 什么时候能说「有效」「能用了」：`Boot.read()`（收到了系统日志）和 `Boot.watched`（到桌面后看了多久）都够才行。`mine` 只由 `RomTrial.handOver` 清掉，也就是虚拟机留着给用户用的那一刻；中途停下的一律是 `PAUSED`。
+  - **反复崩的自动停**（没在手机上跑过）：`rom/RomGuard`（规矩，纯逻辑）、`CrashWatch`（收日志、停、放回、通知），管用户正在用的那台；「自己试」只管刚建的。五分钟里同一句崩四回才算，只停说得出名字的服务或接收者，一次开机最多三个；不是厂商系统只提示。
+    - 能停谁和「自己试」用同一份 `RomTrial.allowed`、`guarded`，没问到桌面、输入法、用户自己装了什么就不停。停过更糟的、用户放回去的，不再自动停。
+    - 先存 `adapt.json` 再 `pm disable`。`pm` 记的留在 /data 里，所以记在 `RomAdapt.live`，下次到桌面由 `CrashWatch.clean` 清回默认；新加别的「开着就改 /data」的做法也要这样能收回来。
+    - 刚停的（`RomAdapt.fresh`）头一次从头开没到桌面，归在「学到的改动」那一档里先放回；到桌面后两分钟里系统界面、桌面反复崩也放回。
+    - 收日志的 logcat 一直开着，只许收 events、crash 两份：标签是在 logcat 自己那边筛的，收 main、system 等于把全部日志都搬一遍。
+  - **不在虚拟机里错开开机启动**，理由和数据在 `android/README.md` v169。要做先看 `diag-starts.txt` 里「谁要的」。
     - 正在试的那台不能进画面，`Routes.kt` 的 `Route.Screen` 统一挡；加新的入口不用另外判断，但按钮上要说明原因。
     - 备份的头里带 `adapt`（`RomAdapt.backup`、`restore`），只有能用的和用户关掉的，读回来照样过名单、对指纹。
 - **系统文件直接映射**（v164，开发与测试 → 内存，`directMap`，默认 0，没在手机上跑过）：App 把常用的系统文件从镜像里解开、对齐，写成系统目录里的 `direct.bin`（一个系统最多 1.5 GB），内核用 `um_direct=1|2 um_direct_store=路径` 从手机存储直接映射。挑什么在 `rom/DirectPick`，写和核对在 `rom/DirectBuild`、`rom/DirectStore`，什么时候做、开机带不带在 `DirectMap`；电脑上用 `tools/DirectCli.java` 跑同一份。

@@ -631,4 +631,140 @@ public class RomTrialEngineTest {
     assertNull(view());
     assertNotNull(e.trialCannot(c));
   }
+
+  // ---- 到桌面以后看着反复崩的（CrashWatch） ----
+
+  /** 虚拟机里的命令真的跑（pm、cmd 是假的，记在 lib/pm）；开始看的那一行到了，就写一份崩了 $1 回的日志 */
+  private String guest(int crashes) throws Exception {
+    File bin = new File(lib, "bin");
+    bin.mkdirs();
+    StringBuilder log = new StringBuilder(l(1, 485, "I boot_progress_start: 5481"));
+    for (int i = 0; i < crashes; i++) {
+      int pid = 1297 + i;
+      log.append(l(2 + i, 845, "I am_proc_start: [0," + pid + ",1000,com.oplus.demo,service,{" + DEMO.replace(' ', '/') + "}]"))
+          .append(l(2 + i, pid, "E AndroidRuntime: FATAL EXCEPTION: main")).append(l(2 + i, pid, "E AndroidRuntime: Process: com.oplus.demo, PID: " + pid))
+          .append(l(2 + i, pid, "E AndroidRuntime: java.lang.RuntimeException: Unable to create service " + DEMO.split(" ")[1] + ": java.lang.IllegalStateException: x"))
+          .append(l(2 + i, 845, "I am_crash: [" + pid + ",0,com.oplus.demo,1,java.lang.IllegalStateException,x,A,3,0]"));
+    }
+    Files.write(new File(lib, "loop.txt").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));
+    String[][] fake = {{"pm", "echo \"$*\" >>" + lib + "/pm; case $1 in disable) echo 'Component {x} new state: disabled';; default-state) echo 'Component {x} new state: default';; esac"},
+        {"cmd", "echo com.android.launcher/.Launcher"}, {"settings", "echo com.ime/.Ime"}};
+    for (String[] x : fake) {
+      File f = new File(bin, x[0]);
+      Files.write(f.toPath(), ("#!/bin/sh\n" + x[1] + "\n").getBytes(StandardCharsets.UTF_8));
+      assertTrue(f.setExecutable(true));
+    }
+    new File(lib, "pm").delete();
+    e.guest.startTimeoutMs = 5000;
+    String share = e.shareDir().getPath();
+    return "while read -r x; do echo \"$x\" >>" + lib + "/typed; case \"$x\" in *'reboot -p'*) echo 'reboot: Power down'; exit 0;; *'su 0 reboot'*) exit 99;; "
+        + "*.crashwatch*) cp " + lib + "/loop.txt " + share + "/.guard/crash.txt;; "
+        + "*/go.sh*) i=${x##*.run/}; PATH=" + bin + ":$PATH sh " + share + "/.run/${i%%/*}/go.sh & ;; esac; done; ";
+  }
+
+  private String pm() throws Exception {
+    File f = new File(lib, "pm");
+    return f.exists() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : "";
+  }
+
+  private String typed() throws Exception {
+    return new String(Files.readAllBytes(new File(lib, "typed").toPath()), StandardCharsets.UTF_8);
+  }
+
+  private void inUse() throws Exception {
+    StoreFixture.img(c.userdata(), 7, false);
+  }
+
+  /** 已经在用的那台：反复崩的当场停、记下来，下次开机的清单里就不启动它，/data 里的清回默认；用户能放回去 */
+  @Test public void aLoopIsStoppedWhileRunning() throws Exception {
+    inUse();
+    kernel(UP + "fine; " + DESK + guest(5));
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    until("停了它", () -> {
+      pass(5000);
+      return pm().contains("pm") || pm().contains("disable");
+    });
+    assertTrue(pm(), pm().contains("disable --user 0 " + DEMO.replace(' ', '/')));
+    until("记下来", () -> effects().equals("[stop " + DEMO + " ON]"));
+    assertTrue(view().rows.get(0).auto);
+    until("写进摘要", () -> e.digestNow(c).contains("停了 com.oplus.demo 的 DemoService：5 分钟里崩了 5 回"));
+    e.shutdown();
+    off();
+    assertFalse("共享目录里不留", new File(e.shareDir(), CrashWatch.DIR).exists());
+    kernel(UP + "fine; " + DESK + guest(0));
+    e.start(c);
+    until("第二次到桌面", () -> boots().length == 1 && e.booted());
+    assertEquals("1", stopped());
+    until("清回默认", () -> {
+      pass(5000);
+      return pm().contains("default-state --user 0 " + DEMO.replace(' ', '/'));
+    });
+    assertFalse(pm(), pm().contains("disable"));
+    new File(lib, "pm").delete();
+    assertNull(e.adaptSwitch(c, view().rows.get(0).id, false));
+    until("开着也马上放", () -> pm().contains("default-state"));
+    e.shutdown();
+    off();
+    e.start(c);
+    until("第三次到桌面", () -> boots().length == 2 && e.booted());
+    assertEquals("10", stopped());
+  }
+
+  /** 停着它从头开没到桌面：放回去，再开的那次就不带它；之后不再自动停 */
+  @Test public void aStopThatBreaksTheBootIsPutBack() throws Exception {
+    inUse();
+    kernel(UP + "fine; " + DESK + guest(5));
+    e.start(c);
+    until("停了它", () -> {
+      pass(5000);
+      return pm().contains("disable") && effects().contains(" ON]");
+    });
+    e.shutdown();
+    off();
+    kernel(UP + "case $n in 1) exit 3;; esac; fine; " + DESK + guest(5));
+    e.start(c);
+    until("放回去", () -> effects().equals("[stop " + DEMO + " NO]"));
+    off();
+    assertTrue(e.status, e.status.contains("停了 1 个反复崩的以后没开到桌面，已经放回去"));
+    e.start(c);
+    until("再开", () -> boots().length == 2 && e.booted());
+    assertEquals("10", stopped());
+    for (int i = 0; i < 12; i++) pass(5000);
+    assertFalse(pm(), pm().contains("disable"));
+    assertEquals("[stop " + DEMO + " NO]", effects());
+  }
+
+  /** 关掉开关：什么也不收、不停 */
+  @Test public void theSwitchTurnsTheWatchOff() throws Exception {
+    inUse();
+    e.store.prefs().edit().putBoolean(CrashWatch.PREF, false).commit();
+    kernel(UP + "fine; " + DESK + guest(5));
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    pass(60_000);
+    assertFalse(typed().contains(".crashwatch"));
+    assertEquals("", pm().replaceAll("(?m)^list packages.*\n", ""));
+    assertFalse(e.digestNow(c).contains("==反复崩=="));
+  }
+
+  /** 我们自己的诊断：厂商系统晚 35 秒，关掉开关照旧。推后了谁、多久写进日志 */
+  @Test public void ourOwnDiagnosisWaits() throws Exception {
+    inUse();
+    for (boolean on : new boolean[] {true, false}) {
+      e.store.prefs().edit().putBoolean(VmEngine.LATE_PREF, on).putBoolean(CrashWatch.PREF, false).putInt(SlideWatch.WAIT_PREF, 0).commit();
+      new File(lib, "typed").delete();
+      kernel(UP + "fine; " + DESK + guest(0));
+      e.start(c);
+      until("到桌面", () -> e.booted());
+      pass(30_000);
+      until("别的照常", () -> typed().contains("KSU_LOADED"));
+      assertEquals(!on, typed().contains("==自动诊断=="));
+      pass(15_000);
+      until("诊断", () -> typed().contains("==自动诊断=="));
+      e.shutdown();
+      off();
+      assertEquals(on, log().contains("自动诊断推后 35 秒"));
+    }
+  }
 }

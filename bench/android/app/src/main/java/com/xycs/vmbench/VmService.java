@@ -17,7 +17,7 @@ import android.os.IBinder;
  */
 public class VmService extends Service {
   private static final String CH_RUN = "vm-run", CH_DONE = "vm-done";
-  private static final int ID_RUN = 1, ID_DONE = 2;
+  private static final int ID_RUN = 1, ID_DONE = 2, ID_CRASH = 3;
   static final String ACTION_STOP = "com.xycs.vmbench.STOP_VM";
   /** VmActivity 认的去向：直接进虚拟机画面、「和真机对比」那一页 */
   static final String EXTRA_OPEN = "open", OPEN_SCREEN = "screen", OPEN_GAP = "gap";
@@ -147,7 +147,16 @@ public class VmService extends Service {
     c.getSystemService(NotificationManager.class).cancel(ID_DONE);
   }
 
+  /** 到桌面以后有东西反复崩：停了谁、没停谁、放回了谁（{@link CrashWatch}） */
+  static void notifyCrash(Context c, VmConfig vm, String what, String why) {
+    notifyBad(c, vm, what, why, ID_CRASH);
+  }
+
   private static void notifyBad(Context c, VmConfig vm, String what, String why) {
+    notifyBad(c, vm, what, why, ID_DONE);
+  }
+
+  private static void notifyBad(Context c, VmConfig vm, String what, String why, int id) {
     channels(c);
     if (Build.VERSION.SDK_INT >= 33
         && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
@@ -160,7 +169,7 @@ public class VmService extends Service {
         .setContentIntent(open(c, false))
         .setAutoCancel(true)
         .build();
-    c.getSystemService(NotificationManager.class).notify(ID_DONE, n);
+    c.getSystemService(NotificationManager.class).notify(id, n);
   }
 
   private static String pct(long done, long all) {

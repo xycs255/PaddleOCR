@@ -122,6 +122,19 @@ final class RomLog {
     }
   }
 
+  /** 系统日志里 zygote 起来、说系统服务是哪个进程的那几行，{@link CrashWatch} 要。正开着时调 */
+  List<String> head() {
+    List<String> l = new ArrayList<>();
+    for (File f : files(dir())) {
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8), 1 << 16)) {
+        for (String s; l.size() < 100 && (s = r.readLine()) != null; ) if (s.contains(" boot_progress_start") || s.contains("System server process ")) l.add(s);
+      } catch (IOException ignored) {
+        // 正在轮换：读得到多少算多少
+      }
+    }
+    return l;
+  }
+
   /** diag-desk.txt 里「排队」开头的几行，最多 8 行；没量过是空串 */
   static String queue(File f) {
     StringBuilder b = new StringBuilder();

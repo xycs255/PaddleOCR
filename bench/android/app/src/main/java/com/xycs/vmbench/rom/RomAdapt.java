@@ -97,6 +97,10 @@ public final class RomAdapt {
     public String note = "";
     /** 带着它、症状没再出现的开机次数，数到 2 */
     public int proof;
+    /** 到桌面以后看着、反复崩、自动停的（{@link RomGuard}） */
+    public boolean auto;
+    /** 自动停的，还没有带着它从头开到过桌面 */
+    boolean fresh;
 
     Item(Act act, State state) {
       this.act = act;
@@ -112,7 +116,7 @@ public final class RomAdapt {
         case HINT: return note.isEmpty() ? "建议，还没有用" : note;
         default:
           if (!note.isEmpty()) return note;
-          return proof >= 2 ? "有效，连着两次开机都没再出现" : proof == 1 ? "暂时有效，只看到一次" : byUser ? "你打开的，还没看到结果" : "还没看到结果";
+          return proof >= 2 ? "有效，连着两次开机都没再出现" : proof == 1 ? "暂时有效，只看到一次" : fresh ? "自动停的，还没有停着它从头开过机" : byUser ? "你打开的，还没看到结果" : "还没看到结果";
       }
     }
   }
@@ -145,6 +149,12 @@ public final class RomAdapt {
   public boolean told;
   /** 用户关掉的、开机前就定好的改动（{@link RomFix#id}，只有 {@link RomFix#canTurnOff} 的） */
   private final Set<String> skip = new LinkedHashSet<>();
+
+  /**
+   * 开着的时候用 pm 停过、放回过的组件（「包名 类名」）：那记在 /data 里。清单接手以后，下次到桌面要清回默认，
+   * 不然用户以后关掉这一条，它还是停着的
+   */
+  private final Set<String> live = new LinkedHashSet<>();
 
   RomAdapt(String rom, int app) {
     this.rom = rom;
@@ -184,9 +194,10 @@ public final class RomAdapt {
       a.usedMs = j.optLong("usedMs");
       a.result = j.optString("result");
       a.told = j.optBoolean("told");
-      JSONArray s = j.optJSONArray("seen"), l = j.optJSONArray("acts"), b = j.optJSONArray("boots"), k = j.optJSONArray("skip");
+      JSONArray s = j.optJSONArray("seen"), l = j.optJSONArray("acts"), b = j.optJSONArray("boots"), k = j.optJSONArray("skip"), v = j.optJSONArray("live");
       for (int i = 0; b != null && i < b.length() && i < RomTrial.STARTS; i++) a.boots.add(cut(b.getString(i)));
       for (int i = 0; k != null && i < k.length() && i < MAX_ITEMS; i++) if (k.getString(i).startsWith("prop:")) a.skip.add(k.getString(i));
+      for (int i = 0; v != null && i < v.length() && i < MAX_ITEMS; i++) if (RomTrial.allowed(new Act(Act.STOP, v.getString(i), ""))) a.live.add(v.getString(i));
       for (int i = 0; s != null && i < s.length() && i < MAX_ITEMS; i++) a.seen.add(s.getString(i));
       for (int i = 0; l != null && i < l.length() && i < MAX_ITEMS; i++) {
         JSONObject o = l.getJSONObject(i);
@@ -197,6 +208,8 @@ public final class RomAdapt {
         it.why = cut(o.optString("why"));
         it.note = cut(o.optString("note"));
         it.proof = o.optInt("proof");
+        it.auto = o.optBoolean("auto");
+        it.fresh = o.optBoolean("fresh");
         a.items.put(act.id(), it);
       }
       return a;
@@ -210,10 +223,10 @@ public final class RomAdapt {
       JSONArray l = new JSONArray();
       for (Item i : items.values())
         l.put(new JSONObject().put("kind", i.act.kind).put("name", i.act.name).put("value", i.act.value).put("state", i.state.name())
-            .put("byUser", i.byUser).put("why", i.why).put("note", i.note).put("proof", i.proof));
+            .put("byUser", i.byUser).put("why", i.why).put("note", i.note).put("proof", i.proof).put("auto", i.auto).put("fresh", i.fresh));
       return new JSONObject().put("format", 1).put("rom", rom).put("app", app).put("recheck", recheck).put("asked", asked).put("mine", mine).put("broke", broke)
           .put("run", run.name()).put("tries", tries).put("starts", starts).put("usedMs", usedMs).put("result", result)
-          .put("told", told).put("boots", new JSONArray(boots)).put("skip", new JSONArray(skip)).put("seen", new JSONArray(seen)).put("acts", l).toString(1);
+          .put("told", told).put("boots", new JSONArray(boots)).put("skip", new JSONArray(skip)).put("live", new JSONArray(live)).put("seen", new JSONArray(seen)).put("acts", l).toString(1);
     } catch (JSONException e) {
       throw new IllegalStateException(e);
     }
@@ -264,6 +277,10 @@ public final class RomAdapt {
     return i == null ? items.size() < MAX_ITEMS : i.state == State.HINT;
   }
 
+  synchronized Item find(Act a) {
+    return items.get(a.id());
+  }
+
   synchronized Item put(Act a, State s, String why) {
     Item i = items.get(a.id());
     if (i == null) items.put(a.id(), i = new Item(a, s));
@@ -294,7 +311,49 @@ public final class RomAdapt {
     i.byUser = on;
     i.note = "";
     i.proof = 0;
+    i.fresh = false;
     return true;
+  }
+
+  // ---- 到桌面以后看着、自动停的（RomGuard） ----
+
+  /** 现在就停，以后每次开机也不启动。先存盘，再到虚拟机里停 */
+  public synchronized Item guard(Act a, String why) {
+    Item i = put(a, State.ON, why);
+    i.auto = i.fresh = true;
+    live.add(a.name);
+    return i;
+  }
+
+  /** 停了反而更糟，放回去；以后不再自动停它 */
+  public synchronized void back(Item i, String note) {
+    i.fresh = false;
+    live.add(i.act.name);
+    state(i, State.NO, note);
+  }
+
+  /** 刚自动停的，还没有带着它从头开到过桌面 */
+  public synchronized List<Item> fresh() {
+    List<Item> l = on();
+    l.removeIf(i -> !i.fresh);
+    return l;
+  }
+
+  /** 这一条是自动停的：用户放回去时，开着的虚拟机里也马上放。返回组件的「包名 类名」，不是就是 null */
+  public synchronized String unstop(String id) {
+    Item i = items.get(id);
+    if (i == null || !i.auto || i.state != State.OFF) return null;
+    live.add(i.act.name);
+    return i.act.name;
+  }
+
+  public synchronized List<String> live() {
+    return new ArrayList<>(live);
+  }
+
+  /** /data 里清回默认了 */
+  public synchronized void cleaned(String name) {
+    live.remove(name);
   }
 
   /** 用户拨开机前就定好的那种改动的开关。id = {@link RomFix#id}，能不能关由调用的先看 */
@@ -333,13 +392,24 @@ public final class RomAdapt {
 
   /**
    * 平常开机开完了。reached = 到了桌面；bad = 没到桌面，而且别的（用户停的、手机杀的、SELinux 严格、新加速）都怪不上。
-   * App 更新以后头一次就没开成的，自动加的先不带，放回建议里。返回要告诉用户的话，没有是 null；改没改看 {@link #recheck}
+   * 自动停了谁、头一次带着它从头开就没开成的，先怪它，放回去。App 更新以后头一次就没开成的，自动加的先不带，放回建议里。
+   * 返回要告诉用户的话，没有是 null；要不要问这一句看 {@link #stale}
    */
   public synchronized String booted(boolean reached, boolean bad) {
-    if (!recheck || !reached && !bad) return null;
+    if (!stale() || !reached && !bad) return null;
+    int n = 0;
+    for (Item i : fresh()) {
+      if (reached) {
+        i.fresh = false;
+        continue;
+      }
+      back(i, "停了它以后没开到桌面，自动放回去了");
+      n++;
+    }
+    if (n > 0) return "停了 " + n + " 个反复崩的以后没开到桌面，已经放回去，下次按原样开";
+    if (!recheck) return null;
     checked();
     if (reached) return null;
-    int n = 0;
     for (Item i : on()) {
       if (i.byUser) continue;
       state(i, State.HINT, "App 更新以后带着它没开到桌面，先不用了");
@@ -355,8 +425,8 @@ public final class RomAdapt {
   }
 
   /** 要不要重新看一眼 */
-  public boolean stale() {
-    return recheck;
+  public synchronized boolean stale() {
+    return recheck || !fresh().isEmpty();
   }
 
   // ---- 复制、换数据 ----
@@ -366,6 +436,7 @@ public final class RomAdapt {
     mine = false;
     broke = 0;
     seen.clear();
+    for (Item i : items.values()) if (i.auto) live.add(i.act.name);  // 换回来的 /data 里可能还停着
     drop("还没试出结果");
     if (run == Run.RUNNING) run = Run.PAUSED;
   }
@@ -396,8 +467,9 @@ public final class RomAdapt {
       n.asked = true;
       n.recheck = a.recheck;
       n.skip.addAll(a.skip);
+      n.live.addAll(a.live);
       for (Item i : a.in(State.ON, State.OFF)) n.items.put(i.act.id(), i);
-      if (n.items.isEmpty() && n.skip.isEmpty()) return null;
+      if (n.items.isEmpty() && n.skip.isEmpty() && n.live.isEmpty()) return null;
       if (size(n) > BACKUP_MAX) for (Item i : n.items.values()) i.why = i.note = "";
       return size(n) > BACKUP_MAX ? null : n.text();
     } catch (JSONException e) {
@@ -410,7 +482,7 @@ public final class RomAdapt {
     try {
       RomAdapt a = of(text, rom, new JSONObject(text).optInt("app"));
       a.dataChanged();
-      return a.items.isEmpty() && a.skip.isEmpty() ? null : a.text();
+      return a.items.isEmpty() && a.skip.isEmpty() && a.live.isEmpty() ? null : a.text();
     } catch (JSONException e) {
       return null;
     }

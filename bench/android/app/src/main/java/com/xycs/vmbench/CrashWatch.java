@@ -1,0 +1,304 @@
+package com.xycs.vmbench;
+
+import com.xycs.vmbench.rom.RomAdapt;
+import com.xycs.vmbench.rom.RomGuard;
+import com.xycs.vmbench.rom.RomTrial;
+import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 到桌面以后看着反复崩的，一次开机一个。规矩在 {@link RomGuard}，这里管收日志、停、放回、告诉用户。
+ *
+ * <p>虚拟机里只多一个 logcat：只收系统服务记的事件和崩溃那两份（平时的日志不收，那才多），往共享目录写，最多两份 1 MB；没有事件时它睡着。
+ * App 每 {@link #TICK_MS} 看一眼文件长没长，没有新的崩溃就什么也不做，不往虚拟机里敲命令。
+ *
+ * <p>停一个 = 先记进「App 自己改的地方」（以后每次开机的清单里不启动它），再 pm disable 让这次也停。pm 的记在 /data 里，
+ * 下次到桌面时清回默认（{@link #clean}），所以关掉那一条以后不会还停着。
+ */
+final class CrashWatch {
+  /** 引擎那边的；测试换成假的 */
+  interface Io {
+    GuestShell.Res run(String script) throws IOException;
+
+    /** 手机开机后的毫秒数 */
+    long now();
+
+    /** 清单里已有什么；问虚拟机桌面、输入法是谁，哪些是用户自己装的（没问到 asked 是 false） */
+    RomTrial.Known known();
+
+    /** 系统日志里 zygote 说系统服务是哪个进程的那几行：没有它，认不出崩溃是不是真的 */
+    List<String> head();
+
+    /** false = 没存下 */
+    boolean save(RomAdapt a);
+
+    void note(String msg);
+
+    /** 发通知 */
+    void tell(String title, String text);
+
+    /** 这个进程以前提示过没有；没有就记下 */
+    boolean first(String proc);
+  }
+
+  static final String PREF = "crashStop", TITLE = "反复崩的自动停";
+  static final String DIR = ".guard", FILE = "crash.txt";
+  /** 到桌面以后多久开始收（开机时记下的也收得到）；多久看一眼 */
+  static final long START_MS = 20_000, TICK_MS = 10_000;
+  private static final int READ = 4 << 20, LINE = 4096;
+
+  private final File dir;
+  private final Io io;
+  /** null = 不是厂商系统：只提示 */
+  private final RomAdapt adapt;
+  private final long begun;
+  private final RomGuard.Log log = new RomGuard.Log();
+  private RomTrial.Known known = new RomTrial.Known();
+  private int asks;
+  private long at, lines;
+  private boolean dirty, cleaned;
+  /** 正在看有没有变差的那几个；next = 它们是上次停的，这次停着它们从头开的机 */
+  private List<RomAdapt.Item> watching = new ArrayList<>();
+  private boolean next;
+  private long from, until;
+  private int stopped;
+  /** 给摘要的 */
+  private final List<String> did = new ArrayList<>();
+  private final Map<String, String> hints = new LinkedHashMap<>();
+  private volatile String line = "刚到桌面，还没开始看";
+
+  /** fresh = 上次开着时自动停的、这次头一回停着它们从头开（{@link RomAdapt#fresh}，要在 {@link RomAdapt#booted} 之前拿） */
+  CrashWatch(File share, Io io, RomAdapt adapt, List<RomAdapt.Item> fresh) {
+    dir = new File(share, DIR);
+    this.io = io;
+    this.adapt = adapt;
+    begun = io.now();
+    if (!fresh.isEmpty()) {
+      watching = new ArrayList<>(fresh);
+      next = true;
+      until = begun + RomGuard.WATCH_MS;
+    }
+  }
+
+  /** 换成空的目录；不行就不看 */
+  boolean begin() {
+    end();
+    return dir.mkdirs();
+  }
+
+  /** 虚拟机停了：里面有用户装了哪些应用，共享目录又是每台都看得到的，不留 */
+  void end() {
+    VmStore.deleteTree(dir);
+  }
+
+  /** 控制台上敲的那一行。logd 重启时 logcat 会退出，再接着；目录没了（App 换了一台）就不再收。同一次开机只起一个 */
+  static String command() {
+    String m = RomLog.MOUNT, d = m + "/" + DIR;
+    return "su 0 sh -c '(mkdir -p " + m + "; grep -q \" " + m + " hostfs \" /proc/mounts || mount -t hostfs none " + m + "; "
+        + "mkdir /dev/.crashwatch || exit; while [ -d " + d + " ]; do "
+        + "logcat -b events,crash -v threadtime -f " + d + "/" + FILE + " -r 1024 -n 1 am_crash:I am_anr:I am_proc_start:I boot_progress_start:I AndroidRuntime:E \"*:S\"; "
+        + "sleep 5; done) >/dev/null 2>&1 </dev/null &'";
+  }
+
+  /** 看一眼。会在虚拟机里跑命令，在后台线程调，别同时调两个 */
+  synchronized void step() {
+    try {
+      look();
+    } finally {
+      line = text();
+    }
+  }
+
+  private void look() {
+    clean();
+    read();
+    worse();
+    if (!dirty) return;
+    if (adapt != null && !known.asked && loops()) {
+      known = io.known();
+      if (!known.asked && ++asks < 3) return;  // 刚开机时命令通道常占着：下回再问，先别急着说「没停」
+    }
+    dirty = false;
+    RomTrial.Boot b = adapt == null || !loops() ? new RomTrial.Boot() : boot();
+    if (adapt != null) stop(RomGuard.due(log, b, known, adapt));
+    List<String> say = new ArrayList<>();
+    for (Map.Entry<String, String> e : RomGuard.hints(log, b, known, adapt).entrySet()) {
+      hints.put(e.getKey(), e.getValue());
+      if (!e.getValue().endsWith(RomGuard.KNOWN) && io.first(e.getKey())) say.add(e.getKey() + "：" + e.getValue());
+    }
+    if (say.isEmpty()) return;
+    String text = String.join("\n", say.subList(0, Math.min(3, say.size()))) + (say.size() > 3 ? "\n一共 " + say.size() + " 个" : "") + (adapt == null ? "。App 没有动它" : "");
+    io.note("反复崩：" + text.replace("\n", "；"));
+    io.tell("」里有程序反复崩溃", text);
+  }
+
+  private boolean loops() {
+    return RomGuard.looping(log);
+  }
+
+  // ---- 日志 ----
+
+  /** 从上回读到的地方接着读。logcat 写满一份会改名成 .1、从头写新的：先把那份剩下的读完 */
+  private void read() {
+    File f = new File(dir, FILE);
+    if (f.length() < at) {
+      part(new File(dir, FILE + ".1"), at);
+      at = 0;
+    }
+    long n = part(f, at);
+    if (n >= 0) at = n;
+  }
+
+  /** 读到哪了；没有整行可读就停在原处 */
+  private long part(File f, long from) {
+    try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+      if (r.length() <= from) return from;
+      r.seek(from);
+      byte[] b = new byte[(int) Math.min(READ, r.length() - from)];
+      r.readFully(b);
+      int start = 0;
+      for (int i = 0; i < b.length; i++) {
+        if (b[i] != '\n') continue;
+        String l = new String(b, start, Math.min(LINE, i - start), StandardCharsets.UTF_8);
+        lines++;
+        if (RomGuard.line(log, l)) dirty = true;
+        start = i + 1;
+      }
+      return from + (start == 0 && b.length == READ ? b.length : start);
+    } catch (IOException e) {
+      return -1;
+    }
+  }
+
+  /** 收到的从头看一遍，说得出是哪个组件的才有 pkg、cls */
+  private RomTrial.Boot boot() {
+    try {
+      return RomWhy.look(io.head(), java.util.Arrays.asList(new File(dir, FILE + ".1"), new File(dir, FILE)));
+    } catch (RuntimeException | OutOfMemoryError e) {  // 日志是虚拟机写的
+      return new RomTrial.Boot();
+    }
+  }
+
+  // ---- 停、放回 ----
+
+  private void stop(Map<RomAdapt.Act, String> due) {
+    List<RomAdapt.Item> l = new ArrayList<>();
+    StringBuilder say = new StringBuilder();
+    for (Map.Entry<RomAdapt.Act, String> e : due.entrySet()) {
+      if (stopped >= RomGuard.MOST) break;
+      RomAdapt.Item i = adapt.guard(e.getKey(), e.getValue());
+      if (!io.save(adapt)) {  // 记不下来就不停：不然它停着，哪里都看不到
+        adapt.back(i, "手机存不进去，没有停");
+        break;
+      }
+      stopped++;
+      long t = -1;
+      try {
+        GuestShell.Res r = io.run("pm disable --user 0 " + name(i.act.name) + " | grep -q 'new state: disabled' || exit 1\necho \"T $(date '+%m-%d %H:%M:%S')\"");
+        String o = r.outText();
+        if (r.rc == 0 && o.startsWith("T ")) t = RomGuard.clock(o.substring(2).trim());
+      } catch (IOException x) {
+        io.note("反复崩：没能马上停（" + x.getMessage() + "）");
+      }
+      if (t >= 0) {
+        from = l.isEmpty() ? t : from;
+        l.add(i);
+      }
+      String what = i.act.pkg() + " 的 " + i.act.cls().substring(i.act.cls().lastIndexOf('.') + 1) + (t >= 0 ? "" : "（这次没停成，下次开机起不启动它）") + "：" + i.why;
+      did.add("停了 " + what);
+      say.append(say.length() == 0 ? "" : "\n").append(what);
+    }
+    if (say.length() == 0) return;
+    if (!l.isEmpty()) {
+      if (!next || io.now() >= until) watching.clear();
+      watching.addAll(l);
+      next = false;
+      until = io.now() + RomGuard.WATCH_MS;
+    }
+    io.note("反复崩，自动停了：" + say.toString().replace("\n", "；"));
+    io.tell("」停了反复崩溃的服务", say + "\n在「App 自己改的地方」里能放回去");
+  }
+
+  private void worse() {
+    if (watching.isEmpty()) return;
+    watching.removeIf(i -> i.state != RomAdapt.State.ON);  // 用户自己放回去了
+    Set<String> pkgs = new LinkedHashSet<>();
+    for (RomAdapt.Item i : watching) pkgs.add(i.act.pkg());
+    String why = watching.isEmpty() ? null : RomGuard.worse(log, next ? -1 : from, pkgs, known, next);
+    if (why == null) {
+      if (io.now() >= until) watching.clear();
+      return;
+    }
+    List<RomAdapt.Item> l = watching;
+    watching = new ArrayList<>();
+    for (RomAdapt.Item i : l) adapt.back(i, "停了它以后，" + why);
+    io.save(adapt);
+    cleaned = false;
+    clean();
+    String text = String.join("、", pkgs) + "：停了以后，" + why + "。" + (next ? "下次开机照常启动它" : "已经放回去") + "，不会再自动停";
+    did.add("放回 " + text);
+    io.note("反复崩：放回 " + text);
+    io.tell("」里自动停的放回去了", text);
+  }
+
+  /** 用 pm 停过的清回默认：这次开机的清单已经不启动它们了，或者用户、我们自己要放回去。没成的下次再来 */
+  private void clean() {
+    if (cleaned || adapt == null) return;
+    cleaned = true;
+    if (clean(adapt, io::run)) io.save(adapt);
+  }
+
+  interface Run {
+    GuestShell.Res run(String script) throws IOException;
+  }
+
+  /** true = 有清掉的，要存盘 */
+  static boolean clean(RomAdapt a, Run io) {
+    List<String> l = a.live();
+    if (l.isEmpty()) return false;
+    StringBuilder b = new StringBuilder();
+    for (int i = 0; i < l.size(); i++) b.append("pm default-state --user 0 ").append(name(l.get(i))).append(" | grep -q 'new state: default' && echo D").append(i).append('\n');
+    boolean any = false;
+    try {
+      List<String> o = java.util.Arrays.asList(io.run(b + "true").outText().split("\\s+"));
+      for (int i = 0; i < l.size(); i++) if (o.contains("D" + i)) {
+        a.cleaned(l.get(i));
+        any = true;
+      }
+    } catch (IOException ignored) {
+      // 还记着，下次到桌面再清
+    }
+    return any;
+  }
+
+  /** 「包名 类名」→ 给 pm 用的。类名里有 $，要包起来 */
+  private static String name(String n) {
+    return GuestShell.sq(n.replace(' ', '/'));
+  }
+
+  // ---- 摘要 ----
+
+  /** 一行：停了谁、放回谁、只提示的有谁。{@link #step} 可能正等着虚拟机，这里不等它 */
+  String line() {
+    return line;
+  }
+
+  private String text() {
+    StringBuilder b = new StringBuilder("到桌面以后看着反复崩的（").append(RomGuard.TIMES).append(" 回起）：");
+    if (did.isEmpty() && hints.isEmpty()) b.append(lines == 0 ? "没收到系统日志" : "没有");
+    else {
+      List<String> l = new ArrayList<>(did);
+      for (Map.Entry<String, String> e : hints.entrySet()) l.add("没停 " + e.getKey() + "，" + e.getValue());
+      b.append(String.join("；", l));
+    }
+    return LogDigest.cut(b.toString(), 500);
+  }
+}
