@@ -908,6 +908,13 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
 - 主力机也开一次机，确认照常。
 
+### v165：一加 15 的 ColorOS 16.0.10 停在第 1 秒（只在电脑上测过，待真机验证）
+
+- 现象：导入和分区都没问题，0.9 秒时 `init: Failed to copy "/system/xbin/overlay_remounter" …`，接着 `InitFatalReboot`。
+- 原因：安卓 16 QPR 起，init 加载 SELinux 时翻 `/proc/mounts`，有一行以 `overlay` 开头就当成 `adb remount` 改过的调试系统，去复制一个正式版没有的文件，当场中止。这样开头的是 vinit 替厂商系统叠的 `/product/lib`，来源名写成了 `overlay-overlay`。
+- 改法：vinit 挂的叠加来源名一律是 `vm`，`rom-test.sh` 看住不许再以 `overlay` 开头。
+- init 中止时，摘要里「说明原因的一行」引用它停下前自己说的那一句，不再只写 `signal 6`。
+
 ### v164：系统文件直接映射（试验，默认关；只在电脑上测过，待真机验证）
 
 虚拟机读系统文件（库、应用、字体）现在要自己解压、自己留一份、再一页一页交给手机。打开这一项以后，App 先把常用的系统文件解开存成手机里的一个文件，虚拟机直接用手机读进来的那一份。
