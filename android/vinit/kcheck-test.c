@@ -63,6 +63,42 @@ static int t_batt(long bad) {  // 2 = 电量是 0，9 = 多出 capacity_level，
     return t_battery(0);
 }
 
+// 厂商系统那几项的反例
+static int nth, calls;
+static int put_nomem(int m, uint32_t k) { return ++calls == nth ? errno = ENOMEM, -1 : map_put(m, k); }
+static int t_burst_at(long n) { nth = n; burst_put = put_nomem; return t_burst(0); }
+static int fail_with;
+static int thread_fail(pthread_t *t, const pthread_attr_t *a) { return ++calls == nth ? fail_with : thread_real(t, a); }
+static int t_threads_at(long v) { nth = v >> 8; fail_with = v & 0xff; thread_new = thread_fail; return t_threads(0); }
+static int psi_got[2];  // uid 1000、10000 各得到什么
+static int psi_fake(int uid) { return psi_got[uid != 1000]; }
+static int t_psi_two(long v) { psi_got[0] = v >> 8; psi_got[1] = (signed char)v; psi_ask = psi_fake; return t_psi_system(0); }
+static int psi_once(int uid) { return uid == 1000 ? EINVAL : (puts("  FAIL uid 1000 不成还去试 10000"), abort(), 0); }
+static int t_psi_stop(long x) { psi_ask = psi_once; return t_psi_system(x); }
+static int t_uid_caps(long uid) {  // 真的换身份、去掉特权、写进去：电脑的内核没有补丁 0185，该回 EINVAL
+    int e = psi_as(uid);
+    return e == EINVAL ? OK : miss("uid %ld got %d", uid, e);
+}
+// 冒充 cpufreq 目录："目录名=内容"，内容是 - 就不放 related_cpus；一个都没有时传空的，- 是连目录都没有
+static int t_policy(long s) {
+    char dir[] = KC_TMP "/cpufreq", p[200], b[200], *save = NULL;
+    snprintf(b, sizeof b, "%s", (const char *)s);
+    cpufreq_dir = KC_TMP "/cpufreq";
+    if (strcmp(b, "-")) mkdir(dir, 0755);
+    for (char *w = strtok_r(b, " ", &save); w && strcmp(b, "-"); w = strtok_r(NULL, " ", &save)) {
+        char *v = strchr(w, '=');
+        *v++ = 0;
+        snprintf(p, sizeof p, "%s/%s", dir, w);
+        mkdir(p, 0755);
+        if (!strcmp(v, "-")) continue;
+        snprintf(p, sizeof p, "%s/%s/related_cpus", dir, w);
+        int fd = open(p, O_WRONLY | O_CREAT, 0644);
+        if (fd < 0 || write(fd, v, strlen(v)) < 0 || write(fd, "\n", 1) != 1) return err(p);
+        close(fd);
+    }
+    return t_cpu_policy(0);
+}
+
 // 冒充自测没过的开关：读得出原因，写不进去
 static int t_jit_bad(long x) {
     static const char V[] = "off, self test failed: faults: NULL: 0x6\n";
@@ -78,7 +114,7 @@ static int t_log(long s) { snprintf(vlog, sizeof vlog, "%s", (const char *)s); r
 // 手机上没跑过的内核代码（大多要 um_bpf_trace=1 才有）：要排在别的后面
 static int late(const struct check *c) {
     long t = c->fn == t_prog || c->fn == t_prog_btf ? c->arg >> 16 : c->fn == t_helper ? c->arg >> 32 : 0;
-    return c->fn == t_dma_heap || c->fn == t_battery || c->fn == t_ion || c->fn == t_give_back || c->fn == t_uffd_move || c->fn == t_perf || c->fn == t_run || c->fn == t_gpu_event || c->fn == t_jit || c->fn == t_callback || t == BPF_PROG_TYPE_TRACEPOINT || t == BPF_PROG_TYPE_RAW_TRACEPOINT || t == BPF_PROG_TYPE_TRACING;
+    return c->fn == t_dma_heap || c->fn == t_battery || c->fn == t_ion || c->fn == t_give_back || c->fn == t_uffd_move || c->fn == t_psi_system || c->fn == t_threads || c->fn == t_perf || c->fn == t_run || c->fn == t_gpu_event || c->fn == t_jit || c->fn == t_callback || t == BPF_PROG_TYPE_TRACEPOINT || t == BPF_PROG_TYPE_RAW_TRACEPOINT || t == BPF_PROG_TYPE_TRACING;
 }
 
 static void want(const char *name, int (*fn)(long), long arg, int res, const char *text) {
@@ -136,6 +172,31 @@ int main(void) {
     want("电量真的到了 0", t_batt, 2, MISS, "capacity is \"0\", not \"2\"");
     want("少一个文件", t_batt, 105, MISS, "battery/temp errno=2");
     want("多了 capacity_level", t_batt, 9, MISS, "capacity_level is there");
+    want("CPU 分组的目录", t_policy, S("policy0=0-5"), OK, "");
+    want("分成几组", t_policy, S("policy0=0,1,2,3 policy4=4-6 policy7=7"), OK, "");
+    want("没有 cpufreq 目录", t_policy, S("-"), MISS, "cpufreq errno=2");
+    want("cpufreq 目录是空的", t_policy, S(""), MISS, "no policy directory");
+    want("只有名字不对的", t_policy, S("policy=0 policyx=0 policy0a=0 boost=1 policy12345=0"), MISS, "no policy directory");
+    want("related_cpus 是空的", t_policy, S("policy0="), MISS, "policy0/related_cpus has no CPU");
+    want("没有 related_cpus", t_policy, S("policy12=-"), MISS, "policy12/related_cpus errno=2");
+    want("一口气写很多项", t_burst, 0, OK, "");
+    want("写第一项就没内存", t_burst_at, 1, MISS, "update 1 of 128 errno=12");
+    want("写到第二项没内存", t_burst_at, 2, MISS, "update 2 of 128 errno=12");
+    want("删光以后再写时没内存", t_burst_at, 128, MISS, "update 128 of 128 errno=12");
+    want("一共写 128 次", t_burst_at, 129, OK, "");
+    want("512 个线程", t_threads, 0, OK, "");
+    want("第一个线程就建不出来", t_threads_at, 1 << 8 | EAGAIN, MISS, "thread 1 of 512 errno=11");
+    want("栈池用完以后建不出来", t_threads_at, 257 << 8 | EAGAIN, MISS, "thread 257 of 512 errno=11");
+    want("最后一个线程没内存", t_threads_at, 512 << 8 | ENOMEM, MISS, "thread 512 of 512 errno=12");
+    want("一共建 512 个", t_threads_at, 513 << 8 | EAGAIN, OK, "");
+    want("系统进程行、应用不行", t_psi_two, 0 << 8 | EINVAL, OK, "");
+    want("系统进程被拒", t_psi_two, EINVAL << 8 | EINVAL, MISS, "uid 1000 errno=22");
+    want("应用也放行了", t_psi_two, 0, MISS, "uid 10000 may do it, too");
+    want("换不了身份不算缺", t_psi_two, 0 << 8 | 0xff, SKIP, "cannot become uid 10000");
+    want("系统进程被拒就不试应用", t_psi_stop, 0, MISS, "uid 1000 errno=22");
+    want("真的换成 uid 1000", t_uid_caps, 1000, OK, "");
+    want("真的换成 uid 10000", t_uid_caps, 10000, OK, "");
+    want("特权还在就不作数", t_uid_caps, 0, MISS, "uid 0 got -1");
     for (int raw = 0; raw < 2; raw++) {
         long type = raw ? BPF_PROG_TYPE_RAW_TRACEPOINT : BPF_PROG_TYPE_TRACEPOINT;
         want("跟踪程序真跑、摘得下来", t_run, type, OK, "");

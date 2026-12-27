@@ -146,12 +146,16 @@ static const struct check CHECKS[] = {
     {"net.nflog", ANY, 0, t_sock, (long)AF_NETLINK << 16 | NETLINK_NETFILTER, "netd"},
     {"net.sock_diag", ANY, 0, t_sock, (long)AF_NETLINK << 16 | 4, "netd 断开连接"},
     {"net.inet6", ANY, 1, t_sock, (long)AF_INET6 << 16 | IPPROTO_ICMPV6, "netd 的 v6 规则（推断）"},
+    // 厂商系统踩过的（v157、v158 的手机日志）。没有这些补丁，原版安卓照样能开，所以不算开机必需
+    {"sys.cpu_policy", ANY, 0, t_cpu_policy, 0, "一加的系统服务要列这个目录，没有就崩，补丁 0143；只在厂商系统和这次测试里有"},
+    {"bpf.burst", ANY, 0, t_burst, 0, "厂商系统一口气写很多项联网权限，写不进系统服务就崩，补丁 0144"},
     // 从这里往下是还没在手机上跑过的内核代码，内核要是停在这里，前面的结果都还在，开机必需的不要加到下面来。越可能出事的越靠后
     {"dev.dma_heap", 31, 99, 0, t_dma_heap, 0, "软件解码的缓冲：没有它按键音、视频放不出来，补丁 0124"},
     {"dev.battery", ANY, 0, t_battery, 0, "开发者选项里的「虚拟电池」；平时开机没有，只在这次测试里带上，补丁 0125"},
     {"dev.ion", 29, 30, 0, t_ion, 0, "编解码的缓冲：没有它安卓 10 完全没有声音和视频，11 改用别的内存，补丁 0127"},
     {"sys.give_back", ANY, 0, t_give_back, 0, "手机内存紧张时，虚拟机没法把空闲的内存还回去，补丁 0128"},
     {"sys.uffd_move", 36, 99, 0, t_uffd_move, 0, "ART 的 GC 搬内存页，没有就改用复制"},
+    {"psi.system", ANY, 0, t_psi_system, 0, "厂商系统按内存压力清理后台；平时开机关着，只在这次测试里打开，补丁 0185"},
     // 跟踪类的 bpf 和 perf_event_open 只有 um_bpf_trace=1 时有（补丁 0122）：这次测试里开着（KernelCheck.STEP），平时开机关着。
     // 新安卓只有一张表缺了会 abort，平时由 bpfmaps 补空的，所以算开机必需的是上面的 bpf.gpu_mem_map，不是它们
     {"bpf.prog.tracepoint", 30, 99, 0, t_prog, PT(BPF_PROG_TYPE_TRACEPOINT, 0), "按 uid 的 CPU 时间、GPU 内存统计"},
@@ -164,6 +168,8 @@ static const struct check CHECKS[] = {
     {"bpf.event.gpu_mem", 34, 99, 0, t_gpu_event, 0, "GPU 内存统计挂的事件 gpu_mem/gpu_mem_total"},
     {"bpf.run.tracepoint", 30, 99, 0, t_run, BPF_PROG_TYPE_TRACEPOINT, "跟踪程序挂到任务切换上真跑一遍，再摘下来"},
     {"bpf.run.raw_tracepoint", 36, 99, 0, t_run, BPF_PROG_TYPE_RAW_TRACEPOINT, "跟踪程序用 raw_tracepoint 的挂法真跑一遍，再摘下来"},
+    // 一下子要 512 个线程，手机内存紧时最可能出事，所以排在这么后面
+    {"sys.threads", ANY, 0, t_threads, 0, "厂商系统的线程多，建不出来系统服务就死，补丁 0151；手机内存紧时也可能建不出来"},
     // JIT（补丁 0129）平时关着。写一下开关，内核就地自测，过了才打开；只有这两行用得着它，所以在最后：打开以后就关不回去了
     {"bpf.jit", ANY, 0, t_jit, 0, "把 bpf 程序编译成机器码；平时关着，开发者选项里能打开，补丁 0129"},
     {"bpf.callback", 37, 99, 0, t_callback, 0, "bpf 的回调，要 JIT；平时让 17 不用它，补丁 0118"},
