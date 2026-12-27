@@ -57,7 +57,7 @@
 - 安卓 15 起缺的 bpf 表由 `android/vinit/bpfmaps.c` 补空的，离线检查：`bash android/vinit/bpfmaps-test.sh`（要 root）。安卓 10–13 的 vinit 检查：`bash android/vinit/old-test.sh <解开的镜像目录>`，不带参数只查 `main()` 建 /dev 的顺序。
 - 安卓 17 的 libui 不认 gralloc 3：系统那份由 `vinit.c` 的 `libui_patch()` 改，媒体模块里的由 `android/vinit/swcodecui.c` 改（init 在 post-fs-data 末尾起它），判断在 `libui.h`，两边共用。出了新的 17 版本，取两份 libui 跑 `libui-test.sh` 和 `swcodecui-test.sh`（用法在脚本头部，要 root）。`swcodec libui patch` 那行改了，`LogDigest` 和 `Tombstones` 要一起改。
 - v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
-- **v167 的开关**（都没在手机上跑过，每样怎么退回见 `android/README.md` 的 v167）：
+- **v167 的开关**（安卓 17 和 PLR110 上都开过机，每样怎么退回见 `android/README.md` 的 v167）：
   - `vm.net=0|1|2` 是 App 认的附加内核参数（`VmEngine.netLevel`）：0 = v166 的收发方式；不写和 1 = 网络程序自己切段、攒批；2 = 再给网卡带 `vnet=1`。没在手机上开过机以前，2 不能当默认。
   - Wi-Fi 每台虚拟机自己选（设置里「联网方式」，`WifiSet`）。App 带的是 `wifi=1` 和 `um_wifi.ssid=`、`um_wifi.bssid=`；`/sys/module/um_wifi/parameters/rescue` 写 1 多一块以太网卡 `eth2`，只有 `GuestWifi` 在连不上时写。
   - App 自己定时跑的诊断走 `VmEngine.whenIdle`，给滑动让路；`GuestWifi` 定时看的那几眼走 `Io.busy`，还等别的测试跑完。加新的定时动作要走这两条之一；用户点的、开机后头一回连 Wi-Fi 不让。
@@ -80,6 +80,8 @@
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
 - **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**。v131 在主力机上 12 项过了 11 项，media.extractor 崩溃已修好。没过的「网络」是写死的联网检测域名在用户的网络里解析不了，v132 改成手机现试现挑（`NetProbe`），域名能解析了，浏览器也能上网；自检还误报「连不上外网」，v133 修了自检，待真机验证。加新功能时顺手给它加一项。
 - **主力机上确认能开机的（2026-12-25）**：v142 的安卓 13（模拟器镜像 emulator-33-r02）、15、16、17（Google 的 GSI，17 是 QPR2 带谷歌套件的，开着直通和 Vulkan 18 秒到桌面），v141 的安卓 14（原版；14 的 GSI 只在电脑上开完过机）。15、16 是哪个构建没有记录。12L、12、11、10 和别家的 GSI 都没试过。v141 时 13 缺 `xt_quota2`（补丁 0123）、17 缺 `gpuMem` 的 bpf 表（`bpfmaps`），才反复重启。
+- **v167 在主力机上的结果（2026-12-27，安卓 17）**：新内核（补丁 0186–0191）开机正常；视频能放（v166 不能，`swcodecui` 那处修补管用）；模拟 Wi-Fi 连上、拿到地址、安卓确认能上网、网页能开；120 ↔ 60 切换正常，通知栏动画平均 9.0 毫秒一帧。自检里用 `ping` 查域名在 17 上查不出来，是误报，不能当成解析不了。没试过的：`vm.net=2`。
+- **v167 在主力机上的结果（2026-12-27，PLR110 ColorOS 16.0.10）**：21 秒到桌面；电源键一按就亮（`saupwk_test` 管用）；模拟 Wi-Fi 能上网，但连上约 61 秒就断一次、0.3–2 秒后自己连回来（我们自己内核断的，补丁 0192 修）；用户说很顺畅、偶尔有点卡，滑动每 100 次刷新少约 11 次（到桌面约 20 秒以后；断网重连那几秒约 30），v166 约 25（那次只滑了 13 下）；没有原生程序崩溃。
 - **App 没了的原因**（`AppExit`、`PhoneMem`，v143）主力机上能用：查出 2026-12-25 11:31 那次是手机内存不够（虚拟机给了 9728 MB，来电话）。改日志里「手机内存：」「系统提醒」这两个开头时，`LogDigest` 和 `PhoneMem` 要一起改；哪些原因不怪直通和加速，在 `AppExit.Kind.innocent()` 里定。从最近任务划掉、一键清除、系统设置里强行停止、手机自己清理，在一加上很可能都记成强行停止，不要当成能分清。App 自己结束主进程的地方要先调 `AppExit.relaunching()`，不然会被列成不明的信号 9。一加的 `o-kill` 算 `CLEANER`，但没写原因：到过桌面的不怪直通和加速，还没到桌面的看 `AppExit.innocentBoot()`，照样退回稳妥的开法。内存不够的提醒存在设置 `memHint.<编号>` 里，改了内存就删。
 - **归还内存**（`MemGive`、补丁 0128，v143）：内核那边「内核能力」在主力机上过了，App 这边 v147 在主力机上也归还了：切到后台第一次还 655 MB，后面四次每次 38–103 MB。v144 有一次可用只剩 1620 MB 也没动作，原因没证实。先看日志里的「内存归还：第一眼」和「该还没还」（v145 起）。手机可用内存一律读 `/proc/meminfo`，不要用 `MemoryInfo.availMem` 判断。按 `MemGive.Gate` 的五级来要（占得太多、紧张、刚到后台、掉得很快、很紧张），每级各记各的等待；改等待的规则要重跑 `MemGiveTest`。开机后 150 秒内、测试、快照、备份、实验室和对比时不做（`VmEngine.memBusy`），新加的测试或后台活要在 `memBusy` 里算上。改了 `/proc/um_give_back` 的输出格式，`MemGive.num`、kcheck 的 `sys.give_back` 和 `giveback` 测试要一起改。
 - **虚拟机里 CPU 画的图形缓冲**：官方 gralloc 放开时只发 `rcUpdateColorBufferDMA`（一个地址），渲染器看不到虚拟机的内存。v150 起相机的画面渲染器自己留一份（`vmgfx.cpp` 的 `CamKept`）；v151 起别的向虚拟机内核要（`GFPIPE_FETCH`，补丁 0140）。都待真机验证。
