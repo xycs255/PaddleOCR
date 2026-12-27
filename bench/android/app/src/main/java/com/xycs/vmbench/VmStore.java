@@ -482,8 +482,9 @@ public final class VmStore {
     prepareInitBoot(c);
   }
 
-  /** 自己试学到的改动（adapt.json）不在 /data 里：/data 换过了照旧能用，正在试的、上次的症状不算了。from 和 to 不同是复制过去 */
+  /** /data 换过了。自己试学到的改动（adapt.json）不在 /data 里：/data 换过了照旧能用，正在试的、上次的症状不算了。from 和 to 不同是复制过去 */
   static void adaptData(File from, File to) throws IOException {
+    new File(to, AppCompile.FILE).delete();  // 编过哪些应用是跟着 /data 的
     File f = new File(from, com.xycs.vmbench.rom.RomAdapt.FILE), t = new File(to, f.getName());
     if (!f.exists()) return;
     String s = com.xycs.vmbench.rom.RomAdapt.dataChanged(new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8));

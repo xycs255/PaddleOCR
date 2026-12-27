@@ -50,6 +50,16 @@ final class SlideWatch {
     return Math.max(0, Math.min(w, left));
   }
 
+  /** 多久没碰过画面了（毫秒）；0 = 正按着，没碰过是很大的数 */
+  static long quiet(long now) {
+    return touching ? 0 : upAt == 0 || upAt > now ? Long.MAX_VALUE : now - upAt;
+  }
+
+  /** 按了虚拟机的键（返回、主页、音量……）：也算碰过 */
+  static void key() {
+    upAt = SystemClock.elapsedRealtime();
+  }
+
   static long wait(long now, long since, long most) {
     return wait(touching, upAt, now, since, most);
   }

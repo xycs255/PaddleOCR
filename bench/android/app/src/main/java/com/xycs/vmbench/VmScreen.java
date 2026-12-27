@@ -387,12 +387,14 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
 
   /** 按一下虚拟机的按键（返回、主页、最近任务、电源）。 */
   public static void pressKey(int code) {
+    SlideWatch.key();
     int[] k = {EV_KEY, code, 1, EV_SYN, SYN_REPORT, 0, EV_KEY, code, 0, EV_SYN, SYN_REPORT, 0};
     Sender.post(k, 4, false);
   }
 
   /** 按下或松开一个键（手机的音量键直接转给虚拟机，见 AndroidVmActivity.dispatchKeyEvent）。 */
   public static void key(int code, boolean down) {
+    SlideWatch.key();
     int[] k = {EV_KEY, code, down ? 1 : 0, EV_SYN, SYN_REPORT, 0};
     Sender.post(k, 2, false);
   }
