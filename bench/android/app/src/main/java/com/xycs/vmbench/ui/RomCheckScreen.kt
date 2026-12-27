@@ -187,7 +187,7 @@ private fun LastResult() {
 private fun meaning(f: Fate): String = when (f) {
   Fate.SELF -> "和原版不一样的地方，导入和开机时会照着改，每一处都写为什么"
   Fate.BOOT -> "只看文件看不出来，不拦着导入，可能会让它开不了机"
-  Fate.NO -> "多半不能导入。只是先告诉你、不拦着的，会写明"
+  Fate.NO -> "我们现在没有办法的，多半就开不了机。能不能导入，看最上面那一句"
 }
 
 @Composable

@@ -168,14 +168,14 @@ final class RomRules {
     boolean fix = false, unsure = false;
     for (Item i : items) {
       if (i.state == State.CANNOT) return Result.RED;
-      fix |= i.state == State.FIX;
+      fix |= i.state == State.FIX || RomSlot.told(i);  // 补不了的不能写成绿
       for (Rule r : table) unsure |= r.must && r.id.equals(i.id) && i.state == State.UNSURE;
     }
     return unsure ? Result.UNKNOWN : fix ? Result.YELLOW : Result.GREEN;
   }
 
   static String headline(Result r, List<Item> items) {
-    int no = 0, base = 0, fix = 0, unsure = 0;
+    int no = 0, base = 0, fix = 0, unsure = 0, told = 0;
     boolean unread = false;
     List<String> must = new ArrayList<>();
     for (Item i : items) {
@@ -184,6 +184,7 @@ final class RomRules {
         if (NEED_BASE.contains(i.id)) base++;
       }
       if (i.state == State.FIX) fix++;
+      if (RomSlot.told(i)) told += Math.max(1, i.evidence.size());
       if (i.state != State.UNSURE) continue;
       unsure++;
       for (Rule x : TABLE) {
@@ -198,7 +199,8 @@ final class RomRules {
         return "没查到明显缺的东西" + (unsure > 0 ? "，有 " + unsure + " 项不确定" : "") + "。"
             + "能不能开机要试了才知道";
       case YELLOW:
-        return "有 " + fix + " 处要处理，有办法试，处理了也不一定能开机";
+        return (told == 0 ? "" : "有 " + told + " 样东西我们补不了，很可能开不了机" + (fix == 0 ? "" : "。另外"))
+            + (fix == 0 ? "" : "有 " + fix + " 处要处理，有办法试，处理了也不一定能开机");
       case RED:
         return no == base ? "现在的底座配不上这个系统，要等安卓 16 的底座" : "有 " + no + " 样东西补不了";
       default:
@@ -551,7 +553,7 @@ final class RomRules {
     if (e.isEmpty()) return null;
     if (col == RomKnow.Col.SELF) return say(State.ADAPT, "这些我们本来没有，现在开机时会处理。处理了也不一定能开机").with(e);
     return col == RomKnow.Col.BOOT ? say(State.UNSURE, "这些我们没有，也没有处理，有没有影响要开机才知道").with(e)
-        : say(State.ADAPT, "这些补不了，先告诉你。不拦着导入，但很可能开不了机").with(e);
+        : say(State.ADAPT, "这些我们补不了，没有它们很可能开不了机").with(e);
   }
 
   /** 去掉 {@link RomKnow#GAPS} 里单独说了的 */

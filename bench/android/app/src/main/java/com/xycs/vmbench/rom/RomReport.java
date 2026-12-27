@@ -11,7 +11,7 @@ public final class RomReport {
   public enum Result {
     /** 没查到明显缺的。不等于能开机 */
     GREEN("绿"),
-    /** 有要处理的，有办法试 */
+    /** 有要处理的，有办法试；或者有补不了、又不单为它拦导入的（{@link RomSlot#told}） */
     YELLOW("黄"),
     /** 有现在补不了的（包括要等另一个底座的） */
     RED("红"),

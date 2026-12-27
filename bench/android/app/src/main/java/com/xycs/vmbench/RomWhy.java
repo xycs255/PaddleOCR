@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
  * <p>另一节是「在等什么」：按等了多少毫秒排（主线程的在前），不按次数，查一万次每次一毫秒的不值得看。
  * 整机的原因（建不出线程、系统服务死了、好几个应用同一句）合成一行，不算到应用和硬件头上。
  *
- * <p>最后一节「我们缺的」给我们自己看，好知道下次补什么：读不到、写不了的内核文件，和几样固定的失败，按后果排。
+ * <p>最后一节「我们缺的」给我们自己看，好知道下次补什么：几样固定的失败（全列），和读不到、写不了的内核文件（按后果排，只列前几行）。
  *
  * <p>同一份日志还能变成给程序用的（{@link #look}）：谁、崩在哪个组件、几次、是不是整机的原因，给「自己试」（{@link RomTrial}）用。
  * 日志谁都能写，所以那边只认系统服务自己记过的进程，对不上的只报告。
@@ -157,19 +157,39 @@ final class RomWhy {
   /** 我们缺的一样东西：几次、谁、看到它以后怎么样 */
   private static final class Gap {
     final String name;
+    /** 是 {@link #FIXED} 里的：用户靠「那行没了」判断补丁有没有用，所以一定要列出来 */
+    final boolean fixed;
     int n;
-    /** 上一次在哪一毫秒；前后两次隔的时间加起来 */
+    /** 上一次在哪一毫秒；隔得不久的那些间隔加起来；有几个间隔超过 10 分钟（不算进平均，不然隔得越开写得越密） */
     long last, span;
-    boolean died;
+    int far;
+    /** 系统服务自己碰到过 */
+    boolean died, system;
     final Set<String> pids = new LinkedHashSet<>();
     String tag = "";
 
-    Gap(String name) {
+    Gap(String name, boolean fixed) {
       this.name = name;
+      this.fixed = fixed;
+    }
+
+    void add(long now) {
+      if (n++ > 0) {
+        long d = now - last;
+        if (d < -NEAR_MS) d += 86_400_000;  // 跨了半夜；只早一点点的是几个线程的行没排好
+        if (d > NEAR_MS) far++;
+        else span += Math.max(0, d);
+      }
+      last = now;
     }
 
     String after() {
-      return died ? "一秒内那个线程就崩了" : n < 10 ? "只看到日志" : span < 1000L * (n - 1) ? "平均不到 1 秒一次" : "平均 " + Math.round(span / 1000.0 / (n - 1)) + " 秒一次";
+      if (died) return "一秒内那个线程就崩了";
+      if (n < 10) return "只看到日志";
+      int near = n - 1 - far;
+      if (near == 0) return "每次都隔 10 分钟以上";
+      String s = span < 1000L * near ? "平均不到 1 秒一次" : "平均 " + Math.round(span / 1000.0 / near) + " 秒一次";
+      return far == 0 ? s : "分 " + (far + 1) + " 阵，隔 10 分钟以上，一阵里" + s;
     }
   }
 
@@ -180,9 +200,10 @@ final class RomWhy {
   private boolean count, perf;
   /** 只取字母、数字和这几个符号；前面要是空白、引号、括号这些，别的目录里的 /dev、/proc 不算 */
   private static final Pattern NODE = Pattern.compile("(?:^|[\\s'\"(\\[=:,<])(/(?:sys|proc|dev)/[A-Za-z0-9/._-]{1,200})");
-  private static final String[][] HOW = {{"没有 ", "No such file", "ENOENT"}, {"没权限 ", "Permission denied", "EACCES"}, {"参数不认 ", "Invalid argument", "EINVAL"},
+  private static final String DENIED = "没权限 ";
+  private static final String[][] HOW = {{"没有 ", "No such file", "ENOENT"}, {DENIED, "Permission denied", "EACCES"}, {"参数不认 ", "Invalid argument", "EINVAL"},
       {"没做 ", "Function not implemented", "ENOSYS"}, {"不支持 ", "Operation not supported", "EOPNOTSUPP"}};
-  /** 几样固定写法的：标签或原文里有、还要有、叫什么 */
+  /** 几样固定写法的：标签或原文里有、还要有、叫什么。不受行数和种类的上限管，所以只放几样 */
   private static final String[][] FIXED = {
       {"/proc/pressure/", "errno=22", "内存压力触发器登记不了（um_psi_any）"},
       {"executeDisplayCommandSetBrightness", "failed", "调亮度（底座的画面合成不收）"},
@@ -300,6 +321,9 @@ final class RomWhy {
     if (i != null && !java(i, t)) finish(key);
   }
 
+  /** 跟踪点合成一种；别人起的名字（硬件的序列号、应用自己建的共享内存）不进摘要。/dev/socket 下面的是系统的名字，留着才知道缺哪个 */
+  private static final Pattern TRACE = Pattern.compile("^(/sys/kernel/(?:debug/)?tracing/events/).+(/[^/]+)$"), OWNER = Pattern.compile("(/by-[a-z]+/|^/dev/shm/).*");
+
   /** 一行里说没有、写不了哪个内核文件：路径，抹掉长数字；没有、或者是进程自己没了就跟着没的那种，是 null */
   private static String node(String s) {
     Matcher m = NODE.matcher(s);
@@ -308,6 +332,8 @@ final class RomWhy {
     while (p.endsWith(".") || p.endsWith("/") || p.endsWith("-")) p = p.substring(0, p.length() - 1);
     if (p.lastIndexOf('/') < 4 || p.matches("/proc/\\d+(?:/.*)?") || p.startsWith("/sys/fs/cgroup/") && p.contains("/pid_") || p.contains("NO_SUCH") || p.startsWith("/dev/block/by-name/")) return null;
     p = p.replaceAll("\\d{3,}", "N").replaceAll("(cpu|policy|event)\\d+", "$1N");
+    p = TRACE.matcher(p).replaceFirst("$1…$2");  // 厂商的统计程序一次读几十个，占满整张单子
+    p = OWNER.matcher(p).replaceFirst("$1…");
     return p.length() > 100 ? p.substring(0, 100) : p;
   }
 
@@ -319,6 +345,7 @@ final class RomWhy {
     if (tag.equals("PerformanceManager")) perf = true;
     String name = null;
     for (String[] f : FIXED) if (name == null && msg.contains(f[0]) && msg.contains(f[1])) name = f[2];
+    boolean fixed = name != null;
     if (name == null && (msg.contains("/sys/") || msg.contains("/proc/") || msg.contains("/dev/")))
       for (String[] h : HOW) if (name == null && (msg.contains(h[1]) || msg.contains(h[2]))) {
         String p = node(msg);
@@ -328,11 +355,11 @@ final class RomWhy {
     if (name == null) return;
     Gap g = gaps.get(name);
     if (g == null) {
-      if (gaps.size() >= MAX_KINDS) return;
-      gaps.put(name, g = new Gap(name));
+      if (gaps.size() >= MAX_KINDS && !fixed) return;
+      gaps.put(name, g = new Gap(name, fixed));
     }
-    if (g.n++ > 0) g.span += gap(g.last, now);
-    g.last = now;
+    g.add(now);
+    g.system |= pid.equals(sys) || "system_server".equals(names.get(pid));
     g.tag = tag;
     if (g.pids.size() < 16) g.pids.add(pid);
     if (tag.equals("AndroidRuntime") && open.containsKey(key)) g.died = true;  // 就写在崩溃的那句里
@@ -340,23 +367,33 @@ final class RomWhy {
     if (near.size() > 256) near.remove(near.keySet().iterator().next());
   }
 
-  /** 崩了的在前，再按次数，所以反复的（10 次起）在只有日志的前面；没有是空串。waits = 上一节有没有 */
+  /**
+   * 固定的几样先全列；然后崩了的在前，再按次数，所以反复的（10 次起）在只有日志的前面；没有是空串。waits = 上一节有没有。
+   * 「没权限」的东西是有的，只是不许它碰：系统服务自己碰到的、跟着就崩的才一样样列，别的合成一句
+   */
   private String gaps(boolean waits) {
     if (gaps.isEmpty()) return "";
-    List<Gap> l = new ArrayList<>(gaps.values());
-    l.sort((x, y) -> x.died != y.died ? (x.died ? -1 : 1) : y.n - x.n);
+    List<Gap> l = new ArrayList<>();
+    int denied = 0;
+    for (Gap g : gaps.values()) {
+      if (g.name.startsWith(DENIED) && !g.system && !g.died) denied++;
+      else l.add(g);
+    }
+    l.sort((x, y) -> x.fixed != y.fixed ? (x.fixed ? -1 : 1) : x.died != y.died ? (x.died ? -1 : 1) : y.n - x.n);
     StringBuilder b = new StringBuilder(GAPS).append('\n');
-    int rows = 0;
+    int rows = 0, fixed = 0;
     for (Gap g : l) {
       Set<String> who = new LinkedHashSet<>();
       for (String p : g.pids) if (names.containsKey(p) && who.size() < 3) who.add(LogDigest.cut(names.get(p), 60));
       if (who.isEmpty() && !g.tag.isEmpty()) who.add("标签 " + LogDigest.cut(g.tag, 40));
       String s = say(g.name, 120) + "：" + g.n + " 次" + (who.isEmpty() ? "" : "，" + say(String.join("、", who), 200)) + "，" + g.after() + "\n";
-      if (rows == GAPS_ROWS || b.length() + s.length() > GAPS_MAX - 120) break;
+      if (!g.fixed && (rows - fixed == GAPS_ROWS || b.length() + s.length() > GAPS_MAX - 160)) break;
       b.append(s);
       rows++;
+      if (g.fixed) fixed++;
     }
     if (rows < l.size()) b.append("（还有 ").append(l.size() - rows).append(gaps.size() >= MAX_KINDS ? " 种以上" : " 种").append("没放）\n");
+    if (denied > 0) b.append("没权限（多半是系统规则不许，不是缺）：").append(denied).append(" 种，不列。\n");
     if (waits) b.append("缺的服务见上一节。\n");
     boolean quiet = false;
     for (String s : this.waits.keySet()) quiet |= RomNeeds.brief(s).equals("IPerformance");
@@ -374,6 +411,9 @@ final class RomWhy {
     runs--;
   }
 
+  /** 隔得比这还久的，不算「接连」 */
+  private static final long NEAR_MS = 600_000;
+
   /** 一天里的第几毫秒 */
   private static long ms(String at, String frac) {
     long v = 0;
@@ -385,7 +425,7 @@ final class RomWhy {
   private static long gap(long a, long b) {
     long d = b - a;
     if (d < 0) d += 86_400_000;
-    return d > 600_000 ? 0 : d;
+    return d > NEAR_MS ? 0 : d;
   }
 
   private void name(String pid, String name) {
@@ -548,6 +588,12 @@ final class RomWhy {
   private static String thing(String machine) {
     int at = machine == null ? -1 : machine.indexOf('（');
     return at < 0 ? machine : machine.substring(0, at);
+  }
+
+  /** {@link #machine} 说的那样，写在系统服务的崩溃下面。磁盘满、跟着死的不是缺东西，别让人去内核里找 */
+  private static String blame(String m) {
+    for (String s : new String[] {"建不出线程", "BPF", "没有 "}) if (m.startsWith(s)) return "    （我们缺的：" + m + "）\n";
+    return m.startsWith("磁盘满") ? "    （" + m + "，不是缺东西：先清出空间）\n" : "";
   }
 
   /** 出了这种事，到系统服务重来为止，别的崩溃都可能是它带出来的 */
@@ -737,7 +783,7 @@ final class RomWhy {
       }
       if (isolated) s.append("    （多半是隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c，看内核日志里的 rom soc）\n");
       String lack = i.rank == SYSTEM ? machine(i) : null;
-      if (lack != null) s.append("    （我们缺的：").append(lack).append("）\n");
+      if (lack != null) s.append(blame(lack));
       if (left > 0 || b.length() + s.length() > MAX) left++;
       else b.append(s);
     }

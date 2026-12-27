@@ -29,7 +29,7 @@ public final class RomSlot {
   private static final List<String> ADAPTED = java.util.Arrays.asList("pkg.parts", "pkg.blank", "pkg.mounts", "data.crypt", "gap.self");
   /** 「要适配」里现在做不到的 */
   private static final List<String> LACKING = java.util.Arrays.asList("pkg.disks", "gap.none");
-  /** 上面这些里只先告诉用户、不拦着导入的 */
+  /** 上面这些里不单为它拦导入的。结果至少是黄 */
   private static final List<String> TOLD = java.util.Arrays.asList("gap.none");
 
   static final class Part {
@@ -132,7 +132,7 @@ public final class RomSlot {
     }
   }
 
-  /** 归「处理不了」，但只是先告诉用户，不拦着导入，也不改变结论 */
+  /** 归「处理不了」，但不单为它拦导入。文字里也别写「不拦」：能不能导入还看别的，只由最上面那一句说 */
   static boolean told(RomReport.Item i) {
     return i.state == RomReport.State.ADAPT && TOLD.contains(i.id);
   }

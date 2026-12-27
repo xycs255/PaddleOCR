@@ -277,7 +277,7 @@ public class RomWhyTest {
 
   private static final String GONE = ": No such file or directory";
 
-  /** 按后果排：崩了、反复、只有日志；次数、是谁、多久一次。行都是编的 */
+  /** 固定的几样在最前，别的按后果排：崩了、反复、只有日志；次数、是谁、多久一次。行都是编的 */
   @Test public void whatWeLackIsSortedByHarm() throws Exception {
     List<String> l = new ArrayList<>(Arrays.asList(at("10:00:00.000", 800, 800, "D SystemServerTiming: StartX"), at("10:00:00.100", 800, 801, "I am_proc_start: [0,900,1000,com.maker.batt,service,{com.maker.batt/.S}]")));
     for (int i = 0; i < 12; i++) l.add(at(String.format("10:00:%02d.000", i * 5), 900, 950, "W System.err: java.io.FileNotFoundException: /sys/class/maker/cap: open failed: ENOENT (No such file or directory)"));
@@ -298,16 +298,85 @@ public class RomWhyTest {
     l.add(at("10:01:07.000", 502, 502, "E Maker   : /dev/maker_op: Operation not supported on transport endpoint"));
     String t = lacks(why(l.toArray(new String[0])));
     String[] r = t.split("\n");
-    assertEquals(t, "没有 /dev/maker_sync：1 次，标签 Maker，一秒内那个线程就崩了", r[1]);
-    assertEquals(t, "参数不认 /sys/maker/x：1 次，标签 AndroidRuntime，一秒内那个线程就崩了", r[2]);
-    assertEquals(t, "没有 /sys/class/maker/cap：12 次，com.maker.batt，平均 5 秒一次", r[3]);
-    assertEquals(t, "没有 /proc/maker/flag：10 次，标签 Maker，平均不到 1 秒一次", r[4]);
-    assertEquals(t, "没权限 /dev/makerN：9 次，标签 Maker，只看到日志", r[5]);
-    assertEquals(t, "没做 /dev/input/eventN：2 次，标签 Maker，只看到日志", r[6]);
-    for (String s : new String[] {"没有 /dev/maker_late：1 次，标签 Maker，只看到日志", "内存压力触发器登记不了（um_psi_any）：1 次，system_server，只看到日志", "调亮度（底座的画面合成不收）：1 次", "声音效果（找不到那个效果）：1 次",
+    assertEquals(t, "内存压力触发器登记不了（um_psi_any）：1 次，system_server，只看到日志", r[1]);
+    assertEquals(t, "没有 /dev/maker_sync：1 次，标签 Maker，一秒内那个线程就崩了", r[5]);
+    assertEquals(t, "参数不认 /sys/maker/x：1 次，标签 AndroidRuntime，一秒内那个线程就崩了", r[6]);
+    assertEquals(t, "没有 /sys/class/maker/cap：12 次，com.maker.batt，平均 5 秒一次", r[7]);
+    assertEquals(t, "没有 /proc/maker/flag：10 次，标签 Maker，平均不到 1 秒一次", r[8]);
+    assertEquals(t, "没做 /dev/input/eventN：2 次，标签 Maker，只看到日志", r[9]);
+    for (String s : new String[] {"没有 /dev/maker_late：1 次，标签 Maker，只看到日志", "调亮度（底座的画面合成不收）：1 次", "声音效果（找不到那个效果）：1 次",
         "ifb 网卡（按应用限速）：1 次，只看到日志", "不支持 /dev/maker_op：1 次"}) assertTrue(s + "\n" + t, t.contains("\n" + s));
+    assertEquals(t, "没权限（多半是系统规则不许，不是缺）：1 种，不列。", r[12]);
     assertEquals(t, 1 + 12, r.length);
     assertFalse(t, t.contains("见上一节") || t.contains("静音"));
+  }
+
+  /** 用户看「那行没了」就当修好了：固定的几样不管次数多少、别的有几百种，都要看得到。跟踪点合成一种 */
+  @Test public void theFixedOnesAreNeverPushedOut() throws Exception {
+    String psi = "E libpsi  : /proc/pressure/memory write failed for psi stall type 'some'; errno=22", want = "\n内存压力触发器登记不了（um_psi_any）：2 次，标签 libpsi，只看到日志\n";
+    List<String> l = new ArrayList<>();
+    for (int i = 0; i < 40; i++) for (int k = 0; k < 8; k++) l.add(l(1, 700, "E stats: open /sys/kernel/tracing/events/grp_" + (char) ('a' + i % 26) + "/ev" + i + "/id" + GONE));
+    l.add(l(2, 880, psi));
+    l.add(l(3, 880, psi));
+    String t = lacks(why(l.toArray(new String[0])));
+    assertTrue(t, t.contains(want) && t.contains("\n没有 /sys/kernel/tracing/events/…/id：320 次，标签 stats，平均不到 1 秒一次\n"));
+    assertEquals(t, 3, t.split("\n").length);
+    l.add(l(4, 700, "E stats: open /sys/kernel/debug/tracing/events/x/enable" + GONE));
+    assertTrue(lacks(why(l.toArray(new String[0]))).contains("没有 /sys/kernel/debug/tracing/events/…/enable：1 次"));
+    // 别的种类已经记满、每种都比它多，也挤不掉；别的照样最多 12 行
+    l.clear();
+    for (int i = 0; i < 500; i++) for (int k = 0; k < 3; k++) l.add(l(1, 700, "E T: open /dev/m" + (char) ('a' + i / 26) + (char) ('a' + i % 26) + GONE));
+    l.add(l(2, 880, psi));
+    l.add(l(3, 880, psi));
+    l.add(l(3, 500, "E Hwc     : executeDisplayCommandSetBrightness: display:0 failed with:Unsupported"));
+    t = lacks(why(l.toArray(new String[0])));
+    assertTrue(t, t.contains(want) && t.contains("\n调亮度（底座的画面合成不收）：1 次"));
+    assertEquals(t, RomWhy.GAPS_ROWS, t.split("\n没有 ").length - 1);
+    assertTrue(t, t.contains("（还有 388 种以上没放）"));
+  }
+
+  private String often(String... times) throws Exception {
+    String[] l = new String[times.length];
+    for (int i = 0; i < l.length; i++) l[i] = at(times[i], 700, 700, "E T: open /dev/m" + GONE);
+    String t = lacks(why(l));
+    return t.substring(t.indexOf("标签 T，") + 5, t.indexOf('\n', t.indexOf("标签 T，")));
+  }
+
+  /** 隔得越开不能写得越密 */
+  @Test public void howOftenIsNotUpsideDown() throws Exception {
+    String[] rare = new String[12], burst = new String[24], night = new String[12];
+    for (int i = 0; i < 12; i++) {
+      rare[i] = String.format("%02d:%02d:00.000", 10 + i * 15 / 60, i * 15 % 60);
+      burst[2 * i] = rare[i];
+      burst[2 * i + 1] = rare[i].substring(0, 6) + "04.000";
+      night[i] = i < 6 ? "23:59:" + (i * 10 + "0").substring(0, 2) + ".000" : "00:00:" + ((i - 6) * 10 + "0").substring(0, 2) + ".000";
+    }
+    assertEquals("每次都隔 10 分钟以上", often(rare));
+    assertEquals("分 12 阵，隔 10 分钟以上，一阵里平均 4 秒一次", often(burst));
+    assertEquals("平均 10 秒一次", often(night));  // 跨了半夜
+    // 几个线程的行没排好，早了几毫秒：不是隔了一天
+    assertEquals("平均不到 1 秒一次", often("10:00:00.005", "10:00:00.003", "10:00:00.006", "10:00:00.004", "10:00:00.007", "10:00:00.005", "10:00:00.008", "10:00:00.006", "10:00:00.009", "10:00:00.007"));
+  }
+
+  /** 没权限的东西是有的：系统服务自己碰到、跟着就崩的才列；别的只说几种，不挤掉真的缺的 */
+  @Test public void deniedIsNotMissing() throws Exception {
+    List<String> l = new ArrayList<>(Arrays.asList(l(1, 800, "D SystemServerTiming: StartX")));
+    for (int i = 0; i < 30; i++) for (int k = 0; k < 20; k++) l.add(l(1, 900, "E App: /proc/net/x" + (char) ('a' + i % 26) + i + ": open failed: EACCES (Permission denied)"));
+    l.add(l(2, 800, "E T: open /dev/maker_a: Permission denied"));
+    l.add(l(2, 901, "E T: open /dev/maker_b" + GONE));
+    l.add(l(2, 902, "E T: open /dev/maker_c: Permission denied"));
+    l.add(l(2, 902, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 902 (w), pid 902 (w)"));
+    assertEquals(RomWhy.GAPS + "\n没权限 /dev/maker_c：1 次，标签 T，一秒内那个线程就崩了\n没权限 /dev/maker_a：1 次，system_server，只看到日志\n没有 /dev/maker_b：1 次，标签 T，只看到日志\n"
+        + "没权限（多半是系统规则不许，不是缺）：30 种，不列。\n", lacks(why(l.toArray(new String[0]))));
+  }
+
+  /** 别人起的名字、硬件的序列号不进摘要 */
+  @Test public void namesInsidePathsAreHidden() throws Exception {
+    String[][] all = {{"/dev/input/by-id/usb-JohnSmith_SN12ab34", "/dev/input/by-id/…"}, {"/dev/disk/by-uuid/ab-cd/x", "/dev/disk/by-uuid/…"}, {"/dev/shm/JohnSmith.db", "/dev/shm/…"}, {"/dev/socket/maker_sock", "/dev/socket/maker_sock"}};
+    for (String[] x : all) {
+      String t = lacks(why(l(1, 900, "E T: " + x[0] + GONE)));
+      assertEquals("没有 " + x[1] + "：1 次，标签 T，只看到日志", t.split("\n")[1]);
+    }
   }
 
   /** 进程没了跟着没的、路径里有别人东西的、不是这几个目录的，都不收；没有就没有这一节 */
@@ -379,6 +448,11 @@ public class RomWhyTest {
       String t = why(l.toArray(new String[0]));
       assertTrue(t, t.contains("    （我们缺的：" + x[0] + x[1] + "）\n"));
     }
+    // 整机的原因，但不是我们缺功能：别写成缺
+    String t0 = why(systemDies(2, "android.database.sqlite.SQLiteFullException: database or disk is full (code 13 SQLITE_FULL)").toArray(new String[0]));
+    assertTrue(t0, t0.contains("    （磁盘满了，不是缺东西：先清出空间）\n") && !t0.contains("我们缺的"));
+    t0 = why(systemDies(2, "java.lang.RuntimeException: x", "Caused by: android.os.DeadSystemException").toArray(new String[0]));
+    assertTrue(t0, t0.contains("DeadSystemException") && !t0.contains("我们缺的") && !t0.contains("（系统服务死了"));
     // 应用自己读不到节点就崩、自己碰到那个类：还是算应用的，「自己试」要能停它
     for (String w : new String[] {npe, node, "java.io.FileNotFoundException: /proc/maker: open failed: ENOENT (No such file or directory)"}) {
       List<String> l = up(1);

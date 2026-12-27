@@ -95,14 +95,14 @@
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
-  - 我们缺什么写在 `RomKnow.GAPS` 一张表（v165）：哪一栏、缺了会怎样、我们怎么办、依据（只有三种写法）。写「已经补上」要真有那一行：`RomNeeds` 的「处理了」由 `RomNeedsTest` 对着开机清单查，加一条就要填对应的行。「补不了」的一栏只告诉用户、不拦导入，由 `RomSlot.TOLD` 管；表里有的接口，`hal.known`、`hal.refs` 不再重复说。
+  - 我们缺什么写在 `RomKnow.GAPS` 一张表（v165）：哪一栏、缺了会怎样、我们怎么办、依据（只有三种写法）。写「已经补上」要真有那一行：`RomNeeds` 的「处理了」由 `RomNeedsTest` 对着开机清单查，加一条就要填对应的行。「补不了」的一栏不单为它拦导入（`RomSlot.TOLD`），但结果至少是黄，文字里也不写能不能导入，那只由最上面一句说；按版本认的要加上是哪家的，原版没碰到过的不说；表里有的接口，`hal.known`、`hal.refs` 不再重复说。
   - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
   - 导入：`RomSlot` 判断能不能导入，并把包里的事实写成系统目录里的 `ROM` 文件；开机要的挂载清单（`/rom/plan`，格式见 `android/vinit/rom.h`）每次开机由它现拼，所以改做法不用让用户重新导入。绝不能给厂商系统写 `API` 文件，那表示自带 vendor。
   - 新认一家：先改 `RomSlot.refuse` 和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `why`），再看 `HANDLED`（哪些「要处理」不拦着导入）。属性写在 `my_company/build.prop`，因为 OPLUS 的 init 差不多最后读它；别家没有这个文件，要另找。
   - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。加属性前先对一遍，写了没用是最容易犯的错。
   - 厂商代码里等硬件服务常常没有超时。缺一个服务不等于会卡：先看有没有先问 `isDeclared`、有没有功能开关，再决定关功能还是补服务。`ro.soc.model=vsoc_arm64` 还会让看门狗整机重启，所以 vinit 盖住了 `/proc/sysrq-trigger`（关机时由追加的 rc 拿掉，init 清场要用它）。看门狗是 300 秒（`ro.hw_timeout_multiplier=5`），早于这个时间别下「卡死」的结论。
   - 系统服务崩的地方常常不是原因：前面多半有一句「BOOT FAILURE …」，先找它。
-  - 摘要的「我们缺的」（`RomWhy.GAPS`，v165）只给人看，不给「自己试」用（`look` 不数）。进程没了跟着没的路径（`/proc/数字`、cgroup 的 `pid_`）不收。`RomWhy.machine` 里新加的原因只认系统服务自己崩的：应用读不到节点就崩还算应用的，不然「自己试」不会停它。括号里放细节，合并时按 `thing()` 去掉括号比。
+  - 摘要的「我们缺的」（`RomWhy.GAPS`，v165）只给人看，不给「自己试」用（`look` 不数）。`FIXED` 里的几样一定全列，README 让用户看「那行没了」来判断补丁有没有用，别让上限挤掉它。进程没了跟着没的路径（`/proc/数字`、cgroup 的 `pid_`）不收。`RomWhy.machine` 里新加的原因只认系统服务自己崩的：应用读不到节点就崩还算应用的，不然「自己试」不会停它。括号里放细节，合并时按 `thing()` 去掉括号比。
   - `um_psi_any=1`（补丁 0185，默认关）故意不在 `RunMode.MAKER_ARGS`：厂商的后台清理能用以后会不会多杀应用没有真机证据。厂商系统的亮度补丁由 vinit 打，App 不传 `vm.hwc.bright`，那是留给用户退回的（写 0）；它说的 `vinit: brightness patch ok / skipped (原因)` 摘要要留着。
   - `rom.h` 的 `blank` 把一个文件换成空的，只许 `/system_ext/etc` 下面的；VINTF 清单不能用它，一个空片段会让整个目录都读失败。
   - 厂商虚拟机默认断网、不装 Root、只用兼容图形；`BootDoctor.trial` 是真，所以开不成不自动再开，但照样记下原因。换系统、恢复快照、导出快照都会换到厂商系统，别漏了断网。系统日志由 `RomLog` 从头收到尾，在「完整日志」里。

@@ -155,13 +155,13 @@ public class RomSlotTest {
     assertEquals(RomReport.Fate.BOOT, RomSlot.fate(by.get("gap.boot")));
     assertTrue(by.get("gap.boot").evidence.get(0).startsWith("vendor.oplus.hardware.performance："));
     assertNull(by.get("gap.none"));
-    // 补不了的只先告诉用户：进第三栏，不拦导入，颜色也不变
+    // 补不了的进第三栏，不单为它拦导入，但不能是绿的
     t.sys.put("system/framework/s.jar", RomKit.zip(false, "classes.dex", RomKit.b("dex\n035\0\"vendor$samsung$hardware$keymint$ISehKeyMint\0")));
-    RomReport.Result was = rep.result;
     s = slot();
     assertNull(s.why, s.why);
     said(rep);
-    assertEquals(was, rep.result);
+    assertEquals(RomReport.Result.YELLOW, rep.result);
+    assertTrue(rep.headline, rep.headline.startsWith("有 1 样东西我们补不了"));
     assertEquals("gap.none", rep.of(RomReport.Fate.NO).get(0).id);
     assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入") && rep.conclusion().contains("还有 1 处补不了。"));
   }
@@ -189,6 +189,7 @@ public class RomSlotTest {
       RomReport r = with(rep, l);
       r.slot = RomSlot.of(f, r);
       String at = x.id + " " + st;
+      if (RomSlot.told(it)) assertEquals(at, RomReport.Result.YELLOW, r.result);
       boolean third = RomSlot.fate(it) == RomReport.Fate.NO, blocks = third && !RomSlot.told(it);
       assertEquals(at, x.id.equals("gap.none") && st == RomReport.State.ADAPT, RomSlot.told(it));
       assertEquals(at, blocks, r.slot.why != null);

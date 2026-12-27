@@ -1032,6 +1032,13 @@ public class RomRulesTest {
     sys.put("system/build.prop", props + "36\nro.mi.os.version.name=OS3.0\n");
     check();
     assertEquals("[" + RomKnow.GAPS[1] + "]", item("gap.self").evidence.toString());
+    // 谷歌自己的、认不出是哪家的安卓 16：没有碰到过的记录，不说
+    for (String own : new String[] {"ro.system.build.fingerprint=google/gsi_arm64/generic:16/x/1:user/release-keys\n", "ro.system.build.fingerprint=motorola/x/y:16/x/1:user/release-keys\n"}) {
+      sys.put("system/build.prop", props + "36\n" + own);
+      check();
+      assertEquals(own, own.contains("google"), facts.google());
+      assertNull(own, item("gap.self"));
+    }
     // 按接口认的：在框架、画面合成的库、矩阵里都算；名字只是开头一样的不算
     int hals = 0;
     for (RomKnow.Gap g : RomKnow.GAPS) {
@@ -1044,7 +1051,13 @@ public class RomRulesTest {
       assertNull(g.name, item(id));
       assertEquals(1, item("hal.refs").evidence.size());
       ext.put("framework/m.jar", jar(g.name.replace('.', '$') + "$IThing"));
-      assertEquals(Result.GREEN, check());
+      // 补不了的不能写成绿、「没查到明显缺的东西」；能不能导入由最上面那一句说，这里不提
+      boolean none = g.col == RomKnow.Col.NONE;
+      assertEquals(g.name, none ? Result.YELLOW : Result.GREEN, check());
+      if (none) {
+        assertEquals("有 1 样东西我们补不了，很可能开不了机", RomRules.headline(Result.YELLOW, items));
+        assertFalse(item(id).text, item(id).text.contains("导入"));
+      }
       assertEquals("[" + g + "]", item(id).evidence.toString());
       assertEquals(State.INFO, item("hal.refs").state);  // 上面单独说了
       assertEquals(State.HAVE, item("hal.known").state);
