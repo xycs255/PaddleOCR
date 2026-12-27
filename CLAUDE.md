@@ -164,6 +164,10 @@
   - 模糊位置（`DevHub.fuzz`）给的是 3 公里格子的中心，约三分之一的地方差不到 1 公里，界面和文档不要写「至少差多少」。要不到位置的原因用 `DevHub.Trouble`，加新的原因时 `PrivacyScreen` 的 `wayOut` 也要想好带人去哪里。
   - 相机的测试：`CamHubTest`、`android/gfx/test/check-gfx.sh proto` 和 `modes`、`android/vinit/vintf-test.sh`、`bench/uml/tests/asblock/check-asblock.sh`。内核、vinit、`libvmgfx.so`、App 要一起出。
   - 界面里不要写「手机厂商看不到」：App 防不了手机的内核和固件。
+- **震动**（v168，默认开）没在真机试过。底座的振动服务是样品，`vinit.c` 的 `vibrator()` 用 `vinit/vmvib.c`（自己写的 AIDL 服务，直接用 `libbinder_ndk`）顶替它；`vm.vib=<强弱>,<效果>,<触感:毫秒>` 是手机马达的能力，`VibHub.Can.arg` 写、`vmvib.c` 的 `parse()` 读，两边一起改。手机这一端在 `VibHub`（规矩、限量）和 `PhoneVibrator`。
+  - 只认见过的那份 `.rc`（安卓 13–15 的 vendor），不认识就不碰。换上的退出一次，init.rc 里的 `restarting` 触发器就把它揭掉换回样品：系统服务要等到 `IVibrator` 才接着开机，这条退路不能丢。
+  - 改了 `vmvib.c`、`vibrator()` 或换了 vendor 后跑 `bash android/vinit/vmvib-test.sh [aidl 目录 [vendor.img]]`（要 root，几秒，不开虚拟机）和 `sel-test.sh`；协议、限量在 `VibHubTest`。vinit、`libvmgfx.so`、App 要一起出。
+  - 虚拟机里谁都能连这条通道，时长、次数在 App 这边限，不要信那边说的。画面不在前台一律不振。
 - **关中断不问宿主**（补丁 0130，`um_soft_ipi`，v146，默认关）没在真机试过。只有 `=2` 会核对，`=1` 不核对（`/proc/cohost` 写 unchecked）；速度的步骤用 1，`all-hello` 用 2。规矩：`ipi_open` 写 0 总是对的，挡信号之前先写 0，放开之后才写 1。改 `signal.c`、`smp.c`、`time.c` 的空闲睡眠、`os-Linux/cohost.c` 的入口和出口后跑 `KSRC=<内核树> bash bench/uml/tests/softipi/check-softipi.sh`（约一分钟）。
 - `/proc/cohost` 的 `idle … kept`（补丁 0131）是上限，不能单凭它决定做 RCU_NOCB。量一段时间里虚拟机用的 CPU 用 `HostProcs.lap()`，不要把活着的进程加起来相减。M0 的 `PERF-QUIET`、`PERF-IDLE` 和 `soft_ipi` 这几种行改了，`vmperf.c`、`m0perf.sh`、`VmEngine.perfQuiet`、`PerfCompare`、`CohostCheck`、`cohost-hello.c` 要一起改。
 - **编译 bpf 程序**（补丁 0129，v145，默认关）没在真机试过。开关 `um_bpf_jit=0|test|1`，开了就关不回去。`bpf.jit`、`bpf.callback` 必须留在 kcheck 表的最后；能力自测的开机参数里不要加 `um_bpf_jit`，自测出错会让后面什么都测不到。改 `bpf_jit_comp.c`、`arch/arm64/um/bpf_jit*.c`、`trap.c` 的 `segv()`、`cohost.c` 的 `cohost_kernel_fault()` 后跑 `KSRC=<内核树> bash bench/uml/tests/bpfjit/check-bpfjit.sh`（要 binutils-aarch64-linux-gnu）；它查不了真的 SIGSEGV、指令缓存、多个 CPU 和手机让不让执行。以后再加处理内核缺页的地方，也要问 `um_bpf_fixup()`。
