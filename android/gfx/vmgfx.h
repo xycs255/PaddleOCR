@@ -26,10 +26,10 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
 // 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带，64 = vmgfx_vsync，
-// 128 = 触摸的时刻，256 = 滑动时逐帧记录（老库没有这个函数，调用方当 0）
+// 128 = 触摸的时刻，256 = 滑动时逐帧记录，512 = 振动（老库没有这个函数，调用方当 0）
 int vmgfx_caps(void);
 // 手机的传感器、定位给虚拟机。虚拟机里的驱动连过来、说话、断开时调 fn（在 vmgfx_run 的线程里，拿着锁：里面不能等别的线程）：
-//   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
+//   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、vmvib、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
 // 没有数据给时什么也不发，驱动就像在没有信号的地方一样等着。
 enum { VMGFX_DEV_OPEN = 1, VMGFX_DEV_MSG = 2, VMGFX_DEV_CLOSE = 3 };
 typedef void (*vmgfx_dev_fn)(int id, int what, const char* text);

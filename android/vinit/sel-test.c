@@ -14,6 +14,7 @@ static int fake_uname(struct utsname *u) {
 #define CMDLINE_PATH "/tmp/cmdline"
 #define SDCARD_BIN "/tmp/rfs/sdcard-fuse"
 #define SENS_SHIM "/tmp/rfs/vmsens.so"
+#define VIB_PROG "/tmp/rfs/vmvib"
 #define GPU_DIR "/tmp/rfs/gpu"
 #define BPF_DIR "/tmp/rfs/bpf"
 #define DMA_HEAP "/tmp/dma_heap"
@@ -127,6 +128,7 @@ int main(int argc, char **argv) {
     CHECK(slurp(post ? NEWROOT "/postinstall/labels" : NEWROOT "/oem/labels", list + 1, sizeof list - 1) > 0, "没有单子");
     CHECK(has("vendor_configs_file", "/vendor/etc/fstab.ranchu"), "%s", list);
     if (!old) CHECK(has("same_process_hal_file", "/vendor/lib64/hw/vulkan.ranchu.so"), "驱动");
+    if (exists(VIB_RC)) CHECK(has("hal_vibrator_default_exec", VIB_HAL) && has("vendor_configs_file", VIB_RC), "振动服务的标签");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");

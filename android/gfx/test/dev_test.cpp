@@ -177,6 +177,13 @@ int main() {
         g.open(11, "vmsens");
         g.vs(11, 5, "0007on:0:20");
         CHECK(take() == "" && g.read() == "");
+        // 振动（android/vinit/vmvib.c，走 goldfish pipe）：传感器没打开也通；两句连着来、一句分两次到都行
+        CHECK((vmgfx_caps() & 512) != 0);
+        g.msg(5, kOpen), g.msg(5, kData, std::string("pipe:qemud:vmvib\0", 17) + "0009on:40:255");
+        g.msg(5, kData, "0005off:0000"), g.msg(5, kData, "9on:15:128");
+        CHECK(take() == "+vmvib on:40:255 off:0 on:15:128 " && g.read() == "");
+        g.msg(5, kClose);
+        CHECK(take() == "-vmvib ");
         g.open(12, "gps");  // 以前这里是断开，定位驱动会因此中止
         CHECK(g.read() == "" && take() == "+gps ");
         g.open(13, "nothing");

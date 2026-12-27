@@ -7,7 +7,7 @@
 //   pipe:GLProcessPipe  → 给客户机进程分配 puid，进程退出时清理它的 GL 对象
 //   pipe:refcount       → 颜色缓冲引用计数（关掉时释放）
 //   pipe:qemud:sensors  → 传感器；qemud:gps → 定位；qemud:camera → 相机（都由 App 决定给不给，见 vmgfx.h）；
-//                         qemud:boot-properties、qemud:hw-control
+//                         qemud:vmvib → 振动；qemud:boot-properties、qemud:hw-control
 //   pipe:QemuMiscPipe   → 开机完成等通知
 //   其他                → 直接关闭（客户机会当作「没有这个服务」）
 // 另外 /dev/goldfish_sync（GPU 栅栏）也走这条 socket，pipe 编号 0：客户机发 SYNC_WAIT 让主机等一个
@@ -1199,7 +1199,7 @@ class QemudPipe : public Pipe {
   public:
     QemudPipe(Sink* out, std::string service) : Pipe(out), mService(std::move(service)), mCamera(mService.compare(0, 6, "camera") == 0) {
         // 传感器关着时（掩码 0）不惊动 App
-        if (mService != "gps" && !mCamera && !((mService == "sensors" || mService == "vmsens") && gDevMask.load())) return;
+        if (mService != "gps" && !mCamera && mService != "vmvib" && !((mService == "sensors" || mService == "vmsens") && gDevMask.load())) return;
         std::lock_guard<std::recursive_mutex> lock(gDevLock);
         gDevs[mDev = gDevNext++] = this;
         tell(VMGFX_DEV_OPEN, mService);
@@ -1263,6 +1263,8 @@ class QemudPipe : public Pipe {
             return;  // time:… 不用管，都不用回
         } else if (mService == "vmsens") {  // android/vinit/vmsens.c：哪个传感器真的有 App 在用
             tell(VMGFX_DEV_MSG, msg);
+        } else if (mService == "vmvib") {  // android/vinit/vmvib.c：振一下
+            tell(VMGFX_DEV_MSG, msg);
         } else if (mService == "boot-properties") {
             // qemu-props 开机时要主机给的属性（屏幕密度等），一条一条回，单独一个 '\0' 表示结束
             // qemu-props 把每条 "名字=值" 设成系统属性，单独一个 NUL 表示结束。
@@ -1309,7 +1311,7 @@ class MiscPipe : public Pipe {
 bool isQemudService(const std::string& s) {
     return s == "sensors" || s == "boot-properties" || s == "hw-control" || s == "gps" ||
            // 指纹驱动连不上就马上再连，占满一个核；连着、什么都不说，它就每 250 毫秒醒一次
-           s == "fingerprintlisten" || s == "vmsens" || s == "camera" || s.compare(0, 7, "camera:") == 0;
+           s == "fingerprintlisten" || s == "vmsens" || s == "vmvib" || s == "camera" || s.compare(0, 7, "camera:") == 0;
 }
 
 std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
@@ -1962,7 +1964,7 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz), gSlides.timer(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512; }
 
 extern "C" int vmgfx_set_modem(const char* imei) {
     const bool off = !imei || !*imei, ok = off || ModemAt::imeiOk(imei);

@@ -28,6 +28,7 @@
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；vm.vsync=1 时再改六条，让它跟着
 // 手机的 vsync；GPU 直通时也要改它（等栅栏）；厂商系统另改两条，调亮度不再回「不支持」（vm.hwc.bright=0 不改）。见 hwc_patch()。
+// 振动：vm.vib=<手机的马达会什么> 时把底座的振动服务换成 vmvib，见 vibrator()。
 // 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -907,6 +908,38 @@ static void sensors_shim(void) {
     else say("vmsens ok");
 }
 
+// 振动：底座自带的振动服务是样品，收到什么都不做。启动参数里有 vm.vib=（手机的马达会什么，见 vmvib.c 的 parse()）时换成
+// /vmvib，它把每一下说给 App。只认见过的那一种 .rc（安卓 13 到 15 的底座都一样），别的不碰：10 是另一种接口（HIDL），
+// 16 起的 vendor 放在 APEX 里。.rc 里要写明 seclabel：init 按程序文件的标签定域，绑上来的文件没有标签，它就不肯起。
+// 我们的退出过一次（起不来、崩了）就把盖的程序揭掉，init 过几秒重开的就是原来的样品：系统服务要等到这个服务才接着开机。
+// 揭两遍：严格模式下 sel.h 又叠了一层。
+#ifndef VIB_PROG
+#define VIB_PROG "/vmvib"
+#endif
+#define VIB_HAL "/vendor/bin/hw/android.hardware.vibrator-service.example"
+#define VIB_RC "/vendor/etc/init/vibrator-default.rc"
+static void vibrator(void) {
+    static const char OLD[] = "service vendor.vibrator-default " VIB_HAL "\n    class hal\n    user nobody\n    group nobody\n";
+    static const char BACK[] = "\non property:init.svc.vendor.vibrator-default=restarting\n    umount " VIB_HAL "\n    umount " VIB_HAL "\n";
+    char caps[160], buf[512], rc[512];
+    if (!cmdline_get("vm.vib", caps, sizeof caps)) return;
+    ssize_t n = slurp(NEWROOT VIB_RC, buf, sizeof buf);
+    while (n > 0 && buf[n - 1] == '\n' && n > 1 && buf[n - 2] == '\n') buf[--n] = 0;
+    const char *why = caps[strspn(caps, "0123456789abcdef,.:")] ? "参数不对" : access(VIB_PROG, R_OK) < 0 ? "没带 vmvib"
+        : n <= 0 || !exists(VIB_HAL) || strcmp(buf, OLD) ? "没有认识的振动服务" : NULL;
+    snprintf(rc, sizeof rc, "service vendor.vibrator-default " VIB_HAL " %s\n    class hal\n    user nobody\n    group nobody\n"
+             "    priority -8\n    seclabel u:r:hal_vibrator_default:s0\n", caps);
+    chmod(VIB_PROG, 0755);
+    if (!why && mount(VIB_PROG, NEWROOT VIB_HAL, NULL, MS_BIND, NULL) < 0) why = strerror(errno);
+    else if (!why && cover_file_try(VIB_RC, "vibrator.rc", rc) != 1) {
+        umount2(NEWROOT VIB_HAL, MNT_DETACH);
+        why = "换不了 .rc";
+    }
+    if (why) { say("vmvib skipped（%s）：虚拟机里不会振动", why); return; }
+    append_file(init_rc(), "init-vib.rc", BACK, sizeof BACK - 1);
+    say("vmvib ok %s", caps);
+}
+
 // 停掉的 HAL 也要从清单里去掉：HIDL 的 getService 会一直等清单里声明过的服务。返回内核等级（读不到 -1）
 static int old_manifest(void) {
     const char *path = exists("/vendor/etc/vintf/manifest.xml") ? "/vendor/etc/vintf/manifest.xml" : "/vendor/manifest.xml";
@@ -1732,6 +1765,7 @@ static void setup_root(int turnip) {
     hwc_patch(turnip);
     old_sdcard();
     sensors_shim();
+    vibrator();
     if (old_api) old_services();
     else disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
     // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，

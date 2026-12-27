@@ -75,6 +75,8 @@ R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/sdcard-fuse" "$HERE/vinit/sdcard.c"
 # 传感器驱动的垫片（见 vinit/vmsens.c）：只有打开了传感器的虚拟机才装，离线测试 vinit/vmsens-test.sh
 "$NB/aarch64-linux-android30-clang" -shared -fPIC -O2 -Wall -Wextra -fvisibility=hidden -s -Wl,-soname,vmsens.so -o "$R/vmsens.so" "$HERE/vinit/vmsens.c"
+# 振动服务（见 vinit/vmvib.c）：vinit 在 vm.vib= 时拿它换掉底座的样品，离线测试 vinit/vmvib-test.sh
+"$NB/aarch64-linux-android30-clang" -O2 -Wall -Wextra -s -o "$R/vmvib" "$HERE/vinit/vmvib.c" -lbinder_ndk -llog
 # GPU 转发自检（见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -I"$HERE/../bench/native" -o "$R/kgslpt-selftest" "$HERE/gpu/kgslpt-selftest.c"
 # 内核能力自测（见 vinit/kcheck.c）：vinit 在 vm.kcheck=only 时起它，离线测试 vinit/kcheck-test.sh

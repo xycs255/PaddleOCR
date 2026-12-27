@@ -25,7 +25,7 @@ FIRST=
 
 run() {   # 目录 vendor镜像 strict|none 输出目录
     mkdir -p "$4"
-    printf 'androidboot.hardware=ranchu vm.sensors=1 %s\n' "$([ "$3" = strict ] && echo vm.selinux=strict)" > "$T/cmdline"
+    printf 'androidboot.hardware=ranchu vm.sensors=1 vm.vib=1,27,1:12 %s\n' "$([ "$3" = strict ] && echo vm.selinux=strict)" > "$T/cmdline"
     D="$1" V="$2" S="$3" O="$4" SEL="$HERE/sel" X="$T" unshare -m bash -ec '
         mount -o ro,loop "$D/system.img" /media
         for p in system_ext product; do [ -f "$D/$p.img" ] && [ -d "/media/$p" ] && [ ! -L "/media/$p" ] && mount -o ro,loop "$D/$p.img" "/media/$p"; done
@@ -33,7 +33,7 @@ run() {   # 目录 vendor镜像 strict|none 输出目录
         mount -t tmpfs tmpfs /media/debug_ramdisk
         mkdir "$X/r.$$"; mount -t tmpfs tmpfs "$X/r.$$"; r="$X/r.$$"
         mkdir "$r/rfs" "$r/sel"; mount -t ramfs ramfs "$r/rfs"; cp "$SEL"/* "$r/sel/"; cp "$X/cmdline" "$r/cmdline"
-        mkdir "$r/rfs/gpu" "$r/rfs/bpf"; echo GPU > "$r/rfs/gpu/libvulkan_vm.so"; echo S > "$r/rfs/vmsens.so"; echo F > "$r/rfs/sdcard-fuse"
+        mkdir "$r/rfs/gpu" "$r/rfs/bpf"; echo GPU > "$r/rfs/gpu/libvulkan_vm.so"; echo S > "$r/rfs/vmsens.so"; echo F > "$r/rfs/sdcard-fuse"; echo W > "$r/rfs/vmvib"
         echo B > "$r/rfs/bpf/bpfmaps"; echo M > "$r/rfs/bpf/romsoc"; echo U > "$r/rfs/bpf/swcodecui"; echo V > "$r/self"; chmod 755 "$r"/rfs/bpf/* "$r/rfs/sdcard-fuse" "$r/self"; cp "$X/sel-test" "$r/t"
         cp -a /dev/null "$r/null"; exec 5>&1; mount --move "$r" /tmp 2>/dev/null || mount --rbind "$r" /tmp
         mount -t tmpfs tmpfs /dev; cp -a /tmp/null /dev/null
