@@ -1,7 +1,7 @@
 /*
  * stall_test.c - the "cohost: stall " lines (cohost_stall_log): the kernel's code (cut.py) with ticks that are made up.
  *   lines	what is printed for each kind of stall, letter by letter; what is none; the switch; one question to the host per tick
- *   limit	two lines a second, the longest first; all are counted; a full ring
+ *   limit	two lines a second, after 200 lines two a minute, the longest first; all are counted; a full ring
  *   race	four CPUs that stall while the work item prints: no line is mixed from two (build with -fsanitize=thread)
  *   ran	os_prof_ran() on real threads: one that sleeps, one that works, a new one
  */
@@ -128,7 +128,7 @@ static void t_lines(void)
 static void t_limit(void)
 {
 	static const char *const want[] = { "ms=900 cpu=4 ", "ms=800 cpu=1 " };
-	int i, c;
+	int i, c; u32 n, a;
 
 	/* all CPUs stood still: one line of them each would be too many */
 	for (c = 0; c < NR_CPUS; c++) tick(c, PROF_GUEST, 0, 0, 0, (c == 4 ? 900 : c == 1 ? 800 : 200 + c) * 1000, 0);
@@ -147,6 +147,11 @@ static void t_limit(void)
 	if (lines != 2 || !strstr(out[0], "ms=400 ") || !strstr(out[1], "ms=399 ")) die("a full ring: %d lines, %s", lines, out[0]);
 	if (all() != 21) die("a full ring: counted %u, not 21", all());
 	hold = true; queued = 0; for (i = 0; i < 5; i++) timer_irq(); if (queued) die("a work item for nothing");
+	/* for hours: two a second until there are 200, then two a minute */
+	hold = false; n = prof_stalls_said; lines = 0; a = all();
+	for (i = 0; i < 600; i++) { jiffies += HZ; for (c = 0; c < 3; c++) tick(c, PROF_GUEST, 0, 0, 0, 150000, 0); timer_irq(); if (i < 90 && lines != 2 * (i + 1)) die("%d lines in %d s", lines, i + 1); }
+	if (n + lines < 200 + 2 * 7 || n + lines > 200 + 2 * 9) die("%u lines after 10 minutes", n + lines);
+	if (all() - a != 1800 || prof_stalls_said != n + lines) die("10 minutes: counted %u, printed %u", all() - a, prof_stalls_said - n);
 	puts("ok: limit");
 }
 
@@ -169,7 +174,7 @@ static void t_race(void)
 	quiet = true;
 	for (i = 0; i < 4; i++) pthread_create(&t[i], NULL, racer, (void *) (i + 1));
 	clock_gettime(CLOCK_MONOTONIC, &a);
-	do { jiffies += HZ; timer_irq(); clock_gettime(CLOCK_MONOTONIC, &b); } while (b.tv_sec - a.tv_sec < 3 || lines < 1000);
+	do { jiffies += 60 * HZ; timer_irq(); clock_gettime(CLOCK_MONOTONIC, &b); } while (b.tv_sec - a.tv_sec < 3 || lines < 1000);
 	WRITE_ONCE(stop, 1); for (i = 0; i < 4; i++) pthread_join(t[i], NULL);
 	printf("ok: race: %d lines of %u stalls\n", lines, all());
 }

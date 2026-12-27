@@ -16,8 +16,8 @@ steal:    the ms of these in which the host did not run the CPU's thread, whatev
           the reason; not too much, maybe too little by what ran since its last tick
 irqs_off: interrupts were off there
 
-At most two lines a second, the longest first. All are counted: "stalls <n> printed
-<n>" in /proc/cohost.
+At most two lines a second, the longest first, and after 200 lines two a minute. All
+are counted: "stalls <n> printed <n>" in /proc/cohost.
 
 On by default. cohost_stall_log=0, or 0 in /sys/module/kernel/parameters/cohost_stall_log,
 turns it off; it also needs the profile (cohost_profile=1, the default). Without a stall
@@ -48,7 +48,7 @@ index 65a7b0a4b..6e0d387d4 100644
  extern int os_prof_peek_setup(void);
  extern int os_prof_peek(unsigned long addr, unsigned long v[2]);
 diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
-index 5bec72ce0..2990f3279 100644
+index 5bec72ce0..f7514f549 100644
 --- a/arch/um/kernel/cohost_prof.c
 +++ b/arch/um/kernel/cohost_prof.c
 @@ -14,6 +14,9 @@
@@ -69,7 +69,7 @@ index 5bec72ce0..2990f3279 100644
  
  struct prof_fn {
  	u32 key;		/* the first pc seen there, >> 2 from __binary_start, and how */
-@@ -354,6 +358,138 @@ static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns)
+@@ -354,6 +358,141 @@ static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns)
  	prof_add(c, h, times);
  }
  
@@ -98,14 +98,16 @@ index 5bec72ce0..2990f3279 100644
 + * What it costs without a stall: one clock_gettime() of the host per tick, no lock.
 + * A stall is noted in this CPU's ring by whoever finds it, any lock may be held
 + * there. The next timer interrupt, here or on another CPU, queues the work item that
-+ * prints: at most STALL_LINES a second, the longest first. All of them are counted,
-+ * see "stalls" in /proc/cohost.
++ * prints: at most STALL_LINES a second, the longest first; after STALL_MANY lines, a
++ * minute: a phone that is busy for hours is not to push all else out of the log. All
++ * of them are counted, see "stalls" in /proc/cohost.
 + */
 +static bool cohost_stall_log __read_mostly = true;
 +core_param(cohost_stall_log, cohost_stall_log, bool, 0644);
 +
 +#define STALL_NS	(100 * NSEC_PER_MSEC)
 +#define STALL_LINES	2
++#define STALL_MANY	200
 +#define STALL_RING	4	/* a power of 2 */
 +
 +struct prof_stall {
@@ -167,9 +169,10 @@ index 5bec72ce0..2990f3279 100644
 +	static unsigned long since;
 +	static int said;
 +	struct prof_stall top[STALL_LINES];
++	unsigned long every = prof_stalls_said < STALL_MANY ? HZ : 60 * HZ;
 +	int cpu, i, n = 0, room;
 +
-+	if (!said || time_after_eq(jiffies, since + HZ)) {
++	if (!said || time_after_eq(jiffies, since + every)) {
 +		since = jiffies;
 +		said = 0;
 +	}
@@ -208,7 +211,7 @@ index 5bec72ce0..2990f3279 100644
  /* a tick that found interrupts off, until it is handled */
  static struct prof_defer {
  	unsigned long long since;	/* 0: none */
-@@ -366,9 +502,16 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
+@@ -366,9 +505,16 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
  {
  	struct prof_hit h = { .where = where, .pc = pc };
  	struct prof_cpu *c;
@@ -225,7 +228,7 @@ index 5bec72ce0..2990f3279 100644
  	c = &prof_buf[READ_ONCE(prof_live)][cpu];
  	prof_defer[cpu].since = 0;
  	/* its own thread, asleep; the idle task outside of that is work, a softirq mostly */
-@@ -376,6 +519,10 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
+@@ -376,6 +522,10 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
  		where = PROF_IDLE;
  	if (where == PROF_IDLE || where == PROF_HAND) {
  		c->class[where]++;
@@ -236,7 +239,7 @@ index 5bec72ce0..2990f3279 100644
  		return;
  	}
  	if (irqs_off)
-@@ -393,6 +540,8 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
+@@ -393,6 +543,8 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
  		h.pc = prof_site(pc, lr, fp, &h.how);
  		h.how |= where == PROF_BKERN ? HOW_BORROWER : 0;
  	}
@@ -245,7 +248,7 @@ index 5bec72ce0..2990f3279 100644
  	prof_add(c, &h, 1);
  	prof_add_wait(c, &h, late_ns);
  	if (irqs_off)
-@@ -418,6 +567,8 @@ void cohost_prof_replay(int cpu)
+@@ -418,6 +570,8 @@ void cohost_prof_replay(int cpu)
  	c->off_ns += ns;
  	c->off_max_us = max_t(u64, c->off_max_us, min_t(u64, ns / 1000, U32_MAX));
  	prof_add_wait(c, &d->hit, ns);
@@ -254,7 +257,7 @@ index 5bec72ce0..2990f3279 100644
  }
  
  /* time.c, on the CPU's own thread, interrupts off: it goes to sleep, or is back */
-@@ -462,6 +613,11 @@ void cohost_prof_hand(int cpu, unsigned long long ticks)
+@@ -462,6 +616,11 @@ void cohost_prof_hand(int cpu, unsigned long long ticks)
  	if (ns >= 200 * NSEC_PER_USEC)
  		c->hands_slow++;
  	c->hand_hist[prof_hist(hand_us, ns)]++;
@@ -266,7 +269,7 @@ index 5bec72ce0..2990f3279 100644
  	/* its task, which goes on as soon as this returns */
  	um_launch_add(cpu_tasks[cpu]->mm, UM_LCH_HANDS, 1);
  	um_launch_add(cpu_tasks[cpu]->mm, UM_LCH_HAND_T, ticks);
-@@ -966,7 +1122,6 @@ static void prof_put_procs(struct prof_text *t, struct prof_scratch *s, int n, b
+@@ -966,7 +1125,6 @@ static void prof_put_procs(struct prof_text *t, struct prof_scratch *s, int n, b
  static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const struct prof_cpu *b,
  			 int lines, int top)
  {
@@ -274,7 +277,7 @@ index 5bec72ce0..2990f3279 100644
  	unsigned long pc, off, irq_work = os_prof_irq_work();
  	int cpu, i, n = 0;
  
-@@ -991,7 +1146,7 @@ static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const stru
+@@ -991,7 +1149,7 @@ static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const stru
  	prof_section(t, "kernel", lines);
  	for (i = 0; i < min(n, top); i++) {
  		u32 how = s->rank[i].key & ((1 << HOW_BITS) - 1);
@@ -283,7 +286,7 @@ index 5bec72ce0..2990f3279 100644
  
  		pc = s->rank[i].key >> HOW_BITS;
  		if (pc == irq_work) {
-@@ -1656,10 +1811,14 @@ void cohost_prof_show(struct seq_file *m)
+@@ -1656,10 +1814,14 @@ void cohost_prof_show(struct seq_file *m)
  		struct prof_text t;
  		long cnt[PROF_CNTS];
  	} *w = kvzalloc(sizeof(*w), GFP_KERNEL);
