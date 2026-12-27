@@ -3019,8 +3019,9 @@ public final class VmEngine {
     // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
     int lens = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
-    // 振动：开关关着也带，开着虚拟机时能马上打开。安卓 10 的振动服务是另一种，换不了
-    String buzz = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canVib() || guestApi == 29 ? null : vib.arg();
+    // 振动：开关关着也带，开着虚拟机时能马上打开。安卓 10 的振动服务是另一种，换不了。
+    // 厂商系统也带：不能问 doctor.once()，它对厂商系统一直是真的（BootDoctor.trial），v169 就因为这个在厂商系统里一下也不振
+    String buzz = gpuSelftest || trialBoot || doctor.measured || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canVib() || guestApi == 29 ? null : vib.arg();
     if (buzz != null) opt.add(buzz);
     WifiSet air = netSock == null ? null : wifiPlan(c, gpuSelftest, doctor);
     wifiAt = netSock == null ? null : new WifiAt(c.id, c.wifi.copy(), store.wifiByDefault(c), store.wifiApi(c));

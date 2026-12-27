@@ -202,6 +202,21 @@ public class RomTrialEngineTest {
     assertEquals("[stop " + DEMO + " OFF]", effects());
   }
 
+  /** 平常开厂商系统也告诉它手机的马达会什么；自己试的那几次不带，少一样可怪的 */
+  @Test public void theMotorReachesAMakerSystem() throws Exception {
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertFalse(boots()[0], boots()[0].contains(VibHub.ARG + "="));
+    e.shutdown();
+    off();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    String want = " " + new PhoneVibrator(RuntimeEnvironment.getApplication()).can().arg() + " ";
+    assertTrue(boots()[0], (boots()[0] + " ").contains(want));
+  }
+
   /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */
   @Test public void theBuiltInStopsStayOnInDailyUse() throws Exception {
     e.store.prefs().edit().putBoolean(VmEngine.NO_STOPS_PREF, true).commit();
