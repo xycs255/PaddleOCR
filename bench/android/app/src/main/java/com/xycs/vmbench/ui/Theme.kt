@@ -249,6 +249,8 @@ object Motion {
   const val ZOOM = 320
   const val UNZOOM = 280
   const val HANDOVER = 150
+  /** 画面里的按键条滑出来、收回去 */
+  const val RAIL = 160
   /** 返回手势松手以后：推出去 / 弹回来 */
   const val GESTURE = 200
   /** 弹窗、面板、底部滑出条的进和出 */

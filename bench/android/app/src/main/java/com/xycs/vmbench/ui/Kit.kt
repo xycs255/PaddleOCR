@@ -256,12 +256,12 @@ fun Consequence(title: String, text: String?, danger: Boolean = false, icon: Ima
 
 /**
  * 工具按钮：图标 24 + 字 13，高 72，一行放四个（Modifier.weight(1f)）。active = 正在用（在录屏）：图标放进 36 的琥珀圆，label 写「停止 01:24」。
- * on = 开着但不是「正在用」（比如小键盘打开着）：图标和字用 violetText。
+ * on = 开着但不是「正在用」（比如小键盘打开着）：图标和字用 violetText。red = 重启、关机、强制停止。
  */
 @Composable
-fun ToolButton(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, active: Boolean = false, on: Boolean = false, enabled: Boolean = true) {
+fun ToolButton(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, active: Boolean = false, on: Boolean = false, enabled: Boolean = true, red: Boolean = false) {
   val p = LocalPal.current
-  val fg = if (!enabled) p.grey else if (on) p.violetText else p.ink
+  val fg = if (!enabled) p.grey else if (red) p.red else if (on) p.violetText else p.ink
   Column(
     modifier.heightIn(min = 72.dp).tap(onClick, enabled, area = true).padding(vertical = 4.dp),
     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,

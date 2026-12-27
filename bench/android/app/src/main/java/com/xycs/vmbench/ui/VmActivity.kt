@@ -148,7 +148,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   /** 通知上的「进入画面」：开好了进画面，没开好到详情页看进度 */
   private fun openScreen(c: VmConfig) {
-    if (!engine.booted()) AppState.reset(Route.Detail(c.id))
+    if (!engine.booted() || engine.trialOn(c)) AppState.reset(Route.Detail(c.id))  // 正在自己试的不进画面，看进度
     else if (AppState.top != Route.Screen(c.id)) AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
   }
 

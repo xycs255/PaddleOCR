@@ -276,7 +276,7 @@ private fun HomePicture(m: HomeMain, width: androidx.compose.ui.unit.Dp) {
 @Composable
 private fun HomeActions(m: HomeMain, onDetail: () -> Unit) {
   val p = LocalPal.current
-  val stop = { store.find(m.id)?.let { stopVm(it) } ?: Unit }
+  val stop = { store.find(m.id)?.let { openPower(it) } ?: Unit }
   Column {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
       val w = Modifier.weight(1f)
@@ -290,7 +290,7 @@ private fun HomeActions(m: HomeMain, onDetail: () -> Unit) {
       if (m.run != SayRun.Off) CircleIconButton(Ic.Power, when (m.run) {
         SayRun.Stopping -> "强制停止"
         SayRun.Booting -> if (m.trying) "停下" else "停止开机"
-        else -> "关机"
+        else -> "重启或关机"
       }, stop, 56.dp, p.tonal, p.red)
     }
     if (m.why != null) Txt(m.why, Ty.Small, p.grey, Modifier.padding(top = 8.dp))

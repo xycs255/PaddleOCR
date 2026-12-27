@@ -5,7 +5,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.view.WindowManager
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -13,10 +13,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
 import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.union
@@ -25,22 +23,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -61,13 +57,13 @@ import kotlinx.coroutines.delay
 // - 旋转手机不重建 Activity（manifest 的 configChanges），也不重建 SurfaceView：画面只有这一处。只是把手机横过来，虚拟机还是竖屏、
 //   居中、两边黑；工具里点「横屏」才让虚拟机跟着转（RotationFollower），离开这一页自动转回竖屏，缩略图就一直是正的。
 // - 缩成画中画小窗时只留画面（AppState.inPip）。
-// - 画面页上唯一常驻的东西是右边缘一个半透明小把手（EdgeRail），点开才是按键条；虚拟机要相机、手机给不了时上面有一句为什么（CamWhy）；
-//  「工具」面板盖在画面上，里面的东西都放在安全区里。
+// - 画面页上唯一常驻的东西是右边缘一个半透明小把手（ScreenRail.kt），点开是按键条，往里拖就收起画面；虚拟机要相机、手机给不了时上面有
+//   一句为什么（CamWhy），正在发文件、装应用、录屏时也有一句（BusyNote）；「工具」面板盖在画面上，里面的东西都放在安全区里。
 // - 性能：页面根和装 SurfaceView 的那一块不读 AppState.tick、也不读任何会变的状态；工具面板开关、边上小条开关都是 remember 的
 //   MutableState，只在各自的叶子组合里读。
 
 /** 画面页的底是纯黑（两个主题一样），上面的按键条、侧栏固定用深色配色 */
-private val ScreenPal: Pal get() = palOf(true)
+internal val ScreenPal: Pal get() = palOf(true)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -130,6 +126,7 @@ fun VmScreenRoute(c: VmConfig) {
     return
   }
   RunningGuard(c)
+  SnapshotFollower(c)
   RefreshFollower()
   RotationFollower { liveScreen?.get() }  // 这时 surface 可能还没建好，不能用 liveView
   LaunchedEffect(Unit) {
@@ -160,12 +157,18 @@ fun VmScreenRoute(c: VmConfig) {
     }
     ScreenOverlays {
       EdgeRail(
-        rail, exit, openTools, landscape,
+        c, rail, exit, openTools, landscape,
         Modifier.align(Alignment.CenterEnd)
           // 竖屏下往里缩出右边的返回手势区，横屏避开刘海和手势条
           .windowInsetsPadding(safe.union(WindowInsets.systemGestures).only(WindowInsetsSides.End + WindowInsetsSides.Vertical)),
       )
-      CamWhy(Modifier.align(Alignment.TopCenter).windowInsetsPadding(safe))
+      Column(
+        Modifier.align(Alignment.TopCenter).windowInsetsPadding(safe).padding(horizontal = Dim.Edge, vertical = 12.dp),
+        Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally,
+      ) {
+        CamWhy()
+        BusyNote()
+      }
       ToolsSheetHost(c, sheet, landscape)
       SlideTestBar(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(safe))
     }
@@ -247,17 +250,39 @@ private fun ScreenOverlays(content: @Composable () -> Unit) {
   if (!AppState.inPip) content()
 }
 
-/** 虚拟机里正开着相机、手机给不了：说为什么。点不到它，手指照样落在画面上 */
+/** 画面上面的一句话。点不到它，手指照样落在画面上。say = 出来时读屏念一遍；一直在变的进度不念 */
 @Composable
-private fun CamWhy(modifier: Modifier) {
-  val why by remember { derivedStateOf { AppState.tick; engine.cam.problem() } }
-  val w = why ?: return
+private fun TopNote(text: String, say: Boolean = true) {
   val p = ScreenPal
   Txt(
-    camWhy(w), Ty.Small, p.ink,
-    modifier.padding(horizontal = Dim.Edge, vertical = 12.dp).clip(RoundedCornerShape(Dim.RCard)).background(p.surface.copy(alpha = 0.92f))
+    text, Ty.Small, p.ink,
+    Modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.surface.copy(alpha = 0.92f)).semantics { if (say) liveRegion = LiveRegionMode.Polite }
       .padding(horizontal = 16.dp, vertical = 10.dp),
   )
+}
+
+/** 虚拟机里正开着相机、手机给不了：说为什么 */
+@Composable
+private fun CamWhy() {
+  val why by remember { derivedStateOf { AppState.tick; engine.cam.problem() } }
+  TopNote(camWhy(why ?: return))
+}
+
+/** 正在发文件、取文件、装应用的进度；正在录屏。没有就不画 */
+@Composable
+private fun BusyNote() {
+  val send by remember {
+    derivedStateOf {
+      AppState.tick
+      Transfers.now?.let { n ->
+        val what = if (n.kind == TransferLog.SEND) "正在发" else if (n.kind == TransferLog.FETCH) "正在取回" else "正在装"
+        val all = engine.jobAll
+        what + "「" + shortName(n.name) + "」" + (if (n.total > 1) " ${n.index + 1}/${n.total}" else "") + if (all > 0) " ${(engine.jobDone * 100 / all).coerceIn(0, 100)}%" else ""
+      }
+    }
+  }
+  send?.let { TopNote(it, false) }
+  if (ScreenRec.state == VmRecorder.RECORDING) TopNote("正在录屏（只有画面，没有声音）")
 }
 
 /** 虚拟机停了就回详情。读 tick 的只有这个叶子，页面根不读 */
@@ -267,53 +292,13 @@ private fun RunningGuard(c: VmConfig) {
   if (!engine.isRunning(c)) LaunchedEffect(Unit) { AppState.backFrom(Route.Screen(c.id)) }
 }
 
-// ---------------- 按键 ----------------
-
-private class ScreenKey(val icon: ImageVector, val desc: String, val code: Int)
-
-private val KEYS = listOf(
-  ScreenKey(Ic.NavBack, "返回", VmScreen.KEY_BACK),
-  ScreenKey(Ic.Home, "主页", VmScreen.KEY_HOMEPAGE),
-  ScreenKey(Ic.Recents, "多任务", VmScreen.KEY_APPSELECT),
-)
-
-/**
- * 画面页右边缘唯一常驻的东西：平时一个半透明小把手，点一下展开成竖条（收起 / 返回 / 主页 / 多任务 / 工具），4 秒没动自己收起。
- * 只在这个叶子里读 open，页面根不重组。
- */
+/** 在画面里点了「关机并拍」：换到快照那页去看进度，不对着正在关的画面等 */
 @Composable
-private fun EdgeRail(open: MutableState<Boolean>, onExit: () -> Unit, onTools: () -> Unit, landscape: Boolean, modifier: Modifier) {
-  val p = ScreenPal
-  var poke by remember { mutableIntStateOf(0) }
-  if (!open.value) {
-    // 点击区 36×72：贴着可用区的右边缘，会吃掉画面右缘这一小块的触摸。竖屏时往上挪出 VmScreen 的右侧手势排除带
-    // （正中 ±100dp），这样画面中部从右边缘侧滑（客户机抽屉）不会被它截走
-    Box(
-      modifier.offset(y = if (landscape) 0.dp else (-150).dp).size(36.dp, 72.dp).tap({ open.value = true }, true, Role.Button).semantics { contentDescription = "展开按键条" },
-      contentAlignment = Alignment.CenterEnd,
-    ) {
-      Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(
-        if (ScreenRec.state == VmRecorder.IDLE) Color.White.copy(alpha = 0.55f) else p.amber,  // 正在录屏
-      ))
-    }
-    return
-  }
-  LaunchedEffect(poke) {
-    delay(4000)
-    open.value = false
-  }
-  Column(
-    modifier.padding(end = 8.dp).clip(RoundedCornerShape(26.dp)).background(p.surface.copy(alpha = 0.92f)).border(1.dp, p.line, RoundedCornerShape(26.dp))
-      .padding(vertical = 6.dp, horizontal = 4.dp),
-    horizontalAlignment = Alignment.CenterHorizontally,
-  ) {
-    CircleIconButton(Ic.Down, "收起", onExit, 44.dp, tint = p.ink)
-    for (k in KEYS) {
-      CircleIconButton(k.icon, k.desc, {
-        poke++
-        VmScreen.pressKey(k.code)
-      }, 44.dp, tint = p.ink)
-    }
-    CircleIconButton(Ic.Grid, "工具", onTools, 44.dp, p.violetWash, p.violetText)
+private fun SnapshotFollower(c: VmConfig) {
+  val now = AfterOff.what
+  val before = remember { now }
+  if (now != null && now != before) LaunchedEffect(Unit) {
+    val at = Route.Snapshots(c.id)
+    if (AppState.top == Route.Screen(c.id)) if (AppState.stack.getOrNull(AppState.stack.lastIndex - 1) == at) AppState.back() else AppState.replaceTop(at)
   }
 }

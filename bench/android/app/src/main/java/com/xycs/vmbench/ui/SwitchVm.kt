@@ -55,7 +55,8 @@ fun restartVm(c: VmConfig) {
   }
 }
 
-private fun relaunchBusy(): String? = engine.job ?: if (engine.importingSys) "导入系统" else if (engine.rom.busy()) "做 ${RomScan.TITLE}" else null
+/** 有这些活在做时不能重开 App；正在下载不算，见 [relaunchNote] */
+internal fun relaunchBusy(): String? = engine.job ?: if (engine.importingSys) "导入系统" else if (engine.rom.busy()) "做 ${RomScan.TITLE}" else null
 
 /** 重开 App 会把正在导入的系统、正在做的检查打断、白做：拦下来 */
 fun relaunchBlocked(): Boolean {

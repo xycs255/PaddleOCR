@@ -91,6 +91,9 @@ internal class PageEntry(val id: String, val route: Route) {
 /** 这个组件在哪一页里；不在换页的里面（弹窗、单独画的）是 null */
 internal val LocalPage = staticCompositionLocalOf<PageEntry?> { null }
 
+/** 正在换页的那一套；画面页的把手往里拖时用 */
+internal val LocalMoves = staticCompositionLocalOf<PageMoves?> { null }
+
 /** 页面里拦返回键的都用它，不直接用 BackHandler：正在离开的那一页不再拦 */
 @Composable
 fun PageBack(enabled: Boolean = true, onBack: () -> Unit) {
@@ -272,6 +275,9 @@ internal class Move(val front: PageEntry, val back: PageEntry, val forward: Bool
   var ratio = 0f
   /** Shared、Zoom 是哪一台 */
   var vm = ""
+
+  /** 时长打几折：手指已经拖过一段了，剩下的路短，走快点 */
+  var part = 1f
 }
 
 /** 手指还没松开：front 跟着手，下面露出 back */
@@ -281,7 +287,21 @@ internal class Peek(val front: PageEntry, val back: PageEntry) {
 
   /** 静态图取好了，可以动 */
   var on by mutableStateOf(false)
+
+  /** 不是返回手势，是画面页的把手往里拖：front（真画面）原地不动、照样挂着，back 盖在它上面，再上面是跟着手缩小的静态图 */
+  var hand = false
+
+  /** 没有图就不缩，只把画面拉黑 */
+  var img: ImageBitmap? = null
+  var ratio = 0f
+  val vm get() = (front.route as? Route.Screen)?.id ?: ""
+
+  /** 和 [Move.at] 一个意思：1 = 整屏画面，0 = 缩回手机图里；没有图时是黑的程度，拖到能收起的地方正好全黑 */
+  val at get() = if (img != null) 1f - p else (p / HAND_CLOSE).coerceAtMost(1f)
 }
+
+/** 画面页的把手往里拖过这么多（占七成屏宽的几分之几）松手就收起 */
+internal const val HAND_CLOSE = 0.3f
 
 internal class PageMoves {
   private var list: List<PageEntry>
@@ -292,6 +312,8 @@ internal class PageMoves {
   var peek by mutableStateOf<Peek?>(null)
     private set
   var host: LayoutCoordinates? = null
+  var density = 1f
+  var scope: CoroutineScope? = null
 
   init {
     forTest = this
@@ -349,7 +371,15 @@ internal class PageMoves {
     val a = from.route
     val b = to.route
     val live = LastFrame.can()
-    if (pk != null && pk.front === from && pk.back === to) return Move(from, to, false, MoveKind.Slide, false).also {
+    if (pk != null && pk.hand && pk.on && pk.front === from && pk.back === to) return Move(
+      from, to, false, if (pk.img != null) MoveKind.Zoom else MoveKind.Black, false, if (pk.img != null) pk.at else 1f,
+    ).also {
+      it.vm = pk.vm
+      it.img = pk.img
+      it.ratio = pk.ratio
+      it.part = 1f - pk.p / 2
+    }
+    if (pk != null && !pk.hand && pk.front === from && pk.back === to) return Move(from, to, false, MoveKind.Slide, false).also {
       it.pulled = if (pk.on) pk.p else 0f
       it.side = pk.side
     }
@@ -435,7 +465,7 @@ internal class PageMoves {
     when (m.kind) {
       MoveKind.Push -> m.at.animateTo(to, tween(if (m.forward) Motion.PUSH else Motion.POP, easing = Motion.Ease))
       MoveKind.Fade, MoveKind.Black -> m.at.animateTo(to, tween(Motion.FADE, easing = LinearEasing))
-      MoveKind.Zoom -> m.at.animateTo(to, tween(if (m.forward) Motion.ZOOM else Motion.UNZOOM, easing = Motion.Ease))
+      MoveKind.Zoom -> m.at.animateTo(to, tween(((if (m.forward) Motion.ZOOM else Motion.UNZOOM) * m.part).toInt(), easing = Motion.Ease))
       MoveKind.Slide -> m.at.animateTo(to, tween(Motion.GESTURE, easing = Motion.Ease))
       MoveKind.Shared -> kotlinx.coroutines.coroutineScope {
         launch { m.clock.animateTo(1f, tween(Motion.SHARED, easing = LinearEasing)) }
@@ -463,16 +493,23 @@ internal class PageMoves {
       } else m.kind = MoveKind.Push
     }
     if (m.kind == MoveKind.Zoom && m.img == null) {
-      val c = store.find(m.vm)
-      val h = host
-      val size = c?.let { engine.screenSize(it) }
-      val img = c?.let { LastFrame.of(it) }
-      if (c != null && !c.noCapture && h != null && size != null && img != null && h.size.height > h.size.width &&
-        Math.abs(img.height.toFloat() / img.width - size[1].toFloat() / size[0]) < 0.15f && seen(m.back.phones[m.vm], density)) {
-        m.img = img
-        m.ratio = size[1].toFloat() / size[0]
+      val pic = picture(m.vm, m.back, density)
+      if (pic != null) {
+        m.img = pic.first
+        m.ratio = pic.second
       } else m.kind = MoveKind.Black
     }
+  }
+
+  /** 能拿来放大、缩小的静态图和它的高宽比；没有图、防截屏、横屏、比例不符、对面看不见手机图都是 null */
+  private fun picture(vm: String, back: PageEntry, density: Float): Pair<ImageBitmap, Float>? {
+    val c = store.find(vm) ?: return null
+    val h = host ?: return null
+    val img = LastFrame.of(c) ?: return null
+    val size = engine.screenSize(c)
+    val ratio = size[1].toFloat() / size[0]
+    if (c.noCapture || h.size.height <= h.size.width || Math.abs(img.height.toFloat() / img.width - ratio) >= 0.15f || !seen(back.phones[vm], density)) return null
+    return img to ratio
   }
 
   private fun seen(s: PhoneSpot?, density: Float): Boolean {
@@ -533,6 +570,46 @@ internal class PageMoves {
     return k
   }
 
+  // ---- 画面页的把手往里拖 ----
+
+  /** 手指开始拖了。真画面一直挂着，不够远弹回去时马上就能接着用 */
+  fun handStart() {
+    val top = list.last()
+    val under = list.getOrNull(list.size - 2) ?: return
+    if (top.route !is Route.Screen || move != null || under.lost()) return
+    dropPeek()
+    val k = Peek(top, under)
+    k.hand = true
+    under.moving = true
+    under.leaving = true
+    peek = k
+    scope?.launch {
+      if (LastFrame.can()) LastFrame.grab()
+      withFrameNanos { }  // 下面那页排好了，才知道手机图在哪
+      if (peek !== k) return@launch
+      picture(k.vm, under, density)?.let {
+        k.img = it.first
+        k.ratio = it.second
+      }
+      k.on = true
+    }
+  }
+
+  fun handTo(p: Float) {
+    peek?.let { if (it.hand) it.p = p.coerceIn(0f, 1f) }
+  }
+
+  /** 松手了、没拖够：弹回整屏 */
+  fun handBack() {
+    val k = peek ?: return
+    if (!k.hand) return
+    if (!k.on) return dropPeek()
+    scope?.launch {
+      Animatable(k.p).animateTo(0f, tween(Motion.GESTURE, easing = Motion.Ease)) { k.p = value }
+      if (peek === k) dropPeek()
+    }
+  }
+
   companion object {
     /** 测试看动到哪了用 */
     internal var forTest: PageMoves? = null
@@ -556,6 +633,8 @@ fun Pages() {
   val pages = remember { PageMoves() }
   val holder = rememberSaveableStateHolder()
   val scope = rememberCoroutineScope()
+  pages.density = density
+  pages.scope = scope
   GuardCapture()
   androidx.activity.compose.PredictiveBackHandler(enabled = AppState.stack.size > 1) { pages.gesture(it, still, scope) }
   val top = pages.sync(AppState.stack.toList(), still)
@@ -565,16 +644,19 @@ fun Pages() {
   // 这个 Box 自己不写 fillMaxSize（里面的页面是满的）：写死了大小，页面里整块换掉时只重画不重排，电脑上的截图测试就是空的
   Box(Modifier.background(p.bg).onGloballyPositioned { pages.host = it }) {
     for (e in pages.shown(top)) key(e.id) {
-      val front = m?.front === e || pages.peek?.front === e
+      // 把手往里拖时反过来：真画面跟不上手，垫在最下面，露出来的是另外那页和静态图
+      val pk = pages.peek
+      val front = m?.front === e || pk != null && if (pk.hand && pk.on && pk.img != null) pk.back === e else pk.front === e
       val how = Modifier.zIndex(if (front) 1f else 0f).then(moved(e, m, pages.peek)).then(if (e.leaving) Gone else Modifier).background(p.bg)
       holder.SaveableStateProvider(e.id) {
-        CompositionLocalProvider(LocalPage provides e) { PageWithNav(e.route, how) }
+        CompositionLocalProvider(LocalPage provides e, LocalMoves provides pages) { PageWithNav(e.route, how) }
       }
     }
     if (m != null && !m.hold) {
       if (m.flying) Flying(pages, m)
-      else if (m.kind == MoveKind.Zoom || m.kind == MoveKind.Black) ScreenCover(pages, m)
+      else if (m.kind == MoveKind.Zoom || m.kind == MoveKind.Black) ScreenCover(pages, m.back, m.vm, m.img, m.ratio) { m.at.value }
     }
+    pages.peek?.let { k -> if (k.hand && k.on) ScreenCover(pages, k.back, k.vm, k.img, k.ratio) { k.at } }
   }
 }
 
@@ -604,7 +686,7 @@ private fun PageWithNav(r: Route, modifier: Modifier) {
 
 /** 这一页现在该挪到哪。进度只在画的时候读，动的时候不重组、不重新排 */
 private fun moved(e: PageEntry, m: Move?, k: Peek?): Modifier {
-  if (k != null) return if (e !== k.front) Modifier else Modifier.graphicsLayer { if (k.on) pulled(k.p, k.side, 0f) }
+  if (k != null) return if (e !== k.front || k.hand) Modifier else Modifier.graphicsLayer { if (k.on) pulled(k.p, k.side, 0f) }
   if (m == null) return Modifier
   val front = e === m.front
   return when (m.kind) {
@@ -665,16 +747,16 @@ private fun androidx.compose.ui.graphics.GraphicsLayerScope.fly(from: Rect, to: 
 
 /** 进出画面时盖在最上面的：黑底 + 从手机图屏幕那块长到整屏的静态图；没有图就只有黑底。画完把图交给画面页盖着，等真画面接上 */
 @Composable
-private fun BoxScope.ScreenCover(pages: PageMoves, m: Move) {
+private fun BoxScope.ScreenCover(pages: PageMoves, back: PageEntry, vm: String, img: ImageBitmap?, ratio: Float, at: () -> Float) {
   val path = remember { Path() }
   Canvas(Modifier.zIndex(2f).fillMaxSize()) {
-    val t = m.at.value
+    val t = at()
     drawRect(Color.Black, alpha = t.coerceIn(0f, 1f))
-    val img = m.img ?: return@Canvas
-    val r = pages.rect(m.back.phones[m.vm]?.at) ?: return@Canvas
+    if (img == null) return@Canvas
+    val r = pages.rect(back.phones[vm]?.at) ?: return@Canvas
     val u = r.width / 216f
     val small = Rect(r.left + 8 * u, r.top + 8 * u, r.right - 8 * u, r.bottom - 8 * u)
-    val full = fitted(m.ratio)
+    val full = fitted(ratio)
     val now = Rect(mix(small.left, full.left, t), mix(small.top, full.top, t), mix(small.right, full.right, t), mix(small.bottom, full.bottom, t))
     path.rewind()
     path.addRoundRect(RoundRect(now, CornerRadius(28 * u * (1f - t))))
