@@ -393,7 +393,7 @@ final class SystemImport {
         && (size < 0 || size > (64L << 20));
   }
 
-  private static IOException noSystem(String kind, List<String> names) {
+  static IOException noSystem(String kind, List<String> names) {
     return new IOException(kind + " 里没有 system.img（里面有：" + String.join("、", names.subList(0, Math.min(names.size(), 12)))
         + (names.size() > 12 ? " 等 " + names.size() + " 个" : "") + "）");
   }

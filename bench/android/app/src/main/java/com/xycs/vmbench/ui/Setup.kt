@@ -152,11 +152,11 @@ object Setup {
 }
 
 /** 照着草稿建一台（复制 / 新建），在后台做；做完回调。出错时把原因记到 Setup.createError（引擎只会弹一句 toast） */
-internal fun createFromDraft(done: (VmConfig) -> Unit) {
-  val d = AppState.draft
+internal fun createFromDraft(d: Draft = AppState.draft, done: (VmConfig) -> Unit) {
+  val mine = d === AppState.draft  // 「下载并新建」自己带一份草稿来，正在走的新建不受它影响
   val src = d.cloneFrom?.let { store.find(it) }
   var made: VmConfig? = null
-  Setup.createError = null
+  if (mine) Setup.createError = null
   val began = engine.runJob(if (src != null) "复制「${src.name}」" else "创建「${d.name}」", src != null, {
     try {
       made = if (src != null) {
@@ -186,12 +186,12 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
         c
       }
     } catch (e: Exception) {
-      Setup.createError = e.message ?: e.javaClass.simpleName
+      if (mine) Setup.createError = e.message ?: e.javaClass.simpleName
       throw e
     }
   }, {
-    Setup.clearPending()
+    if (mine) Setup.clearPending()
     made?.let(done)
   }, null)
-  if (!began) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
+  if (!began && mine) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
 }

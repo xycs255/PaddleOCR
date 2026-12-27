@@ -93,7 +93,7 @@ private fun SystemSection(f: NewFacts) {
   val d = AppState.draft
   Column {
     // 链接高 44，标题行 32：上下各多出 6
-    SectionTitle("系统", icon = Ic.Layers, top = 0.dp, trailing = { LinkButton("别的系统", { AppState.go(Route.DownloadSystem) }, arrow = true, pad = 0.dp) })
+    SectionTitle("系统", icon = Ic.Layers, top = 0.dp, trailing = { LinkButton("别的系统", ::otherSystems, arrow = true, pad = 0.dp) })
     OptionGroup(
       f.systems.map { Option(it.title, it.sub) }, if (d.cloneFrom != null) -1 else f.systems.indexOfFirst { it.key == d.system },
       { pickSystem(f.systems[it].key) }, Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), label = "系统", vertical = true,

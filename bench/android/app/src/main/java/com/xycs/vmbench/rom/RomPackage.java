@@ -92,7 +92,7 @@ final class RomPackage {
     return new RomException(RomException.Kind.NOT_ROM, "这里面没有找到手机系统。要选官方的完整刷机包（里面有 payload.bin 或 super.img）");
   }
 
-  private static void encrypted(Src f, String low) throws IOException {
+  static void encrypted(Src f, String low) throws IOException {
     boolean bad = low.endsWith(".ozip") || low.endsWith(".ofp") || low.endsWith(".ops");
     byte[] h = f.upTo(0, 16);
     if (h.length >= 12 && new String(h, 0, 12, StandardCharsets.ISO_8859_1).equals("OPPOENCRYPT!")) bad = true;

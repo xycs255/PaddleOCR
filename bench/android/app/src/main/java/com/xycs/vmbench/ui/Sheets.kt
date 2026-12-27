@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -169,7 +170,7 @@ fun DragSheet(
         }
       }
       Column(
-        Modifier.weight(1f, fill = false).nestedScroll(nested).verticalScroll(rememberScrollState())
+        Modifier.weight(1f, fill = false).nestedScroll(nested).verticalScroll(key(title) { rememberScrollState() })  // 直接换成另一张面板时从头看
           .padding(start = Dim.Edge, end = Dim.Edge, bottom = Dim.Bottom),
       ) {
         val me = this

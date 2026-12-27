@@ -72,7 +72,7 @@ fun DownloadSystemScreen() {
 @Composable
 private fun FromFile() {
   Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 24.dp).fillMaxWidth()) {
-    PillButton(importLabel(), ::importFile, Modifier.fillMaxWidth(), PillKind.Secondary, Ic.Document)
+    ImportButton("导入手机上的文件", PillKind.Secondary)
   }
 }
 
@@ -165,7 +165,7 @@ internal fun GsiNowCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = 
     val paused = g.error == DownloadRetry.PAUSED
     DownloadCard(
       x.android, x.title(), gsiSub(g), if (g.total > 0) (g.done.toFloat() / g.total).coerceIn(0f, 1f) else if (g.active) null else 0f,
-      if (g.cancelling()) null else if (g.active) g.note else if (paused) null else g.error, bad = !g.active && g.error != null && !paused,
+      if (g.cancelling()) null else (if (g.active) g.note else if (paused) null else g.error) ?: Make.note(x), bad = !g.active && g.error != null && !paused,
       acts = if (g.cancelling()) emptyList() else listOfNotNull(
         Act("取消", "取消下载 ${x.title()}") { cancelGsi(x) },
         if (g.canPause()) Act("暂停", "暂停下载 ${x.title()}") { g.pause() }
@@ -178,12 +178,12 @@ internal fun GsiNowCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = 
       VersionDisc(done.android)
       Column(Modifier.weight(1f)) {
         Txt("${done.title()} 下好了", Ty.Note)
-        Txt(if (done.boot == GsiCatalog.Boot.NO) "已经导入。这个版本现在还开不了机，先留着等 App 更新。" else "已经导入，在系统库里。", Ty.Small, p.grey)
+        Txt(if (done.boot == GsiCatalog.Boot.NO) "已经导入。这个版本现在还开不了机，先留着等 App 更新。" else "已经装好，在「系统」里。", Ty.Small, p.grey)
       }
       AppIcon(Ic.Check, null, p.green, Dim.IconRow)
     }
     Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-      PillButton("用它新建虚拟手机", { g.doneId?.let { newVmWith(it) } }, Modifier.weight(1f), PillKind.Secondary)
+      PillButton("用它新建虚拟手机", { g.doneId?.let { Make.set(null); newVmWith(it) } }, Modifier.weight(1f), PillKind.Secondary)
       LinkButton("知道了", { g.clearDone(); AppState.refresh() })
     }
   }
@@ -191,7 +191,10 @@ internal fun GsiNowCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = 
 
 private fun cancelGsi(x: GsiCatalog.Entry) {
   AppState.dialog = DialogSpec(
-    "取消下载？", "「${x.title()}」已经下的部分会删掉，要用时得重新下。别的系统不动。", "取消下载", danger = true, cancel = "接着下", onConfirm = { gsi.cancel() },
+    "取消下载？", "「${x.title()}」已经下的部分会删掉，要用时得重新下。别的系统不动。", "取消下载", danger = true, cancel = "接着下", onConfirm = {
+      if (Make.id == x.id) Make.set(null)
+      gsi.cancel()
+    },
   )
 }
 
@@ -210,8 +213,8 @@ internal fun newVmWith(id: String) {
 
 // ---------------- 开始下载之前要说清楚的 ----------------
 
-/** 开始 / 接着下：开不了机的、没连 Wi-Fi 的、会顶掉另一份的，先说清楚再下 */
-internal fun startGsi(x: GsiCatalog.Entry) {
+/** 开始 / 接着下：开不了机的、没连 Wi-Fi 的、会顶掉另一份的，先说清楚再下。make = 下好了要不要建一台（要的话去首页看进度）；null = 原来怎么定的还怎么定 */
+internal fun startGsi(x: GsiCatalog.Entry, make: Boolean? = null) {
   gsi.cannotStart(x)?.let {
     AppState.host.toast(it)
     return
@@ -219,7 +222,11 @@ internal fun startGsi(x: GsiCatalog.Entry) {
   val go = {
     val why = gsi.start(x)
     if (why != null) AppState.host.toast(why)
-    else if (store.prefs().getBoolean("notifyBoot", true)) AppState.host.requestNotifications()
+    else {
+      if (make != null || Make.id != x.id) Make.set(if (make == true) x.id else null)
+      if (make == true) AppState.reset()
+      if (store.prefs().getBoolean("notifyBoot", true)) AppState.host.requestNotifications()
+    }
   }
   val old = gsi.entry
   val again = old?.id == x.id
@@ -295,6 +302,14 @@ private fun InfoFacts(x: GsiCatalog.Entry) {
   }
 }
 
+/** Google 那份条款里要紧的几条 */
+internal val TERMS = listOf("只能用来测试应用和这个安卓版本兼不兼容", "不能修改、反编译，也不能转给别人", "按现状提供，不作保证")
+
+/** 没有条款要勾的：谁发布的 */
+internal fun publisher(x: GsiCatalog.Entry): String =
+  if (x.image()) "Google 随 Android SDK 发布的，许可是 Android SDK 的那份，和 App 用的 Android 14 原版一样。App 直接从 Google 的地址下载。"
+  else "这个系统由 ${x.source.name} 项目自己发布，不是 Google 的，也不是我们做的。App 直接从项目给的地址下载。"
+
 /** Google 的许可条款：给原文的链接，自己勾了才能下 */
 @Composable
 private fun TermsBlock(x: GsiCatalog.Entry, agree: Boolean, onChange: (Boolean) -> Unit) {
@@ -302,7 +317,7 @@ private fun TermsBlock(x: GsiCatalog.Entry, agree: Boolean, onChange: (Boolean) 
     SectionTitle("Google 的许可条款")
     Txt(
       "下载前要同意「Early Access Google Mobile Services and Android ${x.android.removeSuffix("L")} GSI License Agreement」。里面有这几条：" +
-        "只能用来测试应用和这个安卓版本兼不兼容；不能修改、反编译，也不能转给别人；按现状提供，不作保证。以网页上的英文原文为准。",
+        TERMS.joinToString("；") + "。以网页上的英文原文为准。",
       Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),
     )
     LinkButton("看条款原文（点这个版本的下载链接就会显示）", { AppState.host.openUrl(x.terms) }, Ic.ExternalLink, modifier = Modifier.padding(horizontal = Dim.Edge), pad = 0.dp)
@@ -314,27 +329,20 @@ private fun TermsBlock(x: GsiCatalog.Entry, agree: Boolean, onChange: (Boolean) 
 private fun PublisherBlock(x: GsiCatalog.Entry) {
   Column {
     SectionTitle("谁发布的")
-    Txt(
-      if (x.image()) "Google 随 Android SDK 发布的，许可是 Android SDK 的那份，和 App 用的 Android 14 原版一样。App 直接从 Google 的地址下载。"
-      else "这个系统由 ${x.source.name} 项目自己发布，不是 Google 的，也不是我们做的。App 直接从项目给的地址下载。",
-      Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),
-    )
+    Txt(publisher(x), Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge))
     LinkButton(x.source.site.removePrefix("https://").trimEnd('/'), { AppState.host.openUrl(x.source.site) }, Ic.ExternalLink, modifier = Modifier.padding(horizontal = Dim.Edge), pad = 0.dp)
   }
 }
-
-/** 底栏要读文件、问系统的：装过没有（系统编号）、空间不够的那句、连没连 Wi-Fi */
-private class BarFacts(val here: String?, val full: String?, val wifi: Boolean)
 
 /** 底栏：一句提示（空间不够 / 没连 Wi-Fi / 正在做别的）+ 下载；正在下的是进度，下过的是「用它新建」 */
 @Composable
 private fun InfoBar(x: GsiCatalog.Entry, agree: Boolean) {
   val p = LocalPal.current
   val g = gsi
-  val f = rememberOff<BarFacts?>(null, x.id, AppState.tick) { BarFacts(g.installed(x)?.id(), g.noSpace(x), onWifi()) }
+  val f = rememberGet(x)
   Column(Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(top = 10.dp, bottom = Dim.Bottom), verticalArrangement = Arrangement.spacedBy(10.dp)) {
     if (f?.here != null) {
-      Txt("已经装好了，在系统库里", Ty.Body, p.grey, Modifier.fillMaxWidth(), align = TextAlign.Center)
+      Txt("已经装好了，在「系统」里", Ty.Body, p.grey, Modifier.fillMaxWidth(), align = TextAlign.Center)
       PillButton("用它新建虚拟手机", { newVmWith(f.here) }, Modifier.fillMaxWidth())
       return@Column
     }
@@ -348,23 +356,6 @@ private fun InfoBar(x: GsiCatalog.Entry, agree: Boolean) {
       }
       return@Column
     }
-    val full = f?.full
-    val bad = full != null || mine && g.error != null && g.error != DownloadRetry.PAUSED
-    val hint = when {
-      full != null -> full
-      mine && g.error != null -> gsiText()
-      !agree -> "先看条款并打开「同意」"
-      f?.wifi == false -> "没连 Wi‑Fi，会用流量"
-      else -> "下载在后台做，可以离开这页；断了会自动接着下"
-    }
-    Txt(hint, Ty.Body, if (bad) p.red else p.grey, Modifier.fillMaxWidth(), align = TextAlign.Center)
-    PillButton(
-      if (mine && g.done > 0) "继续下载" else "下载 ${VmStore.sizeText(x.size)}",
-      {
-        g.agree(x)  // 没勾的话按钮点不了
-        startGsi(x)
-      },
-      Modifier.fillMaxWidth(), enabled = agree && full == null,
-    )
+    GetButtons(x, agree, f) {}
   }
 }

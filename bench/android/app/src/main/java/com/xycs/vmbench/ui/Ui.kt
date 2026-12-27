@@ -61,14 +61,13 @@ sealed interface Route {
   data class Trouble(override val id: String) : VmRoute
   data class Log(override val id: String) : VmRoute
   data class LogFile(override val id: String, val path: String) : VmRoute
-  data object ImportGsi : Route
-  /** 导入（系统文件、压缩包、刷机包、备份一个入口）。现在先指到「导入系统文件」 */
+  /** 导入系统：通用系统和厂商刷机包一个入口（ImportScreen.kt） */
   data object Import : Route
   /** 下载系统：官方 GSI 的清单 */
   data object DownloadSystem : Route
   /** 清单里一份系统的说明，id 是 GsiCatalog 的 */
   data class SystemInfo(val id: String) : Route
-  /** 系统库、开发者选项 → ROM 检查：读一个厂商的包，不开机 */
+  /** 开发者选项里的「ROM 检查」：就是导入系统那一页 */
   data object RomCheck : Route
   data object ImportBackup : Route
   data object Kernel : Route

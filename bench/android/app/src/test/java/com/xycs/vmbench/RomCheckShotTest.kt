@@ -33,7 +33,7 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** ROM 检查页：每种状态画出来看（app/build/ui-shots，rom- 开头），再从入口点进去走一遍 */
+/** 导入系统页里厂商刷机包的那些样子：每种状态画出来看（app/build/ui-shots，rom- 开头），再从入口点进去走一遍 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
@@ -51,6 +51,7 @@ class RomCheckShotTest {
     AppState.dialog = null
     ctl = Robolectric.buildActivity(VmActivity::class.java).setup()
     s.files = Files()
+    Importing.clear()
   }
 
   @After fun tearDown() {
@@ -130,17 +131,25 @@ class RomCheckShotTest {
     return n!!
   }
 
+  /** 展开「查了什么」，再点「看细节」 */
+  private fun report() {
+    tap(nodes().map(::words).first { it.startsWith("查完了，") || it == "查了什么" })
+  }
+
+  private fun go() = nodes().map(::words).first { it.startsWith("导入，占 ") }
+
   private fun tap(text: String) {
     button(text).config[SemanticsActions.OnClick].action!!()
     idle(16000)
   }
 
   private fun show(r: RomReport?, err: String? = null, copy: Boolean = false) {
+    Importing.clear()
     set(s, "report", r)
     set(s, "error", err)
     set(s, "canCopy", copy)
     set(s, "name", "OnePlus12Oxygen_14.0.0.zip")
-    AppState.reset(Route.Library, Route.RomCheck)
+    AppState.reset(Route.Library, Route.Import)
   }
 
   /** 没查成时能把原因复制出来；取消了、查成了就没有这个按钮 */
@@ -153,13 +162,14 @@ class RomCheckShotTest {
     try {
       show(null, "这是增量包，只装着和旧版本不同的地方")
       set(s, "errorText", "==ROM 检查==\n没查成：这是增量包")
-      AppState.reset(Route.Library, Route.RomCheck)
+      AppState.reset(Route.Library, Route.Import)
       shot("9-failed", 1000)
-      tap("复制原因，发给开发者")
+      page().let { assertTrue(it, it.contains("这个包不能导入") && it.contains("你的文件没有动过") && it.contains("换一个文件") && it.contains("去下载系统")) }
+      tap("复制原因")
       assertEquals("==ROM 检查==\n没查成：这是增量包", copied)
       set(s, "errorText", null)
-      AppState.reset(Route.Library, Route.RomCheck)
-      assertTrue(nodes().none { words(it) == "复制原因，发给开发者" })
+      AppState.reset(Route.Library, Route.Import)
+      assertTrue(nodes().none { words(it) == "复制原因" })
     } finally {
       AppState.host = old
     }
@@ -170,7 +180,7 @@ class RomCheckShotTest {
   @Test fun shots() {
     AppState.reset(Route.Library)
     shot("0-library", 1100)
-    AppState.reset(Route.Library, Route.RomCheck)
+    AppState.reset(Route.Library, Route.Import)
     shot("1-pick", 1000)
     show(null, "这个文件不能随机读。请先把它存到手机里再选", true)
     shot("2-pipe", 1100)
@@ -181,8 +191,15 @@ class RomCheckShotTest {
       page().let {
         notices(it)
         assertFalse("细节先收着：\n$it", it.contains("检查结果：") || it.contains("用不到的："))
-        assertEquals(it, r == RomReport.Result.YELLOW || r == RomReport.Result.GREEN, it.contains("可以导入") && it.contains("App 会自己处理"))
+        val can = r == RomReport.Result.YELLOW || r == RomReport.Result.GREEN
+        assertEquals(it, can, it.contains("可以导入") && it.contains("导入，占 "))
+        assertEquals(it, !can, it.contains("这个包不能导入") && it.contains("补不了。"))
+        // 查完停在这里，不自己导入
+        if (can) assertTrue(it, it.contains("等你点") && it.indexOf(RomReport.NOTICES.last()) < it.indexOf("导入，占 "))
       }
+      assertFalse(engine.romImport.active)
+      report()
+      if (r == RomReport.Result.YELLOW) shot("3-yellow-open", 1900)
       tap("看细节")
       if (r != RomReport.Result.GREEN) shot("3-" + r.name.lowercase() + "-all", 4200)
       val t = page()
@@ -196,6 +213,7 @@ class RomCheckShotTest {
       assertFalse(t, t.contains("能不能开机\n") || t.contains("只差") || t.contains("都知道怎么补"))
     }
     show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), null))
+    report()
     tap("框架里提到的厂商接口")
     tap("VNDK（给 vendor 用的库）")
     page().let { assertTrue(it, it.contains("com.android.vndk.v34") && it.contains("App 会自己处理") && it.contains("开机才知道") && !it.contains("处理不了")) }
@@ -211,17 +229,19 @@ class RomCheckShotTest {
     RuntimeEnvironment.setFontScale(1.6f)
     AppState.reset(Route.Library)
     ctl.configurationChange(Configuration(ctl.get().resources.configuration))
-    show(RomSamples.report(RomReport.Result.RED))
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "现在只能导入 OTA 完整包（里面有 payload.bin）"))
     shot("6-bigfont", 1800)
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), null))
+    shot("6-bigfont-ready", 1900)
   }
 
-  /** 从系统库点进去、选文件、查完；页面开着的时候进度会动 */
+  /** 从系统页点进去、选文件、认出来、查完；页面开着的时候进度会动 */
   @Test fun pickRunAndCopy() {
     val f = File(dir.root, "a.zip").apply { writeBytes(RomSamples.ota()) }
-    val hold = java.util.concurrent.CountDownLatch(1)
+    val gate = java.util.concurrent.Semaphore(0)
     s.files = object : Files(f) {
       override fun seek(u: Uri, c: CancellationSignal): FileInputStream? {
-        hold.await()
+        gate.acquire()
         return super.seek(u, c)
       }
     }
@@ -237,48 +257,58 @@ class RomCheckShotTest {
     }
     try {
       AppState.reset(Route.Library)
-      tap(RomScan.TITLE)
-      assertEquals(Route.RomCheck, AppState.top)
-      notices(page())
-      tap("选刷机包")
+      tap("选一个文件")
+      assertEquals(Route.Import, AppState.top)
       assertEquals("*/*", mimes!!.single())
-      pump { s.name.isNotEmpty() }  // 文件名是在后台线程里问的
+      pump { Importing.name.isNotEmpty() }  // 文件名是在后台线程里问的
+      page().let { t -> assertTrue(t, t.contains("正在认是哪种文件") && t.contains("OnePlus12Oxygen") && t.contains("取消") && !t.contains("选一个文件")) }
+      shot("7-looking")
+      gate.release()  // 认出来是刷机包：自己接着查
+      pump { s.busy() }
       page().let { t ->
-        assertTrue(t, t.contains("正在打开文件") && t.contains("OnePlus12Oxygen") && t.contains("取消") && !t.contains("选刷机包"))
+        assertTrue(t, t.contains("认出来了：厂商刷机包") && t.contains("检查缺不缺东西") && t.contains("正在打开文件") && t.contains("取消"))
         notices(t)
       }
       shot("7-opening")
       // 离开、转屏、切到后台、界面被系统重建：都接着查
       AppState.reset(Route.Developer)
       page().let { assertTrue(it, it.contains("正在查…")) }
+      AppState.reset(Route.Library)
+      page().let { assertTrue(it, it.contains("正在检查刷机包…") && it.contains("去看看") && !it.contains("选一个文件")) }
+      shot("7-library", 1100)
       ctl.configurationChange(Configuration(ctl.get().resources.configuration).apply { orientation = Configuration.ORIENTATION_LANDSCAPE })
       ctl.pause().stop()
       assertTrue(s.busy())
-      hold.countDown()
+      gate.release()
       pump { !s.busy() }
       ctl.start().resume()
-      AppState.reset(Route.Library, Route.RomCheck)
+      AppState.reset(Route.Library)
+      page().let { assertTrue(it, it.contains("刚才的没导入成") && it.contains("选一个文件")) }
+      tap("刚才的没导入成")
       page().let { t ->
-        assertTrue(t, t.contains("现在不能导入") && t.contains("换一个包再查") && t.contains("PKX110"))
+        assertTrue(t, t.contains("这个包不能导入") && t.contains("换一个文件"))
         notices(t)
       }
+      AppState.reset(Route.Library)
+      page().let { assertFalse(it, it.contains("刚才的没导入成")) }  // 看过了
       ctl.recreate()
       AppState.host = object : Host by ctl.get() {
         override fun copy(text: String) { copied = text }
       }
-      AppState.reset(Route.Library, Route.RomCheck)
-      assertTrue(page().contains("PKX110"))
-      tap("复制")
-      assertTrue(copied, copied.startsWith("==ROM 检查==") && !copied.contains("OnePlus12Oxygen"))
+      AppState.reset(Route.Library, Route.Import)
+      report()
+      assertTrue(page().contains("App 会自己处理"))
+      tap("复制检查报告")
+      assertTrue(copied, copied.startsWith("==ROM 检查==") && copied.contains("PKX110") && !copied.contains("OnePlus12Oxygen"))
     } finally {
-      hold.countDown()
+      gate.release(100)
       AppState.host = ctl.get()
     }
   }
 
   /** 不能随机读：先问，再复制；查着的时候画出进度，取消按得动 */
   @Test fun copyFirstAndCancel() {
-    AppState.reset(Route.Library, Route.RomCheck)
+    AppState.reset(Route.Library, Route.Import)
     var stop = false
     s.files = object : Files() {
       override fun size(u: Uri, c: CancellationSignal) = 6L shl 30
@@ -302,7 +332,7 @@ class RomCheckShotTest {
     tap("取消")
     stop = true
     pump { !s.busy() }
-    page().let { assertTrue(it, it.contains("已取消") && it.contains("选刷机包") && !it.contains("复制并检查")) }
+    page().let { assertTrue(it, it.contains("已取消") && it.contains("选一个文件") && !it.contains("复制并检查")) }
   }
 
   /** 能导入的：按一下，看得到进度，好了直接去新建；新建那台默认不上网、不装 Root，换回原版又是平常的默认 */
@@ -318,22 +348,29 @@ class RomCheckShotTest {
     }
     show(RomSamples.oplusReport(ota))
     set(s, "uri", uri)
-    page().let { assertTrue(it, it.contains("可以导入") && it.contains("解开后占") && it.contains("还没在这个机型上开成过，不保证能到桌面") && it.indexOf("导入到系统库") < it.indexOf("App 会自己处理\n")) }
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("解开后占") && it.contains("还没在这个机型上开成过，不保证能到桌面") && it.contains("先不导入")) }
     shot("11-import", 1100)
-    tap("导入到系统库")
+    tap(go())
     assertTrue(engine.romImport.active)
-    page().let { assertTrue(it, it.contains("正在导入") && it.contains("取消导入") && !it.contains("导入到系统库")) }
-    assertTrue(SemanticsProperties.Disabled in button("换一个包再查").config)
+    page().let { assertTrue(it, it.contains("导入时开不了机") && it.contains("取消") && !it.contains("导入，占")) }
     engine.sysWhat = "解开 my_product"
     engine.sysDone = 31
     engine.sysAll = 100
     shot("12-importing", 1100)
+    page().let { assertTrue(it, it.contains("31%") && it.contains("解开 my_product")) }
+    AppState.reset(Route.Library)
+    page().let { assertTrue(it, it.contains("正在导入系统 31%") && it.contains("去看看")) }
+    tap("去看看")
+    assertEquals(Route.Import, AppState.top)
+    tap("取消")
+    assertEquals("不导了？", AppState.dialog!!.title)
+    AppState.dialog = null
     hold.countDown()
     pump { !engine.romImport.active }
-    page().let { assertTrue(it, it.contains("导入好了") && it.contains("默认不上网")) }
+    page().let { assertTrue(it, it.contains("导入好了") && it.contains("默认不上网") && it.contains("第一次开机前会问你一次")) }
     shot("13-imported", 1100)
     tap("用它新建虚拟手机")
-    assertEquals(Route.NewSystem, AppState.top)
+    assertEquals(listOf(Route.Home, Route.Library, Route.NewSystem), AppState.stack.toList())  // 退回来是系统页，不是导入页
     val d = AppState.draft
     assertEquals(VmConfig.gsi(engine.romImport.doneId!!), d.system)
     assertFalse(d.net)
@@ -353,20 +390,20 @@ class RomCheckShotTest {
     pump { engine.job == null && c.system != VmConfig.STOCK }
     assertFalse(c.net)
     assertEquals(VmConfig.ROOT_NONE, c.root)
-    // 系统库里删了：检查页又能导入
+    // 删了：导入页从头来
     val id = engine.romImport.doneId!!
     AppState.dialog = null
     confirmDeleteGsi(GsiEntry(id, "x", "", 0, 0, 0)) {}
     AppState.dialog!!.onConfirm("")
     pump { engine.romImport.doneId == null }
-    AppState.reset(Route.Library, Route.RomCheck)
-    page().let { assertTrue(it, it.contains("导入到系统库") && !it.contains("导入好了")) }
+    AppState.reset(Route.Library, Route.Import)
+    page().let { assertTrue(it, it.contains("选一个文件") && !it.contains("导入好了")) }
   }
 
   /** 不能导入的说为什么，能把原因复制出来；没导入成的说原因，能再试 */
   @Test fun importRefusedAndFailed() {
     show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "现在只能导入一加、OPPO、realme 的包，别家的还没有做"))
-    page().let { assertTrue(it, it.contains("现在不能导入") && it.contains("现在只能导入一加") && it.indexOf("现在只能导入一加") < it.indexOf("App 会自己处理\n") && it.contains("复制原因，发给开发者") && !it.contains("导入到系统库")) }
+    page().let { assertTrue(it, it.contains("这个包不能导入") && it.contains("现在只能导入一加、OPPO、realme 的包，别家的还没有做。") && it.contains("复制原因") && !it.contains("导入，占")) }
     shot("16-refused", 1100)
     var copied = ""
     val old = AppState.host
@@ -374,7 +411,7 @@ class RomCheckShotTest {
       override fun copy(text: String) { copied = text }
     }
     try {
-      tap("复制原因，发给开发者")
+      tap("复制原因")
     } finally {
       AppState.host = old
     }
@@ -383,12 +420,38 @@ class RomCheckShotTest {
     s.files = Files(File(dir.root, "c.zip").apply { writeBytes(RomSamples.ota()) })
     show(RomSamples.oplusReport(ota))
     set(s, "uri", uri)
-    tap("导入到系统库")
+    tap(go())
     pump { !engine.romImport.active }
     page().let { assertTrue(it, it.contains("不是同一个") && it.contains("你的文件没有动过") && it.contains("再试一次")) }
     shot("15-import-failed", 1100)
     show(RomSamples.oplusReport(ota))  // 又查了一次：上次没导入成和它没关系
-    page().let { assertTrue(it, !it.contains("没导入成") && it.contains("导入到系统库")) }
+    page().let { assertTrue(it, !it.contains("没导入成") && it.contains("导入，占 ")) }
+  }
+
+  /** 虚拟机开着：能看结果，按钮是「关掉X」；正在关的时候按不动；关了就是「导入」 */
+  @Test fun turnItOffFirst() {
+    val ota = RomSamples.oplusOta()
+    show(RomSamples.oplusReport(ota))
+    set(s, "uri", uri)
+    val c = store.create("主力机")
+    engine.current = c
+    set(engine, "busy", true)
+    page().let { assertTrue(it, it.contains("导入要占满手机几分钟，先把主力机关掉。") && it.contains("关掉主力机") && !it.contains("导入，占 ")) }
+    shot("17-turn-off", 1100)
+    tap("关掉主力机")
+    assertNotNull(AppState.dialog)
+    AppState.dialog = null
+    engine.shuttingDown = true
+    page().let { assertTrue(it, it.contains("正在关机…")) }
+    engine.shuttingDown = false
+    set(engine, "busy", false)
+    pump { page().contains("导入，占 ") }
+    VmStore.disk = object : VmStore.Disk() {
+      override fun free(d: File) = 0L
+    }
+    pump { SemanticsProperties.Disabled in button(go()).config }
+    page().let { assertTrue(it, it.contains("空间")) }
+    shot("18-no-space", 1100)
   }
 
   /** 虚拟机开着、手机内存不够：按钮是灰的，写着原因；App 重开以后上次的结果还在 */
@@ -397,23 +460,36 @@ class RomCheckShotTest {
     s.files = object : Files() {
       override fun avail() = 300L
     }
-    AppState.reset(Route.Library, Route.RomCheck)
-    assertTrue(page().contains("只剩 300 MB"))
-    assertTrue(SemanticsProperties.Disabled in button("选刷机包").config)
-    s.files = Files()
-    assertTrue(page().contains("虚拟机开着也能查"))
+    AppState.reset(Route.Library, Route.Import)
+    assertTrue(page().contains("虚拟机开着也能选、能查"))
+    val f = File(dir.root, "d.zip").apply { writeBytes(RomSamples.ota()) }
+    s.files = object : Files(f) {
+      override fun avail() = 300L
+    }
+    Importing.start(uri, null)
+    pump { !Importing.looking }
+    pump { page().contains("只剩 300 MB") }
+    assertTrue(SemanticsProperties.Disabled in button("开始检查").config)
     shot("9-vm-on", 1000)
+    s.files = Files(f)
+    pump { SemanticsProperties.Disabled !in button("开始检查").config }
+    tap("开始检查")
+    pump { !s.busy() }
+    assertTrue(page().contains("这个包不能导入"))
     set(engine, "busy", false)
+    Importing.clear()
     File(engine.store.ctx.filesDir, RomScan.FILE).writeText(s.copyText(RomSamples.report(RomReport.Result.YELLOW)))
     AppState.reset(Route.Library)
     page()
-    AppState.reset(Route.Library, Route.RomCheck)
-    page().let { assertTrue(it, it.contains("上次的结果") && it.contains("==ROM 检查==")) }
+    AppState.reset(Route.Library, Route.Import)
+    page().let { assertTrue(it, it.contains("上次查的结果") && !it.contains("==ROM 检查==")) }
+    tap("上次查的结果")
+    page().let { assertTrue(it, it.contains("==ROM 检查==") && it.contains("复制检查报告")) }
     shot("10-last", 1500)
     File(engine.store.ctx.filesDir, RomScan.FILE).writeText(RomScan.HALF)
     AppState.reset(Route.Library)
     page()
-    AppState.reset(Route.Library, Route.RomCheck)
+    AppState.reset(Route.Library, Route.Import)
     page().let { assertTrue(it, it.contains("上次查到一半")) }
     assertFalse(engine.working())
     assertNotNull(s.last())

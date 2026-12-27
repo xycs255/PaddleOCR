@@ -46,6 +46,7 @@ class LibraryShotTest {
     StoreFixture.fresh()
     GsiCatalog.inst = null
     AppState.dialog = null
+    AppState.sheet = null
     Setup.vmId = null
     Setup.createError = null
     BackupUi.clear()
@@ -83,6 +84,9 @@ class LibraryShotTest {
     set("job", null)
     fake(null, false)
     engine.gsi.clearDone()
+    AppState.sheet = null
+    Importing.clear()
+    Make.set(null)
     Setup.clearPending()
     Setup.vmId = null
     Setup.createError = null
@@ -109,6 +113,8 @@ class LibraryShotTest {
     // 不真的联网（原版镜像有几 GB，真下起来会写满磁盘）
     VmEngine.get(app).store.image.net = AndroidImage.Net { FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(it) }
     a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    Importing.clear()
+    Make.set(null)
     engine.gsi.net = GsiDownloads.Net { _, _ -> FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(0) }
   }
 
@@ -331,14 +337,42 @@ class LibraryShotTest {
     Setup.clearPending()
     // 导入
     engine.sysError = null
-    AppState.reset(Route.Library, Route.ImportGsi)
+    AppState.reset(Route.Library, Route.Import)
     draw("$tag-import", h)
     engine.importingSys = true
+    Importing.name = "通用系统_安卓16_很长的名字_arm64_bvN.zip"
+    Importing.size = 1400L shl 20
+    Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
+    Importing.began = true
     engine.sysWhat = "解压 system.img"
     engine.sysDone = 40
     engine.sysAll = 100
     draw("$tag-import-running", h)
+    AppState.reset(Route.Library)
+    draw("$tag-library-importing", h)
+    AppState.reset(Route.NewSystem)
+    otherSystems()
+    draw("$tag-other-importing", h)
+    AppState.sheet = null
     engine.importingSys = false
+    Importing.gsiId = store.gsis().first().id()
+    AppState.reset(Route.NewSystem, Route.Import)
+    draw("$tag-import-done", h)
+    Importing.gsiId = null
+    engine.sysError = "zip 里没有 system.img（里面有：a.txt、b.txt）"
+    AppState.reset(Route.Library, Route.Import)
+    draw("$tag-import-bad", h)
+    engine.sysError = null
+    Importing.clear()
+    AppState.reset(Route.NewSystem)
+    otherSystems()
+    draw("$tag-other", h)
+    AppState.sheet = null
+    AppState.reset(Route.Library)
+    draw("$tag-library-idle", if (big) 1900 else 1200)
+    downloadSheet(a16)
+    draw("$tag-get", h)
+    AppState.sheet = null
     AppState.reset(Route.NewSystem, Route.ImportBackup)
     draw("$tag-backup", h)
     BackupUi.need = "lineage-21.0-20240101-UNOFFICIAL-arm64_bvN"
@@ -380,22 +414,24 @@ class LibraryShotTest {
     AppState.reset(Route.Library)
     var t = page()
     has(t, "已装好", "共 5.8 GB", "Android 17 QPR2 GSI", "官方 · 3.2 GB", "主力机在用", "Android 14 原版", "没在用", "Android 16 QPR2 GSI", "已下 362 / 863 MB",
-      "暂停下载 Android 16 QPR2 GSI", "取消下载 Android 16 QPR2 GSI", "可以下载", "全部", "能开机", "没试过", "第三方 · ", "导入系统文件", "内核")
-    not(t, "Bootloader", "要解锁", "Android 16 首个")
+      "暂停下载 Android 16 QPR2 GSI", "取消下载 Android 16 QPR2 GSI", "可以下载", "全部", "能开机", "没试过", "第三方 · ", "导入系统", "选一个文件", "一加、OPPO、realme 的 OTA 完整包")
+    not(t, "Bootloader", "要解锁", "Android 16 首个", "内核", "ROM 检查")
     // 装好的、正在下的不在「可以下载」里再列一遍
     assertEquals(1, t.lines().count { it == "Android 17 QPR2 GSI" })
     assertEquals(1, t.lines().count { it == "Android 16 QPR2 GSI" })
     // 装好的点开：新建、看说明、删除
     tap("Android 17 QPR2 GSI")
-    assertEquals(listOf("用它新建虚拟手机", "看说明", "删除"), AppState.dialog!!.items)
-    AppState.dialog!!.onPick(2)
+    has(page(), "用它新建虚拟手机", "看说明", "删除")
+    tap("删除")
+    assertNull(AppState.sheet)
     has(AppState.dialog!!.message!!, "有 1 台虚拟手机在用它")
     AppState.dialog = null
     AppState.dialog = null
     fake(null, false)
     page()
     tap("Android 14 原版")
-    AppState.dialog!!.onPick(1)
+    has(page(), "导入的系统大多也要用它的底层文件，所以不能删")
+    tap("重新下载")
     has(AppState.dialog!!.title, "重新下载系统镜像？")
     AppState.dialog = null
     fake(a16, true, 362L shl 20)
@@ -409,14 +445,51 @@ class LibraryShotTest {
     fake(a16, false, 0, error = "校验不一致")
     has(page(), "校验不一致", "重试")
     fake(null, false)
-    tap("内核")
-    assertEquals(Route.Kernel, AppState.top)
     AppState.reset(Route.Library)
     tap("全部")
     assertEquals(Route.DownloadSystem, AppState.top)
     AppState.reset(Route.Library)
     tap("Android 15 QPR2 GSI")
+    has(page(), "只能用来测试应用和这个安卓版本兼不兼容", "不能修改、反编译，也不能转给别人", "按现状提供，不作保证", "以网页上的英文原文为准", "构建号 BP1A", "安全补丁", "下载并新建", "只下载")
+    assertTrue(off("下载并新建") && off("只下载"))
+    tap("我看过并同意这份条款")
+    assertFalse(off("下载并新建") || off("只下载"))
+    tap("看说明")
+    assertNull(AppState.sheet)
     assertEquals(Route.SystemInfo("google-BP1A.250405.005.C1-aosp"), AppState.top)
+  }
+
+  /** 面板里：没同意不能点；点「下载并新建」去首页，卡上写着下好会怎样；从新建来的只有「下载」 */
+  @Test fun getPanel() {
+    open()
+    AppState.reset(Route.Library)
+    page()
+    tap("Android 15 QPR2 GSI")
+    assertTrue(off("下载并新建"))
+    tap("我看过并同意这份条款")
+    tap("下载并新建")
+    assertNull(AppState.sheet)
+    assertEquals(listOf<Route>(Route.Home), AppState.stack.toList())
+    has(page(), "Android 15 QPR2 GSI", "下好后用默认设置建一台，直接开机。")
+    tap("取消下载 Android 15 QPR2 GSI")
+    AppState.dialog!!.onConfirm("")
+    AppState.dialog = null
+    assertNull(Make.id)
+    for (i in 0 until 400) if (engine.gsi.active || engine.gsi.entry != null) { Thread.sleep(5); idle() }
+    assertNull(engine.gsi.entry)
+    newVm()
+    AppState.draft.name = "我的"
+    page()
+    tap("别的系统")
+    page()
+    tap("Android 15 QPR2 GSI")
+    not(page(), "下载并新建", "只下载")
+    tap("下载 " + VmStore.sizeText(entry("google-BP1A.250405.005.C1-aosp").size))
+    assertNull(Make.id)
+    assertEquals(Route.NewSystem, AppState.top)
+    assertEquals("我的", AppState.draft.name)
+    engine.gsi.pause()
+    for (i in 0 until 400) if (engine.gsi.active) { Thread.sleep(5); idle() }
   }
 
   /** 一个系统都没有：原版排在「可以下载」第一个，点了先问 */
@@ -426,9 +499,9 @@ class LibraryShotTest {
     AppState.reset(Route.Library)
     has(page(), "还没有装好的系统", "官方 · 672 MB · 推荐")
     tap("Android 14 原版")
-    has(AppState.dialog!!.message!!, "672 MB", "流量")
+    has(page(), "672 MB", "流量", "直接开机", "下载并新建", "只下载")
     assertFalse(engine.downloading)
-    AppState.dialog = null
+    AppState.sheet = null
     engine.downloading = true
     engine.dlWhat = "下载"
     engine.dlDone = 312L shl 20
@@ -488,12 +561,18 @@ class LibraryShotTest {
     // 从这里去别的系统、导入：回来替他选上
     AppState.reset(Route.NewSystem)
     page()
+    AppState.draft.cpus = 3
     tap("别的系统")
-    assertEquals(Route.DownloadSystem, AppState.top)
-    tap("导入系统文件")
-    assertEquals(Route.ImportGsi, AppState.top)
-    GsiImportFlow.onDone!!("g9")
+    has(page(), "导入手机上的文件", "填过的都在", "可以下载", "全部可以下载的")
+    Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
+    Importing.began = true
+    Importing.gsiId = "g9"
+    AppState.go(Route.Import)
+    page()
+    tap("用它，回去接着建")
+    assertEquals(listOf(Route.Home, Route.NewSystem), AppState.stack.toList())
     assertEquals("gsi:g9", AppState.draft.system)
+    assertEquals(3, AppState.draft.cpus)
     AppState.reset(Route.NewSystem)
     has(page(), "选的那个系统已经删了，换一个")
     assertTrue(off("创建并开机"))
