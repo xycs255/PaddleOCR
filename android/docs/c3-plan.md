@@ -1209,6 +1209,8 @@ When cohost is on:
 
 ### 0061-um-cohost-kvm-log-ranges (conditional) (~150 lines)
 
+> 2026-12 按停顿的长短（不是按次数）做了，是补丁 0193–0195，见 `cohost.md` 第 19 节：下面第一条做了，记录加到 32768 条；第三条没做。
+
 Not written (0059-60 step): R3's counters stayed under the trigger (full_drops 7 in group 1's whole boot, about 2 a guest minute, 0 in groups 2 and 3; laps 0), and the 0057-58 Android run had full_drops 0. R4 checks again with app_process64.
 
 Written only if the R3 or R4 counters show more than about 10 full drops a minute, or kvm_catch_up costing more than 5%:

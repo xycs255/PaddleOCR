@@ -1,4 +1,4 @@
-"""cut.py <kernel tree> <out dir> [mutation]: the code behind the "cohost: stall " lines (patch 0190), as it is."""
+"""cut.py <kernel tree> <out dir> [mutation]: the code behind the "cohost: stall " lines (patches 0190, 0193), as it is."""
 import sys
 K, O = sys.argv[1:3]; M = sys.argv[3] if len(sys.argv) > 3 else ''
 F = {n: open(K + '/arch/um/' + p).read() for n, p in dict(prof='kernel/cohost_prof.c', time='kernel/time.c',
@@ -28,6 +28,15 @@ MUT = {
  'early_head':    ('prof', '	smp_store_release(&r->head, head + 1);\n	smp_store_release(&cohost_stall_new, 1);\n}', '}'),
  'always_queue':  ('prof', '	if (xchg(&cohost_stall_new, 0))\n', ''),
  'no_say':        ('time', '		cohost_stall_say();\n', '		(void) 0;\n'),
+ # 0193: what the kernel's mappings had to do with it, and who called an atomic
+ 'kvm_none':      ('prof', '	prof_kvm_find(&r->rec[head % STALL_RING].kvm, ns);\n', ''),
+ 'kvm_any_time':  ('prof', 'os_prof_ns(now - c.end) >= ns)', '0)'),
+ 'kvm_shortest':  ('prof', 'c.ticks > to->ticks)', '(!to->ticks || c.ticks < to->ticks))'),
+ 'kvm_all_short': ('prof', '	if (likely(os_prof_ns(ticks) < STALL_NS / 2))\n		return;\n', ''),
+ 'kvm_no_look':   ('prof', 'if (READ_ONCE(k->end) == c.end && ', 'if ('),
+ 'kvm_swapped':   ('prof', '[KVO_FULL] = "full", [KVO_LAP] = "lap"', '[KVO_FULL] = "lap", [KVO_LAP] = "full"'),
+ 'atomic_itself': ('prof', '	if (prof_is_atomic(pc)) {\n', '	if (0) {\n'),
+ 'atomic_end':    ('prof', 'pc < prof_atomics[i].to)', 'pc <= prof_atomics[i].to)'),
  'ran_total':     ('os', '	return prof_ran - was;', '	return prof_ran;'),
  'ran_wall':      ('os', 'CLOCK_THREAD_CPUTIME_ID, &ts);\n	return ts.tv_sec', 'CLOCK_MONOTONIC, &ts);\n	return ts.tv_sec'),
 }
@@ -39,8 +48,9 @@ elif M:
     v, a, b = MUT[M]; assert F[v].count(a) == 1, (M, F[v].count(a)); F[v] = F[v].replace(a, b)
 def cut(n, a, b): s = F[n]; i = s.index(a); return s[i:s.index(b, i + len(a))]
 W = lambda f, *p: open(O + '/' + f, 'w').write('\n'.join(p) + '\n')
-W('types.inc', cut('h', 'enum {\n	PROF_IDLE', 'extern int cohost_prof_on;'), cut('prof', '#define PROF_FNS', '/* the interval that runs'),
+W('types.inc', cut('h', 'enum {\n	PROF_IDLE', 'extern int cohost_prof_on;'), cut('h', 'enum {\n	KVO_NONE', 'extern void cohost_prof_kvm('), cut('prof', '#define PROF_FNS', '/* the interval that runs'),
   cut('prof', '/* what a tick hit */', 'static void prof_add('))
+W('site.inc', cut('prof', '/*\n * libgcc\'s or', '/* stopped behind'), cut('prof', 'static unsigned long prof_site(', 'static void prof_add_fn('))
 W('code.inc', cut('prof', 'static bool cohost_stall_log', '/* time.c, on the CPU'), cut('prof', 'static int prof_hist(', '/*\n * to gets this CPU'))
 W('timer.inc', cut('time', '	evt->event_handler(evt);', '	return IRQ_HANDLED;'))
 W('os.inc', cut('os', 'static unsigned long long pin_cputime(void)', '/*\n * It fails every time'),

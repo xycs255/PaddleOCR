@@ -39,11 +39,15 @@ typedef struct{unsigned long pgd;}pgd_t; typedef struct{pgd_t pgd;}p4d_t; typede
 #define pte_get_bits(p,b) ((p).pte&(b))
 #define pte_set_bits(p,b) ((p).pte|=(b))
 #define pte_clear_bits(p,b) ((p).pte&=~(b))
+#ifndef pte_copy
 #define pte_copy(t,f) ((t).pte=(f).pte)
+#endif
 #define pte_is_zero(p) (!((p).pte&~_PAGE_NEEDSYNC))
 #define pte_set_val(p,phys,prot) (p).pte=(phys|pgprot_val(prot))
+#ifndef READ_ONCE
 #define READ_ONCE(x) (*(volatile __typeof__(x)*)&(x))
 #define WRITE_ONCE(x,v) (*(volatile __typeof__(x)*)&(x)=(v))
+#endif
 #define smp_store_release(p,v) __atomic_store_n(p,v,__ATOMIC_RELEASE)
 #define smp_load_acquire(p) __atomic_load_n(p,__ATOMIC_ACQUIRE)
 static void jitter(void); static void barrier_(void);
@@ -81,6 +85,9 @@ typedef struct{long c;}atomic_long_t; typedef struct{int c;}atomic_t;
 #define NSEC_PER_MSEC 1000000L
 #define CXT(...) do{}while(0)
 #define um_prof_note_max(i,v) do{}while(0)
+#ifndef KVM_TEST	/* tests/kvmlog has the log itself */
+#define cohost_prof_kvm(w,t,e,p,c) do{}while(0)
+#endif
 #define os_prof_clock() 0ULL
 #define os_prof_ns(t) (rnd(500)?0:1000000)	/* now and then a sync has had the lock for long */
 #define printk_deferred_once(...) do{}while(0)

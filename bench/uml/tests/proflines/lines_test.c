@@ -56,7 +56,9 @@ static int cohost_prof_on = 1, prof_live;
 /* ---- the counters: each is a different number */
 static struct um_lazy_stats um_lazy; static struct um_sync_stats um_sync_stats; static struct um_flush_stats um_flush_stats;
 static atomic_long_t um_tlb_mmaps, um_tlb_mm_drops, um_prof_max[UM_PROF_MAXES];
-static unsigned long um_kvm_shootdowns;
+static unsigned long um_kvm_shootdowns, cohost_kvm_logged_pages, kvm_logged;
+static struct cohost_kvm_stat cohost_kvm_stat[2];
+static unsigned long os_cohost_kvm_logged(void) { return kvm_logged; }
 static int um_direct_mode = 2; static bool um_direct_dead; static atomic_long_t um_direct_cnt[UMD_CNTS];
 #define um_direct_live() (!um_direct_dead)
 static long flt[UM_FLT_KINDS][3];
@@ -113,7 +115,8 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < (int) (sizeof(um_lazy) / sizeof(long)); i++) ((long *) &um_lazy)[i] = NEXT;
 	for (i = 0; i < (int) (sizeof(um_sync_stats) / sizeof(long)); i++) ((long *) &um_sync_stats)[i] = NEXT;
 	for (i = 0; i < (int) (sizeof(um_flush_stats) / sizeof(long)); i++) ((long *) &um_flush_stats)[i] = NEXT;
-	um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT;
+	um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT; kvm_logged = NEXT; cohost_kvm_logged_pages = NEXT;
+	for (i = 0; i < 2; i++) for (j = 0; j < KVS_CNTS; j++) cohost_kvm_stat[i].cnt[j] = NEXT;
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
 	for (i = 0; i < UMD_CNTS; i++) um_direct_cnt[i].c = NEXT;
 	for (i = 0; i < 5; i++) node[i] = NEXT;
@@ -143,6 +146,9 @@ static void lines(void)
 		for (i = 0; i < UM_PROF_CNTS; i++) if (i >= UM_PTL_TICKS0 && i <= UM_PTL_TICKS_LAST) v[i] = first[i] + (200 + i) * 1000000L;
 		v[UM_MAPF_TICKS] = first[UM_MAPF_TICKS] + 777 * 1000000L; v[UM_KSYNC_TICKS] = first[UM_KSYNC_TICKS] + 888 * 1000000L;
 		um_prof_max[UM_MAPF_MAX].c = 54321000; um_prof_max[UM_KSYNC_MAX].c = 65432000;
+		for (i = 0; i < 2; i++) { cohost_kvm_stat[i].max = 54322000 + i * 1000; cohost_kvm_stat[i].wait_max = 65433000 + i * 1000;
+			v[PROF_KVM + i * KVS_CNTS + KVS_TICKS] = first[PROF_KVM + i * KVS_CNTS + KVS_TICKS] + (6000 + i) * 1000000L;
+			v[PROF_KVM + i * KVS_CNTS + KVS_WAIT_TICKS] = first[PROF_KVM + i * KVS_CNTS + KVS_WAIT_TICKS] + (6100 + i) * 1000000L; }
 		for (i = 5; i < NODE_STATS; i++) node[i] = (i * 100) << 8;
 		zst[0] = 321 << 8; zst[1] = 17 << 8;
 		zones[0].per_cpu_pageset = pcps[0]; zones[1].per_cpu_pageset = pcps[1];
@@ -156,7 +162,7 @@ static void lines(void)
 		prof_put_cnt(&t, v, "waits", true);
 		while (t.n < 9) prof_section(&t, "x", 1);
 		prof_put_more(&t, v, 0);
-		if (t.n != 14 + HAS_DIRECT) die("%d lines", t.n);
+		if (t.n != 15 + HAS_DIRECT) die("%d lines", t.n);
 		for (i = 7; i < t.n; i++) {
 			n = strlen(t.line[i]);
 			if (!k || getenv("SHOW")) printf("%3d %s\n", n, t.line[i]);
@@ -167,7 +173,7 @@ static void lines(void)
 		/* with "sched" and "pin" of another patch behind them there is room for all three */
 		prof_section(&t, "sched", 1); prof_section(&t, "pin", 1);
 		static const char *const last[] = { "mem2 mb ", "sched", "pin" };
-		for (i = 0; i < 3; i++) if (strncmp(t.line[13 + HAS_DIRECT + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[13 + HAS_DIRECT + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
+		for (i = 0; i < 3; i++) if (strncmp(t.line[14 + HAS_DIRECT + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[14 + HAS_DIRECT + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
 		if (SECTIONS > PROF_LINES) die("%d sections, room for %d", SECTIONS, PROF_LINES);
 		if (HAS_SCHED != HAS_PIN || HAS_SCHED != HAS_SCHED_OR_PIN) die("sched or pin is there, but not in the report");
 		/* nothing is left out, each since the last report */
@@ -181,6 +187,10 @@ static void lines(void)
 		/* not in it: why not, "yes"; the time is there in ms; what was checked is in /proc/cohost only */
 		v[PROF_DIRECT + UMD_NO + UMD_YES] = v[PROF_DIRECT + UMD_WAIT_US] = v[PROF_DIRECT + UMD_CHECKED] = v[PROF_DIRECT + UMD_COMPARED] = v[PROF_FLT];
 #endif
+		/* the times are there in ms; the borrowers map nothing again, they start with nothing */
+		for (i = 0; i < 2; i++) { if (!has(&t, 6000 + i) || !has(&t, 6100 + i) || !has(&t, 54322 + i) || !has(&t, 65433 + i)) die("kvm: a time");
+			v[PROF_KVM + i * KVS_CNTS + KVS_TICKS] = v[PROF_KVM + i * KVS_CNTS + KVS_WAIT_TICKS] = v[PROF_FLT]; }
+		v[PROF_KVM + KVS_CNTS + KVS_PAGES] = v[PROF_FLT];
 		for (i = PROF_FLT; i < PROF_CNTS; i++) if (!has(&t, v[i])) die("counter %d (%ld) is not in it", i, v[i]);
 		if (v[PROF_MMAPS] > 3000000) die("not since the last report");
 		for (i = UM_PTL_WAIT0; i < UM_PTL_TICKS0; i++) if (!has(&t, v[i])) die("wait bucket %d", i - UM_PTL_WAIT0);
@@ -197,10 +207,10 @@ static void lines(void)
 	for (i = 0; i < t.n; i++) { n = strlen(t.line[i]); if (n >= PROF_COLS || strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("a line of %d with long numbers", n);
 		for (const char *p = t.line[i]; *p; p += k ?: 1) { k = strspn(p, "0123456789"); if (k > 6 && k != 13 && k != 16 && k != 19) die("a number is cut off"); }
 		if (t.line[i][n - 1] == '/') die("an item is cut off"); }
-	if (t.n != 5 + HAS_DIRECT) die("%d lines with long numbers", t.n);
+	if (t.n != 6 + HAS_DIRECT) die("%d lines with long numbers", t.n);
 	um_direct_mode = 0; memset(&t, 0, sizeof(t)); prof_put_more(&t, v, 0);
 	for (i = 0; i < t.n; i++) if (strstr(t.line[i], PROF_HEAD "direct")) die("um_direct=0, and it says something");
-	if (t.n != 5) die("%d lines without um_direct", t.n);
+	if (t.n != 6) die("%d lines without um_direct", t.n);
 	/* the phone's log of 4608 MB at 120 s: free 156, file 1428, anon 2002, slab 249, tables 123, and 514 that nothing said */
 	memset(node, 0, sizeof(node)); memset(&t, 0, sizeof(t)); memset(v, 0, sizeof(v));
 	phys = 4608 << 8; ram = 4472 << 8; percpu = 21 << 8; nr_threads = 3478;

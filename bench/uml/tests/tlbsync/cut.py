@@ -93,7 +93,8 @@ o=[re.sub(r'#include.*','',cut(P,'#define _PAGE_PRESENT','#if CONFIG_PGTABLE_LEV
  cut(A,'#define pmd_populate(','/*\n * Allocate and free')]
 open(O+'/hdr.inc','w').write('\n'.join(o))
 open(O+'/ranges.inc','w').write(S)
-b=[cut(t,'struct vm_ops {','static int kern_map('), '#ifdef REAL_HOST', cut(t,'static int kern_map(','/*\n * cohost_fail_map=N'), '#endif',
+OS,PH=map(rd,('include/shared/os.h','include/shared/cohost_prof.h'))
+b=['\n'.join(re.findall(r'#define COHOST_KVM_.*',OS)+['extern int cohost_kvm;']), cut(PH,'enum {\n	KVO_NONE','extern void cohost_prof_kvm('), cut(t,'struct vm_ops {','static int kern_map('), '#ifdef REAL_HOST', cut(t,'static int kern_map(','/*\n * cohost_fail_map=N'), '#endif',
  cut(t,'static int cohost_fail_map;','/*\n * init_mm: other host'),
  '#ifdef REAL_HOST', cut(t,'static int kern_unmap_logged(','/*\n * 0051: the kernel process'), '#endif',
  cut(UA,'pte_t *virt_to_pte(','\n}\n')+'\n}\n',
