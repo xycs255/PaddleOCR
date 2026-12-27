@@ -42,7 +42,6 @@ final class RomFixes {
   /** 按 {@link RomSlot#FEATURES_OFF}、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
   private static final String[][] NAMES = {
       // 先碰到的算，所以具体的要放在同开头的前面
-      {"oplus.software.display.sharpness_switch", "设置里拨一下，画面合成就去等一个我们没有的颜色服务，显示会卡住（照代码看的）"},
       {"oplus.software.radio.virtualmodem_support", "没有虚拟基带。不关的话有个后台每 3 秒找它一次，一直找（真机日志）"},
       {"oplus.software.display.", "显示线程会一直等高通的颜色服务，我们没有，五分钟后整个系统重启"},
       {"oplus.software.radio.", "没有蓝牙，电话进程一建它就碰到空的蓝牙适配器"},

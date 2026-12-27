@@ -408,9 +408,8 @@ public final class RomSlot {
    */
   static final String[] FEATURES_OFF = {
       "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support",
-      // 清晰度开关：设置里拨一下，系统服务就同步去问画面合成（24000），画面合成又去等那个没有的服务。照代码看的，日志里没人拨过。
-      // 不要加 oplus.software.display.colormode_support：设置、SystemUI、护眼都看它
-      "oplus.software.display.sharpness_switch",
+      // 不要加 oplus.software.display.colormode_support：设置、SystemUI、护眼都看它。也不用加 sharpness_switch：它只藏掉设置里的开关，
+      // 系统服务每次开机照样把清晰度交给画面合成，那边记下就回，不等（v159 日志 19:56:22.263）
       // 手机之间用蓝牙直接通话。我们没有蓝牙，电话进程一建它就碰到空的蓝牙适配器，剩下半个对象
       "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support",
       // 虚拟基带：com.oplus.subsys 里的 DmtpClient 每 3 秒找一次 IDmtpService，没有次数上限；它只看这个特性，为假就不建线程。那个包不能停，别人在等它

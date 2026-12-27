@@ -40,11 +40,11 @@ public class RomPropsTest {
     return b.toString();
   }
 
-  /** v165 加的：两个要关的功能；减负时两种少写的日志 */
-  private static final String[] V165 = {"display.sharpness_switch", "radio.virtualmodem_support"}, V165_LEAN = {"prop log.tag.CompositionEngine=W", "prop log.tag.PerformanceManager=S"};
+  /** v166 加的：一个要关的功能；减负时两种少写的日志 */
+  private static final String[] V166 = {"radio.virtualmodem_support"}, V166_LEAN = {"prop log.tag.CompositionEngine=W", "prop log.tag.PerformanceManager=S"};
 
   /**
-   * 一加 13 的开机清单，去掉 {@link #V165}、{@link #V165_LEAN} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
+   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
    * 以后有意改了清单（{@link RomSlot#PROPS} 之类），加的写进那两张单子；没打算改却不过，就是改坏了
    */
   @Test
@@ -55,12 +55,12 @@ public class RomPropsTest {
       boolean lean = (k & 1) != 0, few = k > 1;
       String old = slot().plan(lean, few), now = slot(CPH2649).plan(lean, few);
       assertEquals(old, now);
-      for (String f : V165) {
+      for (String f : V166) {
         String x = "<unavailable-oplus-feature name=\"oplus.software." + f + "\"/>";
         assertTrue(f, now.contains(x));
         now = now.replace(x, "");
       }
-      for (String p : V165_LEAN) {
+      for (String p : V166_LEAN) {
         assertEquals(p, lean, now.contains("\n" + p + "\n"));
         now = now.replace("\n" + p + "\n", "\n");
       }

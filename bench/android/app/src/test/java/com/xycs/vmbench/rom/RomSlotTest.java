@@ -123,21 +123,20 @@ public class RomSlotTest {
     RomSlot s = slot();
     String on = s.plan(true, true), off = s.plan(false, true);
     for (String p : new String[] {on, off}) {
-      for (String f : new String[] {"display.color_space_support", "display.truecolor_eyes_protection_2.0_enable", "display.game_color_space_support", "display.sharpness_switch", "radio.virtualmodem_support"})
+      for (String f : new String[] {"display.color_space_support", "display.truecolor_eyes_protection_2.0_enable", "display.game_color_space_support", "radio.virtualmodem_support"})
         assertTrue(f, p.contains("<unavailable-oplus-feature name=\"oplus.software." + f + "\"/>"));
-      assertFalse(p, p.contains("colormode_support"));
+      assertFalse(p, p.contains("colormode_support") || p.contains("sharpness_switch"));
       assertTrue(p.split("\n").length <= 256 && p.length() <= 64 << 10);
     }
     for (String l : new String[] {"\nprop log.tag.CompositionEngine=W\n", "\nprop log.tag.PerformanceManager=S\n"}) assertTrue(l, on.contains(l) && !off.contains(l));
     int n = 0;
     for (RomFix x : s.fixes(true, true)) {
       assertNotEquals(x.key, "没有写来由", x.why);
-      if (!x.key.matches(".*(virtualmodem_support|sharpness_switch)|log\\.tag\\..*")) continue;
+      if (!x.key.matches(".*virtualmodem_support|log\\.tag\\..*")) continue;
       n++;
       assertFalse(x.why, x.why.contains("蓝牙"));
-      assertEquals(x.why, x.key.contains("sharpness"), x.why.contains("照代码看的"));
     }
-    assertEquals(4, n);
+    assertEquals(3, n);
   }
 
   /** 一加那份的三栏：我们缺的分别落在该在的地方，照样能导入 */
