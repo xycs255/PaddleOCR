@@ -217,6 +217,127 @@ public class RomTrialEngineTest {
     assertTrue(boots()[0], (boots()[0] + " ").contains(want));
   }
 
+  private static final String[] THREE = {PhoneVsync.ARG + "1", "um_bpf_jit=1", "vmbatt="};
+
+  /** 三样开关都打开（v169 以前打开了也没带） */
+  private void three(boolean cohost) {
+    e.setRunMode(cohost ? 1 : 0);
+    RuntimeEnvironment.getApplication().sendStickyBroadcast(new android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).putExtra("level", 50)
+        .putExtra("scale", 100).putExtra("status", 3).putExtra("temperature", 300).putExtra("voltage", 3900));
+    e.store.prefs().edit().putBoolean(PhoneVsync.PREF, true).putString(RunMode.JIT_PREF, "1").putBoolean(GuestDefaults.PREF_BATTERY_DEV, true).commit();
+  }
+
+  private static int with(String boot) {
+    int n = 0;
+    for (String a : THREE) if (boot.contains(" " + a)) n++;
+    return n;
+  }
+
+  /** 厂商系统平常开机：三个开关真的带上，自己那份加速和堆没变，不归通用加速管；自己试、安全模式、测速对比的第二次不带。传感器、相机一直不带 */
+  @Test public void dailyUseHonoursTheSwitches() throws Exception {
+    three(true);
+    e.tune.set(false);
+    c.sensors = DevHub.REAL;
+    c.camera = CamHub.PICTURE;
+    c.save();
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertEquals("自己试：" + boots()[0], 0, with(boots()[0]));
+    e.shutdown();
+    off();
+    kernel(UP + "fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    String b = boots()[0];
+    List<String> w = java.util.Arrays.asList(b.split(" "));
+    assertEquals(b, 3, with(b));
+    assertTrue(b, w.containsAll(RunMode.TUNE_ARGS) && w.contains(RunMode.TUNE_PARK) && w.contains("androidboot.dalvik.vm.heapsize=512m"));
+    assertFalse(b, b.contains("vm.prop.dalvik") || b.contains("sysctl.vm") || b.contains(" vm.bg="));
+    assertFalse(b, b.contains("vm.sensors") || b.contains("vm.camera"));
+    assertFalse("重启了也不会有，不说要重启", e.sensorsStale(c) || e.cameraStale(c));
+    e.shutdown();
+    off();
+    // 对比的第二次
+    PerfCompare.Plan p = new PerfCompare.Plan();
+    p.step = 2;
+    p.restore = 1;
+    p.at = System.currentTimeMillis();
+    e.store.prefs().edit().putString("perfPlan", p.toText()).commit();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertEquals(boots()[0], 0, with(boots()[0]));
+    assertTrue("厂商系统一直带的那几样照带", java.util.Arrays.asList(boots()[0].split(" ")).containsAll(RunMode.TUNE_ARGS));
+    assertTrue("不是它们的错", e.extras.allowed());
+    e.store.prefs().edit().remove("perfPlan").commit();
+    three(false);
+    e.start(c);
+    off();
+    assertEquals("安全模式和 v169 一样", 0, with(boots()[boots().length - 1]));
+  }
+
+  /** 升级以后头一次带上、没开到桌面：马上不带它们再开一次，说清楚是哪几样，别的加速不跟着记；用户再动一次开关才重新试 */
+  @Test public void theFirstFailureDropsTheSwitches() throws Exception {
+    three(true);
+    e.boost.set(1);
+    kernel(UP + "case \"$*\" in *um_bpf_jit*) exit 3;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("自己再开一次就到了", () -> boots().length == 2 && e.booted());
+    assertEquals(3, with(boots()[0]));
+    assertEquals(boots()[1], 0, with(boots()[1]));
+    assertTrue(boots()[1], boots()[1].contains("cohost_pin=1"));
+    String say = "厂商系统带着「" + PhoneVsync.TITLE + "」、「" + RunMode.JIT_TITLE + "」、「" + GuestDefaults.BATTERY_TITLE + "」头一次带着就没开好";
+    assertTrue(e.extras.note(), e.extras.note().contains(say) && e.extras.note().contains("原版系统照旧"));
+    e.shutdown();
+    off();
+    assertTrue(e.digestNow(c), e.digestNow(c).contains(MakerExtras.TAG + say));
+    assertEquals("用户的开关不动", "1", e.store.prefs().getString(RunMode.JIT_PREF, ""));
+    assertEquals(0, e.store.prefs().getInt("makerBoostBad", 0));
+    e.start(c);
+    until("以后也不带", () -> boots().length == 3 && e.booted());
+    assertEquals(0, with(boots()[2]));
+    e.shutdown();
+    off();
+    e.extras.forget();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertEquals("重新试：还不行又放下，再开的那次也没开成，照平常的规矩停下", 2, boots().length);
+    assertTrue(with(boots()[0]) == 3 && with(boots()[1]) == 0);
+    assertEquals("这次才轮到别的", 1, e.store.prefs().getInt("makerBoostBad", 0));
+  }
+
+  /** 带着到过桌面的：碰巧失败一次不算，照平常停下；连着两次才放下。App 整个没了也数 */
+  @Test public void provenSwitchesNeedTwoFailures() throws Exception {
+    three(true);
+    kernel(UP + "[ $n = 1 ] || exit 3; fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    e.shutdown();
+    off();
+    e.start(c);
+    off();
+    assertEquals("不自动再开", 2, boots().length);
+    assertTrue(e.extras.allowed());
+    e.start(c);
+    off();
+    assertEquals("第二次：不带它们再开一次", 4, boots().length);
+    assertTrue(with(boots()[2]) == 3 && with(boots()[3]) == 0);
+    // 到过桌面以后 App 没了一次：接着数
+    e.extras.forget();
+    e.store.prefs().edit().putInt("makerExtrasBooting", 7).putBoolean("makerExtrasFirst", false).commit();
+    open();
+    assertTrue(e.extras.allowed());
+    e.store.prefs().edit().putInt("makerExtrasBooting", 7).commit();
+    open();
+    assertFalse(e.extras.allowed());
+    e.extras.forget();
+    e.store.prefs().edit().putInt("makerExtrasBooting", 7).putBoolean("makerExtrasFirst", true).commit();
+    open();
+    assertFalse("没到过桌面的，一次就算", e.extras.allowed());
+  }
+
   /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */
   @Test public void theBuiltInStopsStayOnInDailyUse() throws Exception {
     e.store.prefs().edit().putBoolean(VmEngine.NO_STOPS_PREF, true).commit();
@@ -382,7 +503,7 @@ public class RomTrialEngineTest {
     assertEquals(2, boots().length);
     for (String s : boots()) {
       for (String a : new String[] {"cohost_pin", "um_mem_flow", "zram", "cohost_svc", "um_tlb_batch"}) assertFalse(a + "：" + s, s.contains(a));
-      assertTrue("平常就带的照带", s.contains("cohost=all") && java.util.Arrays.asList(s.split(" ")).containsAll(RunMode.MAKER_ARGS));
+      assertTrue("平常就带的照带", s.contains("cohost=all") && java.util.Arrays.asList(s.split(" ")).containsAll(RunMode.TUNE_ARGS));
     }
     assertEquals(5, e.boost.level());
     assertNull(e.guardNote());

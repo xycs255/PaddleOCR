@@ -251,6 +251,10 @@ static size_t old_props(char *out, size_t sz, size_t used) {
     if (!cmdline_get("androidboot.opengles.version", gl, sizeof gl)) return used;
     w = snprintf(out + used, sz - used, "ro.kernel.qemu.opengles.version=%s\n", gl);
     if (w > 0 && (size_t)w < sz - used) used += w;
+    // init.ranchu.rc 在 on boot 把 Java 堆压成 192m，再听这个的（12 起听 ro.boot.dalvik.vm.heapsize，androidboot 直接变过去）
+    if (!cmdline_get("androidboot.dalvik.vm.heapsize", gl, sizeof gl)) return used;
+    w = snprintf(out + used, sz - used, "ro.kernel.qemu.dalvik.vm.heapsize=%s\n", gl);
+    if (w > 0 && (size_t)w < sz - used) used += w;
     return used;
 }
 
@@ -1728,6 +1732,41 @@ static const char OLD_FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成）\n"
     "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,formattable\n";
 
+// rc 里 section 那一段（到下一个 on / service / import 为止）有没有 line 这一行，前面的空白不算；同名的段不止一个，都看
+static int rc_has(const char *rc, const char *section, const char *line) {
+    int in = 0;
+    size_t sl = strlen(section), ll = strlen(line);
+    for (const char *p = rc; *p;) {
+        size_t n = strcspn(p, "\n");
+        if (*p != ' ' && *p != '\t' && *p != '#' && n) in = n == sl && !strncmp(p, section, sl);
+        const char *q = p + strspn(p, " \t");
+        if (in && (size_t)(p + n - q) >= ll && !strncmp(q, line, ll) && (q[ll] == '\n' || !q[ll] || q[ll] == ' ' || q[ll] == '\t')) return 1;
+        p += n + (p[n] == '\n');
+    }
+    return 0;
+}
+
+// 原版系统：后台的应用只用前一半的核（vm.bg=1，App 在同址模式里带；厂商系统走 rom_bg()，那边不看它）。做法和 rom_bg() 一样。
+// 安卓 10–17 的 init.rc 都在 on init 里建好这两组、抄成全部的核，以后没有别的地方再写；所以写在 on boot。
+// 先看这个系统的 init.rc 真是这样才加：名字或者时机对不上的不做，只说一声
+static void bg_half(void) {
+    static char rc[256 * 1024];
+    static const char *const NEED[] = { "mkdir /dev/cpuset/background", "copy /dev/cpuset/cpus /dev/cpuset/background/cpus",
+        "mkdir /dev/cpuset/restricted", "copy /dev/cpuset/cpus /dev/cpuset/restricted/cpus" };
+    char v[8] = "", src[128], add[200];
+    int n = ROM_NCPU;
+    if (rom_on) return;
+    if (!cmdline_get("vm.bg", v, sizeof v)) return;
+    if (n < 4 || strcmp(v, "1")) { say("bg cpus=all（%d 个核）", n); return; }
+    snprintf(src, sizeof src, NEWROOT "%s", init_rc());
+    if (slurp(src, rc, sizeof rc) < 0) { say("bg skipped（读不了 init.rc）"); return; }
+    for (size_t i = 0; i < sizeof NEED / sizeof *NEED; i++)
+        if (!rc_has(rc, "on init", NEED[i])) { say("bg skipped（init.rc 里没有 %s）", NEED[i]); return; }
+    int w = snprintf(add, sizeof add, "\non boot\n    write /dev/cpuset/background/cpus 0-%d\n    write /dev/cpuset/restricted/cpus 0-%d\n", n / 2 - 1, n / 2 - 1);
+    append_file(init_rc(), "init-bg.rc", add, w);
+    say("bg cpus=0-%d", n / 2 - 1);
+}
+
 // 分区和 /debug_ramdisk 都挂好以后，把要改的文件换成 tmpfs 里的副本（镜像不改）。离线测试 old-test.sh 直接调它
 static void setup_root(int turnip) {
     static char props[256 * 1024];
@@ -1850,6 +1889,7 @@ static void setup_root(int turnip) {
         libui_patch();
         swcodec_ui_rc();
     }
+    bg_half();
 }
 
 #include "sel.h"   // SELinux 严格模式 vm.selinux=strict

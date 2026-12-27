@@ -180,6 +180,163 @@ public class RecoveryEngineTest {
     assertNull(e.recoveryWay(c));
   }
 
+  // ---- 通用加速：原版系统用同址模式开时带的 ----
+
+  private static final String[] HEAP4 = {"androidboot.dalvik.vm.heapsize=512m", "vm.prop.dalvik.vm.heapsize=512m", "vm.prop.dalvik.vm.heapstartsize=8m", "vm.prop.dalvik.vm.heapgrowthlimit=192m",
+      "vm.prop.dalvik.vm.heaptargetutilization=0.6", "vm.prop.dalvik.vm.heapminfree=8m", "vm.prop.dalvik.vm.heapmaxfree=16m"};
+
+  private static java.util.List<String> words(String b) {
+    return java.util.Arrays.asList(b.trim().split(" "));
+  }
+
+  /** 五个内核参数、内存水位、后台一半的核都带着 */
+  private static boolean tuned(String b) {
+    return words(b).containsAll(RunMode.TUNE_ARGS) && words(b).containsAll(java.util.Arrays.asList(RunMode.TUNE_PARK, CommonTune.WATERMARK, CommonTune.BG));
+  }
+
+  /** 一个都没有 */
+  private static boolean plain(String b) {
+    for (String w : words(b)) {
+      if (w.contains("dalvik") || w.startsWith("vm.bg") || w.startsWith("sysctl.") || w.startsWith("cohost_park_us") || RunMode.TUNE_ARGS.stream().anyMatch(a -> RunMode.argKey(a).equals(RunMode.argKey(w)))) return false;
+    }
+    return true;
+  }
+
+  private void memory(int mb) throws Exception {
+    c.memMb = mb;
+    c.save();
+  }
+
+  @Test public void stockSystemsGetTheCommonTuneInSameAddressMode() throws Exception {
+    e.setRunMode(1);
+    memory(4096);
+    kernelIs(DESK + "exit 0");
+    boot();
+    String[] b = boots();
+    assertTrue(b[0], tuned(b[0]) && words(b[0]).containsAll(java.util.Arrays.asList(HEAP4)));
+    assertTrue(log(), log().contains("通用加速：带着。Java 堆用 AOSP 给 4 GB 手机的那组（虚拟机内存 4096 MB）"));
+    assertTrue("还在试的一样都不带", !b[0].contains("cohost_pin") && !b[0].contains("zram") && !b[0].contains("um_mem_flow"));
+    memory(6144);
+    boot();
+    assertTrue(boots()[1], words(boots()[1]).containsAll(java.util.Arrays.asList("vm.prop.dalvik.vm.heapstartsize=16m", "vm.prop.dalvik.vm.heapgrowthlimit=256m", "vm.prop.dalvik.vm.heapmaxfree=32m")));
+    memory(2048);
+    boot();
+    assertTrue("内存小的用系统自带的堆", tuned(boots()[2]) && !boots()[2].contains("dalvik"));
+    // 自己写了的听自己的：堆是整组，别的一个管一个
+    memory(4096);
+    put("extraArgs", "vm.prop.dalvik.vm.heapmaxfree=4m vm.bg=0 cohost_park_us=80");
+    boot();
+    java.util.List<String> w = words(boots()[3]);
+    assertTrue(boots()[3], w.containsAll(RunMode.TUNE_ARGS) && w.containsAll(java.util.Arrays.asList("vm.bg=0", "cohost_park_us=80", CommonTune.WATERMARK)));
+    assertFalse(boots()[3], w.contains("vm.bg=1") || w.contains("cohost_park_us=0") || boots()[3].contains("heapminfree") || boots()[3].contains("androidboot.dalvik"));
+    // 用户自己开的「少睡多等」不换
+    put("extraArgs", "", "accelWait", true);
+    boot();
+    assertTrue(boots()[4], words(boots()[4]).contains("cohost_park_us=150") && !words(boots()[4]).contains("cohost_park_us=0") && words(boots()[4]).containsAll(RunMode.TUNE_ARGS));
+    put("accelWait", false);
+    e.tune.set(false);
+    boot();
+    assertTrue(boots()[5], plain(boots()[5]) && boots()[5].contains("cohost=all"));
+  }
+
+  /** 安全模式：命令行和 v169 一字不差。下面这一串是在 v169 的代码上跑出来的 */
+  @Test public void safeModeIsWordForWordWhatItWas() throws Exception {
+    memory(4096);
+    put(GuestDefaults.PREF_LOCALE, false);
+    kernelIs(DESK + "exit 0");
+    e.setRunMode(0);
+    boot();
+    String s = boots()[0].replace(StoreFixture.files().getPath(), "F").replace(RuntimeEnvironment.getApplication().getApplicationInfo().dataDir, "D").replace(lib.getPath(), "L").replaceAll("lcd_density=\\d+", "lcd_density=N")
+        .replace(RuntimeEnvironment.getApplication().getCacheDir().getPath(), "C").replace(c.id, "ID").replaceAll("(serialno|mac)=[^ ,]+", "$1=X").replaceAll("vm\\.vib=\\S+", "vm.vib=X");
+    assertEquals(SAFE, s);
+    put("commonTune", false);
+    boot();
+    assertEquals("开关开不开都一样", boots()[0], boots()[1]);
+  }
+
+  private static final String SAFE = "mem=4096M ncpus=4 initrd=F/boot-ramdisk.img reboot_exit ubd0rd=F/android14/system.img ubd1rd=F/android14/vendor.img ubd2rd=F/android14/product.img ubd3rd=F/android14/system_ext.img "
+      + "ubd4rd=F/android14/system_dlkm.img ubd5d=F/vms/ID/userdata.img ubd6d=F/vms/ID/init_boot.img vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot androidboot.hardware=ranchu "
+      + "androidboot.selinux=permissive androidboot.logcat=*:S printk.devkmsg=on con=null con0=fd:0,fd:1 hostfs=F/vmshare seccomp=on vm.prop.ro.sf.lcd_density=N vm.prop.qemu.hw.mainkeys=0 cohost_watchdog=30";
+
+  /** 原版开不成：原样、不带同址加速（通用加速、新加速、压缩内存一起去掉）、安全模式；能开的那种以后都这样开 */
+  @Test public void theCommonTuneIsDroppedWithTheAccelerations() throws Exception {
+    e.setRunMode(1);
+    memory(4096);
+    e.boost.set(MakerBoost.MAX);
+    kernelIs(INIT + "case \"$*\" in *cohost_shoot_skip*) exit 3;; esac; " + DESK + "exit 0");
+    boot();
+    String[] b = boots();
+    assertEquals(3, b.length);
+    assertTrue("厂商系统上选的档，原版没打开就不带", tuned(b[0]) && !b[0].contains("cohost_pin") && !b[0].contains("vm.zram") && tuned(b[1]));
+    assertTrue(b[2], plain(b[2]) && b[2].contains("cohost=all"));
+    assertEquals("不带同址加速", e.recoveryWay(c));
+    assertTrue("开关不动，别的虚拟机照带", e.tune.on() && e.boost.level() == MakerBoost.MAX);
+    boot();
+    assertTrue("记住了", boots().length == 4 && plain(boots()[3]));
+    e.recoveryForget(c);
+    e.boost.setStock(true);
+    boot();
+    b = boots();
+    assertTrue(b[4], tuned(b[4]) && b[4].contains("cohost_pin=1") && b[4].contains("vm.zram=2048") && b[4].contains("um_mem_flow="));
+    assertTrue(b[b.length - 1], plain(b[b.length - 1]) && !b[b.length - 1].contains("cohost_pin") && !b[b.length - 1].contains("zram") && !b[b.length - 1].contains("um_mem_flow"));
+    kernelIs(INIT + "case \"$*\" in *cohost=all*) exit 3;; esac; " + DESK + "exit 0");
+    e.recoveryForget(c);
+    e.boost.setStock(false);
+    boot();
+    b = boots();
+    assertEquals(4, b.length);
+    assertTrue("最后退到安全模式", !b[3].contains("cohost=") && plain(b[3]));
+    assertTrue("没开到桌面归自动恢复，不自己关", e.tune.on());
+  }
+
+  /** 到了桌面内核却出错停：连着两次就关掉通用加速；用户开着同址加速时先怪那些 */
+  @Test public void crashesAfterTheDesktopTurnTheTuneOffLast() throws Exception {
+    e.setRunMode(1);
+    String crash = "[ $n -gt 9 ] && exit 0; " + DESK + "sleep 1; echo 'Kernel panic - not syncing: z'; exit 134";
+    put("accelSvc", true);
+    kernelIs("[ $n -gt 1 ] && exit 0; " + DESK + "sleep 1; echo 'Kernel panic - not syncing: z'; exit 134");
+    boot();
+    assertTrue("怪同址加速", !store.prefs().getBoolean("accelSvc", true) && e.tune.on());
+    kernelIs(crash);
+    boot();
+    assertTrue(e.tune.on());
+    boot();
+    assertFalse(log(), e.tune.on());
+    assertTrue(e.tune.desc(), e.tune.desc().contains("连着 2 次没开好（这次开着时内核出错停了）"));
+    boot();
+    assertTrue(plain(boots()[boots().length - 1]));
+  }
+
+  /** 测速对比：同址模式的那一边不管是第几次开都带着，安全模式的那一边都不带；实验室开的也一样。对比的第二次不带还在试的开关 */
+  @Test public void bothSidesOfTheComparisonAreWhatTheyAlwaysAre() throws Exception {
+    memory(4096);
+    phoneBattery(50);
+    put(GuestDefaults.PREF_BATTERY_DEV, true, RunMode.JIT_PREF, "1");
+    kernelIs(DESK + "exit 0");
+    e.setRunMode(1);
+    boot();
+    assertTrue("第一次就是平常开机", tuned(boots()[0]) && boots()[0].contains("vmbatt=") && boots()[0].contains("um_bpf_jit=1"));
+    for (int mode : new int[] {1, 0}) {
+      e.setRunMode(mode);
+      PerfCompare.Plan p = new PerfCompare.Plan();
+      p.step = 2;
+      p.restore = mode;
+      p.at = System.currentTimeMillis();
+      put("perfPlan", p.toText());
+      int n = boots().length;
+      boot();
+      String b = boots()[n];
+      assertFalse(b, b.contains("vmbatt=") || b.contains("um_bpf_jit"));
+      assertTrue(b, mode == 1 ? tuned(b) && words(b).containsAll(java.util.Arrays.asList(HEAP4)) : plain(b) && !b.contains("cohost="));
+    }
+    store.prefs().edit().remove("perfPlan").commit();
+    e.setRunMode(1);
+    int n = boots().length;
+    e.startByLab(c);
+    idle();
+    assertTrue(boots()[n], tuned(boots()[n]) && !boots()[n].contains("vmbatt="));
+  }
+
   @Test public void aSelfTestIsTriedOnceWithoutAccelerations() throws Exception {
     Mine m = everythingOn();
     kernelIs("rof bpfloader; exit 99");
@@ -395,16 +552,16 @@ public class RecoveryEngineTest {
     e.setRunMode(1);
     kernelIs(INIT + "case \"$*\" in *cohost=all*) exit 1;; esac; " + DESK + "exit 0");
     boot();
-    assertEquals("原来的、原样再来、安全模式", 3, boots().length);
+    assertEquals("原来的、原样再来、不带同址加速（通用加速）、安全模式", 4, boots().length);
     assertEquals(VmEngine.IDLE, e.level);
-    assertEquals("安全模式", e.recoveryWay(c));
+    assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
     assertEquals("选项没动", 1, e.runMode());
-    assertTrue(e.digestNow(c), e.digestNow(c).contains("到桌面了，用的是：安全模式"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("到桌面了，用的是：不带同址加速、安全模式"));
     open();  // 重开 App 也记得
     boot();
-    assertEquals(4, boots().length);
-    assertFalse(boots()[3].contains("cohost=all"));
-    assertTrue(log(), log().contains("自动恢复：这次开机：安全模式"));
+    assertEquals(5, boots().length);
+    assertFalse(boots()[4].contains("cohost=all"));
+    assertTrue(log(), log().contains("自动恢复：这次开机：不带同址加速、安全模式"));
     // 复制出来的不带；别的虚拟机不受影响
     VmConfig o = store.cloneVm(c, "副本", null);
     assertFalse(new File(o.dir, BootDoctor.Memory.FILE).exists());
@@ -421,7 +578,7 @@ public class RecoveryEngineTest {
     e.recoveryForget(c);
     assertNull(e.recoveryWay(c));
     boot();
-    assertTrue(boots()[4].contains("cohost=all"));
+    assertTrue(boots()[5].contains("cohost=all"));
   }
 
   /** 换了 App 版本或者系统：按原来的方式再试一次；原来的方式又行了就不留记录 */
@@ -430,7 +587,7 @@ public class RecoveryEngineTest {
     for (String[] ch : new String[][] {{"|", "|9"}, {VmConfig.STOCK, "gsi:g1"}}) {
       kernelIs(INIT + "case \"$*\" in *cohost=all*) exit 1;; esac; " + DESK + "exit 0");
       boot();
-      assertEquals("安全模式", e.recoveryWay(c));
+      assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
       JSONObject j = new JSONObject(new String(StoreFixture.all(memory()), StandardCharsets.UTF_8));
       String k = j.getString("key"), old = ch[0].equals("|") ? k.substring(0, k.lastIndexOf('|')) + "|9" + k.substring(k.lastIndexOf('|') + 1) : k.replace(ch[0], ch[1]);
       assertFalse(k.equals(old));
@@ -736,13 +893,13 @@ public class RecoveryEngineTest {
     kernelIs("exit 1");
     for (int i = 0; i < 3; i++) {
       boot();
-      assertEquals("安全模式", e.recoveryWay(c));
+      assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
     }
     kernelIs(DESK + "exit 0");
     boot();
     assertEquals(1, boots().length);
     assertFalse(boots()[0].contains("cohost=all"));
-    assertEquals("安全模式", e.recoveryWay(c));
+    assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
     // 记着的办法真的不行了、原来的又行了：最后会试到，不会一直卡在它上面
     kernelIs(INIT + "case \"$*\" in *cohost=all*) " + DESK + "exit 0;; esac; exit 1");
     boot();
@@ -1072,7 +1229,7 @@ public class RecoveryEngineTest {
   private void learnSafe() throws Exception {
     e.setRunMode(1);
     boot0();
-    assertEquals("安全模式", e.recoveryWay(c));
+    assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
   }
 
   /** 被手机杀掉、开到一半自己关机的：说明不了开机方式，记录一个字都不动 */
@@ -1085,7 +1242,7 @@ public class RecoveryEngineTest {
       assertEquals(end, 1, boots().length);
       assertEquals(VmEngine.ERR, e.level);
       assertArrayEquals(rec, StoreFixture.all(memory()));
-      assertEquals("安全模式", e.recoveryWay(c));
+      assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
     }
   }
 
@@ -1098,15 +1255,15 @@ public class RecoveryEngineTest {
       until("第二次", () -> times() == 2 && (e.running() || !e.busy));
       if (second.startsWith("exec")) e.forceStop();
       idle();
-      assertEquals("安全模式", e.recoveryWay(c));
+      assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
       open();
-      assertEquals("安全模式", e.recoveryWay(c));
-      assertTrue(e.digestNow(c), e.digestNow(c).contains("以前能到桌面的：安全模式"));
+      assertEquals("不带同址加速、安全模式", e.recoveryWay(c));
+      assertTrue(e.digestNow(c), e.digestNow(c).contains("以前能到桌面的：不带同址加速、安全模式"));
     }
     kernelIs(DESK + "exit 0");
     boot();
     assertFalse(boots()[0].contains("cohost=all"));
-    assertTrue(e.digestNow(c), e.digestNow(c).contains("到桌面了，用的是：安全模式"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("到桌面了，用的是：不带同址加速、安全模式"));
   }
 
   // ---- 换的只能是说好的那一样 ----

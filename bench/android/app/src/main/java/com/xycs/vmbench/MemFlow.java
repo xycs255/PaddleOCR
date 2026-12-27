@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 /**
- * 厂商系统：从开机第一秒起，就按手机还剩多少内存让虚拟机一点一点地还（内核补丁「um_mem_flow」）。要不要、要多少由 {@link MemPlan} 定，这里只管跑腿。
+ * 从开机第一秒起，就按手机还剩多少内存让虚拟机一点一点地还（内核补丁「um_mem_flow」）。要不要、要多少由 {@link MemPlan} 定，这里只管跑腿。
  *
  * <p>和 {@link MemGive} 的分别：那个要等安卓开完机、经过虚拟机里的 shell，隔几分钟才来一次；这个写一个文件，虚拟机的内核每半秒看一眼，不经过安卓。
  * 平常它只还空闲的，这时 MemGive 只在后台动，照 v161 的办法丢文件缓存，两边错开（{@link #hush}）；打开 {@link #CACHE_PREF} 才全归它管（{@link #live}），MemGive 不动。
@@ -38,9 +38,9 @@ class MemFlow {
     void log(String msg);
   }
 
-  /** 设置名：开关（默认关，由 {@link MakerBoost} 的第 4 档打开，只管厂商系统）；丢不丢文件缓存（默认关）；请虚拟机关掉它后台的应用（默认关）；连着几次还过以后内核很快就出错停了 */
+  /** 设置名：开关（默认关，由 {@link MakerBoost} 的第 4 档打开）；丢不丢文件缓存（默认关）；请虚拟机关掉它后台的应用（默认关）；连着几次还过以后内核很快就出错停了 */
   static final String PREF = "memFlow", CACHE_PREF = "memFlowCache", TRIM_PREF = "memFlowTrim", BAD_PREF = "memFlowBad";
-  static final String TITLE = "厂商系统：空闲的内存随时还给手机", CACHE_TITLE = "厂商系统：手机内存不够时，也按余量丢文件缓存", TRIM_TITLE = "厂商系统：手机很紧张时先关虚拟机里的后台应用";
+  static final String TITLE = "空闲的内存随时还给手机", CACHE_TITLE = "手机内存不够时，也按余量丢文件缓存", TRIM_TITLE = "手机很紧张时先关虚拟机里的后台应用";
   static final String ARG = "um_mem_flow";
   static final int MAX_BAD = 2;
 

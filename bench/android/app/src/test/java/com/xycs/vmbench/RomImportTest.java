@@ -323,7 +323,7 @@ public class RomImportTest {
     assertTrue(cmd, cmd.contains("vm.prop.ro.sf.lcd_density=" + dpi + " ") && cmd.contains(" androidboot.lcd_density=" + dpi + " "));
     for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m", "um_cpu_policy=4320000", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
     for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
-    for (String a : RunMode.MAKER_ARGS) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
+    for (String a : RunMode.TUNE_ARGS) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
     assertFalse("安全模式里也不让内核听 App 的归还", cmd.contains("um_mem_flow") || cmd.contains("um_erofs_cache"));
     // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());

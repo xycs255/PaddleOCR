@@ -16,7 +16,7 @@ final class GuestDefaults {
    * 「虚拟电池」（开发者选项，默认关）：电量改由内核里的一块电池给（补丁 0125），不用 cmd battery。没在手机上跑过，
    * 而现在的办法已经能显示电量，所以先不默认开；真机试过再改 {@link #BATTERY_DEV_DEF}。只在「电量跟随手机」开着时有用。
    */
-  static final String PREF_BATTERY_DEV = "vmBattery";
+  static final String PREF_BATTERY_DEV = "vmBattery", BATTERY_TITLE = "虚拟电池";
   static final boolean BATTERY_DEV_DEF = false;
 
   private GuestDefaults() {}
@@ -85,6 +85,14 @@ final class GuestDefaults {
       props += propBytes(a);
     }
     return left;
+  }
+
+  /** 几个要在一起才对的：哪一个放不下就都不补，返回 false。已经写了同样的 key 的那个不补，不算放不下 */
+  static boolean addGroup(List<String> want, List<String> cmd, List<String> extra) {
+    List<String> all = new ArrayList<>(cmd);
+    if (!addOptional(want, all, extra).isEmpty()) return false;
+    cmd.addAll(all.subList(cmd.size(), all.size()));
+    return true;
   }
 
   private static int bytes(String s) {

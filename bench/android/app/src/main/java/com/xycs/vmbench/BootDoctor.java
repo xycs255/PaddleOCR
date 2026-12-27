@@ -63,6 +63,13 @@ final class BootDoctor {
   /** 第一次没开成的那次的完整日志（logs 里的文件名）：后面几次多半已经换过东西，要看的是它 */
   String log = "";
   private int boots;
+  /**
+   * 这次能去掉的加速只有默认就开着的通用加速（{@link CommonTune}），没有用户自己打开的。每台原版都带着它，所以：不带它再开的那一次
+   * 不占 MAX 的次数（不然不带 KernelSU、换兼容图形的再加上它，次数就用完了，轮不到安全模式）；系统自检没过也不怪它。
+   */
+  boolean onlyTune;
+  /** 不占次数的那一次，用过是 1 */
+  private int free;
   /** 上一次没开成是只崩过一次就停了的，崩在哪儿（{@link CrashBlame#key}）；不是是空串 */
   private String crashed = "";
   /** 实验室、测速对比开的：要的就是这种开法，不自动换方式再开，也不往记录里写 */
@@ -84,8 +91,11 @@ final class BootDoctor {
   /** 换上最近这一样之前的 off、tried */
   private Set<Remedy> offWas, triedWas;
 
-  /** 按现在的样子只开一次 */
-  boolean once() {
+  /**
+   * 没开成不自动换方式再开。只回答这一件事：厂商系统平常开机也是真的，拿它定「这次带不带某样功能」，厂商系统就永远带不上
+   * （v169 的震动、跟着手机的刷新、编译 bpf 程序、虚拟电池都这么漏过）。那个要问 VmEngine.everyday()。
+   */
+  boolean noRetry() {
     return measured || trial;
   }
 
@@ -153,7 +163,7 @@ final class BootDoctor {
     if (v.kind == BootVerdict.Kind.DATA_ERROR)
       return stop(v, at, v.cause() + "。没有再开，免得更糟。可以恢复快照或备份，或者" + ASK);
     if (reached) {
-      if (boots >= MAX) return new Plan(false, null, v.cause() + "，已经自动重启过 " + MAX + " 次，停下了。" + ASK);
+      if (boots >= MAX) return new Plan(false, null, v.cause() + "，已经自动重启过 " + (MAX + free) + " 次，停下了。" + ASK);
       boots++;
       return new Plan(true, null, v.cause() + "，照原样再开");
     }
@@ -165,7 +175,7 @@ final class BootDoctor {
         return stop(v, at, v.cause() + "，多半是内存不够，或者没停用子进程限制。关掉别的 App 再开");
       case ASKED:
         if (!restart) return new Plan(false, null, v.cause());
-        if (boots >= MAX) return stop(v, at, v.cause() + "，没到桌面就重启了 " + (MAX + 1) + " 次，停下了。" + ASK);
+        if (boots >= MAX) return stop(v, at, v.cause() + "，没到桌面就重启了 " + (MAX + free + 1) + " 次，停下了。" + ASK);
         boots++;
         return new Plan(true, null, v.cause() + "，照原样再开");
       default:
@@ -175,19 +185,19 @@ final class BootDoctor {
     crashed = crash ? v.blame().key : "";
     note(v, at);
     if (v.systemFault()) {
-      Remedy r = once() ? null : faultRemedy(v, on, boots < MAX);
+      Remedy r = noRetry() ? null : faultRemedy(v, on, boots < MAX);
       if (v.blame().memory) resume();
       if (r != null && boots < MAX) return more(v, r);
       String t = tried.isEmpty() ? "" : tried.equals(EnumSet.of(Remedy.AGAIN)) ? "原样再开过一次，还是不行。" : "试过" + String.join("、", names(tried)) + "，还是不行。";
       return new Plan(false, r, v.cause() + "。" + t + faultText(r) + (r == null ? "" : later(r)) + ASK);
     }
     // 只崩过一次，不一定是它弄停的：先原样再开一次看看，什么都不怪；下次崩在别处或者没崩，照样一样样换
-    if (crash && fresh && !once() && boots < MAX) return more(v, Remedy.AGAIN);
-    Remedy r = once() ? null : pick(v, on, at);
+    if (crash && fresh && !noRetry() && boots < MAX) return more(v, Remedy.AGAIN);
+    Remedy r = noRetry() ? null : pick(v, on, at);
     if (r != null && boots < MAX) return more(v, r);
     String t = fresh ? "" : "试过" + String.join("、", names(tried)) + "，还是不行。";
-    if (once()) t += trial ? "厂商的系统还在试，不自动换方式再开。" : "这次是测试开的机，不自动换方式再开。";
-    else if (boots >= MAX) t += "已经自动再开过 " + MAX + " 次，停下了。" + (r != null ? later(r) : "");
+    if (noRetry()) t += trial ? "厂商的系统还在试，不自动换方式再开。" : "这次是测试开的机，不自动换方式再开。";
+    else if (boots >= MAX) t += "已经自动再开过 " + (MAX + free) + " 次，停下了。" + (r != null ? later(r) : "");
     else if (fresh) t = pointless(v) ? "换开机方式没有用，没有再试。" : "没有可换的开机方式。";
     return new Plan(false, r, v.cause() + "。" + t + ASK);
   }
@@ -198,7 +208,8 @@ final class BootDoctor {
 
   private Plan more(BootVerdict v, Remedy r) {
     use(r);
-    boots++;
+    if (r == Remedy.ACCEL && onlyTune) free = 1;
+    else boots++;
     return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
   }
 
@@ -235,15 +246,15 @@ final class BootDoctor {
 
   /** 还开着，但已经看得出开不成了：马上说，虚拟机留着（停不停用户定）。on = 这次带着哪些能不带的 */
   String loopText(BootVerdict v, Set<Remedy> on) {
-    Remedy r = !v.systemFault() || once() ? null : faultRemedy(v, on, false);
+    Remedy r = !v.systemFault() || noRetry() ? null : faultRemedy(v, on, false);
     // 带着直通、还不知道崩在哪儿：查出来是图形的，App 会马上自己换兼容图形重启，先别说没救了
-    boolean looking = !v.blame().known() && on.contains(Remedy.GPU) && !once() && boots < MAX && !tried.contains(Remedy.GPU);
-    return v.cause() + (looking ? "。App 还在查崩在哪儿，过一两分钟还是这样就可以关机了。" : "。再等也开不到桌面，可以关机了。") + (v.systemFault() ? faultText(r) + (r == null ? "" : "关掉再开机时会先用：" + r.title + "。") : once() ? "" : MAYBE) + ASK;
+    boolean looking = !v.blame().known() && on.contains(Remedy.GPU) && !noRetry() && boots < MAX && !tried.contains(Remedy.GPU);
+    return v.cause() + (looking ? "。App 还在查崩在哪儿，过一两分钟还是这样就可以关机了。" : "。再等也开不到桌面，可以关机了。") + (v.systemFault() ? faultText(r) + (r == null ? "" : "关掉再开机时会先用：" + r.title + "。") : noRetry() ? "" : MAYBE) + ASK;
   }
 
   /** 图形的库反复崩、又带着 GPU 直通：换成兼容图形走的是另一套驱动，值得马上重启换一次 */
   boolean gpuFirst(BootVerdict v) {
-    return v.looping() && v.blame().where == CrashBlame.Where.GRAPHICS && !once() && boots < MAX && !tried.contains(Remedy.GPU);
+    return v.looping() && v.blame().where == CrashBlame.Where.GRAPHICS && !noRetry() && boots < MAX && !tried.contains(Remedy.GPU);
   }
 
   /** 开了很久没到桌面、或者反复崩溃，被用户停掉的：不自动再开，只定下次先换哪一样。没有可换的是 null */
@@ -270,7 +281,7 @@ final class BootDoctor {
     if (!v.selfTest()) resume();
     boolean early = at.equals(VmEngine.STAGES[0][1]) || at.equals(VmEngine.STAGES[1][1]);
     for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED || v.kind == BootVerdict.Kind.LOOP && v.ours ? SLOW : early ? EARLY : USUAL)
-      if (!tried.contains(r) && !(r == Remedy.GPU && v.notGpu()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
+      if (!tried.contains(r) && !(r == Remedy.GPU && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
     return null;
   }
 

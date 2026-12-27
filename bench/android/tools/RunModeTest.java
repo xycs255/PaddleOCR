@@ -90,22 +90,22 @@ public final class RunModeTest {
 
     // 厂商系统的几个参数只跟着同址模式走：um_lock_nap_us 在安全模式里也会起作用
     List<String> mk = boot(0, "reboot_exit", "");
-    eq(RunMode.injectMaker(mk, l("")), 0, "安全模式：不带");
+    eq(RunMode.injectTune(mk, l("")), 0, "安全模式：不带");
     eq(mk, "[reboot_exit]", "安全模式的命令行不变");
-    eq(RunMode.injectMaker(boot(1, "reboot_exit", "cohost=off"), l("cohost=off")), 0, "手写 cohost=off：不带");
+    eq(RunMode.injectTune(boot(1, "reboot_exit", "cohost=off"), l("cohost=off")), 0, "手写 cohost=off：不带");
     mk = boot(1, "reboot_exit", "um_lock_nap_us=0");
-    eq(RunMode.injectMaker(mk, l("um_lock_nap_us=0")), 4, "同址模式：写了的那个不补");
+    eq(RunMode.injectTune(mk, l("um_lock_nap_us=0")), 4, "同址模式：写了的那个不补");
     // 交接不原地空转：盖过「少睡多等」的 150，它另外两样不动；手写的最优先
     mk = boot(1, "reboot_exit", "");
     RunMode.injectAccel(k -> k.equals("accelWait"), mk, l(""));
-    eq(RunMode.injectMaker(mk, l("")), 5, "五个都补");
+    eq(RunMode.injectTune(mk, l("")), 5, "五个都补");
     eq(mk.contains("cohost_park_us=0") && !mk.contains("cohost_park_us=150") && mk.contains("um_idle_poll_us=150") && mk.contains("cohost_prewake=1"), true, "只换 cohost_park_us");
     mk = boot(1, "reboot_exit", "cohost_park_us=80");
     RunMode.injectAccel(k -> k.equals("accelWait"), mk, l("cohost_park_us=80"));
-    RunMode.injectMaker(mk, l("cohost_park_us=80"));
+    RunMode.injectTune(mk, l("cohost_park_us=80"));
     eq(mk.contains("cohost_park_us=80") && !mk.contains("cohost_park_us=0") && !mk.contains("cohost_park_us=150"), true, "手写了 cohost_park_us：用手写的");
     mk = boot(1, "reboot_exit", "um_lock_nap_us=0");
-    RunMode.injectMaker(mk, l("um_lock_nap_us=0"));
+    RunMode.injectTune(mk, l("um_lock_nap_us=0"));
     eq(mk.contains("um_lock_nap_us=100"), false, "附加参数优先");
     eq(mk.contains("cohost_shoot_skip=1"), true, "别的照补");
 

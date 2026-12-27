@@ -13,7 +13,7 @@ import androidx.annotation.RequiresApi;
  * 只在 vinit 说补丁打上了、画面正接着的时候问；停了 5 秒内核就退回自己的定时器，所以这边出任何毛病都只是和以前一样。
  */
 final class PhoneVsync {
-  static final String PREF = "vsyncAlign", ARG = "vm.vsync=";
+  static final String PREF = "vsyncAlign", TITLE = "跟着手机的屏幕刷新", ARG = "vm.vsync=";
   private static final String LINE = "vinit: vsync patch ";
   static final long EVERY_MS = 1000;
 

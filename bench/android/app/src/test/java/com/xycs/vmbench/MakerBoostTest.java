@@ -40,7 +40,7 @@ public class MakerBoostTest {
   }
 
   private String boot() {
-    return b.boot(true, cmd(), NONE);
+    return b.boot(true, true, cmd(), NONE);
   }
 
   @Test public void eachStepAddsToTheOneBefore() {
@@ -64,26 +64,49 @@ public class MakerBoostTest {
   @Test public void onlySameAddressMakerSystems() {
     b.set(3);
     List<String> l = cmd();
-    assertNull(b.boot(false, l, NONE));
+    assertNull(b.boot(false, true, l, NONE));
     assertEquals(cmd(), l);
     l = new ArrayList<>(Arrays.asList("mem=1M"));
-    assertNull("安全模式", b.boot(true, l, NONE));
+    assertNull("安全模式", b.boot(true, true, l, NONE));
     assertEquals("[mem=1M]", l.toString());
     l = cmd();
-    assertNull("手写 cohost=off", b.boot(true, l, Arrays.asList("cohost=off")));
+    assertNull("手写 cohost=off", b.boot(true, true, l, Arrays.asList("cohost=off")));
     assertEquals(cmd(), l);
-    assertEquals(MakerBoost.TAG + "第 3 档（cohost_pin=1 binder.wake_here=1 um_mremap_lazy=1 um_file_order=4）", b.boot(true, l, NONE));
+    assertEquals(MakerBoost.TAG + "第 3 档（cohost_pin=1 binder.wake_here=1 um_mremap_lazy=1 um_file_order=4）", b.boot(true, true, l, NONE));
     assertTrue(l.containsAll(MakerBoost.args(3)));
+  }
+
+  /** 原版系统单独一个开关、单独数：它没开好，只关它自己，厂商系统选的那一档不动 */
+  @Test public void stockSystemsAreCountedApart() {
+    b.set(3);
+    assertFalse("以前在厂商系统上选过档的，升级后原版不跟着变", b.stock());
+    b.setStock(true);
+    for (int i = 0; i < 2; i++) {
+      assertTrue(b.boot(b.stock(), false, cmd(), NONE).startsWith(MakerBoost.TAG + "第 3 档"));
+      assertTrue(b.active() && b.now() == 3);
+      if (i == 0) assertNull(b.ended(false, false, false, false));
+    }
+    assertTrue("App 整个没了也算", b.left());
+    String t = new MakerBoost(prefs).killed(false);
+    assertTrue(t, t.contains("原版系统带着第 3 档连着 2 次没开好") && t.contains("厂商系统照旧"));
+    b = new MakerBoost(prefs);
+    assertFalse(b.stock());
+    assertEquals(3, b.level());
+    assertTrue(b.stockDesc(), b.stockDesc().contains("连着 2 次没开好"));
+    assertTrue("每次开机都说一声", b.boot(b.stock(), false, cmd(), NONE).contains("原版系统带着"));
+    assertTrue("厂商系统照带", boot().startsWith(MakerBoost.TAG + "第 3 档"));
+    b.setStock(true);
+    assertFalse(b.stockDesc().contains("没开好"));
   }
 
   @Test public void theUsersOwnComeFirst() {
     b.set(2);
     List<String> l = cmd();
-    String t = b.boot(true, l, Arrays.asList("cohost_pin=2", "cohost_around=0"));
+    String t = b.boot(true, true, l, Arrays.asList("cohost_pin=2", "cohost_around=0"));
     assertFalse(l.toString(), l.contains("cohost_pin=1"));
     assertTrue(t, t.contains("cohost_pin=2 ") && t.contains("第 2 档那一样不起作用"));
     b.set(1);
-    assertFalse(b.boot(true, new ArrayList<>(Arrays.asList("cohost=all")), NONE).contains("不起作用"));
+    assertFalse(b.boot(true, true, new ArrayList<>(Arrays.asList("cohost=all")), NONE).contains("不起作用"));
   }
 
   @Test public void twoBadBootsInARow() {

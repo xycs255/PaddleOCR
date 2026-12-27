@@ -97,7 +97,7 @@ private fun Parts() {
 
 internal val DevPart.about: String get() = when (this) {
   DevPart.Boot -> "内核版本、启动参数、安全模式、虚拟电池"
-  DevPart.Accel -> "配合快速模式用，还有厂商系统的新加速"
+  DevPart.Accel -> "配合快速模式用，还有通用加速、新加速"
   DevPart.Memory -> "系统文件直接映射、多给内存"
   DevPart.Graphics -> "渲染方式、触摸、测流畅度"
   DevPart.Test -> "对比、网络诊断、滑动测试、内核能力"
@@ -142,7 +142,7 @@ fun DevGroupScreen(part: DevPart) {
           }
         }
         if (s.key == "accel") LiveTick { AccelAll() }
-        if (part == DevPart.Memory && s.key == "maker") LiveTick {
+        if (part == DevPart.Memory && s.key == "direct") LiveTick {
           if (engine.boost.level() < MakerBoost.FLOW) FootNote("「${MakerBoost.TITLE}」选到第 ${MakerBoost.FLOW} 档以后，这里会多出两项。")
         }
       }
