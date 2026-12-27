@@ -33,6 +33,7 @@ typedef unsigned long pgoff_t, phys_t; typedef long atomic_t; typedef unsigned v
 #define PMD_SIZE (1UL << 21)
 #define PMD_MASK (~(PMD_SIZE - 1))
 #define SZ_2M (1UL << 21)
+#define SZ_8M (8UL << 20)
 #define SZ_4G (4UL << 30)
 #define NSEC_PER_USEC 1000L
 #define READ_ONCE(x) (*(volatile __typeof__(x) *) &(x))

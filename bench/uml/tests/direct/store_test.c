@@ -3,9 +3,80 @@
  *  store_test fuzz            自己造一份仓库：好的要收；每处改一个字节、截短、加长都不收；
  *                             校验和重新算对、但内容不通的（越界、乱序、重叠的表……）也不收
  *  store_test sample <目录>   App 那边生成的样例：和原镜像、expect.txt 一条一条对
+ * 还有 erofs、ext4 里认镜像、认文件的那几段（fs.inc，真代码）
  */
 #include "mock.h"
 #include "store.inc"
+
+/* ---- erofs、ext4 的挂接 ---- */
+struct bdev { bool ro; }; struct um_direct_mount { int at; };
+struct super_block { unsigned long s_blocksize; int s_blocksize_bits; void *s_fs_info; struct bdev *s_bdev; bool ro; char s_id[8]; const u8 *img; };
+struct erofs_inode { u64 nid; unsigned inode_isize; };
+struct inode { struct super_block *i_sb; unsigned long i_ino; struct erofs_inode e; }; struct file { struct inode *inode; };
+struct vm_area_desc { struct file *file; const void *vm_ops; };
+struct erofs_sb_info { int islotbits, blkszbits, opt; u32 meta_blkaddr; struct um_direct_mount *um_direct; struct { u64 blocks; } dif0; struct { int extra_devices; } *devs, d; };
+struct ext4_sb_info { struct um_direct_mount *s_um_direct; u64 s_es; };
+typedef u64 erofs_off_t, erofs_nid_t; typedef u32 erofs_blk_t;
+struct erofs_buf { void *page; }; struct buffer_head { char *b_data; } bh_;
+#define __EROFS_BUF_INITIALIZER ((struct erofs_buf) { NULL })
+#define EROFS_I(i) (&(i)->e)
+#define EROFS_SB(s) ((struct erofs_sb_info *) (s)->s_fs_info)
+#define EROFS_I_SB(i) EROFS_SB((i)->i_sb)
+#define EXT4_SB(s) ((struct ext4_sb_info *) (s)->s_fs_info)
+#define BIT_ULL(n) (1ULL << (n))
+#define EROFS_DIRENT_NID_METABOX_BIT 63
+#define EROFS_DIRENT_NID_MASK (BIT_ULL(EROFS_DIRENT_NID_METABOX_BIT) - 1)
+#define DAX_ALWAYS 1
+#define test_opt(o, x) (*(o) & (x))
+#define SZ_4K 4096
+#define IS_ERR(p) ((unsigned long) (p) > -4096UL)
+#define PTR_ERR(p) ((long) (p))
+#define file_inode(f) ((f)->inode)
+#define sb_rdonly(s) ((s)->ro)
+#define bdev_read_only(b) ((b)->ro)
+#define ext4_blocks_count(es) (es)
+#define brelse(b) ((void) 0)
+#define um_direct_on() 1
+static const int ext4_file_vm_ops;
+/* 一块放在一页的末尾，后面不许碰：跨块的 inode 要分两次读 */
+static void *block(struct super_block *sb, u64 n)
+{
+	static char *g; if (!g) { g = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(g + 4096, 4096, PROT_NONE); }
+	return memcpy(g, sb->img + n * 4096, 4096);
+}
+static void *erofs_read_metabuf(struct erofs_buf *b, struct super_block *sb, erofs_off_t off, bool metabox) { if (metabox) die("metabox"); return block(sb, off >> 12) + off % 4096; }
+#define erofs_put_metabuf(b) ((void) 0)
+static struct buffer_head *sb_bread(struct super_block *sb, u64 n) { bh_.b_data = block(sb, n); return &bh_; }
+static int prepare_err; static int erofs_file_mmap_prepare(struct vm_area_desc *d) { return prepare_err; }
+static struct { int mounts, mmaps, type; u64 size, ino; u8 id[32]; struct um_direct_mount *m; u32 crc; } seen;
+static struct um_direct_mount *um_direct_mount(int type, const void *first, u64 size, const char *dev) { static struct um_direct_mount m; seen.mounts++; seen.type = type; seen.size = size; sha256(first, 4096, seen.id); return &m; }
+static void um_direct_mmap(struct vm_area_desc *d, struct um_direct_mount *m, u64 ino, int (*crc)(struct inode *, u32 *)) { seen.mmaps++; seen.m = m; seen.ino = ino; if (crc && crc(file_inode(d->file), &seen.crc)) die("inode 的 CRC"); }
+#include "fs.inc"
+
+static void fs_hooks(void)
+{
+	static u8 img[4 * 4096]; u8 id[32]; unsigned i;
+	struct bdev bd = { true }; struct erofs_sb_info si = { .islotbits = 5, .blkszbits = 12, .meta_blkaddr = 1, .dif0.blocks = 4 };
+	struct super_block sb = { 4096, 12, &si, &bd, true, "dm-0", img }; struct ext4_sb_info xi = { NULL, 4 };
+	struct inode in = { .i_sb = &sb, .i_ino = 77 }; struct file f = { &in }; struct vm_area_desc d = { &f };
+
+	si.devs = &si.d; for (i = 0; i < sizeof(img); i++) img[i] = rnd(256); sha256(img, 4096, id);
+	erofs_um_direct_mount(&sb);
+	if (seen.mounts != 1 || !si.um_direct || seen.type != UM_DS_EROFS || seen.size != sizeof(img) || memcmp(seen.id, id, 32)) die("erofs：镜像的身份");
+	si.d.extra_devices = 1; erofs_um_direct_mount(&sb); si.d.extra_devices = 0; si.opt = DAX_ALWAYS; erofs_um_direct_mount(&sb); si.opt = 0; sb.s_blocksize = 1024; erofs_um_direct_mount(&sb); sb.s_blocksize = 4096;
+	if (seen.mounts != 1) die("erofs：不该认的镜像也认了");
+	for (i = 0; i < 255; i++) {	/* 每 128 个里有一个 64 字节的 inode 跨块 */
+		in.e = (struct erofs_inode) { i, i % 3 ? 64 : 32 };
+		if (erofs_um_direct_mmap_prepare(&d) || seen.ino != i || seen.m != si.um_direct) die("erofs：文件的号");
+		if (seen.crc != um_ds_crc(img + 4096 + i * 32, in.e.inode_isize)) die("erofs：nid %u 的 inode 的 CRC", i);
+	}
+	i = seen.mmaps; prepare_err = -EIO; if (erofs_um_direct_mmap_prepare(&d) != -EIO || seen.mmaps != (int) i) die("erofs：mmap 失败了还接管"); prepare_err = 0;
+
+	sb.s_fs_info = &xi; seen.mounts = seen.mmaps = 0;
+	for (i = 0; i < 4; i++) { sb.ro = i & 1; bd.ro = i >> 1; ext4_um_direct_mount(&sb); d.vm_ops = NULL; ext4_mmap(&d, &in); if (d.vm_ops != &ext4_file_vm_ops) die("ext4：vm_ops"); if (seen.mounts != (i == 3) || seen.mmaps != (i == 3)) die("ext4：只有挂载和设备都只读才行（%u）", i); }
+	if (!xi.s_um_direct || seen.type != UM_DS_EXT4 || seen.size != sizeof(img) || memcmp(seen.id, id, 32) || seen.ino != 77 || seen.m != xi.s_um_direct) die("ext4：镜像的身份、文件的号");
+	puts("ok   erofs、ext4：镜像和文件认得对，跨块的 inode 也对");
+}
 
 static u8 *buf; static size_t len;
 static struct um_ds_header *H;
@@ -73,6 +144,7 @@ static void fuzz(void)
 	for (i = 0; i < 1024; i++) { p[i] = 0xd4000001; if (!um_ds_has_svc(p)) die("第 %zu 个字是 svc，没看见", i); p[i] = 0xd4000021; if (um_ds_has_svc(p)) die("svc #1 当成了 svc #0"); p[i] = 0; }
 	((u8 *) p)[2] = 1; ((u8 *) p)[5] = 0xd4; if (um_ds_has_svc(p)) die("没对齐的不算");
 	puts("ok   仓库检查：改字节、截短、内容不通的都不收");
+	fs_hooks();
 }
 
 static u8 *slurp(const char *d, const char *n, size_t *l)
@@ -109,12 +181,15 @@ static void sample(const char *dir)
 		printf("     %s：%s，%s，%u 个文件\n", name, IM[i].name, at == -2 ? "和别的分不清，内核不用" : IM[i].flags & 1 ? "strong" : "weak", IM[i].file_count);
 		strong |= 1 << (IM[i].flags & 1);
 		for (k = IM[i].first_file; k < IM[i].first_file + IM[i].file_count; k++) {
-			if (IM[i].fs_type == 1) {	/* 磁盘上的 inode：fs/erofs/data.c 的 erofs_um_direct_crc() 算的就是它 */
+			if (IM[i].fs_type == 1) {	/* 磁盘上的 inode：自己算一遍，再让 fs/erofs 的真代码算一遍 */
 				u8 *d = img + ((u64) *(u32 *) (img + 1024 + 40) << img[1024 + 12]) + FI[k].ino * 32;
 				unsigned isz = d[0] & 1 ? 64 : 32;
 				u64 fsz = isz == 64 ? *(u64 *) (d + 8) : *(u32 *) (d + 8);
 
 				if (um_ds_crc(d, isz) != FI[k].inode_crc) die("%s 的 nid %llu：inode 的 CRC", name, (unsigned long long) FI[k].ino);
+				struct erofs_sb_info si = { .islotbits = 5, .meta_blkaddr = *(u32 *) (img + 1024 + 40) }; struct super_block sb = { 4096, 12, &si, NULL, true, "", img };
+				struct inode in = { .i_sb = &sb, .e = { FI[k].ino, isz } }; struct file f = { &in }; struct vm_area_desc vd = { &f };
+				if (erofs_um_direct_mmap_prepare(&vd) || seen.ino != FI[k].ino || seen.crc != FI[k].inode_crc) die("%s 的 nid %llu：内核算出来的不一样", name, (unsigned long long) FI[k].ino);
 				if (fsz != FI[k].size) die("%s 的 nid %llu：大小", name, (unsigned long long) FI[k].ino);
 				if (isz == 64) ino64++; else ino32++;
 			}

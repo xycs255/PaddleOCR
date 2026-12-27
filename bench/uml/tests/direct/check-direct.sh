@@ -1,5 +1,6 @@
 #!/bin/bash
-# 只读系统文件由宿主直接映射（um_direct）：仓库文件的检查、缺页取一段、同步和补映射、内核代读、SIGBUS。
+# 只读系统文件由宿主直接映射（um_direct）：仓库文件的检查、缺页取一段、同步和补映射、内核代读、SIGBUS，
+# 还有挂在通用 mm（fork、mprotect、写时复制、get_user_pages、madvise、mincore、回收）、erofs、ext4 和同址代码里的钩子。
 # 用法：KSRC=<内核树> [SAMPLE=<App 生成的样例目录>] [SEEDS=2] [LIST=1] [OUT=<目录>] check-direct.sh
 # 真代码从内核树里拿（cut.py）；再把它一处一处弄坏（cut.py 的 MUT），每一处都要被发现。
 set -u
@@ -13,7 +14,7 @@ build() {	# <目录> <store|map> [优化]
 }
 runs() {	# <目录> <store|map>
 	if [ "$2" = store ]; then "$1/store" fuzz; return; fi
-	local s="edge budget count1 count2 nofa noexec" i
+	local s="edge budget count1 count2 nofa noexec table bus0 bus1 fork wrong:1 wrong:2 wrong:3 wrong:4 wrong:5" i
 	for i in $(seq "$SEEDS"); do s="$s good:$i mode1:$i bad:$i weak:$i stale:$i trunc:$i"; done
 	"$1/map" "$1" $s
 }
