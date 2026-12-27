@@ -418,6 +418,50 @@ public class AppCompileTest {
     assertTrue(a.view().failed.isEmpty());
   }
 
+  /** 正在看哪些没编过的时候点暂停、取消：看完不再动手编 */
+  @Test public void stoppedWhileLooking() throws Exception {
+    for (boolean cancel : new boolean[] {false, true}) {
+      newBoot();
+      clearCalls();
+      AppCompile a = boot();
+      a.start();
+      assertEquals("正在看哪些应用没编过", a.view().line);
+      boolean[] did = {false};
+      io.onTick = () -> {
+        if (did[0] || a.view().state != AppCompile.State.LOOK) return;
+        did[0] = true;
+        if (cancel) a.cancel();
+        else a.pause();
+      };
+      io.budget = 3;
+      go(a);
+      assertTrue(did[0]);
+      assertEquals(Collections.emptyList(), compiled());
+      assertEquals(cancel ? AppCompile.State.STOPPED : AppCompile.State.PAUSED, a.view().state);
+      assertEquals(cancel ? "你取消了，这次开机不再编" : "已暂停，还剩 6 个", a.view().line);
+    }
+  }
+
+  /** 安卓 13：点了暂停也要等正在编的那个编完，这段时间说清楚，编完就只说暂停了 */
+  @Test public void pausingAnOldAndroidSaysItIsStillGoing() throws Exception {
+    kit.put("p.sdk", "33");
+    kit.put("do." + SET, "slow");
+    AppCompile a = boot();
+    a.start();
+    String[] said = {null};
+    io.onTick = () -> {
+      if (said[0] != null || !SET.equals(a.view().now)) return;
+      a.pause();
+      said[0] = a.view().line;
+    };
+    io.budget = 3;
+    go(a);
+    assertEquals("已暂停；正在编的 " + SET + " 停不下来，要等它编完", said[0]);
+    assertEquals(Arrays.asList(HOME, SET), compiled());
+    assertEquals(AppCompile.State.PAUSED, a.view().state);
+    assertEquals("已暂停，还剩 4 个", a.view().line);
+  }
+
   /** 虚拟机内存不够：开始前就不动；编到一半低过线就取消，两次都这样就跳过它 */
   @Test public void lowGuestMemoryStopsIt() throws Exception {
     kit.put("meminfo", "MemAvailable:  600000 kB\n");

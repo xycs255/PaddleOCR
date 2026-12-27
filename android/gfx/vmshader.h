@@ -112,7 +112,9 @@ inline void spent(Times Counts::*what, Clock::time_point from, bool ok) {
     std::lock_guard<std::mutex> l(gLock);
     headLocked();
     (gCounts.*what).add(ms, ok);
-    if (what != &Counts::load) gCounts.who[gfxstream::host::ctxguard::tPuid].add(ms, ok);
+    if (what == &Counts::load) return;
+    const uint64_t puid = gfxstream::host::ctxguard::tPuid;  // 客户机说的，可以乱报：最多记这么多个
+    if (gCounts.who.size() < 4096 || gCounts.who.count(puid)) gCounts.who[puid].add(ms, ok);
 }
 
 // 驱动认哪些格式：要有当前上下文，所以等第一次用到才问。只问一次
@@ -177,9 +179,10 @@ inline void GL_APIENTRY save(GLuint program, GLsizei size, GLsizei* length, GLen
     GLsizei got = 0;  // 客户机可以不要长度
     rSave(program, size, &got, format, binary);
     if (length) *length = got;
+    if (got <= 0) return;  // 没取成的不算
     std::lock_guard<std::mutex> l(gLock);
     headLocked();
-    gCounts.saves++, gCounts.saveBytes += std::max(got, 0);
+    gCounts.saves++, gCounts.saveBytes += got;
 }
 
 // 渲染器初始化完、还没有虚拟机的指令时调一次。truth = 开了 GlProgramBinaryLinkStatus
