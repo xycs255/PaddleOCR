@@ -52,6 +52,7 @@ fun DetailBooting(c: VmConfig, fact: State<VmFact>) {
     item("notes") {
       Column {
         DetailErrNote(c)
+        QuickBackCallout(c)
         RecoveryCallout(c)
       }
     }

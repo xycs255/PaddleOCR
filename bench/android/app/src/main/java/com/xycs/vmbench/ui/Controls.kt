@@ -404,7 +404,7 @@ fun DialogHost() {
   }
   val dismiss = { if (AppState.dialog === d) AppState.dialog = null }
   val onScreenPage = AppState.top is Route.Screen
-  Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+  Dialog(onDismissRequest = { dismiss(); d.onCancel() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
     val dw = (LocalView.current.parent as? DialogWindowProvider)?.window
     val a = remember { Animatable(if (still) 1f else 0f) }
     LaunchedEffect(now == null, still) {
@@ -480,6 +480,10 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
       dismiss()
       d.onConfirm(input)
     }
+    val no = {
+      dismiss()
+      d.onCancel()
+    }
     val yesKind = if (d.danger) PillKind.Danger else PillKind.Primary
     if (d.items != null) {
       PillButton(d.confirm, dismiss, Modifier.fillMaxWidth().then(first), PillKind.Secondary, height = Dim.Button)
@@ -487,7 +491,7 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
       PillButton(d.confirm, yes, Modifier.fillMaxWidth(), yesKind, height = Dim.Button)
       Spacer(Modifier.height(12.dp))
       Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        PillButton(d.cancel ?: "取消", dismiss, Modifier.weight(1f).then(first), PillKind.Secondary, height = Dim.Button)
+        PillButton(d.cancel ?: "取消", no, Modifier.weight(1f).then(first), PillKind.Secondary, height = Dim.Button)
         PillButton(d.extra, {
           dismiss()
           d.onExtra()
@@ -495,7 +499,7 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
       }
     } else {
       Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (d.cancel != null) PillButton(d.cancel, dismiss, Modifier.weight(1f).then(first), PillKind.Secondary, height = Dim.Button)
+        if (d.cancel != null) PillButton(d.cancel, no, Modifier.weight(1f).then(first), PillKind.Secondary, height = Dim.Button)
         PillButton(d.confirm, yes, Modifier.weight(1f).then(if (d.cancel == null) first else Modifier), yesKind, height = Dim.Button)
       }
     }

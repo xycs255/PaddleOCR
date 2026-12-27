@@ -598,6 +598,7 @@ public final class VmEngine {
     boost.killed(innocent || byDirect);
     gpuLeft(gone);
     accelKilled(gone);
+    quickOpen();
     for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
     perfTable = compareText();
     dlDone = store.image.downloaded();
@@ -2498,6 +2499,7 @@ public final class VmEngine {
         bootExtra = noArgs ? "" : d.args;
         bootMode = d.off.contains(BootDoctor.Remedy.SAFE) ? 0 : wantMode;
         if (!RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+")))) store.memSafe(c);
+        if (quickBoot(c, d)) note(BootDoctor.TAG + "第一次用快速模式，开不成会换回安全模式");
         if (!d.off.isEmpty()) note(BootDoctor.TAG + "这次开机：" + String.join("、", BootDoctor.names(d.off)));
         final boolean gpu = gpuPrepare(c, gfxSock != null);
         // 虚拟机里自己点的重启也走到这：换不了渲染器，至少说一声，不然看着像打开了却没用
@@ -3271,7 +3273,7 @@ public final class VmEngine {
 
   /** 还在试的两样，一次只怪一个：带着系统文件直接映射的先怪它（最新），没带的才怪厂商系统的新加速 */
   private void boostEnded(boolean asked, boolean host) {
-    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed, mapped = direct.used();
+    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed || quickBlamed, mapped = direct.used();
     directOff(direct.ended(stage >= DONE, asked, crash, innocent));
     String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped);
     if (t == null) return;
@@ -3302,6 +3304,11 @@ public final class VmEngine {
     if (names == null) return;
     if (x != null && x.innocentBoot()) {  // 划掉的、被清理的、装新版本的：不是加速的错
       store.prefs().edit().remove(ACCEL_BOOT).apply();
+      return;
+    }
+    VmConfig q = quickVm();
+    if (q != null) {  // 正在试快速模式的那台：连快速模式一起换回来
+      quickBack(q, QuickStart.backText("还没开完 App 就没了：" + (x == null || x.raw == null ? "被系统杀掉，或者手机重启了" : x.words)));
       return;
     }
     accelOff();
@@ -3343,6 +3350,8 @@ public final class VmEngine {
     bootTest = test;
     bootMeasured = doctor.measured;
     bootSlow = false;
+    quickGiveUp = null;
+    quickMoving = false;
     loopSaid = "";
     verdict = new BootVerdict();
     trialAt = SystemClock.elapsedRealtime();
@@ -3351,7 +3360,7 @@ public final class VmEngine {
     ui.postDelayed(() -> {
       if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
-      if (selSlow(c, p) || trialing(c) != null) return;
+      if (quickSlow(c, p) || selSlow(c, p) || trialing(c) != null) return;
       note(BootDoctor.TAG + BootDoctor.slowText());
       toast(BootDoctor.slowText());
       if (gg != null && wifi == null) gpuAct(c, gg, gg.slow(), false);  // 带着 Wi-Fi 的先怪 Wi-Fi
@@ -3368,7 +3377,7 @@ public final class VmEngine {
         if (stage >= ZYGOTE_STAGE) crashSoon(c, 2500);  // Java 异常没有别的行能看出来
         loopSay(c, v);
       }
-      if (v.stuck() && !bootTest && trialing(c) == null) {  // 进程还在，等多久都没用：马上说，但不替用户停
+      if (v.stuck() && !quickLoop(c, v) && !bootTest && trialing(c) == null) {  // 进程还在，等多久都没用：马上说，但不替用户停
         note(BootDoctor.TAG + BootDoctor.stuckText(v));
         setStatus("开机失败：" + BootDoctor.stuckText(v), ERR);
       }
@@ -3510,10 +3519,15 @@ public final class VmEngine {
     note(BootDoctor.TAG + t);
     toast(t);
     setStatus(t, WORK);
+    rebootOurs(trialBoot);
+  }
+
+  /** 替用户重启一次：让它自己重启，/data 正常卸掉；30 秒没动静就停掉再开。等的时候自己开到桌面了就不停它（desk = 到了也停） */
+  private void rebootOurs(boolean desk) {
     Process p = vm;
     send("su 0 reboot");
     ui.postDelayed(() -> {
-      if (vm != p || p == null || stage >= DONE && !trialBoot || stopping || shuttingDown || rebootReqAt != 0) return;
+      if (vm != p || p == null || stage >= DONE && !desk || stopping || shuttingDown || rebootReqAt != 0) return;
       post("（30 秒没重启，停掉再开）");
       p.destroy();
     }, 30_000);
@@ -3576,12 +3590,12 @@ public final class VmEngine {
 
   /**
    * 开机少不了的服务反复退出：马上把原因写到状态里，不用等。虚拟机留着，停不停用户定：它自己不会坏得更厉害，留着还能取到崩在哪儿。
-   * 只有一种情况替用户重启：带着 GPU 直通、每次都崩在图形的库里，换成兼容图形走的是另一套驱动。还没到过桌面，没有做了一半的事。
+   * 替用户重启的：第一次用快速模式（{@link #quickLoop}）、SELinux 严格（{@link #selLoop}），还有带着 GPU 直通、每次都崩在图形的库里，换成兼容图形走的是另一套驱动。还没到过桌面，没有做了一半的事。
    */
   private synchronized void loopSay(VmConfig c, BootVerdict v) {
     if (v != verdict || !v.looping() || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0 || v.ours || bootTest) return;
     BootDoctor d = doctor;
-    if (d == null || selLoop(c, v) || trialing(c) != null) return;  // 自己试的由 trialTick 看
+    if (d == null || quickLoop(c, v) || selLoop(c, v) || trialing(c) != null) return;  // 自己试的由 trialTick 看
     if (gpuGuard != null && d.gpuFirst(v)) {
       v.ours = true;
       String t = v.cause() + "。这就重启一次：" + BootDoctor.Remedy.GPU.title;
@@ -3589,13 +3603,7 @@ public final class VmEngine {
       toast(t);
       setStatus(t, WORK);
       failedGone();
-      Process p = vm;
-      send("su 0 reboot");  // 让它自己重启，/data 正常卸掉
-      ui.postDelayed(() -> {
-        if (vm != p || p == null || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0) return;  // 等的时候自己开到桌面了就不停它
-        post("（30 秒没重启，停掉再开）");
-        p.destroy();
-      }, 30_000);
+      rebootOurs(false);
       return;
     }
     String t = wifi != null && (v.blame().known() || gpuGuard == null) && wifiSuspect(v)
@@ -3630,7 +3638,7 @@ public final class VmEngine {
    * 由 {@link GpuGuard} 记下来，一次只怪一样。asked = 用户让它停 / 重启的：不算没成，也不用什么办法。
    */
   private void guardEnded(VmConfig c, boolean asked) {
-    selBlamed = wifiBlamed = false;
+    selBlamed = wifiBlamed = quickBlamed = false;
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
@@ -3649,16 +3657,22 @@ public final class VmEngine {
     if (asked) v.ours = true;
     Tombstones.Record cr = c.id.equals(crashVm) ? crashes : null;
     if (!reached && cr != null && cr.found != null) v.crashes(cr.found);
-    v.end(lastExit, stage, bootSlow && (asked || selGaveUp()));
+    v.end(lastExit, stage, bootSlow && (asked || selGaveUp() || quickGiveUp != null));
     if (bootTest) v.kind = BootVerdict.Kind.ASKED;  // 测完就关机，没到桌面是对的
     String at = STAGES[stage][1];
     BootDoctor.Plan pl = null;
     // 要解开整个 ramdisk 才知道，没到桌面时才看
     if (!reached && !d.off.contains(BootDoctor.Remedy.RAMDISK) && BootLoader.patchedFamily(c.dir) != null) bootOn.add(BootDoctor.Remedy.RAMDISK);
-    BootDoctor.Plan se = selEnded(c, v, reached, asked);  // 严格模式先退回宽容：不算自动恢复的次数，也不怪别的
-    selBlamed = se != null && !reached;
-    BootDoctor.Plan air = wifiEnded(c, d, v, reached, asked, gg != null && gg.failed());  // 然后是 Wi-Fi，规矩一样
-    if (se == null) se = air;
+    BootDoctor.Plan se = quickEnded(c, d, v, reached, restart, asked, at);  // 第一次用快速模式的：先换回安全模式，别的都不怪
+    if (se != null) {
+      wifiRan = null;
+      wifiSkipped = false;
+    } else {
+      se = selEnded(c, v, reached, asked);  // 严格模式先退回宽容：不算自动恢复的次数，也不怪别的
+      selBlamed = se != null && !reached;
+      BootDoctor.Plan air = wifiEnded(c, d, v, reached, asked, gg != null && gg.failed());  // 然后是 Wi-Fi，规矩一样
+      if (se == null) se = air;
+    }
     if (asked) {
       if (se == null && (bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
@@ -3677,6 +3691,7 @@ public final class VmEngine {
       toast("「" + c.name + "」" + pl.text);
     } else if (!bootTest || restart) {
       pl = d.next(v, reached, restart, bootOn, at);
+      if (!pl.again && !reached && restart && v.kind == BootVerdict.Kind.ASKED && quickBoot(c, d)) pl = quickAgain(c, d, QuickStart.backText(v.cause()));  // 一直自己重启，次数用完了
       // 系统文件直接映射、新加速开着就先怪它们（boostEnded）
       boolean plain = v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED && v.kind != BootVerdict.Kind.DATA_ERROR && v.kind != BootVerdict.Kind.WIPE_REQUEST;
       String back = reached || d.measured ? "" : adaptBooted(c, false, plain && !hostKilled && !direct.used() && !boost.active());
@@ -3706,6 +3721,193 @@ public final class VmEngine {
     if (!off.isEmpty()) accelOff();
     if (mapped && direct.guarded(g.why())) off.add(RunMode.DIRECT_TITLE);
     if (!off.isEmpty()) guardSay(c, CohostGuard.accelText(c.name, g.why(), off));
+  }
+
+  // ---- 用快速模式开吗（QuickStart）：第一台建好时问一次；同意了的第一次没开成就换回安全模式 ----
+
+  /** App 自己重启它、好换回安全模式的原因；没有是 null */
+  private volatile String quickGiveUp;
+  /** 刚结束的这次怪的是快速模式：别的都不记 */
+  private boolean quickBlamed;
+  /** 这次开机已经说过「还在往前走」 */
+  private volatile boolean quickMoving;
+
+  private String quickState() {
+    return store.prefs().getString(QuickStart.PREF, null);
+  }
+
+  private void quickSet(String s) {
+    store.prefs().edit().putString(QuickStart.PREF, s).apply();
+  }
+
+  /** 用户自己选过运行方式、打开过加速，或者手写了 cohost= */
+  private boolean quickChosen() {
+    boolean on = store.prefs().contains("runMode") || store.prefs().getBoolean(RunMode.TLB_BATCH_PREF, false);
+    for (RunMode.Accel a : RunMode.ACCEL) on |= store.prefs().getBoolean(a.pref, false);
+    return on || RunMode.policy(Arrays.asList(extraArgs().split("\\s+"))) != null;
+  }
+
+  /** App 刚打开：以前就有虚拟机的，一次也不问 */
+  private void quickOpen() {
+    String was = quickState(), s = QuickStart.atOpen(was, !store.list().isEmpty(), quickChosen());
+    if (s != null && !s.equals(was)) quickSet(s);
+  }
+
+  /** 界面上新建好了一台 */
+  void quickMade(VmConfig c) {
+    String was = quickState(), s = QuickStart.made(was, c.id, store.list().size(), quickChosen());
+    if (!s.equals(was)) quickSet(s);
+  }
+
+  /** 开这台之前要不要先问用不用快速模式 */
+  boolean quickAsk(VmConfig c) {
+    String s = quickState();
+    if (s == null || !QuickStart.asks(s, c.id)) return false;
+    QuickStart.Facts f = new QuickStart.Facts();
+    f.arm64 = QuickStart.arm64();
+    f.limitOff = HostFacts.phantomLimitOff();
+    f.chosen = quickChosen();
+    f.maker = store.isMaker(c);
+    f.gpuPass = c.gpuPass();
+    f.booted = c.lastRun > 0;
+    f.failed = guardNote() != null || recovery(c) != null;
+    return QuickStart.ask(s, c.id, f);
+  }
+
+  /** 用户同意了：快速模式和七项加速一起打开。没开成时一起关（{@link #quickBack}） */
+  void quickYes(VmConfig c) {
+    android.content.SharedPreferences.Editor ed = store.prefs().edit().putInt("runMode", 1).putString(QuickStart.PREF, QuickStart.tryOn(c.id));
+    for (RunMode.Accel a : RunMode.ACCEL) ed.putBoolean(a.pref, true);
+    ed.apply();
+    changed();
+  }
+
+  /** 不用：什么都不改，以后也不问 */
+  void quickNo() {
+    quickSet(QuickStart.NO);
+  }
+
+  /** 用户在设置里自己选了运行方式：照他的，不再问，开不成也不替他换 */
+  void quickSettled() {
+    if (QuickStart.open(quickState())) quickSet(QuickStart.DONE);
+  }
+
+  /** 换回了安全模式，还没看过的那句话；没有是 null。c = 只要这台的，null = 不管哪台 */
+  String quickSay(VmConfig c) {
+    CohostGuard.Note n = QuickStart.BACK.equals(quickState()) ? guardNote() : null;
+    return n == null || c != null && !n.vm.equals(c.id) ? null : n.text;
+  }
+
+  void quickSeen() {
+    if (QuickStart.BACK.equals(quickState())) quickSet(QuickStart.SEEN);
+    changed();
+  }
+
+  /** 正在试快速模式的那台；没有是 null */
+  private VmConfig quickVm() {
+    if (runMode() != 1 || RunMode.policy(Arrays.asList(extraArgs().split("\\s+"))) != null) return null;
+    String s = quickState();
+    if (s != null) for (VmConfig v : store.list()) if (QuickStart.trying(s, v.id)) return v;
+    return null;
+  }
+
+  /** 这次开机是不是在试快速模式：实验室、测速、自检开的不算 */
+  private boolean quickBoot(VmConfig c, BootDoctor d) {
+    VmConfig q = quickVm();
+    return q != null && q.id.equals(c.id) && bootMode == 1 && !bootTest && d != null && !d.once();
+  }
+
+  /** 换回安全模式：只关同意时打开的那些，用户自己已经关掉的本来就是关的 */
+  private void quickBack(VmConfig c, String text) {
+    wantMode = 0;
+    android.content.SharedPreferences.Editor ed = store.prefs().edit().putInt("runMode", 0).remove(ACCEL_BOOT).putString(QuickStart.PREF, QuickStart.BACK)
+        .putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), c.id, text).toText());
+    for (RunMode.Accel a : RunMode.ACCEL) ed.putBoolean(a.pref, false);
+    ed.apply();
+    quickBlamed = true;
+    changed();
+  }
+
+  /** 换回安全模式马上再开。用一个新的 doctor：安全模式的这次要和一直用安全模式的一字不差，再有事也从头数 */
+  private BootDoctor.Plan quickAgain(VmConfig c, BootDoctor d, String text) {
+    quickBack(c, text);
+    BootDoctor n = newDoctor(c);
+    n.ksuSafe = d.ksuSafe;
+    n.bpfSkip = d.bpfSkip;
+    doctor = n;
+    return new BootDoctor.Plan(true, null, text + "，这就再开一次");
+  }
+
+  /** 一次开机结束了。返回接着怎么办；null = 不怪快速模式，照平常的 */
+  private BootDoctor.Plan quickEnded(VmConfig c, BootDoctor d, BootVerdict v, boolean reached, boolean restart, boolean asked, String at) {
+    String gave = quickGiveUp;
+    quickGiveUp = null;
+    if (!quickBoot(c, d)) return null;
+    boolean early = reached && SystemClock.elapsedRealtime() - bootDoneAt < STEADY_MS;
+    QuickStart.After a = QuickStart.after(hostKilled ? BootVerdict.Kind.HOST_KILLED : v.kind, reached, restart, asked, bootSlow || v.stuck() || v.looping(), gave != null, sawPowerDown || lastExit == 0, early);
+    if (a == QuickStart.After.DONE) quickSet(QuickStart.DONE);
+    if (a == QuickStart.After.DONE || a == QuickStart.After.KEEP) return null;
+    String why = gave != null ? gave : v.cause(), text = reached ? QuickStart.brokeText(why) : QuickStart.backText(why);
+    if (a == QuickStart.After.AGAIN) return quickAgain(c, d, text);
+    if (!asked && !reached) {  // 不马上再开的：要说清楚接着该做什么
+      quickBack(c, text);
+      return new BootDoctor.Plan(false, null, d.next(v, false, restart, bootOn, at).text + "。已经换回安全模式");
+    }
+    quickBack(c, text);
+    note(BootDoctor.TAG + text);
+    toast(text);
+    return new BootDoctor.Plan(false, null, text);
+  }
+
+  private boolean quickCanRestart(VmConfig c, BootVerdict v) {
+    return v != null && !v.ours && quickGiveUp == null && quickBoot(c, doctor) && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
+  }
+
+  /** 看得出开不成了（反复崩、停住不动）：替用户重启，换回安全模式。还没到过桌面，没有做了一半的事 */
+  private boolean quickLoop(VmConfig c, BootVerdict v) {
+    if (!quickCanRestart(c, v)) return false;
+    quickRestart(v, v.cause());
+    return true;
+  }
+
+  /** 开了很久没到桌面：停住了就换回安全模式，还在往前走就过一会儿再看，和 {@link #selSlow} 一样 */
+  private boolean quickSlow(VmConfig c, Process p) {
+    BootVerdict v = verdict;
+    if (!quickCanRestart(c, v)) return false;
+    selStep();
+    long left = SelinuxMode.STILL_MS - (SystemClock.elapsedRealtime() - selStageAt);
+    if (left <= 0) {
+      quickRestart(v, SelinuxMode.slowText(STAGES[stage][1]));
+      return true;
+    }
+    if (!quickMoving) {
+      quickMoving = true;
+      note(BootDoctor.TAG + QuickStart.movingText());
+      toast(QuickStart.movingText());
+    }
+    ui.postDelayed(() -> {
+      if (vm == p && verdict == v) quickSlow(c, p);
+    }, left);
+    return true;
+  }
+
+  private void quickRestart(BootVerdict v, String why) {
+    quickGiveUp = why;
+    v.ours = true;
+    String t = "快速模式没开成：" + why + "。这就重启，换回安全模式";
+    note(BootDoctor.TAG + t);
+    toast(t);
+    setStatus(t, WORK);
+    failedGone();
+    rebootOurs(false);
+  }
+
+  /** 到桌面了：好好用了一阵才算开好 */
+  private void quickBooted(VmConfig c) {
+    Process p = vm;
+    if (quickBoot(c, doctor)) ui.postDelayed(() -> {
+      if (vm == p && p != null && stage >= DONE && quickBoot(c, doctor)) quickSet(QuickStart.DONE);
+    }, STEADY_MS);
   }
 
   // ---- 自动恢复（BootVerdict / BootDoctor）：没到桌面就看原因，少带一样再开一次；能到桌面的办法按虚拟机记着 ----
@@ -5074,6 +5276,7 @@ public final class VmEngine {
           if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
         }
         doctorBooted(c);
+        quickBooted(c);
         crashBegin(c);
         adaptBooted(c, true, false);
         c.bootSec = (int) sec;

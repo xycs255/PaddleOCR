@@ -83,8 +83,9 @@ private fun AccelStart(c: VmConfig) {
     } else AppState.confirm(
       "带着加速开机？",
       (if (e.runMode() == 1) "" else "运行模式会改成同址模式。") + "打开 ${RunMode.ACCEL.size} 项同址加速，然后开「${c.name}」。" +
-        "测试程序都过了，但还没用它们开过安卓：出了问题会自动关掉加速，下次开机不带。", "开机",
+        "测试程序都过了，但一起开着跑安卓只在一加 13（骁龙 8 Elite）上试过：出了问题会自动关掉加速，下次开机不带。", "开机",
     ) {
+      e.quickSettled()
       e.setRunMode(1)
       e.setAccel(true, RunMode.ACCEL.map { it.pref })
       e.clearGuard(c)

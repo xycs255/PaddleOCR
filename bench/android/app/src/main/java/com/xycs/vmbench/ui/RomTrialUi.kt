@@ -71,6 +71,7 @@ internal fun startOnOpen(c: VmConfig) {
   if (next != null) store.prefs().edit().remove(TRIAL_NEXT).apply()
   if (next == c.id) engine.trialStart(c)?.let { AppState.alert("现在不能试", it) }
   else if (engine.trialAsk(c)) askTrial(c)
+  else if (engine.quickAsk(c)) askQuick(c)
   else engine.start(c)
 }
 

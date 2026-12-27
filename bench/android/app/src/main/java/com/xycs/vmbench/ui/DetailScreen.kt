@@ -248,6 +248,7 @@ private fun PhoneNotes(c: VmConfig, on: Boolean) {
     JobCard(Modifier.padding(top = 12.dp))
     TrialDoneCard(c, Modifier.padding(top = 12.dp))
     DetailErrNote(c)
+    QuickBackCallout(c)
     RecoveryCallout(c)
     MemHintCard(c, Modifier.padding(top = 12.dp))
     if (!on) PhoneOffNotes(c)

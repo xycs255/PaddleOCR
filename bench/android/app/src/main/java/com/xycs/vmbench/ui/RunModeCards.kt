@@ -31,6 +31,7 @@ internal fun RunModeCards(c: VmConfig?) {
         val sel = if (mode == 1) "快速模式" else "安全模式"
         Callout("这次开机用的是「$boot」，选的「$sel」要等下次开机才生效", Tone.Warn, Ic.Info, CalloutStyle.Box)
       }
+      engine.quickSay(null)?.let { Callout(it, Tone.Neutral, Ic.Info, CalloutStyle.Box) }
       if (c != null && engine.recoverySafe(c)) Callout(recoverySafeText(c), Tone.Warn, Ic.Info, CalloutStyle.Box)
     }
     LimitNote()

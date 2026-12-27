@@ -196,7 +196,10 @@ internal fun createFromDraft(d: Draft = AppState.draft, done: (VmConfig) -> Unit
     }
   }, {
     if (mine) Setup.clearPending()
-    made?.let(done)
+    made?.let {
+      engine.quickMade(it)
+      done(it)
+    }
   }, null)
   if (!began && mine) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
 }
