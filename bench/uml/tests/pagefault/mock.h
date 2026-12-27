@@ -17,6 +17,9 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "../direct/none.h"
+#define direct_run(p, a, e, v) 1
+#define direct_refault(m, v, pg, p, val) 0
 #define PAGE_SHIFT 12
 #define PAGE_SIZE 4096UL
 #define PAGE_MASK (~(PAGE_SIZE - 1))

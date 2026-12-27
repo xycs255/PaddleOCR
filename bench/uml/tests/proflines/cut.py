@@ -1,5 +1,5 @@
 """cut.py <kernel tree> <out dir> [mutation]: the code behind the "cohost: profile" lines that say why, as it is."""
-import re, sys
+import os, re, sys
 K, O = sys.argv[1:3]; M = sys.argv[3] if len(sys.argv) > 3 else ''
 F = {n: open(K + '/arch/um/' + p).read() for n, p in dict(prof='kernel/cohost_prof.c', maps='kernel/maps_count.c',
      mem='os-Linux/mem.c', h='include/asm/cohost.h', tl='include/asm/tlbflush.h', flt='include/asm/um_fault.h').items()}
@@ -10,7 +10,9 @@ MUT = {
  'room_two_slots': ('prof', 'old = cmpxchg(&r->tgid, 0, tgid);', 'old = r->tgid; sched_yield(); r->tgid = old ?: tgid;', 'rooms'),
  'room_off':       ('prof', '	if (!READ_ONCE(cohost_prof_on) || !tgid)\n', '	if (!tgid)\n', 'rooms'),
  'cols':           ('prof', '		if (n < PROF_COLS - t->len) {\n', '		if (1) {\n', 'lines'),
- 'lines':          ('prof', 'PROF_LINES	16', 'PROF_LINES	15', 'lines'),
+ 'lines':          ('prof', 'PROF_LINES	17', 'PROF_LINES	16', 'lines'),
+ 'direct_off':     ('prof', '	if (um_direct_mode) {', '	if (1) {', 'lines'),
+ 'direct_order':   ('prof', 'd[UMD_NO + UMD_SVC], d[UMD_NO + UMD_WEAK]', 'd[UMD_NO + UMD_WEAK], d[UMD_NO + UMD_SVC]', 'lines'),
  'delta':          ('prof', 'i < PROF_CNTS; i++)\n		v[i] -=', 'i < UM_PROF_CNTS; i++)\n		v[i] -=', 'lines'),
  'mem2_stacks':    ('prof', 'stacks = kstack + held;', 'stacks = kstack;', 'lines'),
  'mem2_pcp':       ('prof', 'cpu)->count), 0);', 'cpu)->count), 0) * 0;', 'lines'),
@@ -23,8 +25,9 @@ MUT = {
  'maps_busy_left': ('maps', '	clear_bit_unlock(0, &maps_busy);\n', '	;\n', 'maps'),
  'maps_name':      ('maps', 'strstarts(an->name, "dalvik-")', 'strstarts(an->name, "dalvik")', 'maps'),
  'maps_no_copies':  ('maps', '		c->cow_n++;\n', '', 'maps'),
- 'maps_shm_copies': ('maps', '	if (vma_is_shmem(vma)) {', '	if (0) {', 'maps'),
+ 'maps_shm_copies': ('maps', 'if (vma_is_shmem(vma)) {', 'if (0) {', 'maps'),
  'maps_no_page':    ('maps', '		if (pte_present(val) && pfn_valid(pte_pfn(val)))\n', '', 'maps'),
+ 'maps_direct':    ('maps', '		c->direct_pages += pages;\n', '		c->direct_pages++;\n', 'maps'),
  'maps_batch':     ('mem', '	if (m)\n		fn(arg, at, m);\n', '', 'maps'),
  'maps_carry':     ('mem', '				at[m][0] = at[m][1] = k = 0;\n', '				k = 0;\n', 'maps'),
 }
@@ -39,6 +42,10 @@ top = re.search(r'prof_put_fns\(t, s, b, (\d+)', fmt).group(1)
 n = [re.sub(r'pass \? 1 : 2', '3', x) for x in re.findall(r'\tprof_section\(t, .*?, ([^,]+)\);', F['prof'])]
 W('sum.inc', '#define SECTIONS (%s)' % ' + '.join(top if x == 'lines' else x for x in n), '#define HAS_SCHED %d' % ('prof_put_sched(t, b);' in fmt),
   '#define HAS_PIN %d' % ('prof_put_pin(t);' in fmt), '#define HAS_SCHED_OR_PIN %d' % ('"sched", 1' in F['prof'] or '"pin", 1' in F['prof']))
+# um_direct= has a line of its own and one for the mappings, if this tree has it
+D = K + '/arch/um/include/asm/um_direct.h'
+F['dh'] = open(D).read() if os.path.exists(D) else ''
+W('direct.inc', '#define HAS_DIRECT %d' % bool(F['dh']), *(['#define CONFIG_UML_DIRECT 1', cut('dh', 'enum um_direct_why {', '#ifdef CONFIG_UML_DIRECT')] if F['dh'] else ['enum { UMD_CNTS = 1 };']))
 W('hdr.inc', cut('h', 'enum um_prof_counter {', 'struct um_prof_cnt {'), cut('tl', 'struct um_lazy_stats {', 'extern struct um_lazy_stats'),
   cut('tl', 'struct um_sync_stats {', 'extern struct um_sync_stats'), cut('tl', 'struct um_flush_stats {', 'extern struct um_flush_stats'),
   cut('flt', 'enum um_fault_kind {', '/* in thread_struct'))

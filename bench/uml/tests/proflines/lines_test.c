@@ -45,6 +45,7 @@ typedef struct { long c; } atomic_long_t; typedef struct { int c; } atomic_t;
 #define CATCH_EINTR(e) while ((errno = 0, ((e) < 0)) && errno == EINTR)
 #define CONFIG_VM_EVENT_COUNTERS
 #include "hdr.inc"
+#include "direct.inc"
 static int scnprintf(char *b, int len, const char *f, ...) { va_list ap; int n; va_start(ap, f); n = vsnprintf(b, len, f, ap); va_end(ap); return n < len ? n : len - 1; }
 static void sort(void *b, int n, int size, int (*cmp)(const void *, const void *), void *x) { qsort(b, n, size, cmp); }
 struct task { int tgid; char comm[16]; struct task *group_leader; };
@@ -56,6 +57,8 @@ static int cohost_prof_on = 1, prof_live;
 static struct um_lazy_stats um_lazy; static struct um_sync_stats um_sync_stats; static struct um_flush_stats um_flush_stats;
 static atomic_long_t um_tlb_mmaps, um_tlb_mm_drops, um_prof_max[UM_PROF_MAXES];
 static unsigned long um_kvm_shootdowns;
+static int um_direct_mode = 2; static bool um_direct_dead; static atomic_long_t um_direct_cnt[UMD_CNTS];
+#define um_direct_live() (!um_direct_dead)
 static long flt[UM_FLT_KINDS][3];
 static void um_fault_counts(long v[UM_FLT_KINDS][3]) { memcpy(v, flt, sizeof(flt)); }
 static const char *um_fault_kind_name(int k) { static const char *const n[] = { "ref", "again", "anon", "zero", "cowzero", "cow", "file", "mkwrite", "swap", "bad" }; _Static_assert(sizeof(n) / sizeof(*n) == UM_FLT_KINDS, "names"); return n[k]; }
@@ -112,6 +115,7 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < (int) (sizeof(um_flush_stats) / sizeof(long)); i++) ((long *) &um_flush_stats)[i] = NEXT;
 	um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT;
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
+	for (i = 0; i < UMD_CNTS; i++) um_direct_cnt[i].c = NEXT;
 	for (i = 0; i < 5; i++) node[i] = NEXT;
 	node[WORKINGSET_REFAULT_ANON] = NEXT;
 	return from;
@@ -152,7 +156,7 @@ static void lines(void)
 		prof_put_cnt(&t, v, "waits", true);
 		while (t.n < 9) prof_section(&t, "x", 1);
 		prof_put_more(&t, v, 0);
-		if (t.n != 14) die("%d lines", t.n);
+		if (t.n != 14 + HAS_DIRECT) die("%d lines", t.n);
 		for (i = 7; i < t.n; i++) {
 			n = strlen(t.line[i]);
 			if (!k || getenv("SHOW")) printf("%3d %s\n", n, t.line[i]);
@@ -163,10 +167,20 @@ static void lines(void)
 		/* with "sched" and "pin" of another patch behind them there is room for all three */
 		prof_section(&t, "sched", 1); prof_section(&t, "pin", 1);
 		static const char *const last[] = { "mem2 mb ", "sched", "pin" };
-		for (i = 0; i < 3; i++) if (strncmp(t.line[13 + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[13 + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
+		for (i = 0; i < 3; i++) if (strncmp(t.line[13 + HAS_DIRECT + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[13 + HAS_DIRECT + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
 		if (SECTIONS > PROF_LINES) die("%d sections, room for %d", SECTIONS, PROF_LINES);
 		if (HAS_SCHED != HAS_PIN || HAS_SCHED != HAS_SCHED_OR_PIN) die("sched or pin is there, but not in the report");
 		/* nothing is left out, each since the last report */
+#if HAS_DIRECT
+		/* the app reads this one: DirectMap.STAT */
+		char want[600]; const long *d = &v[PROF_DIRECT];
+		sprintf(want, PROF_HEAD "direct ptes %ld/%ld maps %ld remaps %ld copies %ld unmaps %ld; old_way cold %ld svc %ld weak %ld off %ld later %ld; readahead %ld waits %ld wait_ms %ld timeouts %ld bad %ld", d[0], d[1], d[2], d[3], d[4], d[UMD_UNMAPS],
+			d[UMD_NO + 1], d[UMD_NO + 2], d[UMD_NO + 3], d[UMD_NO + 4], d[UMD_NO + 5], d[UMD_READAHEADS], d[UMD_WAITS], d[UMD_WAIT_US] / 1000, d[UMD_TIMEOUTS], d[UMD_BADS]);
+		for (i = 0; i < t.n && strcmp(t.line[i], want); i++);
+		if (i == t.n) die("no such line: %s", want);
+		/* not in it: why not, "yes"; the time is there in ms; what was checked is in /proc/cohost only */
+		v[PROF_DIRECT + UMD_NO + UMD_YES] = v[PROF_DIRECT + UMD_WAIT_US] = v[PROF_DIRECT + UMD_CHECKED] = v[PROF_DIRECT + UMD_COMPARED] = v[PROF_FLT];
+#endif
 		for (i = PROF_FLT; i < PROF_CNTS; i++) if (!has(&t, v[i])) die("counter %d (%ld) is not in it", i, v[i]);
 		if (v[PROF_MMAPS] > 3000000) die("not since the last report");
 		for (i = UM_PTL_WAIT0; i < UM_PTL_TICKS0; i++) if (!has(&t, v[i])) die("wait bucket %d", i - UM_PTL_WAIT0);
@@ -181,9 +195,12 @@ static void lines(void)
 	memset(&t, 0, sizeof(t));
 	prof_put_more(&t, v, 0);
 	for (i = 0; i < t.n; i++) { n = strlen(t.line[i]); if (n >= PROF_COLS || strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("a line of %d with long numbers", n);
-		for (const char *p = t.line[i]; *p; p += k ?: 1) { k = strspn(p, "0123456789"); if (k > 6 && k != 13 && k != 19) die("a number is cut off"); }
+		for (const char *p = t.line[i]; *p; p += k ?: 1) { k = strspn(p, "0123456789"); if (k > 6 && k != 13 && k != 16 && k != 19) die("a number is cut off"); }
 		if (t.line[i][n - 1] == '/') die("an item is cut off"); }
-	if (t.n != 5) die("%d lines with long numbers", t.n);
+	if (t.n != 5 + HAS_DIRECT) die("%d lines with long numbers", t.n);
+	um_direct_mode = 0; memset(&t, 0, sizeof(t)); prof_put_more(&t, v, 0);
+	for (i = 0; i < t.n; i++) if (strstr(t.line[i], PROF_HEAD "direct")) die("um_direct=0, and it says something");
+	if (t.n != 5) die("%d lines without um_direct", t.n);
 	/* the phone's log of 4608 MB at 120 s: free 156, file 1428, anon 2002, slab 249, tables 123, and 514 that nothing said */
 	memset(node, 0, sizeof(node)); memset(&t, 0, sizeof(t)); memset(v, 0, sizeof(v));
 	phys = 4608 << 8; ram = 4472 << 8; percpu = 21 << 8; nr_threads = 3478;
@@ -287,6 +304,8 @@ static char is_shm;
 static int in_rcu;
 #define rcu_read_lock() ((void) in_rcu++)
 #define rcu_read_unlock() ((void) in_rcu--)
+struct in_rcu { int x; }; static void rcu_out(struct in_rcu *x) { in_rcu--; } static void guarded(void) { }
+#define guard(x) struct in_rcu guard_ __attribute__((cleanup(rcu_out))) = { in_rcu++ }; (void) guard_; guarded
 #define vma_is_shmem(v) ((v)->vm_file == &is_shm)
 static pte_t *virt_to_pte(struct mm_struct *m, unsigned long a)
 {
@@ -294,12 +313,14 @@ static pte_t *virt_to_pte(struct mm_struct *m, unsigned long a)
 	if (!in_rcu || !m->rd) die("a page table without a lock");
 	if (k == 9) return i & 1 ? NULL : (p.pte = 2, &p);
 	p.pte = 1 | (k == 8 && i & 1) << 1;
+	if (k == 5 && um_direct_mode && (a & 0x1fffffff) / (5 * 4096) % 4 == 3) p.pte = 1 | 7 << 1;	/* no struct page for that */
 	return &p;
 }
 #define pte_present(p) ((p).pte & 1)
 #define pte_pfn(p) ((p).pte >> 1)
 #define pfn_valid(n) 1
-#define pte_page(p) (&folios[pte_pfn(p)])
+#define um_direct_pte(p) (pte_pfn(p) == 7)
+#define pte_page(p) (um_direct_pte(p) ? (die("a struct page for a page of the store"), folios) : &folios[pte_pfn(p)])
 #define page_folio(p) (p)
 #define folio_test_anon(f) ((f)->anon)
 static char said[1000]; static int nsaid;
@@ -317,6 +338,7 @@ static void place(struct mm_struct *m, int k, const char *name, int file, int he
 }
 static void maps(void)
 {
+	um_direct_mode = 0;
 	unsigned long n[9], p[9], all, sum = 0, ms, below = 0; int i, pid, err; char comm[32]; unsigned long cow, cowp, shm, shmp; FILE *f; char *l = NULL; size_t z = 0;
 
 	me.group_leader = &me; strcpy(me.comm, "com.vendor.home");
@@ -347,6 +369,12 @@ static void maps(void)
 	for (int k = 0; k < 7; k++) sum += n[k];
 	/* reading it that way takes a mapping or two of its own */
 	if (sum != all || (int) all > i || i - (int) all > 3 || n[5] < 13 || n[5] != below - 700 - 302 - 133 - 322) die("%lu of %d, none %lu, %lu below", all, i, n[5], below);
+#if HAS_DIRECT
+	/* um_direct: a second line, and a page of the store is no copy */
+	um_direct_mode = 2; mm_.context.maps_counted = 0; um_count_maps(&mm_); um_direct_mode = 0;
+	if (nsaid != 3 || strcmp(said, "cohost: maps: host pid 4711: direct 64/256 of the file ones\n")) die("direct: %s", said);
+	atomic_inc(&maps_left); nsaid = 1;
+#endif
 	/* once for each mm, three in all */
 	um_count_maps(&mm_);
 	if (nsaid != 1) die("counted again");
