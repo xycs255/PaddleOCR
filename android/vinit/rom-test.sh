@@ -175,6 +175,9 @@ passwd vendor_launcher::2988:2988::/:/bin/sh
 end
 P
 expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
+# 从 main() 走到 hwc_patch() 时 rom_on 已经定了：厂商系统要打亮度补丁（这里的 vendor 没有 hwc3，所以说一声没打），没有计划的一个字都不提
+if [ "$(grep 'brightness patch' "$T/log")" = "vinit: brightness patch skipped (nohwc)" ] && ! grep -q 'brightness patch' "$T/log.new"; then ok "只有厂商系统打 hwc3 的亮度补丁"
+else no "hwc3 的亮度补丁：$(grep 'brightness patch' "$T/log" "$T/log.new")"; fi
 rom_log full <<'L'
 rom plan lines=26
 rom ok disk /mnt/vendor/my_product erofs

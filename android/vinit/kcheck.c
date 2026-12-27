@@ -18,9 +18,11 @@
 // 错误以 DATA 开头的是最坏的一种：能力有，内存里的内容却不对，用到它的 App 数据会坏。App 会把它提到最前面。
 // 每一项在自己的子进程里做（自己的挂载和网络命名空间），3 秒没做完就杀掉，崩了也不影响后面的。
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/capability.h>
 #include <linux/dm-ioctl.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
@@ -276,6 +278,31 @@ static int t_callback(long x) {
     l = strrchr(vlog, '\n');
     return miss("errno=%d %.70s", e, l ? l + 1 : vlog);
 }
+// 安卓 16 起网络模块的 uid_permission_chunk_map：每项 1 KB、不预先分配，系统服务一口气写很多项，一次 ENOMEM 它就崩（补丁 0144：
+// 内核手边只备着一两项，补货要等到下一个时钟中断）。表的样子照一加 16.0.10 镜像里 netd.o 的（键 4、值 1024、标志 1），只是项数少些。
+// 写满 64 项、删光、再写一轮，中间不睡
+#define BURST 64
+static int map_put(int m, uint32_t key) {
+    static char v[1024];
+    union bpf_attr a = {0};
+    a.map_fd = m; a.key = (uintptr_t)&key; a.value = (uintptr_t)v;
+    return bpf(BPF_MAP_UPDATE_ELEM, &a);
+}
+static int (*burst_put)(int, uint32_t) = map_put;  // 离线测试换成写到第几次就没内存的
+static int t_burst(long x) {
+    (void)x;
+    int m = map_new(BPF_MAP_TYPE_HASH, 4, 1024, 2 * BURST, BPF_F_NO_PREALLOC);
+    if (m < 0) return err("BPF_MAP_CREATE");
+    for (int i = 0; i < 2 * BURST; i++) {
+        if (burst_put(m, i % BURST) < 0) return miss("update %d of %d errno=%d", i + 1, 2 * BURST, errno);
+        for (uint32_t k = 0; i == BURST - 1 && k < BURST; k++) {
+            union bpf_attr a = {0};
+            a.map_fd = m; a.key = (uintptr_t)&k;
+            if (bpf(BPF_MAP_DELETE_ELEM, &a) < 0) return miss("delete %u errno=%d", k + 1, errno);
+        }
+    }
+    return OK;
+}
 static int t_pin(long x) {
     (void)x;
     mkdir(KC_TMP "/b", 0700);
@@ -478,6 +505,56 @@ static int t_psi(long x) {
     if (fd < 0) return err("open");
     static const char T[] = "some 70000 1000000";
     return write(fd, T, sizeof T) < 0 ? err("trigger") : OK;
+}
+// 没有 CAP_SYS_RESOURCE 的系统进程（uid 1000）要 1 秒的窗口：系统服务的 LowMemDetector、厂商的 PsiDetector（补丁 0185，只有 um_psi_any=1 时有）。
+// 先换成那个 uid，再打开、写：内核看的是打开的人。返回 0 = 成了，> 0 = errno，< 0 = 没试成
+static int psi_as(int uid) {
+    pid_t pid = fork();
+    int st;
+    if (pid < 0) return -1;
+    if (!pid) {
+        struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+        struct __user_cap_data_struct d[2] = {{~0u, 0, 0}, {~0u, 0, 0}};
+        if (syscall(__NR_setgroups, 0, NULL) < 0 || syscall(__NR_setgid, uid) < 0 || syscall(__NR_setuid, uid) < 0) _exit(255);
+        if (syscall(__NR_capget, &h, d) < 0 || d[0].effective || d[1].effective) _exit(255);  // 有特权的谁都放行，看不出来
+        _exit(t_psi(0) == OK ? 0 : errno && errno < 255 ? errno : 254);
+    }
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) != 255 ? WEXITSTATUS(st) : -1;
+}
+static int (*psi_ask)(int uid) = psi_as;  // 离线测试换掉
+static int t_psi_system(long x) {
+    (void)x;
+    int e = psi_ask(1000);
+    if (e < 0) return skip("cannot become uid 1000");
+    if (e) return miss("uid 1000 errno=%d", e);
+    // 普通应用不能有：那是一秒醒十次的实时线程
+    e = psi_ask(10000);
+    if (e < 0) return skip("cannot become uid 10000");
+    if (!e) return miss("uid 10000 may do it, too");
+    // 同样的字 uid 1000 刚写成，EINVAL 就是内核不让；打不开、没内存这些看不出让不让
+    return e == EINVAL ? OK : skip("uid 10000 errno=%d, cannot tell", e);
+}
+// 厂商的系统服务从这个目录里的名字算 CPU 分几组，打不开就是空指针（补丁 0143，只有 um_cpu_policy= 时有）。不查 scaling_available_frequencies：有意不给
+static const char *cpufreq_dir = "/sys/devices/system/cpu/cpufreq";  // 离线测试换成假的
+static int t_cpu_policy(long x) {
+    (void)x;
+    DIR *d = opendir(cpufreq_dir);
+    int n = 0;
+    if (!d) return err("cpufreq");
+    for (struct dirent *e; (e = readdir(d));) {
+        const char *num = e->d_name + 6;
+        char p[32], b[64] = {0};
+        if (strncmp(e->d_name, "policy", 6) || !*num || num[strspn(num, "0123456789")] || strlen(num) > 4) continue;
+        snprintf(p, sizeof p, "policy%.4s/related_cpus", num);
+        int fd = openat(dirfd(d), p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return err(p);
+        if (read(fd, b, sizeof b - 1) < 0) return err(p);
+        close(fd);
+        if (!strpbrk(b, "0123456789")) return miss("%s has no CPU", p);
+        n++;
+    }
+    closedir(d);
+    return n ? OK : miss("no policy directory");
 }
 // dma-buf 的 system 堆（补丁 0124）：要一块、写、另一个进程映射了读和写、再读回来、还掉。
 // 安卓 12 起软件解码器的缓冲从这里要，由另一个进程（媒体服务）填
@@ -815,6 +892,26 @@ static int t_futex_pi(long x) {
 static int t_alarm(long clk) {
     int fd = syscall(__NR_timerfd_create, clk, O_CLOEXEC);
     return fd < 0 ? err("timerfd_create") : OK;
+}
+// 厂商系统的线程多，内核的线程栈一时要不到连续的内存，pthread_create 就失败，系统服务跟着死（补丁 0151：栈池，和会等的 clone）。
+// 512 是为了超过 256 个的栈池。没有内存时补丁会等，最多 3 秒，那样算卡住（STUCK），不算缺：手机内存紧的时候本来就会
+#define THREADS 512
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static void *at_gate(void *x) { pthread_mutex_lock(&gate); pthread_mutex_unlock(&gate); return x; }
+static int thread_real(pthread_t *t, const pthread_attr_t *a) { return pthread_create(t, a, at_gate, NULL); }
+static int (*thread_new)(pthread_t *, const pthread_attr_t *) = thread_real;  // 离线测试换成到第几个就失败的
+static int t_threads(long x) {
+    (void)x;
+    static pthread_t t[THREADS];
+    pthread_attr_t a;
+    int n = 0, e = 0;
+    pthread_attr_init(&a);
+    if ((errno = pthread_attr_setstacksize(&a, 64 << 10))) return err("stack size");
+    pthread_mutex_lock(&gate);  // 都停在这里，512 个同时在
+    while (n < THREADS && !(e = thread_new(&t[n], &a))) n++;
+    pthread_mutex_unlock(&gate);
+    for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+    return e ? miss("thread %d of %d errno=%d", n + 1, THREADS, e) : OK;
 }
 static int t_perf(long x) {
     (void)x;

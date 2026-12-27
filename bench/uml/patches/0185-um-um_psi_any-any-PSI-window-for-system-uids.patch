@@ -1,0 +1,57 @@
+Subject: [PATCH] um: um_psi_any=1: any PSI window for system uids
+
+system_server's LowMemDetector and a vendor's PsiDetector ask for a window of 1 s and
+get -EINVAL: without CAP_SYS_RESOURCE it has to be a multiple of 2 s. Android's common
+kernel has "|| IS_ENABLED(CONFIG_DEFAULT_SECURITY_SELINUX)" there and leaves it to the
+policy who may write to the files, so on a phone it works.
+
+um_psi_any=1 does that for whoever opened the file with an effective uid below 10000.
+Not for everybody: the policy may be permissive here, /proc/pressure/ is 0666, and an
+app must not have a real-time thread wake up ten times a second.
+
+Off by default, and then the check is what it was. What a vendor's system does with the
+pressure it can see then, such as cleaning up apps, is not known yet.
+
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+index d9c9d9480..ec922e896 100644
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -137,6 +137,7 @@
+  * sampling of the aggregate task states would be.
+  */
+ #include <linux/sched/clock.h>
++#include <linux/moduleparam.h>
+ #include <linux/workqueue.h>
+ #include <linux/psi.h>
+ #include "sched.h"
+@@ -157,6 +158,20 @@ static int __init setup_psi(char *str)
+ }
+ __setup("psi=", setup_psi);
+ 
++/*
++ * um_psi_any=1 (kernel command line only; 0, off, by default: exactly as before):
++ * whoever opened a pressure file with an effective uid below 10000 gets any window,
++ * without CAP_SYS_RESOURCE. See psi_trigger_create().
++ *
++ * Android's own kernels let everybody have that if they are built with SELinux by
++ * default, and leave it to the policy who may write to these files. system_server
++ * (uid 1000, no capability) counts on it for its window of 1 s. Here the policy may
++ * be permissive, and /proc/pressure/ is 0666, so the uid keeps apps out: theirs
++ * start at 10000, in each Android user.
++ */
++static bool um_psi_any;
++core_param(um_psi_any, um_psi_any, bool, 0444);
++
+ /* Running averages - we need to be higher-res than loadavg */
+ #define PSI_FREQ	(2*HZ+1)	/* 2 sec intervals */
+ #define EXP_10s		1677		/* 1/exp(2s/10s) as fixed-point */
+@@ -1309,7 +1324,8 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
+ 	 * Checking the privilege here on file->f_cred implies that a privileged user
+ 	 * could open the file and delegate the write to an unprivileged one.
+ 	 */
+-	privileged = cap_raised(file->f_cred->cap_effective, CAP_SYS_RESOURCE);
++	privileged = cap_raised(file->f_cred->cap_effective, CAP_SYS_RESOURCE) ||
++		     (um_psi_any && from_kuid(&init_user_ns, file->f_cred->euid) < 10000);
+ 
+ 	if (sscanf(buf, "some %u %u", &threshold_us, &window_us) == 2)
+ 		state = PSI_IO_SOME + res * 2;

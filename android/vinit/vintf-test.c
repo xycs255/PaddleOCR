@@ -38,7 +38,10 @@ static int fake_ioctl(int fd, unsigned long cmd, void *arg);
 static long fake_next_vsync(long last, unsigned long period);
 #define HWC_ASK_KERNEL(last, period) fake_next_vsync(last, period)
 #define main vinit_main
-#include "vinit.c"
+#ifndef VINIT
+#define VINIT "vinit.c"  // vintf-test.sh 换成写坏的
+#endif
+#include VINIT
 #undef main
 #undef uname
 #undef ioctl
@@ -812,7 +815,7 @@ static void test_kcheck(void) {
     unlink(CMDLINE_PATH);
 }
 
-// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条、跟着手机的 vsync 六条）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
+// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条、跟着手机的 vsync 六条、厂商系统的亮度两条）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
 // 打上以后只差要的那几条指令，权限、属主不变，能执行。反汇编由 vintf-test.sh 接着查
 static char *slurp_bin(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
@@ -865,7 +868,7 @@ static int hwc_go(int gpu) {  // 跑一次，把它说的话收进 hwc_out
 }
 
 static void test_hwc(const char *outdir) {
-    printf("== 改 hwc3：刷新率、GPU 直通的栅栏（NEWROOT=%s）\n", NEWROOT);
+    printf("== 改 hwc3：刷新率、GPU 直通的栅栏、vsync、厂商系统的亮度（NEWROOT=%s）\n", NEWROOT);
     static const char BIN[] = NEWROOT HWC_BIN, RC[] = NEWROOT HWC_RC;
     static const struct { const char *in, *hex; } SHA[] = {
         {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
@@ -892,9 +895,19 @@ static void test_hwc(const char *outdir) {
     unlink(CMDLINE_PATH);
     CHECK(hwc_go(0) == 0, "没有参数"); SAME("没有参数");
     static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1",
-                                      "vm.vsync=0", "vm.vsync", "vm.vsync=", "vm.vsync=11", "xvm.vsync=1"};
+                                      "vm.vsync=0", "vm.vsync", "vm.vsync=", "vm.vsync=11", "xvm.vsync=1",
+                                      "vm.hwc.bright=1", "vm.hwc.bright", "vm.hwc.bright=0"};  // 原版安卓：亮度怎么写都不打
     fake_vsync = 1;
     for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0 && !hwc_out[0], "%s：%s", OFF[i], hwc_out); SAME(OFF[i]); }
+    // 厂商系统：vm.hwc.bright=0 才不打，别的写法、别的参数一律照打（下面「只有亮度」里查）
+    rom_on = 1;
+    static const char *const BRIGHT_OFF[] = {"vm.hwc.bright=0", "a=1 vm.hwc.bright=0 b=2\n", "vm.fps.modes=0 vm.hwc.bright=0"};
+    for (size_t i = 0; i < sizeof BRIGHT_OFF / sizeof BRIGHT_OFF[0]; i++) {
+        CMD(BRIGHT_OFF[i]);
+        CHECK(hwc_go(0) == 0 && !hwc_out[0], "%s：%s", BRIGHT_OFF[i], hwc_out);
+        SAME(BRIGHT_OFF[i]);
+    }
+    rom_on = 0;
     // 要跟着手机的 vsync，可是内核不会：说一声，不改；别的照改（下面「真的打」里查）
     CMD("vm.vsync=1");
     for (fake_vsync = 0; fake_vsync <= 2; fake_vsync += 2) {
@@ -921,45 +934,74 @@ static void test_hwc(const char *outdir) {
         CHECK(hwc_go(1) == 0 && count(hwc_out, "vinit: fps patch skipped (") == 1 && count(hwc_out, "vinit: hwc3 fence patch skipped (") == 1, "%s", hwc_out);
         CMD("vm.vsync=1");
         CHECK(hwc_go(0) == 0 && count(hwc_out, "patch skipped (") == 1 && count(hwc_out, "vinit: vsync patch skipped (") == 1, "%s", hwc_out);
+        rom_on = 1;
+        unlink(CMDLINE_PATH);
+        CHECK(hwc_go(0) == 0 && count(hwc_out, "patch skipped (") == 1 && count(hwc_out, "vinit: brightness patch skipped (unknown hwc3, ") == 1, "%s", hwc_out);
+        CMD("vm.fps.modes=1 vm.vsync=1");
+        CHECK(hwc_go(1) == 0 && count(hwc_out, "patch skipped (unknown hwc3, ") == 4 && count(hwc_out, "vinit: brightness patch skipped (") == 1, "%s", hwc_out);
+        b = slurp_bin(BIN, &m);
+        CHECK(m == len && !memcmp(b, bad, len) && fps_mounts() == 0, "%s：文件变了", BAD[i]);
+        free(b);
+        rom_on = 0;
         CMD("a=1 vm.fps.modes=1 b=2\n");
     }
     free(bad);
     unlink(BIN);
     CHECK(hwc_go(0) == 0 && access(BIN, F_OK) < 0, "没有 hwc3");
+    // 厂商系统只要亮度、又打不上的：每次都说一声，文件原样，不留挂载点
+#define BRIGHT_SKIP(what, reason) do { rom_on = 1; unlink(CMDLINE_PATH); \
+        CHECK(hwc_go(0) == 0 && !strncmp(hwc_out, "vinit: brightness patch skipped (" reason, strlen("vinit: brightness patch skipped (" reason)) && count(hwc_out, "\n") == 1, "%s：%s", what, hwc_out); \
+        rom_on = 0; CMD("a=1 vm.fps.modes=1 b=2\n"); } while (0)
+    BRIGHT_SKIP("没有 hwc3", "nohwc)");
+    CHECK(access(BIN, F_OK) < 0 && fps_mounts() == 0, "没有 hwc3：留下了东西");
     put_bin(BIN, bin, n);
     CHECK(chown(BIN, 0, 2000) == 0 && chmod(BIN, 0755) == 0, "chown");
 
     // rc 不是想的那样：没有、服务名不同、已经写了 seclabel
     unlink(RC);
     CHECK(hwc_go(0) == 0, "没有 rc"); SAME("没有 rc");
+    BRIGHT_SKIP("没有 rc", "hwc3.rc)"); SAME("只有亮度，没有 rc");
     static const char *const RCS[] = {"service vendor.hwcomposer-4 " HWC_BIN "\n    user system\n",
         "service vendor.hwcomposer-3 " HWC_BIN " --x\n", "# service vendor.hwcomposer-3 " HWC_BIN "\n",
         "service vendor.hwcomposer-3 " HWC_BIN "\n    seclabel u:r:su:s0\n"};
-    for (size_t i = 0; i < sizeof RCS / sizeof RCS[0]; i++) { put_bin(RC, RCS[i], strlen(RCS[i])); CHECK(hwc_go(0) == 0, "rc：%s", RCS[i]); SAME(RCS[i]); }
+    for (size_t i = 0; i < sizeof RCS / sizeof RCS[0]; i++) { put_bin(RC, RCS[i], strlen(RCS[i])); CHECK(hwc_go(0) == 0, "rc：%s", RCS[i]); SAME(RCS[i]); BRIGHT_SKIP(RCS[i], "hwc3.rc)"); SAME(RCS[i]); }
     put_bin(RC, rc, rn);
     // 副本没处放
     CHECK(rename(NEWROOT "/debug_ramdisk", NEWROOT "/debug_ramdisk.away") == 0, "rename");
     CHECK(hwc_go(0) == 0, "没有 debug_ramdisk"); SAME("没有 debug_ramdisk");
+    BRIGHT_SKIP("没有 debug_ramdisk", "tmpfs errno "); SAME("只有亮度，没有 debug_ramdisk");
+#undef BRIGHT_SKIP
     CHECK(rename(NEWROOT "/debug_ramdisk.away", NEWROOT "/debug_ramdisk") == 0, "rename");
 
     // 真的打，七种组合，再加一种「都要，可是内核不会算 vsync」。debug_ramdisk 照开机时的样子挂 noexec 的 tmpfs，完了要卸得掉（第二阶段 init 会卸）
-    for (int set = 1; set <= 8; set++) {
+    // 然后厂商系统：同样八种都多出亮度（9–16），只有亮度（17）和 vm.hwc.bright 的几种不算数的写法（18 起）
+    static const char *const BRIGHT_ON[] = {NULL, "vm.hwc.bright=1", "vm.hwc.bright=", "vm.hwc.bright=00", "xvm.hwc.bright=0", "vm.hwc.bright", "vm.hwc.bright=0000000000", "vm.fps.modes=0 vm.vsync=0"};
+    const int alone = sizeof BRIGHT_ON / sizeof BRIGHT_ON[0];
+    for (int run = 1; run <= 16 + alone; run++) {
+        int bright = run > 8, set = run > 16 ? 0 : bright ? run - 8 : run;
         int fps = set & 1 || set == 8, gpu = set >> 1 & 1 || set == 8, vsync = set >> 2 & 1, old = set == 8;
+        rom_on = bright;
         if (fps || vsync || old) CMD(!vsync && !old ? "a=1 vm.fps.modes=1 b=2\n" : fps ? "a=1 vm.vsync=1 vm.fps.modes=1 b=2\n" : "vm.vsync=1\n");
+        else if (run > 17) CMD(BRIGHT_ON[run - 17]);
         else unlink(CMDLINE_PATH);
         fake_vsync = !old;
         CHECK(mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL) == 0, "mount");
         CHECK(hwc_go(gpu) == 1, "应当打上：%s", hwc_out);
         CHECK(count(hwc_out, "vinit: fps patch ok\n") == fps && count(hwc_out, "vinit: hwc3 fence patch ok\n") == gpu &&
+              count(hwc_out, "vinit: brightness patch ok\n") == bright && count(hwc_out, "patch ok\n") == fps + gpu + vsync + bright &&
               count(hwc_out, "vinit: vsync patch ok\n") == vsync && count(hwc_out, "skipped") == old && count(hwc_out, "vinit: vsync patch skipped (kernel)\n") == old, "%s", hwc_out);
         CHECK(umount2(NEWROOT "/debug_ramdisk", 0) == 0, "debug_ramdisk 卸不掉（errno %d）", errno);
         char *b = slurp_bin(BIN, &m), *r2 = slurp_root(HWC_RC);
         int words = 0;
         for (size_t i = 0; m == n && i < n; i += 4) words += memcmp(b + i, bin + i, 4) != 0;
-        CHECK(m == n && words == 6 * fps + 7 * gpu + 6 * vsync, "应当差 %d 条指令，差了 %d", 6 * fps + 7 * gpu + 6 * vsync, words);
+        const int need = 6 * fps + 7 * gpu + 6 * vsync + 2 * bright;
+        CHECK(m == n && words == need, "应当差 %d 条指令，差了 %d", need, words);
         for (size_t i = 0; fps && i < sizeof HWC_FPS / sizeof HWC_FPS[0]; i++) CHECK(!memcmp(b + HWC_FPS[i].off, &HWC_FPS[i].to, 4), "%#x", HWC_FPS[i].off);
         for (size_t i = 0; gpu && i < sizeof HWC_FENCE / sizeof HWC_FENCE[0]; i++) CHECK(!memcmp(b + HWC_FENCE[i].off, &HWC_FENCE[i].to, 4), "%#x", HWC_FENCE[i].off);
         for (size_t i = 0; vsync && i < sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]; i++) CHECK(!memcmp(b + HWC_VSYNC[i].off, &HWC_VSYNC[i].to, 4), "%#x", HWC_VSYNC[i].off);
+        // 照抄一份，不看 vinit.c 里的表：mov w0, #0；b 0x2e60c
+        if (bright) CHECK(!memcmp(b + 0x2e60c, "\x00\x00\x80\x52", 4) && !memcmp(b + 0x2e5cc, "\x10\x00\x00\x14", 4), "亮度那两条不对");
+        for (size_t i = 0; bright && i < sizeof HWC_BRIGHT / sizeof HWC_BRIGHT[0]; i++) CHECK(!memcmp(b + HWC_BRIGHT[i].off, &HWC_BRIGHT[i].to, 4), "%#x", HWC_BRIGHT[i].off);
         struct stat st;
         struct statvfs vf;
         CHECK(stat(BIN, &st) == 0 && (st.st_mode & 07777) == 0755 && st.st_uid == 0 && st.st_gid == 2000, "权限 %o %d:%d", st.st_mode, st.st_uid, st.st_gid);
@@ -968,18 +1010,21 @@ static void test_hwc(const char *outdir) {
         CHECK(count(r2, "service vendor.hwcomposer-3 " HWC_BIN "\n    seclabel u:r:hal_graphics_composer_default:s0\n    class hal animation\n") == 1 &&
               count(r2, "\non early-init\n    restorecon " HWC_BIN "\n") == 1 && count(r2, "service ") == 1 && strlen(r2) > rn, "rc：%s", r2);
         static const char *const NAME[] = {"hwc3.fps", "hwc3.fence", "hwc3.both", "hwc3.vsync", NULL, NULL, "hwc3.all", NULL};
-        if (NAME[set - 1]) save(outdir, NAME[set - 1], b, m);
+        if (run <= 8 && NAME[set - 1]) save(outdir, NAME[set - 1], b, m);
+        if (run == 15 || run == 17) save(outdir, run == 15 ? "hwc3.rom" : "hwc3.bright", b, m);  // 四组都有的；只有亮度的
         save(outdir, "hwc3.patched.rc", r2, strlen(r2));
         // 已经打过的不再认识，也不会叠一层
         int mounts = fps_mounts();
         CHECK(mounts == 2, "挂载点 %d 个", mounts);
         CHECK(hwc_go(gpu) == 0 && fps_mounts() == mounts, "重复打");
+        CHECK(count(hwc_out, "vinit: brightness patch skipped (") == bright, "重复打：%s", hwc_out);
         umount2(BIN, 0);
         umount2(RC, 0);
         unlink(CMDLINE_PATH);
         SAME("卸掉以后");
         free(b); free(r2);
     }
+    rom_on = 0;
     free(bin); free(rc);
 #undef CMD
 #undef SAME
@@ -987,6 +1032,7 @@ static void test_hwc(const char *outdir) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--gpu-probe")) return gpu_probe();
+    if (argc == 3 && !strcmp(argv[1], "--hwc")) { test_hwc(argv[2]); return fails ? 1 : 0; }  // 只跑这一组：给写坏的版本用
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);

@@ -60,11 +60,44 @@ else
     "$T/vintf-test" "$T/real" "$T/out"
 fi
 
+# 亮度那几行写坏了，上面那组测试要看得出来。每种都拿真的 hwc3 从头跑一遍 test_hwc
+if [ -s "$T/out/hwc3.bright" ]; then
+    echo "== 改 hwc3：写坏的版本"
+    mut() {  # 名字 sed 表达式；第几处（可以不写）
+        local d="$T/mut/$1"
+        rm -rf "$d"; mkdir -p "$d/root/vendor/bin/hw" "$d/root/vendor/etc/init" "$d/root/debug_ramdisk" "$d/out"
+        cp "$T/real/hwc3" "$d/root/vendor/bin/hw/$HWC"; cp "$R/vendor/etc/init/hwc3.rc" "$d/root/vendor/etc/init/"
+        python3 -I - "$HERE" "$d/vinit.c" "$2" "$3" "${4:-1}" <<'PY' || { echo "失败 写坏的版本 $1：没有要改的那句"; exit 1; }
+import sys
+here, out, a, b, nth = sys.argv[1:]
+s = open(here + "/vinit.c", encoding="utf-8").read().replace('"../', '"' + here + '/../')
+i = -1
+for _ in range(int(nth)): i = s.index(a, i + 1)
+open(out, "w", encoding="utf-8").write(s[:i] + b + s[i + len(a):])
+PY
+        gcc -w -O0 -I"$HERE" -DNEWROOT='"/mnt"' -DVINIT="\"$d/vinit.c\"" -o "$d/t" "$HERE/vintf-test.c" || { echo "失败 写坏的版本 $1 编不过"; exit 1; }
+        local rc=0
+        timeout 60 unshare -m sh -c 'mount --bind "$1" /mnt && mount -t tmpfs tmpfs /dev && shift && exec "$@"' sh "$d/root" "$d/t" --hwc "$d/out" > "$d/log" 2>&1 || rc=$?
+        if [ "$1" = none ]; then [ $rc = 0 ] || { grep FAIL "$d/log" | head -3; echo "失败 没写坏的也不过"; exit 1; }
+        else [ $rc = 1 ] && grep -q FAIL "$d/log" || { echo "失败 写坏的版本 $1 没抓到（退出码 $rc）"; exit 1; }; fi
+        rm -rf "$d"
+    }
+    B='{0x2e60c, 0x52800100, 0x52800000}'
+    mut none "$B" "$B"
+    mut from "$B" '{0x2e60c, 0x52800120, 0x52800000}' & mut to "$B" '{0x2e60c, 0x52800100, 0x52800020}' &
+    mut jump '0x54000205, 0x14000010' '0x54000205, 0x1400000f' & mut rom 'if (rom_on && !(cmdline_get("vm.hwc.bright"' 'if (!(cmdline_get("vm.hwc.bright"' &
+    mut never 'if (rom_on && !(cmdline_get("vm.hwc.bright"' 'if (rom_on && (cmdline_get("vm.hwc.bright"' & mut switch '!strcmp(v, "0"))) want |= HWC_WANT_BRIGHT' "v[0] == '0')) want |= HWC_WANT_BRIGHT" &
+    mut skip3 'k < HWC_KINDS' 'k < 3' 1 & mut patch3 'k < HWC_KINDS' 'k < 3' 2 & mut ok3 'k < HWC_KINDS' 'k < 3' 3 &
+    n=0; for p in $(jobs -p); do wait "$p" || exit 1; n=$((n + 1)); done
+    echo "  ok   亮度的 $n 种写坏的都抓得到"
+fi
+
 # 改过的 hwc3：反汇编一遍，每条指令都要是想要的那条（光看字节可能写错编码）；镜像里的原文件和标签也对一遍。
 # 栅栏那几条还要看它们靠的前提：跳到哪、调的是不是 sync_wait、编码器里那个偏移是不是 rcGetFBParam 而且真的等回话
 if [ -s "$T/out/hwc3.both" ]; then
     echo "== 改 hwc3：反汇编打好的副本"
     grep -q '^    hwc_patch(turnip);' "$HERE/vinit.c" || { echo "失败 开机时没有按 GPU 直通打 hwc3 的补丁"; exit 1; }
+    # 亮度那组看 rom_on：开机时它是不是先定好的，由 rom-test.sh 查
     NDK="${NDK:-$(ls -d "${ANDROID_HOME:-/opt/android-sdk}"/ndk/* 2>/dev/null | tail -1)}"
     OBJDUMP="${OBJDUMP:-$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump}"
     debugfs -R "ea_get /bin/hw/$HWC security.selinux" "$IMG/vendor.img" 2>/dev/null | grep -q 'u:object_r:hal_graphics_composer_default_exec:s0' || { echo "失败 hwc3 的标签不是想的那个"; exit 1; }
@@ -90,7 +123,8 @@ FENCE = {0x40674: ("bl 0x495e0", "mov w1, #0xbb8"), 0x40678: ("mov w8, #-0x1", "
          0x412b8: ("ldr x8, [x0]", "mov w1, #0x1"), 0x412bc: ("ldr x8, [x8, #0x58]", "nop")}
 VSYNC = {0x4356c: ("bl 0x49700", "mov w0, #0x7647"), 0x43570: ("ldr x8, [x19, #0x68]", "ldr x1, [x19, #0x68]"), 0x43574: ("sub x9, x0, x8", "mov x2, x21"),
          0x43578: ("sdiv x9, x9, x21", "mov w8, #0xa7"), 0x4357c: ("madd x9, x21, x9, x21", "svc #0"), 0x43580: ("add x22, x9, x8", "mov x22, x0")}
-for name, want in (("fps", FPS), ("fence", FENCE), ("both", {**FPS, **FENCE}), ("vsync", VSYNC), ("all", {**FPS, **FENCE, **VSYNC})):
+BRIGHT = {0x2e60c: ("mov w0, #0x8", "mov w0, #0x0"), 0x2e5cc: ("b.pl 0x2e60c", "b 0x2e60c")}
+for name, want in (("bright", BRIGHT), ("rom", {**FPS, **FENCE, **VSYNC, **BRIGHT}), ("fps", FPS), ("fence", FENCE), ("both", {**FPS, **FENCE}), ("vsync", VSYNC), ("all", {**FPS, **FENCE, **VSYNC})):
     b = dis(f"{T}/out/hwc3.{name}")
     diff = {k: (a[k], b.get(k)) for k in a if a[k] != b.get(k)}
     assert diff == want and a.keys() == b.keys(), "%s 和想的不一样：%s" % (name, {hex(k): v for k, v in diff.items()})
@@ -106,6 +140,10 @@ ctx("等栅栏", {0x40668: "ldr w0, [x28, #0xe8]", 0x40670: "tbnz w0, #0x1f, 0x4
 ctx("送显", {0x41280: "mov x21, x2", 0x41294: "ldr x23, [x21, #0x98]", 0x412a8: "mov x0, x21", 0x412ac: "blr x23", 0x412c0: "blr x8", 0x412c4: "mov x0, x19", 0x412d8: "b 0x49870"})
 into = {int(m[1], 16): k for k, v in b.items() if (m := re.match(r"(?:b|bl|b\.\w+|cbn?z \w+,|tbn?z \w+, #\w+,) (0x[0-9a-f]+)$", v))}
 assert not [hex(t) for t in into if 0x40674 <= t <= 0x40690 or 0x412b0 <= t <= 0x412c0], "有别处跳进改过的那几条"
+# 亮度：函数开头拿亮度和 0 比，跳到的地方回 0 就返回；上面还有个函数的结尾和它挨着，没有别处跳进来
+b = dis(f"{T}/out/hwc3.bright")
+ctx("亮度", {0x2e5c4: "ret", 0x2e5c8: "fcmp s0, #0.0", 0x2e608: "ret", 0x2e610: "ret"})
+assert [hex(k) for k, v in b.items() if re.search(r"\b0x2e60c$", v)] == ["0x2e5cc"], "有别处跳到回 0 的那条"
 s = dis(f"{T}/out/hwc3.both", True)
 assert "<sync_wait@plt>" in s[0x40678], s[0x40678]
 e = dis(f"{T}/real/rcenc.so")

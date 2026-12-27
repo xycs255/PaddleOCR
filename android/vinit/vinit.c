@@ -27,7 +27,7 @@
 // 手机信息：App 在 initramfs 里放了 /id/props 时把型号、序列号追加到最后读的那份 build.prop，虚拟基带也由它打开，见 id.h。
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；vm.vsync=1 时再改六条，让它跟着
-// 手机的 vsync；GPU 直通时也要改它（等栅栏）。见 hwc_patch()。
+// 手机的 vsync；GPU 直通时也要改它（等栅栏）；厂商系统另改两条，调亮度不再回「不支持」（vm.hwc.bright=0 不改）。见 hwc_patch()。
 // 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -1353,7 +1353,7 @@ static void bpf_maps_rc(void) {
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
 // formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
-// ---- 改 vendor 的 hwc3：屏幕刷新率、跟着手机的 vsync（docs/refresh-rate.md）、GPU 直通的栅栏（docs/gpu-turnip.md） ----
+// ---- 改 vendor 的 hwc3：屏幕刷新率、跟着手机的 vsync（docs/refresh-rate.md）、GPU 直通的栅栏（docs/gpu-turnip.md）、厂商系统的亮度 ----
 // 刷新率（HWC_FPS）：vendor 的 hwc3 会问渲染器有几种显示模式，却只拿尺寸和 dpi，周期一律按 ro.boot.qemu.vsync 算，所以虚拟机里只有一种刷新率。
 // 改六条指令，让每种模式用渲染器给的帧率。只在 App 传了 vm.fps.modes=1 时做（它确定渲染器答得出帧率才传：旧渲染器答 -1，算出来是 1 Hz）。
 //
@@ -1368,14 +1368,19 @@ static void bpf_maps_rc(void) {
 // （App 每秒送一次，goldfish pipe 的 GFPIPE_VSYNC）就落到手机的格子上，没有、或者 5 秒没更新，算出来和原来一样。
 // 只在 App 传了 vm.vsync=1、而且这里先问过内核、它答得出来时才改：老内核对这个 prctl 回 -EINVAL，hwc3 会拿它当时刻，不停地空转。
 //
+// 亮度（HWC_BRIGHT）：这个 hwc3 的 setBrightness 只会回「不支持」（8），-1（关背光）回「参数不对」（4）。原版安卓的日志里没见 SurfaceFlinger 发过它，
+// 厂商的发，而且和送显在同一批命令里，日志里紧跟着就是那一帧 present failed。改两条指令，什么亮度都回 0。
+// 虚拟机没有背光：回 0 只表示收到了，不编数值，画面的明暗也不变。
+// 只给厂商系统（rom_on）打，原版一条指令都不多改；附加内核参数 vm.hwc.bright=0 退回。
+//
 // 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
 // 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
 // 不加 nosuid：init 启动服务时要换 SELinux 域，nosuid 的挂载点上可能不让换。
 // 标签：策略还没加载，这时写进 tmpfs 的标签不算数，加载后它是 tmpfs，init 会以「没有域转换」拒绝启动服务。
 // 所以 rc 里写明 seclabel（原本就是从文件标签推出这个域），再在 early-init 把文件的标签恢复成原来的。
 //
-// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch 和 vsync patch 也是这两种。
-// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器。
+// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch 也是这两种。
+// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器；调亮度照旧回「不支持」。
 #define HWC_BIN "/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
 #define HWC_RC "/vendor/etc/init/hwc3.rc"
 #define HWC_SIZE 348296
@@ -1409,6 +1414,10 @@ static const struct hwc_fix HWC_FPS[] = {
     {0x43578, 0x9ad50d29, 0x528014e8},  // mov  w8, #167        __NR_prctl
     {0x4357c, 0x9b0956a9, 0xd4000001},  // svc  #0
     {0x43580, 0x8b080136, 0xaa0003f6},  // mov  x22, x0
+}, HWC_BRIGHT[] = {
+    // Display::setBrightness：s0 是亮度，开头是 fcmp s0, #0；0x2e60c 是「回 8」，后面就是 ret
+    {0x2e60c, 0x52800100, 0x52800000},  // mov  w0, #0          原来回 8 = 不支持
+    {0x2e5cc, 0x54000205, 0x14000010},  // b    0x2e60c         原来是 b.pl：小于 0 的（-1 = 关背光）打一行日志、回 4
 };
 
 static void sha256(const unsigned char *p, size_t n, unsigned char out[32]) {
@@ -1458,8 +1467,9 @@ static int write_file(const char *path, const void *data, size_t n) {
     return close(fd) < 0 || at < n ? -1 : 0;
 }
 
-enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4 };
-static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync"};
+enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8 };
+static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
+enum { HWC_KINDS = sizeof HWC_NAME / sizeof HWC_NAME[0] };
 
 // 说一声没打上；要了哪几样就说哪几样
 static int hwc_skip(int want, const char *fmt, ...) {
@@ -1468,7 +1478,7 @@ static int hwc_skip(int want, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(why, sizeof why, fmt, ap);
     va_end(ap);
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < HWC_KINDS; k++)
         if (want >> k & 1) say("%s patch skipped (%s)", HWC_NAME[k], why);
     return 0;
 }
@@ -1499,6 +1509,7 @@ static int hwc_patch(int gpu) {
         if (kernel_knows_vsync()) want |= HWC_WANT_VSYNC;
         else hwc_skip(HWC_WANT_VSYNC, "kernel");
     }
+    if (rom_on && !(cmdline_get("vm.hwc.bright", v, sizeof v) && !strcmp(v, "0"))) want |= HWC_WANT_BRIGHT;
     if (!want) return 0;
 
     const char *why = "write";
@@ -1510,8 +1521,9 @@ static int hwc_patch(int gpu) {
     if (n != HWC_SIZE || memcmp(sum, HWC_SHA, sizeof sum)) return hwc_skip(want, "unknown hwc3, %lld bytes", (long long)st.st_size);
     const struct { const struct hwc_fix *fix; size_t n; } SETS[] = {
         {HWC_FPS, sizeof HWC_FPS / sizeof HWC_FPS[0]}, {HWC_FENCE, sizeof HWC_FENCE / sizeof HWC_FENCE[0]},
-        {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}};
-    for (size_t k = 0; k < 3; k++)
+        {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}, {HWC_BRIGHT, sizeof HWC_BRIGHT / sizeof HWC_BRIGHT[0]}};
+    _Static_assert(sizeof SETS / sizeof SETS[0] == HWC_KINDS, "HWC_NAME");
+    for (size_t k = 0; k < HWC_KINDS; k++)
         for (const struct hwc_fix *f = SETS[k].fix; (want >> k & 1) && f < SETS[k].fix + SETS[k].n; f++) {
             uint32_t w;
             memcpy(&w, bin + f->off, 4);  // 两边都是小端
@@ -1542,7 +1554,7 @@ static int hwc_patch(int gpu) {
     umount2(DIR, MNT_DETACH);
     rmdir(DIR);
     if (!ok) return hwc_skip(want, "%s errno %d", why, e);
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < HWC_KINDS; k++)
         if (want >> k & 1) say("%s patch ok", HWC_NAME[k]);
     return 1;
 }
