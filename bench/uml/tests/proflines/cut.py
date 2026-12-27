@@ -10,7 +10,7 @@ MUT = {
  'room_two_slots': ('prof', 'old = cmpxchg(&r->tgid, 0, tgid);', 'old = r->tgid; sched_yield(); r->tgid = old ?: tgid;', 'rooms'),
  'room_off':       ('prof', '	if (!READ_ONCE(cohost_prof_on) || !tgid)\n', '	if (!tgid)\n', 'rooms'),
  'cols':           ('prof', '		if (n < PROF_COLS - t->len) {\n', '		if (1) {\n', 'lines'),
- 'lines':          ('prof', 'PROF_LINES	18', 'PROF_LINES	17', 'lines'),
+ 'lines':          ('prof', 'PROF_LINES	19', 'PROF_LINES	18', 'lines'),
  'kvm_side':       ('prof', 'const long *k = &v[PROF_KVM + i * KVS_CNTS];', 'const long *k = &v[PROF_KVM];', 'lines'),
  'direct_off':     ('prof', '	if (um_direct_mode) {', '	if (1) {', 'lines'),
  'direct_order':   ('prof', 'd[UMD_NO + UMD_SVC], d[UMD_NO + UMD_WEAK]', 'd[UMD_NO + UMD_WEAK], d[UMD_NO + UMD_SVC]', 'lines'),

@@ -717,8 +717,11 @@ static void run(const char *name, int mode, int borrowers, int poll_us, int run_
 		__atomic_store_n(&homes[c][0].go, 1, __ATOMIC_SEQ_CST);
 	for (k = 0; k < run_ms && !__atomic_load_n(&stop_all, __ATOMIC_RELAXED); k += 5) {
 		usleep(5000);
-		if (flip)	/* /sys/module/kernel/parameters/um_soft_ipi, at run time */
+		if (flip) {	/* /sys/module/kernel/parameters/um_soft_ipi and um_idle_sig, at run time */
 			__atomic_store_n(&um_soft_ipi, um_soft_ipi ? 0 : mode, __ATOMIC_RELAXED);
+			if (k % 3)
+				__atomic_store_n(&um_idle_sig, !um_idle_sig, __ATOMIC_RELAXED);
+		}
 	}
 	__atomic_store_n(&stop_all, 1, __ATOMIC_SEQ_CST);
 	for (c = 0; c < NCPU; c++)
@@ -893,9 +896,11 @@ static void noted_in_a_handler(void)
 static void ipi_to_self(void) { os_send_ipi(0, 0); }
 static void io_to_self(void) { tgkill(getpid(), gettid(), SIGIO); }
 static void on_io(int sig) { }
-static void ipi_before_sleep(void)
+static void ipi_before_sleep(int sig)
 {
 	int mode;
+
+	um_idle_sig = sig;
 
 	signal(SIGIO, on_io);
 	os_idle_prepare();
@@ -1061,13 +1066,17 @@ int main(int argc, char **argv)
 		pthread_create(&t, NULL, leave_with_it_blocked, NULL);
 		pthread_join(t, NULL);
 	}
-	ipi_before_sleep();
+	ipi_before_sleep(0);
+	ipi_before_sleep(1);
 	run("off, kernel and borrowers", 0, 1, 0, t, 0);
 	run("on (2), the kernel's threads", 2, 0, 0, t, 0);
 	run("on (2), idle poll", 2, 0, 150, t, 0);
 	run("on (2), borrowers", 2, 2, 0, t, 0);
 	run("on (2), kernel and borrowers", 2, 1, 150, t, 0);
 	run("on (1), kernel and borrowers", 1, 1, 0, t, 0);
+	um_idle_sig = 0;
+	run("on (2), idle on the signalfd", 2, 1, 0, t, 0);
+	um_idle_sig = 1;
 	run("switched all the time", 2, 1, 150, t, 1);
 	printf("ok\n");
 	return 0;
