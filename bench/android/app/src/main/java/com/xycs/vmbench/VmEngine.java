@@ -4883,7 +4883,8 @@ public final class VmEngine {
           }, 45000);
         }), 55000);
         ui.postDelayed(() -> whenIdle(() -> {
-          if (vm == bootedVm && bootedVm != null && !stopping) netDiagnose();
+          // 让过以后可能正赶上别的测试：不是用户点的，不做也不弹提示
+          if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !smoothBusy && (!checkBusy || checkSettling)) netDiagnose();
         }), 30000);
         planBooted();
         // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」；第二次自动诊断（+55 秒）收完后再存一次换掉它，
@@ -4911,9 +4912,13 @@ public final class VmEngine {
   }
 
   private void whenIdle(Runnable r, long since) {
-    long w = SlideWatch.wait(SystemClock.elapsedRealtime(), since, 1000L * store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC));
+    long w = slideWait(SystemClock.elapsedRealtime(), since);
     if (w <= 0) r.run();
     else ui.postDelayed(() -> whenIdle(r, since), w);
+  }
+
+  private long slideWait(long now, long since) {
+    return SlideWatch.wait(now, since, 1000L * store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC));
   }
 
   /** 这次平常开机，停了以后拿来看有没有建议的；到桌面以后这么久才问虚拟机里装了什么，等开机那一阵过去 */
@@ -5266,8 +5271,8 @@ public final class VmEngine {
     return "echo ==网络诊断==; ip -4 -o addr | grep -v ' lo '; "
         + "dumpsys connectivity | grep -E \"Active default network\"; "
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
-        // 到桌面三分钟后就不收了（stop），那份是旧的；控制台不一定是 root，看不了也回去问 logcat
-        + (romLogs ? "if [ -r " + kept + "boot.txt ] && [ ! -e " + kept + "stop ]; then grep -E \"NetworkMonitor/.*(PROBE|isCaptivePortal)\" " + kept + "boot.txt; else " + own + "; fi" : own)
+        // 一份写满 4 MB 就换（真机上开机十几秒就换了一次），刚换过的那份是空的，所以连上一份一起看。到桌面三分钟后就不收了（stop），那份是旧的；控制台不一定是 root，看不了也回去问 logcat
+        + (romLogs ? "if [ -r " + kept + "boot.txt ] && [ ! -e " + kept + "stop ]; then cat " + kept + "boot.txt.1 " + kept + "boot.txt 2>/dev/null | grep -F NetworkMonitor/ | grep -E \"PROBE|isCaptivePortal\"; else " + own + "; fi" : own)
         + " | cut -c1-200 | tail -6; "
         + "echo ==网络诊断结束==";
   }
@@ -5282,7 +5287,7 @@ public final class VmEngine {
   private boolean wifiSkipped;
   /** 刚结束的这次开机带的；{@link #guardEnded} 看过就清掉 */
   private volatile GuestWifi wifiRan;
-  /** 刚结束的这次没到桌面，先怪 Wi-Fi：别的在试的东西（直通、加速、直接映射……）不算没开好 */
+  /** 刚结束的这次没到桌面，或者正在连的时候停了，先怪 Wi-Fi：别的在试的东西（直通、加速、直接映射……）不算没开好 */
   private boolean wifiBlamed;
   private volatile NetDns netDns;
   /** 手机现在的网络按流量计费 */
@@ -5366,6 +5371,12 @@ public final class VmEngine {
       }
 
       @Override
+      public long busy(long since) {
+        long now = SystemClock.elapsedRealtime(), w = slideWait(now, since);
+        return w <= 0 && measuring() && now - since < GuestWifi.EVERY ? 5000 : w;  // 正在测：等它测完，最多十分钟
+      }
+
+      @Override
       public boolean leased() {
         return netLeased;
       }
@@ -5446,8 +5457,10 @@ public final class VmEngine {
     if (bootTest || selBlamed || hostKilled || v.kind == BootVerdict.Kind.ASKED || user && d.measured) return null;
     if (!user && (lastExit < 0 || lastExit == 137 || lastExit == 9 || v.kind == BootVerdict.Kind.HOST_KILLED)) return null;  // 用户停的，退出码说明不了什么
     if (reached) {
-      if (w != null && w.state == GuestWifi.State.JOINING && !user && !sawPowerDown && lastExit != 0)
+      if (w != null && w.state == GuestWifi.State.JOINING && !user && !sawPowerDown && lastExit != 0) {
+        wifiBlamed = true;  // 一次只怪一个：直接映射、新加速这次不记
         store.editWifi(c, x -> x.failed("连的时候虚拟机自己停了", appCode(), false));
+      }
       return null;
     }
     if (user && !bootSlow && !v.looping() && SystemClock.elapsedRealtime() - gpuArmedAt < BadBoots.WAITED_MS) return null;
@@ -6216,6 +6229,12 @@ public final class VmEngine {
       public Object[] wifi() throws IOException {
         GuestWifi w = wifi;
         return w != null ? w.check() : new Object[] {SelfCheck.SKIP, !c.net ? "这台没开网络" : wifiNo.isEmpty() ? "这台用的是以太网" : "这次用的是以太网：" + wifiNo};
+      }
+
+      @Override
+      public Object[] noNet() throws IOException {
+        GuestWifi w = wifi;
+        return w == null ? null : w.noNet();
       }
 
       @Override

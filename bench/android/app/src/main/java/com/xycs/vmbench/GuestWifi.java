@@ -37,6 +37,9 @@ final class GuestWifi {
     /** 等这么久；手机的网络变了（{@link #phone}）或者虚拟机停了会提前回来 */
     void nap(long ms) throws InterruptedException;
 
+    /** 定时看的那一眼该在 since 那时跑：正在滑、正在测的话还要让多久（毫秒）；0 = 现在就能跑 */
+    long busy(long since);
+
     /** 这次开机里网络程序给过虚拟机地址（手机这边看到的） */
     boolean leased();
 
@@ -242,6 +245,11 @@ final class GuestWifi {
       long at = phoneAt, now = io.now();
       boolean moved = at != 0 && now - at >= SETTLE;
       if (moved) phoneAt = 0;
+      long hold = moved || asked || now < next ? 0 : io.busy(next);  // 那段脚本要起十几个进程。开完机头一回连不让：用户等着用网
+      if (hold > 0) {
+        io.nap(hold);
+        continue;
+      }
       if (moved && state == State.OK) after(true);
       else if (moved || asked || now >= next) {
         asked = false;
@@ -513,10 +521,16 @@ final class GuestWifi {
 
   // ---- 给自检、界面 ----
 
+  /** 上不了网是因为 Wi-Fi 没开着、还没连上：说出来；和它没关系是 null */
+  Object[] noNet() throws IOException {
+    Object[] r = check();
+    return r[0].equals(SelfCheck.SKIP) || r[0].equals(SelfCheck.WARN) && state == State.JOINING ? r : null;
+  }
+
   /** {状态, 说明} */
   Object[] check() throws IOException {
     Look l = Look.of(io.run(LOOK, CMD).outText());
-    if (state == State.WIRED) return new Object[] {l.wired() ? SelfCheck.WARN : SelfCheck.FAIL, l.wired() ? "没连上 Wi-Fi，现在用的是以太网，有网" : "没连上 Wi-Fi，以太网也没有地址"};
+    if (state == State.WIRED) return new Object[] {l.wired() ? SelfCheck.WARN : SelfCheck.FAIL, l.wired() ? "没连上 Wi-Fi，现在用的是以太网，拿到了地址（能不能上网看「网络」那项）" : "没连上 Wi-Fi，以太网也没有地址"};
     if (!l.ifs.contains(IF)) return new Object[] {SelfCheck.FAIL, "虚拟机里没有 Wi-Fi 网卡"};
     State off = userOff(l);
     if (l.good()) {

@@ -149,6 +149,16 @@ public class GuestWifiTest {
       if (t > 3_600_000) alive = false;
     }
 
+    /** 从什么时候到什么时候在滑：定时看的要让开 */
+    long slideFrom = -1, slideTo = -1;
+    final List<Long> heldAt = new ArrayList<>();
+
+    @Override public long busy(long since) {
+      if (t < slideFrom || t >= slideTo) return 0;
+      heldAt.add(since);
+      return Math.min(500, slideTo - t);
+    }
+
     @Override public boolean leased() {
       return leased;
     }
@@ -728,12 +738,45 @@ public class GuestWifiTest {
     g.connectWorksAt = 99;
     w = boot(g);
     assertEquals(SelfCheck.WARN, w.check()[0]);
-    assertTrue((String) w.check()[1], ((String) w.check()[1]).contains("以太网，有网"));
+    assertTrue((String) w.check()[1], ((String) w.check()[1]).contains("以太网，拿到了地址"));
+    assertNull("没连上、用着以太网：没网另有原因", w.noNet());
+  }
+
+  /** 上不了网时自检要问的：只有你关的、还在连的才算在 Wi-Fi 头上 */
+  @Test public void noNetworkBecauseOfWifi() throws Exception {
+    Guest g = new Guest();
+    GuestWifi w = boot(g);
+    assertNull(w.noNet());
+    g.up = false;
+    assertNull("自己断了是故障", w.noNet());
+    g.on = false;
+    assertEquals(SelfCheck.SKIP, w.noNet()[0]);
+    assertTrue((String) w.noNet()[1], ((String) w.noNet()[1]).contains("是你关的"));
+    g.on = true;
+    w.state = GuestWifi.State.JOINING;
+    assertEquals(SelfCheck.WARN, w.noNet()[0]);
+  }
+
+  /** 正在滑的时候，定时看的那几眼往后让；手机换了网络的不让 */
+  @Test public void theTimedLookWaitsForTheFinger() throws Exception {
+    Guest g = new Guest();
+    long[] at = {0};
+    g.slideFrom = 50_000;
+    g.slideTo = 90_000;
+    g.later.put(89_000L, () -> at[0] = g.ran.size());
+    g.later.put(20_000L, () -> at[0] = -g.ran.size());
+    int[] mid = {0};
+    g.later.put(45_000L, () -> mid[0] = g.ran.size());
+    GuestWifi w = boot(g);
+    assertEquals(GuestWifi.State.OK, w.state);
+    assertFalse("60 秒那次撞上了", g.heldAt.isEmpty());
+    assertEquals("滑的时候一条命令也没跑", mid[0], at[0]);
+    assertTrue("滑完了照看", g.ran.size() > at[0]);
   }
 
   @Test public void theDigestKeepsTheLastWord() {
     List<String> log = Arrays.asList("[   0.1] um_wifi: an imitation: WPA2, 866 Mbit/s, -48 dBm", "[  30.0] um_wifi: connected", GuestWifi.TAG + "这次开机用 Wi-Fi", GuestWifi.TAG + "已连上，地址 192.168.127.2",
-        "自检 ⚠ Wi-Fi 连接：没连上 Wi-Fi，现在用的是以太网，有网");
+        "自检 ⚠ Wi-Fi 连接：没连上 Wi-Fi，现在用的是以太网，拿到了地址");
     String d = LogDigest.digest(log, "dev", VmEngine.ERR_LINE);
     assertTrue(d, d.contains("um_wifi: connected") && d.contains("Wi-Fi：已连上"));
     assertFalse(d, LogDigest.digest(new ArrayList<>(), "dev", VmEngine.ERR_LINE).contains("um_wifi"));

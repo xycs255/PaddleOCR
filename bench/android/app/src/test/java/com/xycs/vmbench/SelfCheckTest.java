@@ -90,6 +90,8 @@ public class SelfCheckTest {
     @Override public Object[] refresh() { return new Object[] {rateState, "60 Hz 换到 120 Hz"}; }
     @Override public Object[] identity(GuestShell.Tick tick) { return new Object[] {identState, identState == SelfCheck.OK ? "都改成了" : "这几项没改成：型号"}; }
     @Override public Object[] wifi() { return new Object[] {SelfCheck.OK, "连着"}; }
+    Object[] noNet;
+    @Override public Object[] noNet() { return noNet; }
     @Override public Tombstones.Found crashes(GuestShell.Tick tick) throws IOException {
       if (crashErr != null) throw crashErr;
       return Tombstones.parse(sh.run(Tombstones.script(), 30_000).outText());
@@ -331,6 +333,10 @@ public class SelfCheckTest {
     k.fake("nc", "exit 1");
     k.fake("ping", "echo 'ping: unknown host' >&2; exit 1");
     only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了；手机：[a.example, b.example]");
+    // 虚拟机里的 Wi-Fi 是用户自己关的：不算故障，也不叫人去查手机的网络
+    h.noNet = new Object[] {SelfCheck.SKIP, GuestWifi.State.USER_OFF.text};
+    only(check().run("127"), "net", SelfCheck.SKIP, "现在没有网：虚拟机里的 Wi-Fi 是你关的");
+    h.noNet = null;
     k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     k.fake("ping", "case \"$*\" in *b.example) echo 'PING b.example (1.2.3.4) 56(84) bytes of data.';; *) exit 1;; esac");
     dumps(String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));

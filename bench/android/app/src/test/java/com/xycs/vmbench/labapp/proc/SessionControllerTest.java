@@ -611,6 +611,8 @@ public class SessionControllerTest {
     public void publishesInfoOnTransitions() throws Exception {
         assertNull(ctl.begin(15, tiers(), false));
         awaitOn();
+        // 状态先变、通知后到：等通知到了再结束，不然偶尔会漏掉 ON 这一次
+        for (long end = System.nanoTime() + 10_000_000_000L; !published(SessionInfo.Phase.ON) && System.nanoTime() < end;) Thread.sleep(2);
         ctl.requestEnd(LabSession.EndReason.USER_OFF, "ui");
         awaitFinished();
         List<SessionInfo.Phase> seen = new ArrayList<SessionInfo.Phase>();
@@ -621,5 +623,12 @@ public class SessionControllerTest {
         assertTrue(seen.toString(), seen.contains(SessionInfo.Phase.ON));
         assertTrue(seen.toString(), seen.contains(SessionInfo.Phase.ENDING));
         assertEquals(SessionInfo.Phase.OFF, seen.get(seen.size() - 1));
+    }
+
+    private boolean published(SessionInfo.Phase p) {
+        synchronized (env.infos) {
+            for (SessionInfo i : env.infos) if (i.phase == p) return true;
+        }
+        return false;
     }
 }
