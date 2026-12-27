@@ -532,6 +532,11 @@ extern int handle_page_fault(unsigned long, unsigned long, int, int, int *);
 #define smp_load_acquire(p) READ_ONCE(*(p))
 #define um_prof_add(k, n) do { } while (0)
 #define um_prof_note_max(k, n) do { } while (0)
+/* 补丁 0193–0195 的（init_mm 的同步，这里不测）：tests/kvmlog */
+#define COHOST_KVM_RUNS 1
+#define KVO_SYNC 0
+static int cohost_kvm;
+#define cohost_prof_kvm(what, t, e, p, c) do { } while (0)
 #define os_cohost_is_borrower() 1
 #define os_cohost_host_pid() 1
 #define cohost_map t_mmap

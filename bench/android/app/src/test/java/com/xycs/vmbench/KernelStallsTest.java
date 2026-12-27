@@ -34,6 +34,25 @@ public class KernelStallsTest {
     assertTrue(f, f.indexOf("==虚拟机有核停住==") < f.indexOf("==启动信息=="));
   }
 
+  /** 补丁 0193：停住时别的核在对内核映射做什么 */
+  @Test public void whatWasDoneToTheKernelsMappings() {
+    List<String> l = new ArrayList<>();
+    l.add("[    1.0] Linux version 7.2");
+    l.add(line(50, 221, "kvm_catch_up", 3, 1) + " kvm=full kvm_ms=219 entries=0 pages=21034 calls=26120");
+    l.add(line(51, 180, "kvm_catch_up", 3, 1) + " kvm=lap kvm_ms=170 entries=12 pages=300 calls=400");
+    l.add(line(52, 170, "shrink_node", 3, 0) + " kvm=replay kvm_ms=60 entries=4000 pages=0 calls=3900");
+    l.add(line(53, 160, "x", 3, 0) + " kvm=sync kvm_ms=62 entries=0 pages=26000 calls=6500");
+    l.add(line(54, 150, "y", 3, 0) + " kvm=other kvm_ms=61 entries=0 pages=1 calls=1");
+    l.add(line(55, 140, "z", 3, 0) + " kvm=full kvm_ms=");  // 断在半行：停顿照记，后面的不要
+    String d = digest(l);
+    assertTrue(d, d.contains("内核记下 6 次，加起来 1021 毫秒，最长 221 毫秒（太密的时候不会全记），其中 5 次当时有核在改内核自己的映射。最长的 5 次：\n"
+        + "50.0 秒：停 221 毫秒，核 2，在 kvm_catch_up，手机没让它跑的有 3 毫秒，关着中断；当时有核把内核映射整个重来 219 毫秒，因为落后太多（21034 页，26120 次宿主调用）\n"));
+    assertTrue(d, d.contains("；当时有核把内核映射整个重来 170 毫秒，因为记录转了一圈（300 页，400 次宿主调用）\n"));
+    assertTrue(d, d.contains("；当时有核在补做别的进程撤掉的内核映射 60 毫秒（4000 条，3900 次宿主调用）\n"));
+    assertTrue(d, d.contains("；当时有核在改内核映射 62 毫秒（26000 页，6500 次宿主调用）\n"));
+    assertTrue(d, d.contains("；当时在改内核映射 61 毫秒（other）\n"));
+  }
+
   @Test public void onlyTheLastBootAndOnlyWhenThereIsOne() {
     List<String> l = new ArrayList<>();
     l.add("[    1.0] Linux version 7.2");

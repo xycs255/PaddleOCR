@@ -1,5 +1,5 @@
 #!/bin/bash
-# check-stall.sh - host unit test of the "cohost: stall " lines (patch 0190, cohost_stall_log), cloud only. The kernel's code is
+# check-stall.sh - host unit test of the "cohost: stall " lines (patches 0190 and 0193, cohost_stall_log), cloud only. The kernel's code is
 #   cut out as it is (cut.py); stall_test.c says what is checked. Then ways to break it (MUT in cut.py), each of which must be
 #   noticed. Never boots anything.
 #
@@ -19,11 +19,11 @@ build() { mkdir -p "$OUT/$1"; python3 -I "$HERE/cut.py" "$S" "$OUT/$1" ${2:-}
 run() { local b=t; [ "$2" = race ] && b=r; TSAN_OPTIONS=halt_on_error=1:exitcode=66 timeout 60 "$OUT/$1/$b" "$2" 2>&1; }
 bad=0
 build real
-for t in lines limit race ran; do run real $t || { echo "BAD: $t"; bad=1; }; done
+for t in lines limit kvm site race kvmrace ran; do run real $t || { echo "BAD: $t"; bad=1; }; done
 while read -r v; do
 	build "$v" "$v"
 	how=
-	for t in lines limit ran race; do
+	for t in lines limit kvm site ran race kvmrace; do
 		r=$(run "$v" $t) || { how="$t: $(grep -m1 'FAIL\|runtime error\|ERROR\|data race' <<< "$r" || true)"; break; }
 	done
 	case "$how" in *FAIL*|*error*|*ERROR*|*race*) echo "noticed: $v: $how" ;; *) echo "BAD: $v not noticed $how"; bad=1 ;; esac

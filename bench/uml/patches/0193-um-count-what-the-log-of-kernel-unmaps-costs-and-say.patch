@@ -1,0 +1,621 @@
+Subject: [PATCH] um: count what the log of kernel unmaps costs, and say so with a stall
+
+A phone's log had CPUs standing still for 100 to 600 ms in __aarch64_cas8_acq, with
+interrupts off. That is the wait for the replay lock in kvm_catch_up(), but nothing said
+who had it, or for what. Only counters and lines here, nothing works in another way.
+
+  cohost: stall ms=221 cpu=0 at=kvm_catch_up steal=3 irqs_off=1 kvm=full kvm_ms=219
+      entries=0 pages=21034 calls=26120
+
+kvm= and what follows is there if some CPU was busy with vmalloc space's mappings for
+50 ms or more meanwhile: "replay" of the log, "full" (all over again, too far behind in
+the log), "lap" (the same, the log went round) or "sync" (of init_mm). The longest one:
+it need not be what this CPU waited for.
+
+  cohost: profile kvm logged <entries> pages <n>; kproc replays <n> entries <n> calls <n>
+      full <n> lap <n> pages <mapped again> fails <n> ms <n> max_us <n> wait <n> ms <n>
+      max_us <n>; borrowers ...
+
+one more line in each report of the profile: the same for all of them.
+
+And a tick that hits an outline atomic (__aarch64_cas8_acq() and the like) counts for
+its caller, there and in the stall line.
+
+diff --git a/arch/um/include/shared/cohost_prof.h b/arch/um/include/shared/cohost_prof.h
+index 6e0d387d4..2f95ff575 100644
+--- a/arch/um/include/shared/cohost_prof.h
++++ b/arch/um/include/shared/cohost_prof.h
+@@ -27,6 +27,43 @@ extern void cohost_prof_start(void);
+ /* cohost_stall_log: the timer interrupt has cohost_stall_say() print what there is */
+ extern int cohost_stall_new;
+ extern void cohost_stall_say(void);
++/*
++ * What it costs to keep the host processes' views of vmalloc space together, for the
++ * "kvm" line: the replays of the unmap log, os-Linux/cohost.c. [0]: the kernel process,
++ * [1]: the borrowers.
++ */
++enum {
++	KVS_REPLAYS,		/* that had something to do */
++	KVS_ENTRIES,		/* of other processes, replayed */
++	KVS_CALLS,		/* host munmap()s and mmap()s for all of it */
++	KVS_FULLS,		/* started over: too far behind in the log */
++	KVS_LAPS,		/* started over: the log went round during a replay */
++	KVS_PAGES,		/* mapped again by the kernel process when it did */
++	KVS_FAILS,		/* host calls that were refused */
++	KVS_TICKS,		/* of os_prof_clock(), in all, with the replay lock */
++	KVS_WAITS, KVS_WAIT_TICKS,	/* for that lock */
++	KVS_CNTS
++};
++struct cohost_kvm_stat {
++	long cnt[KVS_CNTS];
++	long max, wait_max;	/* ticks, since the last report */
++};
++extern struct cohost_kvm_stat cohost_kvm_stat[2];
++extern unsigned long cohost_kvm_logged_pages;
++
++/*
++ * One that took long, before it lets anybody go on: a stall of the CPUs that waited for
++ * it says so (cohost_stall_log).
++ */
++enum {
++	KVO_NONE,
++	KVO_REPLAY,		/* of the log */
++	KVO_FULL, KVO_LAP,	/* KVS_FULLS, KVS_LAPS */
++	KVO_SYNC		/* a sync of init_mm, the lock of its page tables held: tlb.c */
++};
++extern void cohost_prof_kvm(int what, unsigned long long ticks, unsigned long entries,
++			    unsigned long pages, unsigned long calls);
++
+ /* on the watchdog's thread: close the interval; how many lines it made, and each */
+ extern int cohost_prof_report(unsigned long secs);
+ extern const char *cohost_prof_line(int i);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index cf62a81b6..9e485c7c1 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -533,7 +533,8 @@ extern int os_cohost_kvm_test_mapped(unsigned long addr);
+ extern unsigned long os_cohost_test_thread_start(int delay_ms);
+ extern int os_cohost_kvm_test_kproc(unsigned long dummy, unsigned long probe, int lap);
+ /* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
+-extern unsigned long um_kvm_resync(unsigned long start, unsigned long end);
++extern unsigned long um_kvm_resync(unsigned long start, unsigned long end,
++				   unsigned long *calls);
+ extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
+ /* cohost_fd_test: one host fd table for the kernel and borrowers (0052) */
+ extern int os_cohost_fd_test_open(void);
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index f7514f549..8b375ae59 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -192,6 +192,48 @@ static __always_inline bool prof_is_libc(unsigned long pc)
+ 	return pc >= prof_libc && pc < (unsigned long) __cpuidle_text_start;
+ }
+ 
++/*
++ * libgcc's or compiler-rt's outline atomics, __aarch64_cas8_acq() and the like: what
++ * os-Linux/ and libc have for a compare-and-swap. A lock that somebody spins on with one
++ * is all in there, and the name says nothing of which lock it is. They are leaves: the
++ * link register is the caller.
++ */
++#define PROF_ATOMICS	64
++static struct prof_atomic { unsigned long from, to; } prof_atomics[PROF_ATOMICS];
++static int prof_atomics_n;
++
++static void prof_find_atomics(void)
++{
++#ifdef __aarch64__
++	static const char *const op[] = { "cas", "swp", "ldadd", "ldclr", "ldeor", "ldset" };
++	static const char *const order[] = { "relax", "acq", "rel", "acq_rel", "sync" };
++	unsigned long at, size, off;
++	char name[32];
++	int i, j, k;
++
++	for (i = 0; i < ARRAY_SIZE(op); i++)
++		for (j = 1; j <= (i ? 8 : 16); j *= 2)
++			for (k = 0; k < ARRAY_SIZE(order); k++) {
++				snprintf(name, sizeof(name), "__aarch64_%s%d_%s", op[i], j, order[k]);
++				at = kallsyms_lookup_name(name);
++				if (!at || prof_atomics_n == PROF_ATOMICS ||
++				    !kallsyms_lookup_size_offset(at, &size, &off))
++					continue;
++				prof_atomics[prof_atomics_n++] = (struct prof_atomic) { at, at + size };
++			}
++#endif
++}
++
++static __always_inline bool prof_is_atomic(unsigned long pc)
++{
++	int i;
++
++	for (i = 0; i < prof_atomics_n; i++)
++		if (pc >= prof_atomics[i].from && pc < prof_atomics[i].to)
++			return true;
++	return false;
++}
++
+ /* stopped behind a system call, or on it to do it again */
+ static bool prof_in_syscall(unsigned long pc)
+ {
+@@ -216,6 +258,12 @@ static unsigned long prof_site(unsigned long pc, unsigned long lr, unsigned long
+ 	unsigned long f[2];
+ 	int i;
+ 
++	if (prof_is_atomic(pc)) {
++		lr = prof_text(lr);
++		if (!lr)
++			return 0;
++		pc = lr - 4;		/* as if it were part of its caller */
++	}
+ 	if (!prof_is_text(pc)) {
+ 		/* else the host's vDSO */
+ 		*how = (pc >= MODULES_VADDR && pc < MODULES_END) ||
+@@ -363,7 +411,8 @@ static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns)
+  * /sys/module/kernel/parameters/cohost_stall_log; needs cohost_profile=1): a line
+  * for each time that a CPU did not get on for STALL_NS and more, once it does:
+  *
+- * cohost: stall ms=<n> cpu=<n> at=<where> steal=<ms> irqs_off=<0|1>
++ * cohost: stall ms=<n> cpu=<n> at=<where> steal=<ms> irqs_off=<0|1>[ kvm=<what>
++ *	kvm_ms=<n> entries=<n> pages=<n> calls=<n>]
+  *
+  * ms, at, irqs_off:
+  *  - a timer tick that came so late. at is what the signal hit in the end: "guest",
+@@ -380,6 +429,16 @@ static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns)
+  * ran between its last tick and the stall: a tick's length, or more if it was
+  * without the CPU meanwhile.
+  *
++ * kvm and what follows: only if some CPU, maybe another one, was busy with the mappings
++ * of vmalloc space for STALL_NS / 2 and more in that time (the longest of those). It
++ * need not be what this CPU waited for, but it holds a lock that others do wait for:
++ *  - "replay" of the log of unmaps, "full" or "lap": all of vmalloc space over again,
++ *    for being too far behind in the log or because that went round (kvm_catch_up()).
++ *    The other CPUs in that host process wait meanwhile, and so does who sent the flush;
++ *  - "sync": of init_mm (tlb.c): who needs a new kernel mapping waits.
++ * entries: of the log; pages: mapped or unmapped, not known for a replay (0); calls: of
++ * the host.
++ *
+  * What it costs without a stall: one clock_gettime() of the host per tick, no lock.
+  * A stall is noted in this CPU's ring by whoever finds it, any lock may be held
+  * there. The next timer interrupt, here or on another CPU, queues the work item that
+@@ -395,12 +454,74 @@ core_param(cohost_stall_log, cohost_stall_log, bool, 0644);
+ #define STALL_MANY	200
+ #define STALL_RING	4	/* a power of 2 */
+ 
++/* cohost_prof_kvm() */
++struct prof_kvm {
++	unsigned long long end, ticks;	/* end 0: none, or being written */
++	unsigned long entries, pages, calls;
++	int what, busy;			/* busy: somebody writes it */
++};
++#define KVM_OPS		8	/* a power of 2 */
++
+ struct prof_stall {
+ 	struct prof_hit hit;
++	struct prof_kvm kvm;
+ 	u32 ms, steal;
+ 	int cpu, irqs_off;
+ };
+ 
++static struct prof_kvm prof_kvms[KVM_OPS];
++static u32 prof_kvm_next;
++
++/*
++ * Any host process, interrupts off, locks held. Few are that long, so the last KVM_OPS
++ * do. A record that is taken over while somebody reads it is dropped there.
++ */
++void cohost_prof_kvm(int what, unsigned long long ticks, unsigned long entries,
++		     unsigned long pages, unsigned long calls)
++{
++	struct prof_kvm *k;
++
++	if (likely(os_prof_ns(ticks) < STALL_NS / 2))
++		return;
++	k = &prof_kvms[(__atomic_fetch_add(&prof_kvm_next, 1, __ATOMIC_RELAXED)) % KVM_OPS];
++	if (xchg(&k->busy, 1))
++		return;
++	WRITE_ONCE(k->end, 0);
++	smp_wmb();
++	WRITE_ONCE(k->ticks, ticks);
++	WRITE_ONCE(k->entries, entries);
++	WRITE_ONCE(k->pages, pages);
++	WRITE_ONCE(k->calls, calls);
++	WRITE_ONCE(k->what, what);
++	smp_store_release(&k->end, os_prof_clock() ?: 1);
++	smp_store_release(&k->busy, 0);
++}
++
++/* the longest that was going on in the last ns, up to now */
++static void prof_kvm_find(struct prof_kvm *to, u64 ns)
++{
++	unsigned long long now = os_prof_clock();
++	int i;
++
++	to->what = KVO_NONE;
++	to->ticks = 0;
++	for (i = 0; i < KVM_OPS; i++) {
++		struct prof_kvm *k = &prof_kvms[i], c;
++
++		c.end = smp_load_acquire(&k->end);
++		if (!c.end || ((long long) (now - c.end) > 0 && os_prof_ns(now - c.end) >= ns))
++			continue;
++		c.ticks = READ_ONCE(k->ticks);
++		c.entries = READ_ONCE(k->entries);
++		c.pages = READ_ONCE(k->pages);
++		c.calls = READ_ONCE(k->calls);
++		c.what = READ_ONCE(k->what);
++		smp_rmb();
++		if (READ_ONCE(k->end) == c.end && c.ticks > to->ticks)
++			*to = c;
++	}
++}
++
+ static struct prof_stall_ring {
+ 	struct prof_stall rec[STALL_RING];
+ 	u32 head, tail;		/* written by this CPU, by the work item */
+@@ -425,6 +546,7 @@ static void prof_stall(int cpu, const struct prof_hit *hit, u64 ns, u64 ran, int
+ 		.cpu = cpu,
+ 		.irqs_off = irqs_off,
+ 	};
++	prof_kvm_find(&r->rec[head % STALL_RING].kvm, ns);
+ 	smp_store_release(&r->head, head + 1);
+ 	smp_store_release(&cohost_stall_new, 1);
+ }
+@@ -432,6 +554,9 @@ static void prof_stall(int cpu, const struct prof_hit *hit, u64 ns, u64 ran, int
+ static void prof_stall_print(const struct prof_stall *s)
+ {
+ 	static char sym[KSYM_NAME_LEN];		/* the work item is never run twice at a time */
++	static const char *const what[] = {
++		[KVO_REPLAY] = "replay", [KVO_FULL] = "full", [KVO_LAP] = "lap", [KVO_SYNC] = "sync",
++	};
+ 	const char *at = sym, *mark = "";
+ 
+ 	if (s->hit.where == PROF_GUEST) {
+@@ -445,8 +570,14 @@ static void prof_stall_print(const struct prof_stall *s)
+ 	} else {
+ 		mark = how_mark[s->hit.how & HOW_MASK];
+ 	}
+-	pr_info("cohost: stall ms=%u cpu=%d at=%.80s%s steal=%u irqs_off=%d\n", s->ms, s->cpu,
+-		at, mark, s->steal, s->irqs_off);
++	if (s->kvm.what)
++		pr_info("cohost: stall ms=%u cpu=%d at=%.80s%s steal=%u irqs_off=%d kvm=%s kvm_ms=%llu entries=%lu pages=%lu calls=%lu\n",
++			s->ms, s->cpu, at, mark, s->steal, s->irqs_off, what[s->kvm.what],
++			div_u64(os_prof_ns(s->kvm.ticks), NSEC_PER_MSEC), s->kvm.entries,
++			s->kvm.pages, s->kvm.calls);
++	else
++		pr_info("cohost: stall ms=%u cpu=%d at=%.80s%s steal=%u irqs_off=%d\n", s->ms, s->cpu,
++			at, mark, s->steal, s->irqs_off);
+ }
+ 
+ static void prof_stall_fn(struct work_struct *work)
+@@ -654,6 +785,7 @@ void cohost_prof_start(void)
+ 	if (cohost_prof_on || !cohost_profile)
+ 		return;
+ 	prof_libc = os_prof_libc((unsigned long) _stext, (unsigned long) __cpuidle_text_start);
++	prof_find_atomics();
+ 	if (!os_prof_peek_setup())
+ 		pr_info("cohost: profile: the host has no process_vm_readv() for us: callers of libc and of spin locks are often unknown\n");
+ 	prof_since = os_prof_clock();
+@@ -852,7 +984,7 @@ void cohost_prof_room(int tables, bool all)
+  * As many as all the sections of a report may begin: with fewer the last ones
+  * are left out and nothing says so. tests/proflines adds them up.
+  */
+-#define PROF_LINES	17
++#define PROF_LINES	18
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -1243,6 +1375,9 @@ enum {
+ 	PROF_FOREIGN, PROF_FOREIGN_IDLE,
+ 	PROF_ROUNDS, PROF_TABLES, PROF_MM_DROPS,
+ 	PROF_KERN_RETRIES, PROF_KERN_DROPS, PROF_KERN_FAILS, PROF_KFAULT_DROPS,
++	PROF_KVM,			/* + KVS_*, the kernel process, and once more, the borrowers */
++	PROF_KVM_END = PROF_KVM + 2 * KVS_CNTS - 1,
++	PROF_KVM_LOGGED, PROF_KVM_LOGGED_PAGES,
+ 	/* mm/: pages, but for the stalls and the major faults */
+ 	PROF_SCAN_KSWAPD, PROF_STEAL_KSWAPD, PROF_SCAN_DIRECT, PROF_STEAL_DIRECT,
+ 	PROF_REFAULT_FILE, PROF_REFAULT_ANON, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
+@@ -1296,6 +1431,10 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_KERN_DROPS] = atomic_long_read(&s->kern_drops);
+ 	v[PROF_KERN_FAILS] = atomic_long_read(&s->kern_fails);
+ 	v[PROF_KFAULT_DROPS] = atomic_long_read(&s->kfault_drops);
++	for (i = 0; i < 2 * KVS_CNTS; i++)
++		v[PROF_KVM + i] = READ_ONCE(cohost_kvm_stat[i / KVS_CNTS].cnt[i % KVS_CNTS]);
++	v[PROF_KVM_LOGGED] = os_cohost_kvm_logged();
++	v[PROF_KVM_LOGGED_PAGES] = READ_ONCE(cohost_kvm_logged_pages);
+ 	v[PROF_SCAN_KSWAPD] = global_node_page_state(PGSCAN_KSWAPD);
+ 	v[PROF_STEAL_KSWAPD] = global_node_page_state(PGSTEAL_KSWAPD);
+ 	v[PROF_SCAN_DIRECT] = global_node_page_state(PGSCAN_DIRECT);
+@@ -1490,7 +1629,7 @@ static void prof_put_mem2(struct prof_text *t, const long *v)
+ }
+ 
+ /*
+- * Six lines that say why, where "waits" only says how long. v: the counters since
++ * Seven lines that say why, where "waits" only says how long. v: the counters since
+  * the last report.
+  */
+ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+@@ -1536,6 +1675,25 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 			  prof_ms(v[UM_PTL_TICKS0 + i]));
+ 	prof_item(t, "; sync pauses %ld capped %ld", v[PROF_PAUSES], v[PROF_CAPPED]);
+ 
++	/*
++	 * What the log of unmaps in vmalloc space costs: its entries and their pages, and
++	 * what the kernel process and the borrowers did with them. See KVS_*.
++	 */
++	prof_section(t, "kvm", 1);
++	prof_item(t, " logged %ld pages %ld", v[PROF_KVM_LOGGED], v[PROF_KVM_LOGGED_PAGES]);
++	for (i = 0; i < 2; i++) {
++		const long *k = &v[PROF_KVM + i * KVS_CNTS];
++
++		prof_item(t, "; %s replays %ld entries %ld calls %ld full %ld lap %ld", i ? "borrowers" : "kproc",
++			  k[KVS_REPLAYS], k[KVS_ENTRIES], k[KVS_CALLS], k[KVS_FULLS], k[KVS_LAPS]);
++		if (!i)
++			prof_item(t, " pages %ld", k[KVS_PAGES]);
++		prof_item(t, " fails %ld ms %lu max_us %llu wait %ld ms %lu max_us %llu", k[KVS_FAILS],
++			  prof_ms(k[KVS_TICKS]), os_prof_ns(READ_ONCE(cohost_kvm_stat[i].max)) / 1000,
++			  k[KVS_WAITS], prof_ms(k[KVS_WAIT_TICKS]),
++			  os_prof_ns(READ_ONCE(cohost_kvm_stat[i].wait_max)) / 1000);
++	}
++
+ 	prof_section(t, "flushes", 1);
+ 	prof_item(t, " young %ld sent %ld; spurious %ld sent %ld; foreign %ld idle %ld",
+ 		  v[PROF_YOUNG], v[PROF_YOUNG_SENT], v[PROF_SPURIOUS], v[PROF_SPURIOUS_SENT],
+@@ -1729,6 +1887,10 @@ int cohost_prof_report(unsigned long secs)
+ 	}
+ 	for (i = 0; i < UM_PROF_MAXES; i++)
+ 		atomic_long_set(&um_prof_max[i], 0);
++	for (i = 0; i < 2; i++) {
++		WRITE_ONCE(cohost_kvm_stat[i].max, 0);
++		WRITE_ONCE(cohost_kvm_stat[i].wait_max, 0);
++	}
+ 	/* the apps that have started since the last time: lines of their own, not of the profile */
+ 	return prof_wd_text.n + (on ? um_launch_report() : 0);
+ }
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 9c2ce4ddf..de101116e 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -226,22 +226,23 @@ int um_tlb_map_kernel_page(unsigned long addr)
+  * Lockless, as um_tlb_map_kernel_page(): vmalloc's page tables are never
+  * freed. The caller has read the log's head before this walk: an unmap
+  * logged before that has cleared its PTE already, one logged after is
+- * replayed later. Returns the pages mapped.
++ * replayed later. Returns the pages mapped; *calls grows by the host calls made.
+  */
+ unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
+ 
+-static void kvm_resync_unmap(unsigned long from, unsigned long to)
++static void kvm_resync_unmap(unsigned long from, unsigned long to, unsigned long *calls)
+ {
+ 	/* os_unmap_memory() takes an int */
+ 	while (from < to) {
+ 		unsigned long n = min(to - from, 1UL << 30);
+ 
+ 		os_unmap_memory((void *) from, n);
++		(*calls)++;
+ 		from += n;
+ 	}
+ }
+ 
+-unsigned long um_kvm_resync(unsigned long start, unsigned long end)
++unsigned long um_kvm_resync(unsigned long start, unsigned long end, unsigned long *calls)
+ {
+ 	unsigned long addr = start, hole = start, pages = 0;
+ 
+@@ -276,7 +277,7 @@ unsigned long um_kvm_resync(unsigned long start, unsigned long end)
+ 		ptep = pte_offset_kernel(pmd, addr);
+ 		pte = READ_ONCE(*ptep);
+ 		if (pte_present(pte)) {
+-			kvm_resync_unmap(hole, addr);
++			kvm_resync_unmap(hole, addr, calls);
+ 			/*
+ 			 * Another CPU thread may clear this PTE (vfree) between
+ 			 * the read above and the map, and its host munmap may
+@@ -293,6 +294,7 @@ unsigned long um_kvm_resync(unsigned long start, unsigned long end)
+ 				os_map_memory((void *) addr, fd, offset, PAGE_SIZE,
+ 					      pte_read(pte), pte_write(pte),
+ 					      pte_exec(pte));
++				(*calls)++;
+ 				now = READ_ONCE(*ptep);
+ 				if (pte_val(now) == pte_val(pte))
+ 					break;
+@@ -310,7 +312,7 @@ unsigned long um_kvm_resync(unsigned long start, unsigned long end)
+ 		}
+ 		addr += PAGE_SIZE;
+ 	}
+-	kvm_resync_unmap(hole, end);
++	kvm_resync_unmap(hole, end, calls);
+ 	WRITE_ONCE(um_kvm_resyncs, um_kvm_resyncs + 1);
+ 	WRITE_ONCE(um_kvm_resync_pages, pages);
+ 	return pages;
+@@ -1231,6 +1233,7 @@ static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+ 	if (mm == &init_mm) {
+ 		um_prof_add(UM_KSYNCS, 1);
+ 		um_prof_add(UM_KSYNC_TICKS, t);
++		cohost_prof_kvm(KVO_SYNC, t, 0, ops.acted, ops.calls);
+ 		um_prof_note_max(UM_KSYNC_MAX, t);
+ 	} else {
+ 		um_prof_add(UM_SYNCS, 1);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index ddeabc3ab..9425dbf06 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -4186,6 +4186,37 @@ static unsigned long *kvm_seen;		/* private page: per host process */
+  * drops for being too far behind, and whole drops for being lapped
+  */
+ static unsigned long kvm_replays, kvm_full_drops, kvm_laps;
++/* the same and more, by who it was: the "kvm" line of the profile */
++struct cohost_kvm_stat cohost_kvm_stat[2];
++unsigned long cohost_kvm_logged_pages;		/* under kvm_lock */
++
++static void kvm_count(int what, long n)
++{
++	__atomic_add_fetch(&cohost_kvm_stat[is_borrower != 0].cnt[what], n, __ATOMIC_RELAXED);
++}
++
++static void kvm_count_max(long *max, long n)
++{
++	long was = __atomic_load_n(max, __ATOMIC_RELAXED);
++
++	while (n > was && !__atomic_compare_exchange_n(max, &was, n, 0, __ATOMIC_RELAXED,
++						       __ATOMIC_RELAXED))
++		;
++}
++
++/* one replay: what it did */
++struct kvm_work {
++	unsigned long entries, pages, calls, fails;
++};
++
++static int kvm_unmap(unsigned long start, unsigned long len, struct kvm_work *w)
++{
++	w->calls++;
++	if (!syscall(__NR_munmap, start, len))
++		return 0;
++	w->fails++;
++	return 1;
++}
+ 
+ void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
+ 			 unsigned long *laps)
+@@ -4226,6 +4257,8 @@ static void kvm_log_as(unsigned long start, unsigned long len, unsigned long tag
+ 	kvm_log[kvm_head % KVM_LOG].start = start;
+ 	kvm_log[kvm_head % KVM_LOG].end = start + len;
+ 	kvm_log[kvm_head % KVM_LOG].tag = tag;
++	__atomic_store_n(&cohost_kvm_logged_pages, cohost_kvm_logged_pages + len / 4096,
++			 __ATOMIC_RELAXED);
+ 	__atomic_store_n(&kvm_head, kvm_head + 1, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&kvm_lock, 0, __ATOMIC_RELEASE);
+ }
+@@ -4444,29 +4477,28 @@ long os_cohost_kvm_find(unsigned long addr, unsigned long *tag, unsigned long *s
+  * and give up loudly after a few: a stale kernel page is no option, and
+  * neither is unmapping the stacks.
+  */
+-static unsigned long kvm_drop_all(unsigned long head)
++static unsigned long kvm_drop_all(unsigned long head, struct kvm_work *w)
+ {
+ 	unsigned long h, s;
+ 	int tries;
+ 
+ 	if (is_borrower) {
+-		syscall(__NR_munmap, start_vm, end_vm - start_vm);
++		kvm_unmap(start_vm, end_vm - start_vm, w);
+ 		if (um_modwin_end)	/* 0073: and the module window */
+-			syscall(__NR_munmap, um_modwin_start,
+-				um_modwin_end - um_modwin_start);
++			kvm_unmap(um_modwin_start, um_modwin_end - um_modwin_start, w);
+ 		return head;
+ 	}
+ 	for (tries = 0; tries < 4; tries++) {
+-		um_kvm_resync(start_vm, end_vm);
++		w->pages += um_kvm_resync(start_vm, end_vm, &w->calls);
+ 		if (um_modwin_end)
+-			um_kvm_resync(um_modwin_start, um_modwin_end);
++			w->pages += um_kvm_resync(um_modwin_start, um_modwin_end, &w->calls);
+ 		h = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 		if (h - head < KVM_LOG) {
+ 			for (s = head; s != h; s++)
+ 				if (kvm_log[s % KVM_LOG].tag == kvm_tag)
+-					syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
+-						kvm_log[s % KVM_LOG].end -
+-						kvm_log[s % KVM_LOG].start);
++					kvm_unmap(kvm_log[s % KVM_LOG].start,
++						  kvm_log[s % KVM_LOG].end -
++						  kvm_log[s % KVM_LOG].start, w);
+ 			/* as in kvm_catch_up(): the slots read before the head */
+ 			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+ 			if (__atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE) - head < KVM_LOG)
+@@ -4483,7 +4515,9 @@ static void kvm_catch_up(void)
+ {
+ 	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 	unsigned long s, s0;
+-	int me, on, test, dropped = 1;
++	unsigned long long t0, wait = 0;
++	struct kvm_work w = { 0, 0, 0, 0 };
++	int me, on, test, dropped = 1, what = KVO_FULL;
+ 
+ 	if (!kvm_seen || *kvm_seen == head)
+ 		return;
+@@ -4509,8 +4543,16 @@ static void kvm_catch_up(void)
+ 			um_set_signals_trace(on);
+ 			return;
+ 		}
++		if (!wait)
++			wait = os_prof_clock();
+ 		__asm__ volatile("yield" ::: "memory");
+ 	}
++	t0 = os_prof_clock();
++	if (wait) {
++		kvm_count(KVS_WAITS, 1);
++		kvm_count(KVS_WAIT_TICKS, t0 - wait);
++		kvm_count_max(&cohost_kvm_stat[is_borrower != 0].wait_max, t0 - wait);
++	}
+ 	head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 	s0 = s = *kvm_seen;
+ 	test = __atomic_load_n(&kvm_test_tid, __ATOMIC_ACQUIRE) == me;
+@@ -4538,19 +4580,23 @@ static void kvm_catch_up(void)
+ 	if (head - s > (is_borrower ? KVM_LOG / 2 : KVM_LOG - 1)) {
+ 		__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
+ 		__atomic_add_fetch(&kvm_full_drops, 1, __ATOMIC_RELAXED);
+-		head = kvm_drop_all(head);
++		kvm_count(KVS_FULLS, 1);
++		head = kvm_drop_all(head, &w);
+ 	} else {
+ 		unsigned long h2;
+ 		int unmapped = 0, failed = 0;
+ 
+ 		dropped = 0;
++		what = KVO_REPLAY;
+ 		if (test && kvm_test_lap_at)
+ 			kvm_test_lap();
+ 		for (; s != head; s++)
+ 			if (kvm_log[s % KVM_LOG].tag != kvm_tag) {
+-				if (syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
+-					    kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start))
++				if (kvm_unmap(kvm_log[s % KVM_LOG].start,
++					      kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start,
++					      &w))
+ 					failed = 1;
++				w.entries++;
+ 				unmapped = 1;
+ 			}
+ 		/*
+@@ -4574,12 +4620,16 @@ static void kvm_catch_up(void)
+ 		h2 = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 		if (h2 - s0 >= KVM_LOG) {
+ 			__atomic_add_fetch(&kvm_laps, 1, __ATOMIC_RELAXED);
+-			head = kvm_drop_all(h2);
++			kvm_count(KVS_LAPS, 1);
++			what = KVO_LAP;
++			head = kvm_drop_all(h2, &w);
+ 			unmapped = 1;
+ 		} else if (failed && is_borrower) {
+ 			/* too many mappings to split one: whole regions need no split */
+ 			__atomic_add_fetch(&kvm_full_drops, 1, __ATOMIC_RELAXED);
+-			head = kvm_drop_all(head);
++			kvm_count(KVS_FULLS, 1);
++			what = KVO_FULL;
++			head = kvm_drop_all(head, &w);
+ 		}
+ 		if (unmapped)
+ 			__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
+@@ -4587,6 +4637,20 @@ static void kvm_catch_up(void)
+ 	__atomic_store_n(kvm_seen, head, __ATOMIC_RELEASE);
+ 	if (test)
+ 		kvm_test_probe(s0, head, dropped);
++	if (w.calls) {
++		t0 = os_prof_clock() - t0;
++		kvm_count(KVS_REPLAYS, 1);
++		kvm_count(KVS_ENTRIES, w.entries);
++		kvm_count(KVS_CALLS, w.calls);
++		kvm_count(KVS_TICKS, t0);
++		if (w.pages)
++			kvm_count(KVS_PAGES, w.pages);
++		if (w.fails)
++			kvm_count(KVS_FAILS, w.fails);
++		kvm_count_max(&cohost_kvm_stat[is_borrower != 0].max, t0);
++		/* before the lock goes: who waits for it may be a stall */
++		cohost_prof_kvm(what, t0, w.entries, w.pages, w.calls);
++	}
+ 	__atomic_store_n(&kvm_seen[1], 0, __ATOMIC_RELEASE);
+ 	um_set_signals_trace(on);
+ }

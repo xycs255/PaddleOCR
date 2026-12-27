@@ -3,6 +3,9 @@
  *   lines	what is printed for each kind of stall, letter by letter; what is none; the switch; one question to the host per tick
  *   limit	two lines a second, after 200 lines two a minute, the longest first; all are counted; a full ring
  *   race	four CPUs that stall while the work item prints: no line is mixed from two (build with -fsanitize=thread)
+ *   kvm	what a replay of the log of kernel unmaps, or a sync, that went on meanwhile adds to the line
+ *   site	who is named when a tick hits an outline atomic: its caller, or that one's, if it is libc or a spin lock
+ *   kvmrace	records of such replays that are taken over while they are read: none is mixed from two
  *   ran	os_prof_ran() on real threads: one that sleeps, one that works, a new one
  */
 #define _GNU_SOURCE
@@ -28,7 +31,12 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define min(a, b) ({ __typeof__(a) a_ = (a); __typeof__(b) b_ = (b); a_ < b_ ? a_ : b_; })
 #define min_t(t, a, b) ({ t a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
 #define max_t(t, a, b) ({ t a_ = (a), b_ = (b); a_ > b_ ? a_ : b_; })
-#define div_u64(a, b) ((u64) (a) / (b))
+#define div_u64(a, b) ((unsigned long long) (a) / (b))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
+/* -fsanitize=thread knows no fences */
+static int fence_;
+#define smp_wmb() ((void) __atomic_fetch_add(&fence_, 1, __ATOMIC_SEQ_CST))
+#define smp_rmb() smp_wmb()
 #define U32_MAX UINT32_MAX
 #define NSEC_PER_USEC 1000L
 #define NSEC_PER_MSEC 1000000L
@@ -50,11 +58,29 @@ struct task { int tgid; void *mm; }; static struct task me = { 7, NULL }; static
 #define current (&me)
 enum { UM_LCH_HANDS, UM_LCH_HAND_T };
 #define um_launch_add(...) ((void) 0)
-static unsigned long prof_site(unsigned long pc, unsigned long lr, unsigned long fp, u32 *how) { *how = lr; return pc; }
+static unsigned long fake_site(unsigned long pc, unsigned long lr, unsigned long fp, u32 *how) { *how = lr; return pc; }
+/* the kernel's text: functions at 0x1000, a spin lock's at 0x2000, atomics at 0x3000 and 0x3100, 0x40 each, libc at 0x4000 */
+#define __aarch64__
+#define prof_is_text(pc) ((pc) >= 0x1000 && (pc) < 0x5000)
+#define prof_text(pc) (prof_is_text(pc) ? (pc) : 0UL)
+#define prof_is_libc(pc) ((pc) >= 0x4000 && (pc) < 0x5000)
+#define in_lock_functions(pc) ((pc) >= 0x2000 && (pc) < 0x3000)
+#define prof_in_syscall(pc) false
+#define MODULES_VADDR 1
+#define MODULES_END 2
+#define is_vmalloc_addr(p) false
+static unsigned long kallsyms_lookup_name(const char *n) { return !strcmp(n, "__aarch64_cas8_acq") ? 0x3000 : !strcmp(n, "__aarch64_swp4_rel") ? 0x3100 : 0; }
+static int kallsyms_lookup_size_offset(unsigned long a, unsigned long *size, unsigned long *off) { *size = 0x40; *off = 0; return 1; }
+static int os_prof_peek(unsigned long at, unsigned long f[2]) { f[0] = 0; f[1] = at == 0x9000 ? 0x1804 : 0; return at == 0x9000; }
+#include "site.inc"
+#undef __aarch64__
+static unsigned long (*const real_site)(unsigned long, unsigned long, unsigned long, u32 *) = prof_site;
+#define prof_site fake_site
 static void prof_add(struct prof_cpu *c, const struct prof_hit *h, u32 n) { }
 static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns) { }
 static u64 now = 1000 * 1000000000ULL, got; static long asked;
-static unsigned long long os_prof_clock(void) { return now; }
+static bool ticking; static u64 ticks_;
+static unsigned long long os_prof_clock(void) { return ticking ? now + __atomic_add_fetch(&ticks_, 1, __ATOMIC_RELAXED) : now; }
 static unsigned long long os_prof_ns(unsigned long long t) { return t; }
 static __thread u64 my_ran;
 static unsigned long long os_prof_ran(void) { u64 r = got + my_ran; __atomic_fetch_add(&asked, 1, __ATOMIC_RELAXED); got = 0; return r; }
@@ -87,6 +113,46 @@ static void expect(const char *what, const char *want)
 	if (want) printf("%s", out[0]);
 	lines = 0; jiffies += HZ;
 }
+/* a replay of ms milliseconds is over */
+static void op(int what, u64 ms, long n) { cohost_prof_kvm(what, ms * MS, n, n + 1, n + 2); }
+static void t_kvm(void)
+{
+	op(KVO_FULL, 219, 26214); now += 1 * MS;
+	tick(0, PROF_KERN, 0x100, HOW_IN, 1, 0, 0); now += 221 * MS + 1; got = 218 * MS; cohost_prof_replay(0);
+	expect("over before it began", "cohost: stall ms=221 cpu=0 at=fn_100 steal=3 irqs_off=1\n");
+	now += 1000 * MS;
+	tick(0, PROF_KERN, 0x100, HOW_IN, 1, 0, 0); now += 219 * MS; op(KVO_FULL, 219, 26214); op(KVO_SYNC, 80, 7); now += 2 * MS + 1; got = 218 * MS; cohost_prof_replay(0);
+	expect("a CPU that waited", "cohost: stall ms=221 cpu=0 at=fn_100 steal=3 irqs_off=1 kvm=full kvm_ms=219 entries=26214 pages=26215 calls=26216\n");
+	/* and the one that did it: a tick that comes late, 1 ms after it */
+	tick(5, PROF_KERN, 0x200, HOW_HOST, 1, 221000, 160); expect("the CPU that did it", "cohost: stall ms=221 cpu=5 at=fn_200~ steal=61 irqs_off=1 kvm=full kvm_ms=219 entries=26214 pages=26215 calls=26216\n");
+	now += 1000 * MS; op(KVO_REPLAY, 49, 1); now += 1 * MS;
+	tick(5, PROF_KERN, 0x200, HOW_IN, 0, 150000, 150); expect("49 ms are not long", "cohost: stall ms=150 cpu=5 at=fn_200 steal=0 irqs_off=0\n");
+	op(KVO_REPLAY, 50, 1); tick(5, PROF_KERN, 0x200, HOW_IN, 0, 150000, 150); expect("50 ms are", "cohost: stall ms=150 cpu=5 at=fn_200 steal=0 irqs_off=0 kvm=replay kvm_ms=50 entries=1 pages=2 calls=3\n");
+	now += 1000 * MS; op(KVO_LAP, 60, 1); tick(5, PROF_KERN, 0x200, HOW_IN, 0, 150000, 150); expect("lapped", "cohost: stall ms=150 cpu=5 at=fn_200 steal=0 irqs_off=0 kvm=lap kvm_ms=60 entries=1 pages=2 calls=3\n");
+	now += 1000 * MS; op(KVO_SYNC, 99, 1); tick(5, PROF_KERN, 0x200, HOW_IN, 0, 150000, 150); expect("a sync", "cohost: stall ms=150 cpu=5 at=fn_200 steal=0 irqs_off=0 kvm=sync kvm_ms=99 entries=1 pages=2 calls=3\n");
+	puts("ok: kvm");
+}
+
+static void site(const char *what, unsigned long pc, unsigned long lr, unsigned long fp, unsigned long want, u32 how)
+{
+	u32 h = 99; unsigned long r = real_site(pc, lr, fp, &h);
+	if (r != want || (r && h != how)) die("%s: %#lx how %u, not %#lx how %u", what, r, h, want, how);
+}
+static void t_site(void)
+{
+	prof_find_atomics();
+	if (prof_atomics_n != 2) die("%d atomics", prof_atomics_n);
+	site("a function", 0x1100, 0x1504, 0x9000, 0x1100, HOW_IN);
+	site("an atomic", 0x3000, 0x1504, 0x9000, 0x1500, HOW_IN);
+	site("its last byte", 0x313c, 0x1504, 0x9000, 0x1500, HOW_IN);
+	site("behind it", 0x3040, 0x1504, 0x9000, 0x3040, HOW_IN);
+	site("a spin lock's atomic", 0x3010, 0x2104, 0x9000, 0x1800, HOW_LOCK);
+	site("libc's atomic", 0x3010, 0x4104, 0x9000, 0x1800, HOW_LIBC);
+	site("nobody knows", 0x3010, 0x7, 0x9000, 0, 0);
+	site("a spin lock", 0x2100, 0x1504, 0x9000, 0x1500, HOW_LOCK);
+	puts("ok: site");
+}
+
 static u32 all(void) { u32 n = 0; int c; for_each_possible_cpu(c) n += prof_stalls[c].all; return n; }
 
 static void t_lines(void)
@@ -162,6 +228,26 @@ static void check_race_line(const char *s)
 	if (sscanf(s, "cohost: stall ms=%u cpu=%d at=%31s steal=%u", &ms, &cpu, at, &steal) != 4 || ms % 1000 != cpu || steal != ms - cpu) die("mixed: %s", s);
 }
 static int stop;
+static void *kvm_racer(void *arg)
+{
+	unsigned long k = (long) arg * 1000;
+	for (; !READ_ONCE(stop); k += 8) { cohost_prof_kvm(1 + k % 4, 100 * MS + k, k + 1, k + 2, k + 3); if (!(k & 1023)) sched_yield(); }
+	return NULL;
+}
+static void t_kvmrace(void)
+{
+	pthread_t t[4]; long i, seen = 0; struct timespec a, b; struct prof_kvm k;
+	ticking = true;
+	for (i = 0; i < 4; i++) pthread_create(&t[i], NULL, kvm_racer, (void *) (i + 1));
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	do {
+		prof_kvm_find(&k, 1000 * MS);
+		if (k.what) { u64 n = k.ticks - 100 * MS; seen++; if (k.entries != n + 1 || k.pages != n + 2 || k.calls != n + 3 || k.what != (int) (1 + n % 4)) die("mixed: %llu %lu %lu %lu %d", (unsigned long long) n, k.entries, k.pages, k.calls, k.what); }
+		clock_gettime(CLOCK_MONOTONIC, &b);
+	} while (b.tv_sec - a.tv_sec < 3 || seen < 1000);
+	WRITE_ONCE(stop, 1); for (i = 0; i < 4; i++) pthread_join(t[i], NULL);
+	printf("ok: kvmrace: %ld records\n", seen);
+}
 static void *racer(void *arg)
 {
 	int cpu = (long) arg, k; struct prof_hit h = { .where = PROF_GUEST };
@@ -198,6 +284,7 @@ static void t_ran(void)
 int main(int argc, char **argv)
 {
 	const char *t = argc > 1 ? argv[1] : "";
-	if (!strcmp(t, "lines")) t_lines(); else if (!strcmp(t, "limit")) t_limit(); else if (!strcmp(t, "race")) t_race(); else if (!strcmp(t, "ran")) t_ran(); else return 2;
+	if (!strcmp(t, "lines")) t_lines(); else if (!strcmp(t, "limit")) t_limit(); else if (!strcmp(t, "race")) t_race(); else if (!strcmp(t, "ran")) t_ran();
+	else if (!strcmp(t, "kvm")) t_kvm(); else if (!strcmp(t, "site")) t_site(); else if (!strcmp(t, "kvmrace")) t_kvmrace(); else return 2;
 	return 0;
 }

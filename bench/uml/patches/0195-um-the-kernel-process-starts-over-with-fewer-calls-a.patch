@@ -1,0 +1,295 @@
+Subject: [PATCH] um: the kernel process starts over with fewer calls, and takes nobody's stack away
+
+um_kvm_resync(), when the kernel process is too far behind in the log of kernel unmaps, or
+that went round during a replay:
+
+- PTEs of pages that follow each other, with the same rights and in one page table, are
+  mapped with one mmap(). It was one per page. Each PTE is read once more behind it, and a
+  page whose PTE has changed is done by itself until that stays put, as it was for each.
+- What has no page is looked at once more with init_mm's sync lock held before the
+  munmap(). Another CPU could be given an address in there after the first look, a new
+  task's stack for one, and lost it again. A touch would bring it back, but a host system
+  call that got a pointer into it said EFAULT. The test does see that with the walk of old.
+- If the host refuses an mmap(), what is at that address goes and it is tried once more.
+  It was not noticed, and an old page could stay. /proc/cohost has the number: refused.
+
+cohost_kvm= has 8 more for it, on by default. Without that all is as before.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 5d5ec4fd8..144060b33 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -380,6 +380,7 @@ extern int cohost_kvm;		/* kernel/tlb.c, on the command line: a sum of */
+ #define COHOST_KVM_RUNS	1	/* what is next to each other is unmapped, logged and replayed as one */
+ #define COHOST_KVM_LONG	2	/* the log has 32768 entries, not 4096 */
+ #define COHOST_KVM_WAIT	4	/* who waits for a replay does it with interrupts as they were */
++#define COHOST_KVM_RESYNC 8	/* starting over, the kernel process maps what is contiguous as one */
+ extern int os_cohost_kvm_tracking(void);
+ extern void os_cohost_kvm_unmapped(unsigned long start, unsigned long len);
+ extern void os_cohost_kvm_catch_up(void);
+@@ -539,7 +540,8 @@ extern int os_cohost_kvm_test_kproc(unsigned long dummy, unsigned long probe, in
+ /* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
+ extern unsigned long um_kvm_resync(unsigned long start, unsigned long end,
+ 				   unsigned long *calls);
+-extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
++extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races,
++		     um_kvm_resync_fails;
+ /* cohost_fd_test: one host fd table for the kernel and borrowers (0052) */
+ extern int os_cohost_fd_test_open(void);
+ extern int os_cohost_fd_owner(int fd);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index d9c687482..503fde862 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -1940,10 +1940,10 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		   live, n, dead, foreign);
+ 	os_cohost_kvm_stats(&replays, &full, &laps);
+ 	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu "
+-		   "resyncs %lu (%lu pages, %lu raced)\n",
++		   "resyncs %lu (%lu pages, %lu raced, %lu refused)\n",
+ 		   prefix, os_cohost_kvm_logged(), replays, full, laps, um_kvm_shootdowns,
+ 		   um_kvm_shot_borrower, READ_ONCE(um_kvm_resyncs), READ_ONCE(um_kvm_resync_pages),
+-		   READ_ONCE(um_kvm_resync_races));
++		   READ_ONCE(um_kvm_resync_races), READ_ONCE(um_kvm_resync_fails));
+ 	cohost_svc_stat_show(m, prefix);
+ 	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
+ 		   atomic_read(&cohost_stat_early));
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index b67fa2c2f..15919891e 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -123,7 +123,7 @@ bool um_kern_refuses(void)
+ }
+ 
+ /*
+- * cohost_kvm=7 (the default; 0: all as before; boot only): how the host processes keep
++ * cohost_kvm=15 (the default; 0: all as before; boot only): how the host processes keep
+  * their views of vmalloc space together. The bits are in os.h.
+  *
+  * COHOST_KVM_RUNS: a sync of init_mm unmaps PTEs that were cleared next to each other
+@@ -137,9 +137,13 @@ bool um_kern_refuses(void)
+  * own purges as well (drain_vmap_area_work() runs there), though it skips its own
+  * entries: how far behind it is counts them.
+  *
++ * COHOST_KVM_RESYNC: and when the kernel process does start over, it is with fewer calls,
++ * and it leaves alone what another of its CPUs has just been given: kvm_resync_run(),
++ * kvm_resync_hole().
++ *
+  * Why one munmap() for a run is as good as one each: update_pte_range(), at none_run().
+  */
+-int cohost_kvm = COHOST_KVM_RUNS | COHOST_KVM_LONG | COHOST_KVM_WAIT;
++int cohost_kvm = COHOST_KVM_RUNS | COHOST_KVM_LONG | COHOST_KVM_WAIT | COHOST_KVM_RESYNC;
+ core_param(cohost_kvm, cohost_kvm, int, 0444);
+ 
+ /*
+@@ -248,7 +252,7 @@ int um_tlb_map_kernel_page(unsigned long addr)
+  * logged before that has cleared its PTE already, one logged after is
+  * replayed later. Returns the pages mapped; *calls grows by the host calls made.
+  */
+-unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
++unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races, um_kvm_resync_fails;
+ 
+ static void kvm_resync_unmap(unsigned long from, unsigned long to, unsigned long *calls)
+ {
+@@ -262,10 +266,193 @@ static void kvm_resync_unmap(unsigned long from, unsigned long to, unsigned long
+ 	}
+ }
+ 
++/* the first present PTE of init_mm in [*addr, end): *addr is its address then, or end */
++static pte_t *kvm_next_pte(unsigned long *addr, unsigned long end)
++{
++	unsigned long a = *addr;
++
++	while (a < end) {
++		pgd_t *pgd = pgd_offset_k(a);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t *ptep;
++
++		if (!pgd_present(READ_ONCE(*pgd))) {
++			a = pgd_addr_end(a, end);
++			continue;
++		}
++		p4d = p4d_offset(pgd, a);
++		if (!p4d_present(READ_ONCE(*p4d))) {
++			a = p4d_addr_end(a, end);
++			continue;
++		}
++		pud = pud_offset(p4d, a);
++		if (!pud_present(READ_ONCE(*pud))) {
++			a = pud_addr_end(a, end);
++			continue;
++		}
++		pmd = pmd_offset(pud, a);
++		if (!pmd_present(READ_ONCE(*pmd))) {
++			a = pmd_addr_end(a, end);
++			continue;
++		}
++		ptep = pte_offset_kernel(pmd, a);
++		do {
++			if (pte_present(READ_ONCE(*ptep))) {
++				*addr = a;
++				return ptep;
++			}
++			ptep++;
++			a += PAGE_SIZE;
++		} while (a < end && (a & ~PMD_MASK));
++	}
++	*addr = end;
++	return NULL;
++}
++
++/* the mark aside: a sync may clear that any time, and it is the same page */
++static inline bool kvm_same_pte(pte_t a, pte_t b)
++{
++	return pte_val(pte_mkuptodate(a)) == pte_val(pte_mkuptodate(b));
++}
++
++/*
++ * One page as init_mm has it now, whatever this process has there: map, and look again
++ * until the PTE stays put, or unmap. See the comment in the walk of old, below.
++ */
++static unsigned long kvm_resync_page(unsigned long addr, pte_t *ptep, unsigned long *calls)
++{
++	pte_t pte = READ_ONCE(*ptep), now;
++
++	for (;;) {
++		(*calls)++;
++		if (!pte_present(pte)) {
++			os_unmap_memory((void *) addr, PAGE_SIZE);
++		} else {
++			__u64 offset;
++			int fd = phys_mapping(pte_val(pte) & PAGE_MASK, &offset);
++
++			/*
++			 * The host has no room for one more (vm.max_map_count): what is
++			 * there now may be the wrong page. It goes, if the host lets it (not
++			 * from the middle of another mapping), and that makes room.
++			 */
++			if (os_map_memory((void *) addr, fd, offset, PAGE_SIZE, pte_read(pte),
++					  pte_write(pte), pte_exec(pte))) {
++				WRITE_ONCE(um_kvm_resync_fails, um_kvm_resync_fails + 1);
++				os_unmap_memory((void *) addr, PAGE_SIZE);
++				os_map_memory((void *) addr, fd, offset, PAGE_SIZE, pte_read(pte),
++					      pte_write(pte), pte_exec(pte));
++				*calls += 2;
++			}
++		}
++		now = READ_ONCE(*ptep);
++		if (kvm_same_pte(now, pte))
++			return pte_present(pte);
++		WRITE_ONCE(um_kvm_resync_races, um_kvm_resync_races + 1);
++		pte = now;
++	}
++}
++
++/*
++ * The run of present PTEs from ptep on, as far as each maps the page after the last one's
++ * with the same rights, inside one page table: one mmap() for all of them. Returns how
++ * many addresses are done.
++ *
++ * The PTEs are read, then the host maps the run, then they are read once more: for each
++ * page that is the order of the walk of old, only with other pages in between, and what
++ * is said there about a clear and its munmap() holds for each. One that is another by
++ * then is done again by itself, until it stays put.
++ */
++static unsigned long kvm_resync_run(unsigned long addr, unsigned long end, pte_t *ptep,
++				    unsigned long *pages, unsigned long *calls)
++{
++	unsigned long n = 1, i, max = (min(end, pmd_addr_end(addr, end)) - addr) >> PAGE_SHIFT;
++	pte_t pte = READ_ONCE(*ptep);
++	__u64 offset, off;
++	int fd;
++
++	if (!pte_present(pte))
++		goto single;
++	fd = phys_mapping(pte_val(pte) & PAGE_MASK, &offset);
++	if (fd < 0)
++		goto single;
++	for (; n < max; n++) {
++		pte_t want = __pte(pte_val(pte) + n * PAGE_SIZE);
++
++		if (!kvm_same_pte(READ_ONCE(ptep[n]), want) ||
++		    phys_mapping(pte_val(want) & PAGE_MASK, &off) != fd ||
++		    off != offset + n * PAGE_SIZE)
++			break;
++	}
++	if (n == 1)
++		goto single;
++	(*calls)++;
++	if (os_map_memory((void *) addr, fd, offset, n * PAGE_SIZE, pte_read(pte), pte_write(pte),
++			  pte_exec(pte))) {
++		for (i = 0; i < n; i++)
++			*pages += kvm_resync_page(addr + i * PAGE_SIZE, ptep + i, calls);
++		return n;
++	}
++	for (i = 0; i < n; i++)
++		if (kvm_same_pte(READ_ONCE(ptep[i]), __pte(pte_val(pte) + i * PAGE_SIZE)))
++			(*pages)++;
++		else
++			*pages += kvm_resync_page(addr + i * PAGE_SIZE, ptep + i, calls);
++	return n;
++single:
++	*pages += kvm_resync_page(addr, ptep, calls);
++	return 1;
++}
++
++/*
++ * [addr, end) had no present PTE a moment ago: unmap it. The walk of old does just that,
++ * and if meanwhile another CPU thread was given an address in there, had it mapped and
++ * uses it, a new task's stack for one, that one was gone again. A touch maps it, but a
++ * host system call that is given a pointer into it says EFAULT.
++ *
++ * So with init_mm's sync lock held: look once more, and unmap only what still has none. A
++ * PTE that is set after that look is mapped by a sync, which waits for this lock, and
++ * finds the munmap() done. One that has been set by now is mapped here: there may be an
++ * old page at that address.
++ *
++ * That lock is only ever taken with interrupts off, and who has it waits for nobody: a
++ * vmalloc fault under it maps its page without a replay (um_tlb_kernel_syncing()).
++ */
++static void kvm_resync_hole(unsigned long addr, unsigned long end, unsigned long *pages,
++			    unsigned long *calls)
++{
++	guard(spinlock)(&init_mm.context.sync_tlb_lock);
++	while (addr < end) {
++		unsigned long next = addr;
++		pte_t *ptep = kvm_next_pte(&next, end);
++
++		kvm_resync_unmap(addr, next, calls);
++		if (!ptep)
++			break;
++		addr = next + kvm_resync_run(next, end, ptep, pages, calls) * PAGE_SIZE;
++	}
++}
++
+ unsigned long um_kvm_resync(unsigned long start, unsigned long end, unsigned long *calls)
+ {
+ 	unsigned long addr = start, hole = start, pages = 0;
+ 
++	if (cohost_kvm & COHOST_KVM_RESYNC) {
++		for (;;) {
++			pte_t *ptep = kvm_next_pte(&addr, end);
++
++			if (hole < addr)
++				kvm_resync_hole(hole, addr, &pages, calls);
++			if (!ptep)
++				break;
++			addr += kvm_resync_run(addr, end, ptep, &pages, calls) * PAGE_SIZE;
++			hole = addr;
++		}
++		goto out;
++	}
++
+ 	while (addr < end) {
+ 		pgd_t *pgd = pgd_offset_k(addr);
+ 		p4d_t *p4d;
+@@ -333,6 +520,7 @@ unsigned long um_kvm_resync(unsigned long start, unsigned long end, unsigned lon
+ 		addr += PAGE_SIZE;
+ 	}
+ 	kvm_resync_unmap(hole, end, calls);
++out:
+ 	WRITE_ONCE(um_kvm_resyncs, um_kvm_resyncs + 1);
+ 	WRITE_ONCE(um_kvm_resync_pages, pages);
+ 	return pages;
