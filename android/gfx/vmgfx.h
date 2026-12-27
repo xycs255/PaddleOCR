@@ -30,7 +30,7 @@ void vmgfx_set_vsync(int hz);
 int vmgfx_caps(void);
 // 手机的图形上下文：每个 App 能有的个数有限，虚拟机里所有应用的都算在我们头上。等到快用完了（返回 1）或者有应用正因为
 // 建不出来在等（返回 2），最多等 timeoutMs 毫秒，没有事返回 0。App 有一个线程一直在等就算在听：渲染器这时才会让建不出来的
-// 应用等着（最多 4 秒），指望 App 去请虚拟机放掉一些。0 = 马上返回，只看数；负数 = 不听了。
+// 应用等着（最多 4 秒），指望 App 去请虚拟机放掉一些。0 = 马上返回，只看一眼（1、2 还留着，下次等的时候照样给）；负数 = 不听了。
 // out 总会填，一行一条，都是 ASCII，size 至少 64：
 //   save 开没开 live 现在几个 peak 最多有过 cap 碰到过的上限 guess 猜的上限 hits 到过几次 saved 等到了几次 lost 没等到几次
 //   own shared n sync n readback n window n nowindow n     渲染器自己的

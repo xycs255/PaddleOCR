@@ -136,6 +136,13 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   done
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
+  mkdir "$T/full"
+  ninja -C "$W/build-host" fake_egl > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
+  ln -s "$W/build-host/libfake_egl.so" "$T/full/libEGL.so"
+  echo "== 送显：窗口接上时图形上下文用完了"
+  env DISPLAY=:$XN LIBGL_ALWAYS_SOFTWARE=1 vblank_mode=0 LP_NUM_THREADS=1 LD_LIBRARY_PATH="$T/full" timeout 120 "$W/build-host/present_gl_test" full \
+    > "$T/full.out" 2> "$T/full.err" || { grep -a '^失败' "$T/full.err" || tail -30 "$T/full.err"; exit 1; }
+  grep -a '^present_gl_test' "$T/full.err"
   echo "== 送显：安卓 10 以前（没有 ASurfaceControl）"; present noapi fail LD_LIBRARY_PATH="$T/noandroid"
   [ "${1:-}" = present ] && exit 0
 else

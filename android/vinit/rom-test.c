@@ -268,7 +268,19 @@ static int t_exec(const char *path, char *const argv[]) {
         if (strcmp(which, "perf-noqti")) CHECK(same("/system_ext/lib64/libqti_performance.so", on ? "rt\n" : "qti\n"), "挪过去的");
         else CHECK(access("/system_ext/lib64/libqti_performance.so", F_OK), "不该多出来");
         CHECK(at(mounts, "/system/lib64/libcompiler_rt.so", m) == on && at(mounts, "/system_ext/lib64/libqti_performance.so", m) == on, "%s", m);
+        // 退路：没进过桌面 zygote 就死了，照 init.rc 里的几行撤掉，两个都要回到原来的
+        char *undo = strstr(cat("/system/etc/init/hw/init.rc"), "\non property:init.svc.zygote=restarting && property:vm.qperf=0\n");
+        CHECK(!undo == !on, "退路");
         if (on) CHECK(!stat("/system/lib64/libcompiler_rt.so", &st) && (st.st_mode & 07777) == 0644, "%o", st.st_mode);
+        if (on && undo) {
+            int gone = 0;
+            for (char *l = strchr(undo + 1, '\n'); l && !strncmp(l + 1, "    ", 4); l = strchr(l + 1, '\n')) {
+                char p[200];
+                if (sscanf(l + 1, " umount %199s", p) == 1 && umount(p) == 0) gone++;
+            }
+            CHECK(gone == 2 && same("/system/lib64/libcompiler_rt.so", "rt\n") && same("/system_ext/lib64/libqti_performance.so", "qti\n"), "撤了 %d 处", gone);
+            CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "\non early-init\n    setprop vm.qperf 0\n") && strstr(cat("/system/etc/init/hw/init.rc"), "\non property:sys.boot_completed=1\n    setprop vm.qperf 1\n"), "什么时候算");
+        }
     } else if (!strncmp(which, "feature", 7)) {
         printf("FEATURE\n%s", cat("/my_product/vendor/etc/multimedia_display_feature_config.xml"));   // 由 rom-test.sh 对
         CHECK(at(mounts, "/my_product/vendor/etc/multimedia_display_feature_config.xml", m) == !strcmp(which, "feature"), "%s", m);

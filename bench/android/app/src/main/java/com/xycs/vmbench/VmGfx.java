@@ -411,7 +411,7 @@ final class VmGfx {
   }
 
   /**
-   * 等到图形上下文快用完了，最多 ms 毫秒；0 = 马上返回，只看数；负数 = 不听了。答的给 {@link CtxRelief.Table} 看。
+   * 等到图形上下文快用完了，最多 ms 毫秒；0 = 马上返回，只看一眼，「有人在等」还留给等着的那条线程；负数 = 不听了。答的给 {@link CtxRelief.Table} 看。
    * 老的库没有，是空串。会一直等，别在界面线程叫，也别拿着锁叫
    */
   static String ctxWait(int ms) {

@@ -318,6 +318,15 @@ static void limit32(Vm& vm, FakeEgl& f, Live live, int (*liveNow)(), int base, b
         done = true;
         listen.join();
         char b[64];
+        // 只看一眼不能把「有人在等」拿走：App 正慢慢收着「快到了」的那一轮，看到了就得马上改急的
+        while (liveNow() < 32) busy.push_back(std::make_unique<Proc>(vm)), busy.back()->start();
+        usleep(2100000);
+        vmgfx_ctx_wait(1, b, sizeof(b));
+        std::thread waiting([&] { Proc p(vm); CHECK(p.start() == 0); });
+        usleep(500000);
+        CHECK(vmgfx_ctx_wait(0, b, sizeof(b)) == 2 && vmgfx_ctx_wait(0, b, sizeof(b)) == 2);
+        CHECK(vmgfx_ctx_wait(10, b, sizeof(b)) == 2 && vmgfx_ctx_wait(0, b, sizeof(b)) == 0);
+        waiting.join();
         vmgfx_ctx_wait(-1, b, sizeof(b));  // 不听了：和原来一样，等 230 毫秒就算了
         CHECK(strlen(b) < sizeof(b));
         while (liveNow() < 32) busy.push_back(std::make_unique<Proc>(vm)), busy.back()->start();
@@ -346,7 +355,7 @@ int main(int argc, char** argv) {
     if (!get || !liveNow) return fprintf(stderr, "失败 没用上假的 libEGL.so\n"), 1;
     FakeEgl& f = *get();
     auto live = [&](int want) {  // 等到剩 want 个（进程退出以后清理要一会儿）
-        for (int i = 0; i < 600 && liveNow() != want; i++) usleep(5000);
+        for (int i = 0; i < 6000 && liveNow() != want; i++) usleep(5000);  // 机器忙时 3 秒不够；真漏了的等多久都回不来
         return liveNow();
     };
 

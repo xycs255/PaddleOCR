@@ -3,6 +3,7 @@
 // 没有就是窗口。同样的步骤开、关各跑一遍，check-gfx.sh 对两边的画面，必须逐点一样。
 //   present_gl_test off     开关没开：不许有图层
 //   present_gl_test on      每一帧都要从图层送
+//   present_gl_test full    窗口接上时图形上下文用完了（假的是 fake_egl.cpp）：有了空位要自己接上
 //   present_gl_test fail    FAKE_SC_FAIL / FAKE_AHB_FAIL 设了某种失败：要退回窗口，画面不能断、不能旧
 #include <dirent.h>
 #include <dlfcn.h>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "../vmgfx.h"
+#include "fake_egl.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "gfxstream/host/hwc2.h"
 #include <X11/Xlib.h>
@@ -304,6 +306,39 @@ static void slide(bool direct, bool on) {
     CHECK(openFds() <= fds + 4);  // 栅栏都关了
 }
 
+// 上下文用完的时候窗口接不上（假的 libEGL.so）：隔一会儿要自己接上，不能一直黑着；等的时候窗口断开了就不再接
+static int full() {
+    void* lib = dlopen("libEGL.so", RTLD_NOW);
+    auto get = lib ? (FakeEgl * (*)()) dlsym(lib, "fake_egl") : nullptr;
+    auto live = lib ? (int (*)())dlsym(lib, "fake_egl_live") : nullptr;
+    if (!get || !live) return fprintf(stderr, "失败 没用上假的 libEGL.so\n"), 1;
+    FakeEgl& f = *get();
+    show(W, H);
+    frame(5);
+    const auto want = grab(win, W, H);
+    vmgfx_set_window(nullptr, 0, 0);
+    const int n = live();
+    f.limit = n;
+    XClearWindow(x, win), XSync(x, 0);
+    vmgfx_set_window(id(win), W, H);
+    CHECK(live() == n && grab(win, W, H) != want);  // 没接上
+    usleep(500000);
+    CHECK(f.creates > 0 && grab(win, W, H) != want);  // 试过了还是满的
+    f.limit = 0;
+    for (int i = 0; i < 400 && grabNow(win, W, H) != want; i++) usleep(20000);  // grab() 没画面时一次就要 2 秒
+    CHECK(grabNow(win, W, H) == want);
+    frame(9);
+    CHECK(grab(win, W, H) != want);  // 接着画
+    vmgfx_set_window(nullptr, 0, 0);
+    f.limit = live();
+    vmgfx_set_window(id(win), W, H), vmgfx_set_window(nullptr, 0, 0);
+    f.limit = 0;
+    const int made = f.creates;
+    usleep(800000);
+    CHECK(f.creates == made);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "off";
     const bool on = mode == "on", fail = mode == "fail";
@@ -333,6 +368,12 @@ int main(int argc, char** argv) {
 
     for (int i = 0; i < 5; i++) cb.push_back(num(call(OP_rcCreateColorBufferDMA, {W, H, 0x1908, 0}, 4)));
     for (int i = 0; i < 5; i++) paint(cb[i], i, i == 1 ? 120 : 255);
+    if (mode == "full") {
+        const int bad = full();
+        unlink(sock.c_str()), rmdir(dir);
+        fprintf(stderr, "present_gl_test %s：%d 项通过，%d 项失败\n", mode.c_str(), gPass, gFail);
+        _exit(gFail || bad ? 1 : 0);
+    }
     const int shown0 = scShown ? scShown() : 0;
     show(W, H);
     for (int f = 0; f < 6; f++) {

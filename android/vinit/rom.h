@@ -19,7 +19,7 @@
 //
 // 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
-// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf 、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
+// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf （ok、off、skipped；undone 是 zygote 起不来，init 把它撤了）、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
 //
 // 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
 // 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
@@ -576,18 +576,21 @@ static void rom_do_feature(const char *path, const char *name) {
 // 高通性能库的替身（见 vmqperf.c）。只在框架里有那个类、两个库都在的系统上做；没有那个类的（联发科等）一个字都不提。
 // 先把原来的 compiler_rt 挪到没有人载入的 libqti_performance.so 上，再把替身盖在 compiler_rt 上。两步都成才算，不成就撤掉，和原来一样。
 // config.disable_renderscript 开着时 zygote 不载入 compiler_rt，替身没有用，不做。
-// 附加内核参数 vm.rom.perf=0 不做
-static void rom_qperf(void) {
-    static const char RT[] = "/system/lib64/libcompiler_rt.so", QTI[] = "/system_ext/lib64/libqti_performance.so";
+// 它万一让 zygote 起不来，手机上就停在开机动画：所以还没进过桌面时 zygote 一死就由 rom_rc() 的几行撤掉，init 再起它时和没做过一样。
+// 附加内核参数 vm.rom.perf=0 不做。返回做没做
+#define QPERF_RT "/system/lib64/libcompiler_rt.so"
+#define QPERF_QTI "/system_ext/lib64/libqti_performance.so"
+static int rom_qperf(void) {
+    static const char RT[] = QPERF_RT, QTI[] = QPERF_QTI;
     static const char *const PROPS[] = { "/system/build.prop", "/system_ext/etc/build.prop", "/product/etc/build.prop", "/vendor/build.prop", "/my_manifest/build.prop", "/my_product/build.prop" };
     static char buf[128 * 1024];
     char v[8] = "", p[32];
     const char *why = NULL;
     int jar = rom_file(rom_root, "/system/framework/QPerformance.jar");
-    if (jar < 0) return;
+    if (jar < 0) return 0;
     close(jar);
     cmdline_get("vm.rom.perf", v, sizeof v);
-    if (!strcmp(v, "0")) { say("rom perf off"); return; }
+    if (!strcmp(v, "0")) { say("rom perf off"); return 0; }
     for (size_t i = 0; i < sizeof PROPS / sizeof *PROPS; i++) {
         int f = rom_file(rom_root, PROPS[i]);
         if (f >= 0 && slurp(rom_fd(f, p), buf, sizeof buf) > 0 && (strstr(buf, "config.disable_renderscript=1") || strstr(buf, "config.disable_renderscript=true"))) why = "这个系统不载入 compiler_rt";
@@ -607,6 +610,7 @@ static void rom_qperf(void) {
     if (shim >= 0) close(shim);
     if (why) say("rom perf skipped（%s）：没有性能库的替身，冷启动应用时系统服务可能崩", why);
     else say("rom perf ok");
+    return !why;
 }
 
 static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
@@ -665,15 +669,21 @@ static size_t rom_soc(char *out, size_t sz) {
                     "\non property:init.svc.surfaceflinger=restarting\n" ROM_SOC " show\n", d, d, d, d);
 }
 
-static void rom_rc(void) {
+static void rom_rc(int qperf) {
     // opex 是 OPLUS 单独更新的小包。上次装过哪些记在 /metadata 里，我们的是内存盘，关机就没了，所以每次开机它都写下「刚更新过」，
     // 包管理就照系统升级来一遍：清所有应用的代码缓存、重收证书、重新编译。包管理读它之前删掉。
     // 它先设 opex.done 再写，写齐了才设 opex.finish；属性触发要等 init 走到 late-init 末尾，实际都在写完以后。两处都删，不赌先后
     static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n"
         "\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n";
-    char rc[sizeof RC + 1000];
+    // 替身的退路，见 rom_qperf()。替身撤两次：SELinux 严格时 sel_rebind() 又盖了一层，没有那层时第二次只多一行报错。
+    // 进了桌面就不撤了：那以后系统服务再死，不是它的事，撤掉反而又会因为缺本地函数死
+    static const char UNDO[] = "\non early-init\n    setprop vm.qperf 0\n\non property:sys.boot_completed=1\n    setprop vm.qperf 1\n"
+        "\non property:init.svc.zygote=restarting && property:vm.qperf=0\n    umount " QPERF_RT "\n    umount " QPERF_RT "\n    umount " QPERF_QTI "\n"
+        "    setprop vm.qperf 2\n    write /dev/kmsg \"vinit: rom perf undone\"\n";
+    char rc[sizeof RC + sizeof UNDO + 1000];
     memcpy(rc, RC, sizeof RC);
     size_t n = sizeof RC - 1;
+    if (qperf) { memcpy(rc + n, UNDO, sizeof UNDO); n += sizeof UNDO - 1; }
     n += rom_bg(rc + n, sizeof rc - n);
     n += rom_soc(rc + n, sizeof rc - n);
     cover_file_try(ROM_SYSRQ, "sysrq", "");
@@ -704,7 +714,7 @@ static void rom_run(char *const names[], int nnames) {
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
     // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
     // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
-    if (!rom_fail) { rom_qperf(); rom_rc(); }
+    if (!rom_fail) rom_rc(rom_qperf());
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;

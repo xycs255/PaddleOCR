@@ -102,10 +102,10 @@ index 4eb1b3a..4fe3da8 100644
      union {
 diff --git a/host/common/include/gfxstream/host/vmgfx_ctx.h b/host/common/include/gfxstream/host/vmgfx_ctx.h
 new file mode 100644
-index 0000000..f8aa4a5
+index 0000000..1343b0d
 --- /dev/null
 +++ b/host/common/include/gfxstream/host/vmgfx_ctx.h
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,247 @@
 +// vmgfx：图形上下文建不出来、切不过去时怎么办，和向外报的那一行。
 +//
 +// 原来手机的 eglCreateContext 失败没有人看：客户机的应用以为建好了，切过去也说行，纹理名字也有（翻译层自己发的），
@@ -272,7 +272,8 @@ index 0000000..f8aa4a5
 +    }
 +    bool again(bool ok) {
 +        mTries++;
-+        const bool full = !ok && tError == 0x3003 && gCap && gLive >= gCap - 1 && save();
++        const bool none = !ok && tError == 0x3003 && save();
++        const bool full = none && gCap && gLive >= gCap - 1;
 +        if (!mSince && !full) return classic(ok);
 +        if (ok) {
 +            gSaved++;
@@ -290,7 +291,8 @@ index 0000000..f8aa4a5
 +        }
 +        const bool out = now >= mSince + (mHeld ? kSpareFor : kWaitFor);
 +        if (out && mHeld) return mSpent = true;
-+        if (out || !full) {
++        // 等着的时候不看 full：手机刚说没有、转眼别人就放了一批，那是等到了，不是别的毛病。下面不会真的等，马上再试
++        if (out || !none) {
 +            gLost++;
 +            sGaveUp = now;
 +            report(kCreate, false, tError, mTries);
@@ -3208,7 +3210,7 @@ index 40d0482..ae8bf68 100644
      GLuint getHeight() const;
  
 diff --git a/host/gl/emulation_gl.cpp b/host/gl/emulation_gl.cpp
-index e3a652d..40252b6 100644
+index e3a652d..24c2a3e 100644
 --- a/host/gl/emulation_gl.cpp
 +++ b/host/gl/emulation_gl.cpp
 @@ -26,6 +26,7 @@
@@ -3330,14 +3332,22 @@ index e3a652d..40252b6 100644
              mEglContext = EGL_NO_CONTEXT;
          }
          mEglDisplay = EGL_NO_DISPLAY;
-@@ -668,6 +682,7 @@ EmulationGl::~EmulationGl() {
+@@ -668,10 +682,11 @@ EmulationGl::~EmulationGl() {
  }
  
  std::unique_ptr<DisplaySurface> EmulationGl::createFakeWindowSurface() {
+-    return std::make_unique<DisplaySurface>(
+-        mWidth, mHeight,
+-        DisplaySurfaceGl::createPbufferSurface(
+-            mEglDisplay, mEglConfig, mEglContext, getGlesMaxContextAttribs(), mWidth, mHeight));
 +    ctxguard::Using fake(ctxguard::kNoWindow);
-     return std::make_unique<DisplaySurface>(
-         mWidth, mHeight,
-         DisplaySurfaceGl::createPbufferSurface(
++    auto surfaceGl = DisplaySurfaceGl::createPbufferSurface(
++        mEglDisplay, mEglConfig, mEglContext, getGlesMaxContextAttribs(), mWidth, mHeight);
++    if (!surfaceGl) return nullptr;  // vmgfx：上下文用完了。原来里面是空的也交出去，一用就崩；下一帧会再来要
++    return std::make_unique<DisplaySurface>(mWidth, mHeight, std::move(surfaceGl));
+ }
+ 
+ /*static*/ const GLint* EmulationGl::getGlesMaxContextAttribs() {
 @@ -779,6 +794,7 @@ std::unique_ptr<DisplaySurface> EmulationGl::createWindowSurface(
          uint32_t width,
          uint32_t height,

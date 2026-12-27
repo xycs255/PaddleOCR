@@ -598,9 +598,13 @@ void applyDirectLocked(bool on) {
     }
 }
 
-void applyWindowLocked() {
+bool gWinFull = false, gWinRetry = false;  // 因为上下文用完了没接上；有一条线程在再试
+
+void applyWindowLocked(bool retry = false) {
     if (!g || !g->renderer) return;
 #ifdef VMGFX_WINDOW
+    namespace cg = gfxstream::host::ctxguard;
+    gWinFull = false;
     applyDirectLocked(false);
     if (gWin) {
         // fbw/fbh 不是客户机画面尺寸，而是画面在窗口里显示的大小（PostWorker 的 GL 视口），
@@ -608,10 +612,28 @@ void applyWindowLocked() {
         // 窗口横竖和客户机面板不一样 = 客户机转到了 ROTATION_90（面板上的内容顺时针转了 90°），这里转回来。
         // 270 对应 texture_draw 顶点表的「窗口左上角取面板右上角」；触摸的反向换算在 GuestGeometry.panelTouch，两边要一起改
         float rot = (gWinW > gWinH) != (g->fbWidth > g->fbHeight) ? 270.0f : 0.0f;
+        cg::tError = 0;
         bool ok = g->renderer->showOpenGLSubwindow((FBNativeWindowType)(uintptr_t)gWin, 0, 0, gWinW, gWinH,
                                                    gWinW, gWinH, 1.0f, rot, true, false);
-        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满，转 %d 度）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
-             (int)rot, ok ? "已接上" : "失败", sinceConnect().c_str());
+        gWinFull = !ok && cg::tError == 0x3003 && cg::save();
+        if (ok || !retry)
+            logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满，转 %d 度）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight, (int)rot,
+                 ok ? "已接上" : gWinFull ? "失败，上下文用完了，请虚拟机放掉一些再接" : "失败", sinceConnect().c_str());
+        // 不再试的话画面一直是黑的，要等窗口下次断开再接上。这里在界面线程上，不能等
+        if (gWinFull && !gWinRetry) {
+            gWinRetry = true;
+            std::thread([] {
+                for (int i = 0;; i++) {
+                    if (i % 5 == 0) ctxNeed(true);
+                    usleep(i < 20 ? 300000 : 2000000);
+                    std::lock_guard<std::mutex> lock(gWinLock);
+                    if (gWinFull) applyWindowLocked(true);  // 不是的话：窗口断开了，或者别处已经接上
+                    if (gWinFull) continue;
+                    gWinRetry = false;
+                    return;
+                }
+            }).detach();
+        }
         if (ok) applyDirectLocked(true);
         if (ok) g->renderer->repaintOpenGLDisplay();
     } else {
@@ -1985,6 +2007,7 @@ extern "C" int vmgfx_ctx_wait(int timeoutMs, char* out, int size) {
         std::unique_lock<std::mutex> lock(gCtxLock);
         if (timeoutMs != 0) gCtxListen = timeoutMs > 0 && cg::save();
         if (!gCtxListen) gCtxWant = 0, gCtxSoftAt = -1;
+        want = gCtxWant;  // 0：只看一眼，留给等着的那条线程
         if (timeoutMs > 0) {
             gCtxCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [] { return gCtxWant != 0; });
             want = gCtxWant, gCtxWant = 0;

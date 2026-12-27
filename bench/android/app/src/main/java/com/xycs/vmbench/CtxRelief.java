@@ -8,20 +8,21 @@ import java.util.List;
  * 手机给每个 App 的图形上下文有数（主力机上 32 个就建不出来），虚拟机里所有应用的都算在我们一个 App 头上。
  * 渲染器快用完时说一声（{@link VmGfx#ctxWait}），这里请虚拟机里后台的应用把自己的放掉：
  * 系统自己的 send-trim-memory，应用的画图线程收到就销毁上下文，回到前台画第一帧时自己重建，不丢东西。
+ * 只是快到了的时候只请缓存着的：上一个应用（700）最可能马上切回来，收了它反而每次切都要重建。
  *
  * <p>有应用正因为建不出来在等（最多 4 秒）、请了还是腾不出来时，结束一两个系统缓存着的进程（oom_score_adj 900 以上，
- * 系统内存紧时本来就会这样）。前台、桌面、系统界面、常驻的、有服务在跑的都不动。
+ * 系统内存紧时本来就会这样）。前台、桌面、系统界面、常驻的、有服务在跑的都不动；正在出声的也不结束。
  */
 final class CtxRelief {
   static final String PREF = "ctxSave", LOG = "图形上下文回收：";
   /** 从这里起算后台：700 上一个应用，800 旧的服务，900 以上缓存着的。桌面 600、有服务的 500 不动 */
   static final int BACK_ADJ = 700, CACHED_ADJ = 900;
-  /** 只是快到了：一次请几个。最久没用的先来 */
-  static final int SOFT = 6;
+  /** 一次请几个，最久没用的先来。URGENT：有应用在等，几个一起请 */
+  static final int SOFT = 6, URGENT = 8;
   private static final int KILL = 2, WAIT_MS = 10_000, TIRED = 4;
 
   interface Io {
-    /** {@link VmGfx#ctxWait} */
+    /** {@link VmGfx#ctxWait}。0 只看一眼：有人在等也看得到，但不拿走 */
     String wait(int ms);
 
     /** 现在不能打扰虚拟机的原因，没有是 null（只管「快到了」；有应用在等的时候照做） */
@@ -153,7 +154,7 @@ final class CtxRelief {
         } catch (IOException e) {  // 控制台没反应、虚拟机停了
           if (!on(g)) break;
           say("没做成：" + e.getMessage(), "");
-          useless++;
+          if (t.want == 2) useless++;
         }
         if (useless >= TIRED) {  // 都在用，收不出来：歇一会儿，别一直折腾虚拟机
           useless = 0;
@@ -173,7 +174,7 @@ final class CtxRelief {
   void step(int g, Table t) throws IOException, InterruptedException {
     boolean urgent = t.want == 2;
     if (!urgent && io.busy() != null) return;
-    GuestShell.Res r = io.run(trim(pids(t), ++round, urgent ? 99 : SOFT));
+    GuestShell.Res r = io.run(trim(pids(t), ++round, urgent));
     List<String> asked = names(r.outText(), "trim ");
     Table now = settle(t, urgent, asked.isEmpty() ? 0 : urgent ? 1200 : 3000);
     List<String> dead = new ArrayList<>();
@@ -183,7 +184,8 @@ final class CtxRelief {
     }
     if (!on(g)) return;
     int gave = Math.max(0, t.live - now.live);
-    useless = gave > 0 ? 0 : useless + 1;
+    if (gave > 0) useless = 0;
+    else if (urgent) useless++;  // 「快到了」渲染器自己 20 秒才说一次；算进来的话，歇着的时候真有应用在等就没人管了
     synchronized (this) {
       trims++;
       trimmed += asked.size();
@@ -203,13 +205,13 @@ final class CtxRelief {
     io.log(LOG + s + who);
   }
 
-  /** 应用收到以后自己的线程才去放：等到不再满，最多 ms */
+  /** 应用收到以后自己的线程才去放：等到不再满，最多 ms。不急的那种，等的时候有应用建不出来了就马上回去，它只等 4 秒 */
   private Table settle(Table was, boolean urgent, int ms) throws InterruptedException {
     Table now = was;
     for (int i = 0; ; i++) {
       Table t = Table.of(io.wait(0));
       if (t != null) now = t;
-      if (i * 100 >= ms || urgent && now.live < was.live - 2) return now;
+      if (i * 100 >= ms || (urgent ? now.live < was.live - 2 : now.want == 2)) return now;
       Thread.sleep(100);
     }
   }
@@ -262,26 +264,49 @@ final class CtxRelief {
   /**
    * 请后台应用放掉上下文。hwui 认的等级各版不一样：12、13 要 80 以上，14 只认正好 40，15 起 40 以上都认。
    * 系统记着每个进程上次的等级，不比它大就不送，所以每一轮加一（14 不能加，同一个进程只送得到一次）。
+   * 系统会把缓存着的冻住（v168 日志里 Freezer enabled，10 秒以后）：冻着的收不到，要攒到它回前台才放，那时反而添乱。
+   * 所以先请系统解开（过一会儿系统自己再冻上），解不开的不请，留给 {@link #kill}。
+   * 急的时候一起请：虚拟机里起一个 cmd 要一两百毫秒，一个个来，等着的应用先等不及了。
    */
-  static String trim(String pids, int round, int most) {
-    return list(pids, BACK_ADJ)
+  static String trim(String pids, int round, boolean urgent) {
+    String one = "warm $p && cmd activity send-trim-memory $p $l >/dev/null 2>&1 </dev/null && echo \"trim $n($p)\"";
+    return list(pids, urgent ? BACK_ADJ : CACHED_ADJ)
+        + "cold() { grep -q '^frozen 1' \"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/$1/cgroup)/cgroup.events\"; } 2>/dev/null\n"
+        + "warm() {\n"
+        + "  cold $1 || return 0\n"
+        + "  cmd activity unfreeze $1 >/dev/null 2>&1 </dev/null\n"
+        + "  ! cold $1\n"
+        + "}\n"
         + "s=$(getprop ro.build.version.sdk)\n"
         + "l=" + (40 + round) + "\n"
         + "[ \"$s\" = 34 ] && l=40\n"
         + "[ \"$s\" -le 33 ] && l=" + (80 + round) + "\n"
-        + "i=0\n"
-        + "back | while read a p n; do\n"
-        + "  [ $i -lt " + most + " ] || break\n"
-        + "  cmd activity send-trim-memory $p $l >/dev/null 2>&1 </dev/null && echo \"trim $n($p)\" && i=$((i+1))\n"
-        + "done\n"
+        + (urgent ? "back | head -n " + URGENT + " | {\n"
+            + "  while read a p n; do\n"
+            + "    { " + one + "; } &\n"
+            + "  done\n"
+            + "  wait\n"
+            + "}\n"
+            : "i=0\n"
+            + "back | while read a p n; do\n"
+            + "  [ $i -lt " + SOFT + " ] || break\n"
+            + "  " + one + " && i=$((i+1))\n"
+            + "done\n")
         + "exit 0\n";
   }
 
-  /** 结束最久没用的几个缓存着的。动手前再看一眼：刚被切到前台的不算 */
+  /**
+   * 结束最久没用的几个缓存着的。动手前再看一眼：刚被切到前台的不算；正在出声的也不算（放音乐没有挂前台服务的，系统照样当它是缓存着的）。
+   * 声音服务一秒没答就不等了
+   */
   static String kill(String pids) {
     return list(pids, CACHED_ADJ)
-        + "back | head -n " + KILL + " | while read a p n; do\n"
-        + "  read a < /proc/$p/oom_score_adj && [ \"$a\" -ge " + CACHED_ADJ + " ] && kill -9 $p && echo \"kill $n($p)\"\n"
+        + "s=\" $(dumpsys -t 1 audio 2>/dev/null </dev/null | sed -n 's|.* u/pid:[0-9]*/\\([0-9]*\\) .*state:started.*|\\1|p' | tr '\\n' ' ') \"\n"
+        + "i=0\n"
+        + "back | while read a p n; do\n"
+        + "  [ $i -lt " + KILL + " ] || break\n"
+        + "  case $s in *\" $p \"*) continue;; esac\n"
+        + "  read a < /proc/$p/oom_score_adj && [ \"$a\" -ge " + CACHED_ADJ + " ] && kill -9 $p && echo \"kill $n($p)\" && i=$((i+1))\n"
         + "done 2>/dev/null\n"
         + "exit 0\n";
   }
