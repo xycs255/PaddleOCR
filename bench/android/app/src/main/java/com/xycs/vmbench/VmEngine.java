@@ -3149,7 +3149,7 @@ public final class VmEngine {
     post(modeLine);
     gpuNow = gpu;
     gpuVm = c.id;
-    bootGpuNote = gpu ? (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + gpuDebug())
+    bootGpuNote = gpu ? (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + GpuPass.debugShown(gpuDebug()))
         : gpuWhy != null ? "（选了 GPU 直通，但" + gpuWhy + "）" : "";
     String gpuLine = "图形方式：" + (gpu ? "GPU 直通" : "兼容图形") + bootGpuNote;
     if (c.gpuPass()) {
@@ -5133,7 +5133,7 @@ public final class VmEngine {
     StringBuilder b = new StringBuilder(GpuPass.SECTION + "\n设置：" + (c.gpuPass() ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") : "兼容图形"));
     if (booted) b.append("；最近一次开机：").append(gpuNow ? "GPU 直通" : "兼容图形" + (gpuWhy != null ? "（" + gpuWhy + "）" : ""));
     b.append('\n');
-    if (!gpuDebug().isEmpty()) b.append("驱动调试选项：").append(gpuDebug()).append('\n');
+    if (!gpuDebug().isEmpty()) b.append("驱动调试选项：").append(GpuPass.debugShown(gpuDebug())).append('\n');
     if (n != null) b.append("上次没成（").append(stamp(n.time)).append("）：").append(n.text).append('\n');
     if (soft != null) b.append("没算失败的（").append(stamp(soft.time)).append("）：").append(soft.text).append('\n');
     if (booted && gpuNow && gpuFence != null) b.append("hwc3 的栅栏补丁没打上").append(gpuFence).append("：画面可能闪、缺块\n");

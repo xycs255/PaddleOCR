@@ -2,6 +2,7 @@
 # GPU 直通客户机一侧（Turnip 补丁、gpu-hello）的云端自检：只编译、在 x86 上跑，不开虚拟机。
 #   1) kgsl 同步对象（patches/0002 里的 tu_kgsl_sync.h）：假 ioctl / poll 跑合并、等待、导出，对结果、fd 不漏不重复关
 #   2) u_gralloc_vm（patches/0001）：假 /dev/vmbuf，合法句柄和各种坏句柄、坏回答
+#   2.5) 补丁 0009：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块写不写那个寄存器（把那几个函数从源码里剪出来跑）
 #   3) gpu-hello：在 lavapipe 上真的画、真的核对；再逐个注入错误，看它是不是在该报的那一步报 FAIL（分块渲染的只报情况，不算 FAIL）
 # 都不能代替手机：真的 Adreno、kgsl、gralloc 只有真机有。
 #
@@ -31,6 +32,23 @@ g++ -std=c++20 "${CF[@]}" "${SAN[@]}" -I"$M/src/freedreno/vulkan" -o "$OUT/kgsl-
 gcc -std=gnu11 -D_GNU_SOURCE "${CF[@]}" "${SAN[@]}" -I"$M/include/android_stub" -o "$OUT/u-gralloc-vm-test" \
   "$HERE/test/u-gralloc-vm-test.c" "$M/src/util/u_gralloc/u_gralloc_internal.c" -ldl
 "$OUT/u-gralloc-vm-test" 2>"$OUT/gralloc.err" && ok u-gralloc-vm-test || { fail u-gralloc-vm-test; tail -20 "$OUT/gralloc.err" >&2; }
+
+# ---------- 2.5) 哪种芯片默认分块渲染、每块写不写那个寄存器 ----------
+snip() { # <文件> <函数名…>：把这几个函数原样剪出来（返回类型在上一行，写在第一列的 } 结束）
+  local f="$1"; shift
+  awk -v names="$*" 'BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    on { print; if (/^}/) { on = 0; print "" } next }
+    { split($0, p, "("); if (p[1] in want) { print prev; print; on = 1; got++ } prev = $0 }
+    END { exit got != n }' "$f"
+}
+if snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_has_sliced_gmem tu8_sliced_gmem_works tu8_emit_leftover_regs use_sysmem_rendering >"$OUT/gmem-default.inc" &&
+  { echo '#define BITFIELD64_BIT(b) (1ull << (b))'; sed -n '/^enum tu_debug_flags/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; } >"$OUT/tu_debug.inc" &&
+  g++ -std=c++20 -g -O1 -Wall -Wextra "${SAN[@]}" -I"$OUT" -o "$OUT/gmem-default-test" "$HERE/test/gmem-default-test.cc" && "$OUT/gmem-default-test"; then ok gmem-default-test
+else fail gmem-default-test; fi
+# 每一块都要经过它：分块的 tu6_emit_tile_select → tu6_emit_bin_size_gmem → tu6_emit_bin_size → tu8_emit_leftover_regs，在读回、画、写回之前
+for p in 'tu6_emit_bin_size tu8_emit_leftover_regs(cs,' 'tu6_emit_bin_size_gmem tu6_emit_bin_size<CHIP>(' 'tu6_emit_tile_select tu6_emit_bin_size_gmem<CHIP>(cmd, cs, tile->gmem_extent, BUFFERS_IN_GMEM' 'tu6_render_tile tu6_emit_tile_select<CHIP>('; do
+  snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0009：${p%% *} 里没有 ${p#* }"
+done
 
 # ---------- 3) gpu-hello ----------
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -o "$OUT/gpu-hello.arm64" \
@@ -123,17 +141,22 @@ in_time() { # 对照表自己说的用时
   [ -n "$ms" ] && [ "$ms" -lt 5000 ] || fail "matrix-$1：用了 ${ms:-?} 毫秒"
 }
 SLOW=("${HAL[@]}" --frames 5 --other "$LAVAPIPE" --matrix-ms 40000)
-matrix clean none "" 'PASS info=clean mode=gmem ok=18/18 ms=[0-9]+ full=clean$' "${SLOW[@]}"
+matrix clean none "" 'PASS info=clean mode=gmem ok=22/22 ms=[0-9]+ def=clean old=clean full=clean$' "${SLOW[@]}"
 has clean '^GPU tiles.base PASS info=clean bins=1x2 tile=1152x1216 frames=3 '
 grep -A1 '^GPU tiles.base ' "$OUT/matrix-clean.txt" | grep -q '^GPU tiles.mixed PASS info=clean ' || fail "matrix-clean：mixed 没有紧跟着 base 跑"
+has clean '^GPU tiles.default PASS info=clean bins=1x2 tile=1344x1440 frames=9 '
+has clean '^GPU tiles.ui PASS info=clean bins=1x2 tile=1344x1440 frames=3 '
+has clean '^GPU tiles.part PASS info=clean bins=1x2 tile=1344x1440 frames=3 '
+has clean '^GPU tiles.ubwc PASS info=clean bins=1x2 tile=1344x1440 frames=3 '
+has clean '^GPU tiles.old PASS info=clean bins=1x2 tile=1344x1440 frames=9 '
 has clean '^GPU tiles.d24s8 PASS info=clean bins=1x3 tile=1152x800 '
 has clean '^GPU tiles.msaa PASS info=clean bins=1x5 tile=1152x480 '
 has clean '^GPU tiles.other PASS info=clean bins=1x2 frames=[0-9]+/[1-9]'
-matrix asan store0 storesync 'SKIP info=corrupt mode=gmem ok=1/18 ' env LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" GH_REAL="$LAVAPIPE" \
+matrix asan store0 storesync 'SKIP info=corrupt mode=gmem ok=1/22 ' env LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" GH_REAL="$LAVAPIPE" \
   ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$OUT/fake.so" --frames 5 --timeout 10 --other "$LAVAPIPE" --matrix-ms 60000
 ! grep -qE 'AddressSanitizer|runtime error' "$OUT/matrix-asan.err" || fail "matrix-asan：$(grep -m1 -E 'AddressSanitizer|runtime error' "$OUT/matrix-asan.err")"
 # 照片上的样子：第一块以下没人写（blank），块数不是二的也认得出来
-matrix store0 store0 storesync 'SKIP info=corrupt mode=gmem ok=1/18 .* full=store0 again=corrupt sig=store0 bad=base/mixed/.*\+[0-9]+ fix=storesync/all$' "${SLOW[@]}"
+matrix store0 store0 storesync 'SKIP info=corrupt mode=gmem ok=1/22 .* def=corrupt old=store0 full=store0 again=corrupt sig=store0 bad=base/mixed/.*\+[0-9]+ fix=storesync/all$' "${SLOW[@]}"
 has store0 '^GPU tiles.base SKIP info=corrupt bins=1x2 tile=1152x1216 sig=store0 bad=2477760 rows=0-2375 move=\+32:\+1216 n=[0-9]+ blank=1252800 '
 has store0 '^GPU tiles.load SKIP info=corrupt bins=1x2 sig=store0 bad=[0-9]+ '
 has store0 '^GPU tiles.d24s8 SKIP info=corrupt bins=1x3 tile=1152x800 sig=store0 .* move=\+32:\+1600 '
@@ -144,25 +167,38 @@ matrix bins binsstore0 resolvecntl 'SKIP info=corrupt .* full=clean again=corrup
 # mixed 先跑到，修法还是用只多一样的 dontcare 试
 matrix dontcare dcstore0 resolvecntl 'SKIP info=corrupt .* full=clean again=corrupt sig=store0 bad=mixed/dontcare/twin/other fix=resolvecntl/all$' "${SLOW[@]}"
 has dontcare '^GPU tiles.fix.resolvecntl PASS info=clean cell=dontcare after=corrupt '
-# 只有离屏的图画错
-matrix tex texstore0 "" 'SKIP info=corrupt .* full=clean again=corrupt sig=store0 bad=mixed/tex fix=none$' "${SLOW[@]}"
+# 只有不是线性的图画错
+matrix tex texstore0 "" 'SKIP info=corrupt .* full=clean again=corrupt sig=store0 bad=mixed/ubwc/tex fix=none$' "${SLOW[@]}"
 has tex '^GPU tiles.tex SKIP info=corrupt bins=1x2 at=tex sig=store0 bad=2477760 '
 matrix full fullstore0 "" 'PASS info=clean .* full=store0$' "${SLOW[@]}"
 matrix row0 row0 "" 'SKIP info=corrupt .* full=row0 again=corrupt sig=row0 bad=base/' "${SLOW[@]}"
 matrix other-pattern gmemstrips "" 'SKIP info=corrupt .* full=corrupt again=corrupt bad=base/' "${SLOW[@]}"
+# 真界面的大小：整张、只重画一条、压缩的；只有它们画错时，修法拿 ui 试
+matrix ui uistore0 resolvecntl 'SKIP info=corrupt .* def=corrupt old=store0 full=clean again=corrupt sig=store0 bad=default/ui/part/ubwc fix=resolvecntl/all$' "${SLOW[@]}"
+has ui '^GPU tiles.ui SKIP info=corrupt bins=1x2 tile=1344x1440 sig=store0 bad=3659904 .* move=\+0:\+1440 '
+has ui '^GPU tiles.part SKIP info=corrupt bins=1x2 tile=1344x1440 sig=store0 bad=335616 rows=1080-2671 move=\+0:\+1440 n=167808 layer=167808 '
+has ui '^GPU tiles.ubwc SKIP info=corrupt bins=1x2 tile=1344x1440 at=ubwc sig=store0 '
+has ui '^GPU tiles.fix.resolvecntl PASS info=clean cell=ui after=corrupt '
+matrix part partstore0 "" 'SKIP info=corrupt .* def=clean old=clean full=clean again=corrupt sig=store0 bad=part fix=none$' "${SLOW[@]}"
+# 不写那个寄存器才画错：不算画错，只在 old= 里说。用户填着 resolvecntl / noresolvecntl 时，两格对照照样是对照
+matrix old oldstore0,fullstore0 "" 'PASS info=clean .* ok=22/22 .* def=clean old=store0 full=store0$' env TU_DEBUG=gmem,resolvecntl "${SLOW[@]}"
+matrix old-user oldstore0 "" 'PASS info=clean .* def=clean old=store0 full=clean$' env TU_DEBUG=sysmem,noresolvecntl "${SLOW[@]}"
+# 默认不分块的芯片：不算错
+matrix def-sysmem defsysmem "" 'PASS info=clean mode=gmem ok=21/21 .* def=sysmem old=clean full=clean$' "${SLOW[@]}"
+matrix noubwc noubwc "" 'SKIP info=partial .* ok=21/21 .* left=ubwc$' "${SLOW[@]}"
 # 改过一次寄存器就一直好了：后面的修法试了也说明不了什么，不试，写明没试
 rm -f "$OUT/cured"
 matrix cured dcstore0 resolvecntl 'SKIP info=corrupt .* again=corrupt sig=store0 bad=mixed/dontcare/twin/other fix=resolvecntl untried=plainstore/' env GH_CURE="$OUT/cured" "${SLOW[@]}"
 has cured '^GPU tiles.fix.resolvecntl PASS info=clean cell=dontcare after=clean '
 has cured '^GPU tiles.fix.all SKIP info=skip cell=dontcare reason=cured'
-matrix sysmem nogmem "" 'SKIP info=no_gmem mode=sysmem ok=0/17 .* left=other$' "${HAL[@]}" --frames 5 --other "$OUT/nothere.so" --matrix-ms 30000
+matrix sysmem nogmem "" 'SKIP info=no_gmem mode=sysmem ok=0/20 .* def=sysmem .* left=other$' "${HAL[@]}" --frames 5 --other "$OUT/nothere.so" --matrix-ms 30000
 has sysmem '^GPU tiles.proof SKIP info=sysmem store=written '
 has sysmem '^GPU tiles.other SKIP info=skip reason=no_other at=load '
 QUICK=("${HAL[@]}" --frames 5 --other "$LAVAPIPE")
-matrix hang mxhang "" 'SKIP info=failed .* err=mixed/s8.* left=' "${QUICK[@]}"
+matrix hang mxhang "" 'SKIP info=failed .* err=mixed(/s8[a-z0-9/]*)? left=' "${QUICK[@]}"
 in_time hang
 # 慢的机器：时间不够，没轮到的要写出来，不能说 clean；一开始就有画错的，最可疑的修法轮得到
-matrix slow none "" 'SKIP info=partial mode=gmem ok=([0-9]+)/\1 ms=[0-9]+ (full=clean )?left=[a-z0-9/]+$' env GH_SLOW=250 "${QUICK[@]}"
+matrix slow none "" 'SKIP info=partial mode=gmem ok=([0-9]+)/\1 ms=[0-9]+ (def=clean )?(old=clean )?(full=clean )?left=[a-z0-9/]+(\+[0-9]+)?$' env GH_SLOW=250 "${QUICK[@]}"
 in_time slow
 matrix slow-fix store0 resolvecntl 'SKIP info=corrupt .* again=corrupt sig=store0 bad=base.* left=.* fix=resolvecntl untried=[a-z0-9/]+(\+[0-9]+)?$' env GH_SLOW=250 "${QUICK[@]}"
 in_time slow-fix

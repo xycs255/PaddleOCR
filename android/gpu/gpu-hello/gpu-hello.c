@@ -1834,16 +1834,21 @@ static void guard(void)
 		pthread_detach(th);
 }
 
-/* 别的选项照旧；sysmem 比 gmem 优先，去掉 */
-static void force_gmem(void)
+/* TU_DEBUG 改成 first 打头，原来的词跟在后面，drop 里有的去掉（前后都有空格的一串） */
+static void set_tu(const char *first, const char *drop)
 {
-	char in[256], out[300] = "gmem", *p = in, *w;
+	char in[256], out[300], k[260], *p = in, *w;
 	snprintf(in, sizeof(in), "%s", getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "");
-	while ((w = strsep(&p, ", ")))
-		if (*w && strcmp(w, "sysmem") && strcmp(w, "gmem"))
+	snprintf(out, sizeof(out), "%s", first);
+	while ((w = strsep(&p, ", "))) {
+		snprintf(k, sizeof(k), " %s ", w);
+		if (*w && !strstr(drop, k))
 			strcat(strcat(out, ","), w);
+	}
 	setenv("TU_DEBUG", out, 1);
 }
+/* sysmem 比 gmem 优先，要去掉 */
+static void force_gmem(void) { set_tu("gmem", " gmem sysmem "); }
 
 static void kid_main(const char *path, int go, int out) __attribute__((noreturn));
 static void kid_main(const char *path, int go, int out)

@@ -22,13 +22,23 @@ enum {
 	C_TALL = 1 << 14,    /* 高度不减 */
 	C_PROOF = 1 << 15,   /* storeOp 不写回：内存没变 = 真的画在分块内存里 */
 	C_TWIN = 1 << 16,    /* 跟 C_OTHER 一起：旁边画的是同一个驱动，也分块 */
+	/* 主力机真界面的样子（v169 开机时 rpnote 说的，Adreno 830）：驱动会分成 1x2 块，每块 1344x1440 */
+	C_UI = 1 << 17,      /* 1296x2852 */
+	C_PART = 1 << 18,    /* 跟 C_UI | C_LOAD 一起：只重画第二块里的一条，别处原样留着 */
+	C_UBWC = 1 << 19,    /* 1344x2880，不是线性图：驱动自己会压缩。抄出来核对 */
+	C_DEF = 1 << 20,     /* 不强制分块，由驱动自己挑：装出去就是这样 */
 };
+#define UI_PART ((VkRect2D){ { 96, 2520 }, { 1104, 152 } })
 
 static const struct cell { const char *name; unsigned f; const char *tu; } cells[] = {
 	{ "proof", C_PROOF, "" },
 	{ "base", 0, "" },
 	/* 最像真界面，最可能只有它画错：排在前面，时间不够也轮得到，后面还来得及试修法 */
 	{ "mixed", C_DC | C_S8 | C_CLEARATT | C_BLEND | C_SECOND | C_TEX | C_PRE | C_BURST, "" },
+	{ "default", C_DEF | C_UI | C_BURST, "" },
+	{ "ui", C_UI, "" },
+	{ "part", C_UI | C_LOAD | C_PART, "" },
+	{ "ubwc", C_UBWC, "" },
 	{ "tall", C_TALL, "" },
 	{ "load", C_LOAD, "" },
 	{ "dontcare", C_DC, "" },
@@ -45,10 +55,14 @@ static const struct cell { const char *name; unsigned f; const char *tu; } cells
 	{ "vmbuf", C_VMBUF, "" },
 	{ "twin", C_OTHER | C_TWIN | C_DC, "" },
 	{ "other", C_OTHER | C_DC, "" },
+	/* 下面两格是对照，在修法后面跑，不计入结论 */
+	/* 和 default 一样地画，但不写补丁 0009 默认每块写 0 的那个寄存器：它画错 = 那个写真的有用；没画错不说明没用 */
+	{ "old", C_UI | C_BURST, "noresolvecntl" },
 	/* 反过来试：故意把「整张都在分块内存里」那一位设成 1，看是不是就成了手机上那个样子 */
 	{ "full", 0, "resolvefull" },
 };
 #define CELLS ARRAY(cells)
+#define CELL_OLD (CELLS - 2)
 #define CELL_FULL (CELLS - 1)
 #define CELL_MIXED 2
 
@@ -77,6 +91,7 @@ struct mxrun {
 	atomic_int ms;           /* 花了多久 */
 	int after;               /* 改寄存器的修法：之后不带它再跑一次的结果 */
 	int bw, bh, tw, th;      /* 驱动自己说的：几列几行、每块多大。bw = -1：直接画进内存；0 = 没说 */
+	char lay;                /* 也是它说的，第一个附件：l 线性、t 铺块、u 压缩；0 = 没说 */
 	char txt[150];
 };
 static struct mx {
@@ -101,7 +116,7 @@ struct rig {
 	uint32_t w, h;
 	int n;
 	struct img im[MAXI], tex, tiny;
-	struct buf b[MAXI], up, texb; /* texb：离屏那张抄出来给 CPU 看 */
+	struct buf b[MAXI], up, texb; /* texb：不是线性的那张（离屏的、ubwc 的）抄出来给 CPU 看 */
 	VkSubresourceLayout sl[MAXI];
 	VkFramebuffer fb[MAXI];
 	VkRenderPass rp;
@@ -207,8 +222,11 @@ static int rig_up(struct rig *r, unsigned f, bool optimal)
 	struct pipe_opt lk = { .samples = f & C_MSAA ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT, .stencil = dsf != VK_FORMAT_UNDEFINED };
 	int ret = -1;
 	memset(r, 0, sizeof(*r));
+	optimal |= (f & C_UBWC) != 0;
 	r->f = f, r->n = f & C_BURST ? MAXI : 1, r->linear = !optimal && !(f & C_VMBUF);
 	r->w = opt_w, r->h = f & C_TALL ? opt_h : opt_h * 99 / 100; /* 2400 → 2376：客户机屏幕的高度 */
+	if (f & (C_UI | C_UBWC))
+		r->w = f & C_UI ? 1296 : 1344, r->h = f & C_UI ? 2852 : 2880;
 	if (dsf && !format_ok(dsf, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
 		FAILF("reason=no_format");
 	for (int i = 0; i < r->n; i++) {
@@ -237,8 +255,9 @@ static int rig_up(struct rig *r, unsigned f, bool optimal)
 			goto out;
 	ai.commandBufferCount = (uint32_t)r->n;
 	TRY(vkAllocateCommandBuffers(g.dev, &ai, r->sec));
-	if ((f & C_TEX) && (new_img(&r->tex, r->w, r->h) || new_set(&r->ds, g.dsl_tex, r->tex.v, VK_NULL_HANDLE) ||
-			    new_buf(&r->texb, r->w * r->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT) || new_cmds(&r->texcb, 1)))
+	if ((f & C_TEX) && (new_img(&r->tex, r->w, r->h) || new_set(&r->ds, g.dsl_tex, r->tex.v, VK_NULL_HANDLE)))
+		goto out;
+	if ((f & (C_TEX | C_UBWC)) && (new_buf(&r->texb, r->w * r->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT) || new_cmds(&r->texcb, 1)))
 		goto out;
 	if ((f & C_PRE) && (new_img(&r->tiny, 300, 260) || new_buf(&r->up, 300 * 260 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)))
 		goto out;
@@ -297,6 +316,17 @@ static void rig_draws(struct rig *r, VkCommandBuffer cb, uint32_t tag)
 		vkCmdClearAttachments(cb, r->f & (C_S8 | C_D24S8) ? 2 : 1, ca, 1, &cr);
 		vkCmdClearAttachments(cb, 1, ca, 1, &part);
 	}
+	if (r->f & C_PART) {
+		sc = UI_PART;
+		vkCmdSetScissor(cb, 0, 1, &sc);
+		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, r->tile);
+		for (int i = 0; i < 3; i++) {
+			pc.seed = i == 2 ? tag + 1 : JUNK;
+			vkCmdPushConstants(cb, g.pl_draw, ss, 0, sizeof(pc), &pc);
+			vkCmdDraw(cb, 3, 1, 0, 0);
+		}
+		return;
+	}
 	if (r->f & C_LOAD) {
 		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, r->tile);
 		for (uint32_t i = 0; i < TILE_RECTS; i++) {
@@ -335,6 +365,8 @@ static int rig_submit(struct rig *r, int i, uint32_t tag)
 	VkCommandBuffer cb = r->cb[i];
 	VkRenderPassBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = r->rp, .framebuffer = r->fb[i],
 		.renderArea = { { 0, 0 }, { r->w, r->h } }, .clearValueCount = 3, .pClearValues = cv };
+	if (r->f & C_PART)
+		bi.renderArea = UI_PART;
 	if (begin(cb))
 		return -1;
 	img_barrier(cb, r->im[i].i, !r->fresh[i] ? VK_IMAGE_LAYOUT_GENERAL : r->linear ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -435,8 +467,8 @@ static int rig_look(struct rig *r, int i, const char *at, uint32_t tag, int th, 
 		memcpy(row, px + y * pitch, r->w * 4);
 		for (uint32_t x = 0; x < r->w; x++)
 			want[x] = x | y << 12 | tag << 24;
-		for (uint32_t k = 0; (r->f & C_LOAD) && k < TILE_RECTS; k++) {
-			VkRect2D a = tile_rect(r->w, r->h, 1, k);
+		for (uint32_t k = 0; (r->f & C_LOAD) && k < (r->f & C_PART ? 1u : TILE_RECTS); k++) {
+			VkRect2D a = r->f & C_PART ? UI_PART : tile_rect(r->w, r->h, 1, k);
 			if (y - (uint32_t)a.offset.y < a.extent.height)
 				for (uint32_t x = 0; x < a.extent.width; x++)
 					want[(uint32_t)a.offset.x + x] = (want[(uint32_t)a.offset.x + x] & 0xFFFFFF) | (tag + 1) << 24;
@@ -478,8 +510,9 @@ static int rig_look(struct rig *r, int i, const char *at, uint32_t tag, int th, 
 	for (uint32_t j = 1; j < nmv; j++)
 		if (mv[j].n > mv[best].n)
 			best = j;
-	/* 八成对得上，并且至少有第一块的三分之一那么多：零星几个像素说明不了什么 */
-	known = (bad - blank - layer) / 10 * 8, least = r->w * ((uint32_t)th < r->h ? (uint32_t)th : r->h) / 3;
+	/* 八成对得上，并且至少有第一块（只重画一条的：那一条）的三分之一那么多：零星几个像素说明不了什么 */
+	known = (bad - blank - layer) / 10 * 8;
+	least = (r->f & C_PART ? UI_PART.extent.width * UI_PART.extent.height : r->w * ((uint32_t)th < r->h ? (uint32_t)th : r->h)) / 3;
 	len = (size_t)snprintf(txt, cap, "%s%ssig=%s bad=%u rows=%u-%u", at ? "at=" : "", at ? at : "",
 			       s0 >= known && s0 >= least ? "store0" : r0 >= known && r0 >= least ? "row0" : "other", bad, y0, y1);
 	if (nmv)
@@ -506,15 +539,15 @@ static bool rig_peek(struct rig *r, int i, uint32_t tag)
 	return false;
 }
 
-/* 窗口那张对了，再看离屏那张：另外提交一次抄出来，不改这一格本来的命令 */
+/* 不是线性的那张（离屏的；没有离屏的就是画的这张本身）：另外提交一次抄出来看，不改这一格本来的命令 */
 static int rig_look_tex(struct rig *r, uint32_t tag, int th, char *txt, size_t cap)
 {
 	if (begin(r->texcb))
 		return -1;
-	copy_out(r->texcb, &r->tex, r->texb.b, 0);
+	copy_out(r->texcb, r->f & C_TEX ? &r->tex : &r->im[0], r->texb.b, 0);
 	if (run(r->texcb, NULL))
 		return -1;
-	return rig_look(r, 0, "tex ", tag, th, txt, cap);
+	return rig_look(r, 0, r->f & C_TEX ? "tex " : "ubwc ", tag, th, txt, cap);
 }
 
 /* ---- 驱动的说法（TU_DEBUG=rplog，每个渲染通道一行）---- */
@@ -543,6 +576,8 @@ static void log_take(struct mxrun *m, uint32_t w, uint32_t h)
 		if (strstr(p, fb) && sscanf(p, "rp mode=%7s bins=%dx%d tile=%dx%d", mode, &a, &b, &c, &d) == 5) {
 			bool gm = !strcmp(mode, "gmem");
 			m->bw = gm ? a : -1, m->bh = gm ? b : 0, m->tw = c, m->th = d;
+			if ((p = strstr(p, " att=")))
+				sscanf(p, " att=%*dx%*d%c", &m->lay);
 		}
 	}
 }
@@ -551,7 +586,7 @@ static void log_take(struct mxrun *m, uint32_t w, uint32_t h)
 /* 到这个百分比就不再开新的一项。
    平常的格：还没有画错的也只到 T_CELLS，最后一格才画错时，后面「原样再跑、最可疑的修法、它的复查」这三样（T_FIRST）还来得及。
    已经有画错的：T_CELLS_BAD 就停，正在跑的到 T_CUT_BAD 也停掉；画错的那一格自己就慢的，再早点停，见 bad_pct。
-   反过来试的那一格最后 */
+   两格对照（old、full）最后 */
 enum { T_CELLS = 60, T_CELLS_BAD = 45, T_CUT_BAD = 55, T_FIXES = 78, T_FULL = 90, T_FIRST = 92 };
 static bool before_pct(int pct) { return now_ns() - mx->t0 < (int64_t)opt_matrix_ms * 10000 * pct; }
 /* 第 i 项是平常的格，而且前面已经有画错的：最多到百分之几（不超过 most）；否则 0。
@@ -571,7 +606,7 @@ static bool time_left(int i)
 {
 	const struct mxrun *m = &mx->r[i];
 	int pct;
-	if (m->cell == CELL_FULL)
+	if (m->cell >= CELL_OLD)
 		return before_pct(T_FULL);
 	if (i >= atomic_load(&mx->cells)) /* 没有 tu 的：原样再跑、复查 */
 		return before_pct(!m->tu[0] || !strcmp(m->tu, fixes[0].tu) ? T_FIRST : T_FIXES);
@@ -591,7 +626,7 @@ static void run_cell(struct mxrun *m)
 {
 	const unsigned f = cells[m->cell].f;
 	struct rig r;
-	int ver = V_FAILED, th = opt_h >= 2400 ? 1216 : (int)opt_h / 2, bad = 0, h, n = f & C_BURST ? MAXI * 3 : f & C_OTHER ? 1000 : f & C_PROOF ? 1 : 3, k;
+	int ver = V_FAILED, th = f & (C_UI | C_UBWC) ? 1440 : opt_h >= 2400 ? 1216 : (int)opt_h / 2, bad = 0, h, n = f & C_BURST ? MAXI * 3 : f & C_OTHER ? 1000 : f & C_PROOF ? 1 : 3, k;
 	const int64_t t0 = now_ns();
 	why[0] = 0;
 	if (rig_up(&r, f, false)) {
@@ -599,7 +634,7 @@ static void run_cell(struct mxrun *m)
 			ver = V_SKIP;
 		goto out;
 	}
-	for (int i = 0; i < r.n; i++)
+	for (int i = 0; i < r.n && !(f & C_UBWC); i++)
 		if (rig_fill(&r, i, f & C_LOAD ? 0x40 : 0))
 			goto out;
 	if (f & C_OTHER) {
@@ -648,8 +683,8 @@ static void run_cell(struct mxrun *m)
 		log_take(m, r.w, r.h);
 		if (m->th > 0)
 			th = m->th;
-		bad = rig_look(&r, i, NULL, tag, th, why, sizeof(why));
-		if (!bad && (f & C_TEX))
+		bad = f & C_UBWC ? 0 : rig_look(&r, i, NULL, tag, th, why, sizeof(why));
+		if (!bad && (f & (C_TEX | C_UBWC)))
 			bad = rig_look_tex(&r, tag, th, why, sizeof(why));
 		if ((f & C_OTHER) && now_ns() - t0 > (int64_t)opt_matrix_ms * 1000000 / 9)
 			n = k + 1;
@@ -672,6 +707,9 @@ static void run_cell(struct mxrun *m)
 	if (ver == V_CLEAN && m->bw * m->bh == 1) {
 		ver = V_SKIP; /* 只有一块，说明不了第二块对不对 */
 		snprintf(why, sizeof(why), "reason=one_bin");
+	} else if (ver == V_CLEAN && (f & C_UBWC) && m->lay && m->lay != 'u') {
+		ver = V_SKIP; /* 没压缩（比如选项里有 noubwc）：要测的没测到 */
+		snprintf(why, sizeof(why), "reason=not_ubwc");
 	} else {
 		char t[24];
 		if (f & C_OTHER)
@@ -705,13 +743,19 @@ static void quiet(void)
 
 static int open_driver(const char *path) { return st_load(path) || st_instance() || st_device(); }
 
+/* 强制分块（C_DEF 的不强制）；管那个寄存器的词由各格自己定，用户填的去掉，不然 full、old 这两格对照就不是对照了 */
+static void mx_env(unsigned f)
+{
+	set_tu(f & C_DEF ? "" : "gmem", " gmem sysmem resolvecntl noresolvecntl resolvefull ");
+}
+
 static void worker(const char *path, int from, int to) __attribute__((noreturn));
 static void worker(const char *path, int from, int to)
 {
 	int p[2];
 	char tu[300];
 	quiet();
-	force_gmem();
+	mx_env(cells[mx->r[from].cell].f);
 	snprintf(tu, sizeof(tu), "%s,rplog%s%s", getenv("TU_DEBUG"), mx->r[from].tu[0] ? "," : "", mx->r[from].tu);
 	setenv("TU_DEBUG", tu, 1);
 	if (strstr(tu, "unaligned_store"))
@@ -748,7 +792,7 @@ static void other_main(const char *path, bool twin)
 	int n = 0;
 	quiet();
 	if (twin)
-		force_gmem();
+		mx_env(0);
 	else
 		unsetenv("TU_DEBUG");
 	if (open_driver(path)) {
@@ -849,6 +893,23 @@ static void run_range(const char *path, int i, int to)
 	}
 }
 
+/* 跑 [i, to)，TU_DEBUG 不一样的分开跑 */
+static void run_cells(const char *path, int i, int to)
+{
+	for (int j; i < to; i = j) {
+		const struct mxrun *m = &mx->r[i];
+		for (j = i + 1; j < to && !strcmp(mx->r[j].tu, m->tu) && !((cells[mx->r[j].cell].f ^ cells[m->cell].f) & C_DEF);)
+			j++;
+		run_range(path, i, j);
+	}
+}
+
+/* 拿哪一格试修法：越小越合适。mixed 一次多了很多样；default 是连着提交的 ui，ui 自己也画错就用 ui */
+static int complexity(unsigned cell)
+{
+	return cells[cell].f & (C_VMBUF | C_OTHER) ? 3 : cell == CELL_MIXED ? 2 : cells[cell].f & C_DEF ? 1 : 0;
+}
+
 static void mx_main(const char *path, int go) __attribute__((noreturn));
 static void mx_main(const char *path, int go)
 {
@@ -862,21 +923,20 @@ static void mx_main(const char *path, int go)
 	if (r != 1)
 		_exit(0);
 	mx->t0 = now_ns();
-	for (unsigned i = 0; i < CELL_FULL; i++)
+	for (unsigned i = 0; i < CELL_OLD; i++)
 		if (!(cells[i].f & C_VMBUF) || opt_vmbuf)
 			add_run(cells[i].name, i, cells[i].tu);
 	n = atomic_load(&mx->n);
 	atomic_store(&mx->cells, n);
 	if (opt_vmbuf)
 		give_up(&mx->r[n - 1], V_SKIP, "reason=vm", 0); /* 客户机里没有原厂驱动；宿主自己就在旁边合成 */
-	run_range(path, 0, n - 2);
+	run_cells(path, 0, n - 2);
 	run_range(path, n - 2, n - 1);
 	if (!opt_vmbuf)
 		run_range(path, n - 1, n);
-	/* 拿最简单的一格试修法。mixed 排在前面，可它一次多了很多样：只多一样的也有画错的，就用那一格 */
+	/* 拿最简单的一格试修法，一样简单的用第一个 */
 	for (int i = 0; i < n; i++)
-		if (atomic_load(&mx->r[i].verdict) == V_CORRUPT &&
-		    (bad < 0 || (mx->r[bad].cell == CELL_MIXED && !(cells[mx->r[i].cell].f & (C_VMBUF | C_OTHER)))))
+		if (atomic_load(&mx->r[i].verdict) == V_CORRUPT && (bad < 0 || complexity(mx->r[i].cell) < complexity(mx->r[bad].cell)))
 			bad = i;
 	if (bad >= 0) {
 		const unsigned cell = mx->r[bad].cell;
@@ -906,8 +966,10 @@ static void mx_main(const char *path, int go)
 			}
 		}
 	}
-	n = add_run(cells[CELL_FULL].name, CELL_FULL, cells[CELL_FULL].tu);
-	run_range(path, n, n + 1);
+	for (unsigned c = CELL_OLD; c < CELLS; c++) {
+		n = add_run(cells[c].name, c, cells[c].tu);
+		run_range(path, n, n + 1);
+	}
 	atomic_store(&mx->done, 1);
 	_exit(0);
 }
@@ -958,7 +1020,7 @@ static int st_matrix(void)
 	int64_t end;
 	int shown = 0, ran = 0, clean_n = 0, sys = 0, again = 0, proof = 0, bt = 0, bh = 0;
 	uint32_t tried = 0, seen = 0; /* 有了结果的修法、格（按表里的号） */
-	const char *full = NULL, *sig = NULL, *info;
+	const char *full = NULL, *old = NULL, *def = NULL, *sig = NULL, *info;
 	char b[200];
 	size_t n, cap[LISTS], room;
 	if (!opt_gmem || mxp.pid < 0) {
@@ -1021,9 +1083,14 @@ static int st_matrix(void)
 				continue;
 			}
 			seen |= 1u << m->cell;
-			if (m->cell == CELL_FULL) {
-				full = sg ? sg : verdicts[v];
+			if (m->cell >= CELL_OLD) {
+				*(m->cell == CELL_FULL ? &full : &old) = sg ? sg : verdicts[v];
 				continue;
+			}
+			if (cells[m->cell].f & C_DEF) {
+				def = verdicts[v];
+				if (v == V_SYSMEM)
+					continue; /* 驱动自己不挑分块，不算错（没验证过的芯片默认就是这样） */
 			}
 			ran++;
 			clean_n += v == V_CLEAN;
@@ -1054,6 +1121,10 @@ static int st_matrix(void)
 	info = l[BAD].n ? "corrupt" : sys ? "no_gmem" : l[ERR].n ? "failed" : l[LEFT].n ? "partial" : "clean";
 	n = (size_t)snprintf(b, sizeof(b), "info=%s mode=%s ok=%d/%d ms=%.0f", info, sys ? "sysmem" : proof == V_CLEAN ? "gmem" : "unknown", clean_n, ran,
 			     ms_since(end - (int64_t)opt_matrix_ms * 1000000));
+	if (def)
+		n += (size_t)snprintf(b + n, sizeof(b) - n, " def=%s", def);
+	if (old)
+		n += (size_t)snprintf(b + n, sizeof(b) - n, " old=%s", old);
 	if (full)
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " full=%s", full);
 	if (l[BAD].n)
