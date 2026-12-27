@@ -1,0 +1,366 @@
+Subject: [PATCH] um: vector: bess: vnet=1: whole TCP segments, no checksums
+
+With vec0:transport=bess the peer is a user space network stack in the same phone.
+Every frame of 1500 bytes was one write there, one SIGIO here, one skb, one trip
+through NAPI and TCP. It is this side that has no more to give: with a stand-in for
+this driver on a computer (android/net/bench) one CPU is 100 % busy at 60 MB/s.
+
+vnet=1 puts a struct virtio_net_hdr in front of each frame, as the raw and tap
+transports have it already, and turns on TSO and the checksum offloads: up to 64 KB
+go across at once, in both directions. The MTU remains 1500.
+
+The peer has to agree. The first packet after connect() is "UMVNET1\n", which it
+sends back, or "UMVNET0\n" to refuse. One that does not know the question drops it
+(shorter than an Ethernet header); after a second without an answer the driver
+connects again and goes on as before.
+
+A receive buffer is 64 KB then, so the queue is 16 deep instead of 64 unless depth=
+says otherwise, frames up to 3 KB are copied to an skb of their size and leave the
+buffer where it is, and truesize of the others is what they really hold: otherwise
+an ACK or a DNS answer would be charged to its socket as 64 KB. A frame for which
+there was no buffer is now counted as dropped.
+
+Without vnet=1 only that counter is new.
+
+Compiled for arm64 and run through the host test (bench/uml/tests/vnet), never booted.
+
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+index d92451f33..0f87c612a 100644
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -77,8 +77,11 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget);
+  */
+ 
+ #define DEFAULT_HEADROOM 2
+-#define SAFETY_MARGIN 32
+ #define DEFAULT_VECTOR_SIZE 64
++/* bess with vnet=1: each rx buffer is 64 KB, 16 of them are 1 MB */
++#define VNET_RX_VECTOR_SIZE 16
++/* ... and frames up to this size are copied out of it */
++#define VNET_COPYBREAK 3072
+ #define TX_SMALL_PACKET 128
+ #define MAX_IOV_SIZE (MAX_SKB_FRAGS + 1)
+ 
+@@ -176,6 +179,13 @@ static int get_depth(struct arglist *def)
+ 	return DEFAULT_VECTOR_SIZE;
+ }
+ 
++static int get_rx_depth(struct vector_private *vp)
++{
++	if (vp->copybreak && uml_vector_fetch_arg(vp->parsed, "depth") == NULL)
++		return VNET_RX_VECTOR_SIZE;
++	return get_depth(vp->parsed);
++}
++
+ static int get_headroom(struct arglist *def)
+ {
+ 	char *mtu = uml_vector_fetch_arg(def, "headroom");
+@@ -670,6 +680,12 @@ static void prep_queue_for_rx(struct vector_queue *qi)
+ 	qi->head = qi->tail = 0;
+ 
+ 	for (i = 0; i < queue_depth; i++) {
++		/* still there: the frame was copied, see vector_copybreak() */
++		if (*skbuff_vector != NULL) {
++			skbuff_vector++;
++			mmsg_vector++;
++			continue;
++		}
+ 		/* it is OK if allocation fails - recvmmsg with NULL data in
+ 		 * iov argument still performs an RX, just drops the packet
+ 		 * This allows us stop faffing around with a "drop buffer"
+@@ -937,6 +953,39 @@ static int writev_tx(struct vector_private *vp, struct sk_buff *skb)
+ 	return pkt_len;
+ }
+ 
++/*
++ * A small frame in a 64 KB buffer: copy it to an skb of its size and leave the
++ * buffer in the queue. Most frames are ACKs and the like, and one that is
++ * charged to a socket at the size of the big buffer closes the TCP window.
++ * NULL: not a small one, or no memory; the caller goes on with the big buffer.
++ */
++
++static struct sk_buff *vector_copybreak(struct vector_private *vp,
++	struct sk_buff *big, int len)
++{
++	struct sk_buff *skb;
++
++	if (!vp->copybreak || len > VNET_COPYBREAK)
++		return NULL;
++	skb = napi_alloc_skb(&vp->napi, len);
++	if (skb == NULL)
++		return NULL;
++	skb_copy_bits(big, 0, skb_put(skb, len), len);
++	skb_reset_mac_header(skb);
++	return skb;
++}
++
++/* Trimming gives pages back, but does not say so in truesize */
++
++static void vector_fix_truesize(struct sk_buff *skb)
++{
++	int i, size = SKB_TRUESIZE(skb_end_offset(skb));
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
++		size += page_size(skb_frag_page(&skb_shinfo(skb)->frags[i]));
++	skb->truesize = size;
++}
++
+ /*
+  * Receive as many messages as we can in one call using the special
+  * mmsg vector matched to an skb vector which we prepared earlier.
+@@ -946,7 +995,7 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget)
+ {
+ 	int packet_count, i;
+ 	struct vector_queue *qi = vp->rx_queue;
+-	struct sk_buff *skb;
++	struct sk_buff *skb, *small;
+ 	struct mmsghdr *mmsg_vector = qi->mmsg_vector;
+ 	void **skbuff_vector = qi->skbuff_vector;
+ 	int header_check;
+@@ -978,9 +1027,20 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget)
+ 
+ 	atomic_add(packet_count, &qi->queue_depth);
+ 
+-	for (i = 0; i < packet_count; i++) {
++	for (i = 0; i < packet_count; i++, mmsg_vector++, skbuff_vector++) {
+ 		skb = (*skbuff_vector);
++		if (skb == NULL) {
++			/* there was no memory for a buffer, the frame is gone */
++			vp->dev->stats.rx_dropped++;
++			continue;
++		}
+ 		if (mmsg_vector->msg_len > vp->header_size) {
++			small = vector_copybreak(vp, skb,
++				mmsg_vector->msg_len - vp->rx_header_size);
++			if (small != NULL)
++				skb = small;
++			else
++				(*skbuff_vector) = NULL;
+ 			if (vp->header_size > 0) {
+ 				header_check = vp->verify_header(
+ 					mmsg_vector->msg_hdr.msg_iov->iov_base,
+@@ -1004,7 +1064,9 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget)
+ 			}
+ 			pskb_trim(skb,
+ 				mmsg_vector->msg_len - vp->rx_header_size);
+-			skb->protocol = eth_type_trans(skb, skb->dev);
++			if (vp->copybreak && small == NULL)
++				vector_fix_truesize(skb);
++			skb->protocol = eth_type_trans(skb, vp->dev);
+ 			/*
+ 			 * We do not need to lock on updating stats here
+ 			 * The interrupt loop is non-reentrant.
+@@ -1017,13 +1079,9 @@ static int vector_mmsg_rx(struct vector_private *vp, int budget)
+ 			 * We can actually keep this skb and reuse it,
+ 			 * but that will make the prep logic too complex.
+ 			 */
+-			if (skb != NULL)
+-				dev_kfree_skb_irq(skb);
++			dev_kfree_skb_irq(skb);
++			(*skbuff_vector) = NULL;
+ 		}
+-		(*skbuff_vector) = NULL;
+-		/* Move to the next buffer element */
+-		mmsg_vector++;
+-		skbuff_vector++;
+ 	}
+ 	if (packet_count > 0) {
+ 		if (vp->estats.rx_queue_max < packet_count)
+@@ -1214,11 +1272,11 @@ static int vector_net_open(struct net_device *dev)
+ 	if ((vp->options & VECTOR_RX) > 0) {
+ 		vp->rx_queue = create_queue(
+ 			vp,
+-			get_depth(vp->parsed),
++			get_rx_depth(vp),
+ 			vp->rx_header_size,
+ 			MAX_IOV_SIZE
+ 		);
+-		atomic_set(&vp->rx_queue->queue_depth, get_depth(vp->parsed));
++		atomic_set(&vp->rx_queue->queue_depth, get_rx_depth(vp));
+ 	} else {
+ 		vp->header_rxbuffer = kmalloc(
+ 			vp->rx_header_size,
+@@ -1336,7 +1394,7 @@ static int vector_set_features(struct net_device *dev,
+ 	 * no way to negotiate it on raw sockets, so we can change
+ 	 * only our side.
+ 	 */
+-	if (features & NETIF_F_GRO)
++	if ((features & NETIF_F_GRO) || vp->copybreak)
+ 		/* All new frame buffers will be GRO-sized */
+ 		vp->req_size = 65536;
+ 	else
+diff --git a/arch/um/drivers/vector_kern.h b/arch/um/drivers/vector_kern.h
+index 417834793..218558305 100644
+--- a/arch/um/drivers/vector_kern.h
++++ b/arch/um/drivers/vector_kern.h
+@@ -35,6 +35,7 @@
+ 
+ #define ETH_MAX_PACKET 1500
+ #define ETH_HEADER_OTHER 32 /* just in case someone decides to go mad on QnQ */
++#define SAFETY_MARGIN 32
+ 
+ #define MAX_FILTER_PROG (2 << 16)
+ 
+@@ -98,6 +99,7 @@ struct vector_private {
+ 
+ 	int max_packet;
+ 	int req_size; /* different from max packet - used for TSO */
++	bool copybreak; /* small frames leave the big buffer in the rx queue */
+ 	int headroom;
+ 
+ 	int options;
+diff --git a/arch/um/drivers/vector_transports.c b/arch/um/drivers/vector_transports.c
+index ddd127ee9..2c8da8889 100644
+--- a/arch/um/drivers/vector_transports.c
++++ b/arch/um/drivers/vector_transports.c
+@@ -466,10 +466,41 @@ static int build_tap_transport_data(struct vector_private *vp)
+ 
+ static int build_bess_transport_data(struct vector_private *vp)
+ {
+-	vp->form_header = NULL;
+-	vp->verify_header = NULL;
+-	vp->header_size = 0;
+-	vp->rx_header_size = 0;
++	const netdev_features_t offload =
++		NETIF_F_RXCSUM | NETIF_F_HW_CSUM | NETIF_F_TSO;
++	struct net_device *dev = vp->dev;
++
++	/* Each open asks the peer anew, see bess_ask_vnet() */
++	vp->copybreak = vp->fds->vnet;
++	if (vp->fds->vnet) {
++		vp->form_header = &raw_form_header;
++		vp->verify_header = &raw_verify_header;
++		vp->header_size = sizeof(struct virtio_net_hdr);
++		vp->rx_header_size = sizeof(struct virtio_net_hdr);
++		vp->req_size = 65536;
++		/* with all the headers it has to fit into the peer's buffer */
++		netif_set_tso_max_size(dev, 65000);
++		dev->hw_features |= offload;
++		dev->wanted_features |= offload;
++		dev->features |= offload;
++		/* prep_msg() does not look at a frag_list */
++		dev->hw_features &= ~NETIF_F_FRAGLIST;
++		dev->wanted_features &= ~NETIF_F_FRAGLIST;
++		dev->features &= ~NETIF_F_FRAGLIST;
++		netdev_info(dev, "bess: using vnet headers for tso and tx/rx checksum");
++	} else {
++		vp->form_header = NULL;
++		vp->verify_header = NULL;
++		vp->header_size = 0;
++		vp->rx_header_size = 0;
++		if (uml_vector_fetch_arg(vp->parsed, "vnet") != NULL) {
++			/* What an earlier open may have set */
++			dev->hw_features &= ~offload;
++			dev->wanted_features &= ~offload;
++			dev->features &= ~offload;
++			vp->req_size = vp->max_packet + vp->headroom + SAFETY_MARGIN;
++		}
++	}
+ 	return 0;
+ }
+ 
+diff --git a/arch/um/drivers/vector_user.c b/arch/um/drivers/vector_user.c
+index 2ea67e6fd..c3bc8ee2a 100644
+--- a/arch/um/drivers/vector_user.c
++++ b/arch/um/drivers/vector_user.c
+@@ -25,6 +25,7 @@
+ #include <sys/wait.h>
+ #include <sys/uio.h>
+ #include <linux/virtio_net.h>
++#include <poll.h>
+ #include <netdb.h>
+ #include <stdlib.h>
+ #include <os.h>
+@@ -307,9 +308,52 @@ static struct vector_fds *user_init_hybrid_fds(struct arglist *ifspec)
+ 	return NULL;
+ }
+ 
++/*
++ * vnet=1 with the bess transport: ask the peer to put a struct virtio_net_hdr
++ * in front of each frame, so that both sides can hand over up to 64 KB of TCP
++ * at once and leave out the checksum. The question is shorter than an Ethernet
++ * header, a peer that does not know it drops it as a broken frame.
++ *
++ * Returns 1: agreed; 0: refused; -1: no (or a strange) answer. In the last case
++ * the answer may still come, so this connection is of no use any more.
++ */
++
++#define BESS_VNET_ASK "UMVNET1\n"
++#define BESS_VNET_NO "UMVNET0\n"
++#define BESS_VNET_MS 1000
++
++static int bess_ask_vnet(int fd)
++{
++	const int len = strlen(BESS_VNET_ASK);
++	long long left, end = os_nsecs() + BESS_VNET_MS * 1000000LL;
++	struct pollfd p = { .fd = fd, .events = POLLIN };
++	char answer[16];
++	int n;
++
++	CATCH_EINTR(n = send(fd, BESS_VNET_ASK, len, MSG_NOSIGNAL));
++	if (n != len)
++		return -1;
++	do {
++		left = (end - os_nsecs()) / 1000000;
++		if (left <= 0)
++			return -1;
++		n = poll(&p, 1, left);
++	} while (n == 0 || (n < 0 && errno == EINTR));
++	if (n < 0)
++		return -1;
++	CATCH_EINTR(n = recv(fd, answer, sizeof(answer), MSG_DONTWAIT));
++	if (n == len && memcmp(answer, BESS_VNET_ASK, len) == 0)
++		return 1;
++	if (n == len && memcmp(answer, BESS_VNET_NO, len) == 0)
++		return 0;
++	return -1;
++}
++
+ static struct vector_fds *user_init_unix_fds(struct arglist *ifspec, int id)
+ {
+ 	int fd = -1;
++	int vnet = 0;
++	char *want_vnet = uml_vector_fetch_arg(ifspec, "vnet");
+ 	int socktype;
+ 	char *src, *dst;
+ 	struct vector_fds *result = NULL;
+@@ -350,6 +394,9 @@ static struct vector_fds *user_init_unix_fds(struct arglist *ifspec, int id)
+ 		return NULL;
+ 	}
+ 
++	if (want_vnet != NULL && strtol(want_vnet, NULL, 10) > 0)
++		vnet = 1;
++again:
+ 	fd = socket(AF_UNIX, socktype, 0);
+ 	if (fd == -1) {
+ 		printk(UM_KERN_ERR
+@@ -370,8 +417,17 @@ static struct vector_fds *user_init_unix_fds(struct arglist *ifspec, int id)
+ 			printk(UM_KERN_ERR "bess open:cannot connect to %s %i", remote_addr->sun_path, -errno);
+ 			goto unix_cleanup;
+ 		}
++		if (vnet)
++			vnet = bess_ask_vnet(fd);
++		if (vnet < 0) {
++			printk(UM_KERN_WARNING "bess open: no answer about vnet=1, going on without\n");
++			os_close_file(fd);
++			vnet = 0;
++			goto again;
++		}
+ 		break;
+ 	}
++	result->vnet = vnet > 0;
+ 	result->rx_fd = fd;
+ 	result->tx_fd = fd;
+ 	result->remote_addr_size = sizeof(struct sockaddr_un);
+diff --git a/arch/um/drivers/vector_user.h b/arch/um/drivers/vector_user.h
+index 59ed5f9e6..4d428fa14 100644
+--- a/arch/um/drivers/vector_user.h
++++ b/arch/um/drivers/vector_user.h
+@@ -65,6 +65,7 @@ struct vector_fds {
+ 	int tx_fd;
+ 	void *remote_addr;
+ 	int remote_addr_size;
++	bool vnet; /* bess only: the peer has agreed to virtio_net_hdr */
+ };
+ 
+ #define VECTOR_READ	1
