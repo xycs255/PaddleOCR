@@ -42,20 +42,14 @@ fun restartNeedsReopen(c: VmConfig): Boolean = engine.needsRelaunch(c) || engine
 fun restartVm(c: VmConfig) {
   val reopen = restartNeedsReopen(c)
   val busy = if (reopen) relaunchBusy() else null
-  if (!reopen || busy != null) {
-    AppState.confirm("重启「${c.name}」？", if (busy != null) "改过的图形设置这次还不会生效：要重开 App，可是正在$busy。" else null, "重启") { engine.restart() }
-    return
-  }
-  AppState.confirm(
-    "重启「${c.name}」？",
-    "改过的图形设置（图形方式、分辨率或渲染方式）要重开 App 才生效。会先正常关机，App 自己重开一次，再自动开这台。" + relaunchNote(),
-    "关机并重开",
-  ) {
-    if (!relaunchBlocked()) engine.reopen(c)?.let { AppState.host.toast(it) }
+  AppState.confirm("重启「${c.name}」？", powerNote(reopen, busy, waiting(c) != null), if (reopen && busy == null) "关机并重开" else "重启") {
+    if (!reopen || busy != null) engine.restart()
+    else if (!relaunchBlocked()) engine.reopen(c)?.let { AppState.host.toast(it) }
   }
 }
 
-private fun relaunchBusy(): String? = engine.job ?: if (engine.importingSys) "导入系统" else if (engine.rom.busy()) "做 ${RomScan.TITLE}" else null
+/** 有这些活在做时不能重开 App；正在下载不算，见 [relaunchNote] */
+internal fun relaunchBusy(): String? = engine.job ?: if (engine.importingSys) "导入系统" else if (engine.rom.busy()) "做 ${RomScan.TITLE}" else null
 
 /** 重开 App 会把正在导入的系统、正在做的检查打断、白做：拦下来 */
 fun relaunchBlocked(): Boolean {

@@ -13,7 +13,7 @@ import org.json.JSONObject;
  * 一台虚拟手机：名字、系统、硬件、Root。每台一个目录（files/vms/&lt;id&gt;/），放 config.json、自己的
  * /data（userdata.img）、init_boot 分区（init_boot.img）和开机记录（logs/）。系统镜像多台共用。
  */
-public final class VmConfig {
+public final class VmConfig implements Cloneable {
   public static final String STOCK = "stock";
   /** 导入的系统：「gsi:<导入的编号>」，对应 files/gsis/<编号>/（v85 及以前只有一个，叫「gsi」，v86 搬成 gsi:g1） */
   public static final String GSI_PREFIX = "gsi:";
@@ -69,9 +69,52 @@ public final class VmConfig {
   /** 上次开机到完成用了几秒（0 = 还没开完过） */
   public int bootSec;
 
+  /** 开着时改的、下次开机才用的，见 {@link #after} */
+  final VmPending next;
+  /** {@link #after} 给的那种：只能看，存不进去 */
+  private boolean view;
+  /** 只读的那份里内存是改过的：正在开着的那台给了多少和它无关 */
+  boolean newMem;
+
   VmConfig(String id, File dir) {
     this.id = id;
     this.dir = dir;
+    next = new VmPending(dir);
+  }
+
+  /**
+   * 下次开机会用的样子：这一份加上开着时改的。只能看，存不进去。界面上写的「现在选的」、复制、备份都用它；
+   * 正在开着的是什么样看这一份自己。没有要等的改动就是它自己。
+   */
+  VmConfig after() {
+    synchronized (this) {
+      if (view || next.isEmpty()) return this;
+      VmConfig c;
+      try {
+        c = (VmConfig) clone();
+      } catch (CloneNotSupportedException e) {
+        throw new AssertionError(e);
+      }
+      c.view = true;
+      for (java.util.Map.Entry<String, Object> e : next.all().entrySet()) VmPending.set(c, e.getKey(), e.getValue());
+      c.newMem = next.has(VmPending.MEM);
+      return c;
+    }
+  }
+
+  /** 把等着的改动合进来存好，keep 里的还留着等。返回合进来的是哪几项。先存 config.json 再删，中间断了就是再合一遍 */
+  synchronized java.util.Set<String> applyNext(java.util.Set<String> keep) {
+    if (next.isEmpty()) return java.util.Collections.emptySet();
+    java.util.Map<String, Object> m = next.take(keep);
+    if (m.isEmpty()) return java.util.Collections.emptySet();
+    for (java.util.Map.Entry<String, Object> e : m.entrySet()) VmPending.set(this, e.getKey(), e.getValue());
+    save();
+    next.store();
+    return m.keySet();
+  }
+
+  java.util.Set<String> applyNext() {
+    return applyNext(java.util.Collections.emptySet());
   }
 
   public File userdata() {
@@ -159,6 +202,7 @@ public final class VmConfig {
     } catch (JSONException e) {
       throw new IOException("config.json 坏了：" + e.getMessage());
     }
+    c.next.load();
     return c;
   }
 
@@ -171,6 +215,7 @@ public final class VmConfig {
 
   /** 写不进去要让调用方知道的地方用（恢复快照、导入备份）：/data 换了、设置没换，系统就对不上了 */
   synchronized void saveOrThrow() throws IOException {
+    if (view) throw new IOException("这一份只能看");
     try {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)

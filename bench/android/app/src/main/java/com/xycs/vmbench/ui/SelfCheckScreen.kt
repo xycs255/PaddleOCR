@@ -25,7 +25,7 @@ private fun CheckCard(c: VmConfig) {
   val e = engine
   RunCard(
     "把功能挨个试一遍",
-    "传文件、剪贴板、声音、网络、横屏、按键和画面、安装服务，一共 ${SelfCheck.COUNT} 项，约 1 到 2 分钟（刚开完机会先等开机诊断做完）。用完会恢复原样，不留文件，也不动你的数据。",
+    "传文件、剪贴板、声音、网络、Wi-Fi、横屏、按键和画面、安装服务，一共 ${SelfCheck.COUNT} 项，约 1 到 2 分钟（刚开完机会先等开机诊断做完）。用完会恢复原样，不留文件，也不动你的数据。",
     "开始自检", if (e.isRunning(c) && e.booted()) null else "先开机，等安卓启动完成",
     if (e.checkBusy && e.current?.id == c.id) Running(
       "正在测：" + (e.checkLabel?.ifEmpty { null } ?: "收尾"), jobFrac(),

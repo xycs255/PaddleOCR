@@ -150,7 +150,7 @@ public final class GsiDownloads {
     if (engine.importingSys) return "正在导入系统，等导入完再来";
     if (engine.job != null) return engine.job + "，等它做完再来";
     if (GpuProbe.busy()) return "GPU 探路在跑，等它做完再来";
-    if (installed(x) != null) return "这个已经下载过了，在系统库里";
+    if (installed(x) != null) return "这个已经下载过了，在「系统」里";
     if (!agreed(x)) return "要先看过并同意 Google 的条款";
     return noSpace(x);
   }

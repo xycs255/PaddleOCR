@@ -68,15 +68,17 @@ fun WelcomeScreen() {
     },
     bottomBar = {
       Column(Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(bottom = Dim.Bottom), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        val links = @Composable {
           LinkButton("我有备份", { AppState.go(Route.ImportBackup) }, arrow = true)
           LinkButton("自己选系统和设置", { newVm() }, arrow = true)
         }
+        if (bigText()) Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) { links() }
+        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) { links() }
         PillButton("建第一台虚拟手机", { Setup.begin(true) }, Modifier.fillMaxWidth(), enabled = f?.canStart == true)
       }
     },
   ) {
-    item("say") { Txt("手机里再开一台手机，\n这台你说了算", Ty.Say, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp).semantics { heading() }) }
+    item("say") { Txt(if (bigText()) "手机里\n再开一台手机，\n这台你说了算" else "手机里再开一台手机，\n这台你说了算", Ty.Say, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp).semantics { heading() }) }
     item("what") { What() }
     item("prep") { if (f != null) Preparation(f) }
   }

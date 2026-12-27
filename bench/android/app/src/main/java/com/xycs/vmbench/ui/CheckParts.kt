@@ -51,7 +51,7 @@ internal fun RunCard(title: String, text: String, button: String, why: String?, 
 
 /**
  * 「要先停用子进程限制」：没停用、又用得到（show，默认是选了快速模式）时才出现，没有就不占地方。
- * 开很短的虚拟机也受它管。自己读 tick：从开发者选项回来、换了模式都重新判断
+ * 开很短的虚拟机也受它管。自己读 tick：从「开发与测试」回来、换了模式都重新判断
  */
 @Composable
 internal fun LimitNote(show: Boolean? = null, modifier: Modifier = Modifier) {

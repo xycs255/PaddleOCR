@@ -148,6 +148,42 @@ class WifiUiTest {
     assertEquals(0, disk().fails)
   }
 
+  /** 开着时改：底部那条「重启后生效」写着，能撤销 */
+  @Test fun changesWhileRunningWaitInTheBar() {
+    val vm = VmEngine::class.java.getDeclaredField("vm").apply { isAccessible = true }
+    vm.set(engine, object : Process() {
+      override fun getOutputStream() = java.io.ByteArrayOutputStream()
+      override fun getInputStream() = null
+      override fun getErrorStream() = null
+      override fun waitFor() = 0
+      override fun exitValue() = 0
+      override fun destroy() {}
+    })
+    try {
+      engine.current = c
+      engine.stage = VmEngine.DONE
+      VmGfx.setForTest(0, null)  // 渲染器是照现在选的起的：普通重启就行
+      VmStore.sizeOf(c.res).let { VmGfx.startedWidth = it[0]; VmGfx.startedHeight = it[1] }
+      store.wifi(c)
+      engine.wifiAt = VmEngine.WifiAt(c.id, c.wifi.copy(), true, 0)
+      AppState.refresh()
+      settle()
+      assertFalse(page().contains("撤销"))
+      tap("联网方式")
+      pick(1)
+      page().let { for (s in listOf("重启后生效", "联网方式 以太网", "撤销")) assertTrue("$s 不在：$it", it.contains(s)) }
+      tap("撤销")
+      page().let { assertTrue(it, !it.contains("撤销") && it.contains("Wi-Fi 名字")) }
+      assertEquals(WifiSet.AUTO, disk().mode)
+    } finally {
+      vm.set(engine, null)
+      engine.current = null
+      engine.wifiAt = null
+      VmGfx.startedWidth = 0
+      VmGfx.startedHeight = 0
+    }
+  }
+
   @Test fun noNetworkNoSection() {
     tap("上网")
     assertFalse(page().contains("联网方式"))

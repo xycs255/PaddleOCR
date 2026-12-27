@@ -121,7 +121,7 @@ object LabUi {
     }
   }
 
-  /** 旁观（开发者选项入口）：只在 :lab 已经在跑时才连上，不会把它拉起来；有正式连接时不动 */
+  /** 旁观（「开发与测试」里的入口）：只在 :lab 已经在跑时才连上，不会把它拉起来；有正式连接时不动 */
   @Synchronized
   fun acquireWatch(ctx: Context) {
     if (watchRefs++ == 0 && refs == 0) control(ctx).watch(ctx.applicationContext)
@@ -134,7 +134,7 @@ object LabUi {
 
   /**
    * 页面里读 :lab 推来的会话状态：进入页面连上、离开断开。
-   * watchOnly = true 只旁观（不拉起 :lab），给开发者选项里的入口行用。
+   * watchOnly = true 只旁观（不拉起 :lab），给「开发与测试」里的入口行用。
    */
   @Composable
   fun rememberInfo(watchOnly: Boolean = false): SessionInfo {

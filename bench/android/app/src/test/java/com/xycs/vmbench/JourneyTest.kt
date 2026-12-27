@@ -106,7 +106,7 @@ class JourneyTest {
   private fun shot(a: VmActivity, name: String) {
     // 同一页只改数据时，离屏画出来的还是上一帧：先切走再切回来
     val s = AppState.stack.toList()
-    AppState.reset(if (s.last() == Route.Kernel) Route.Library else Route.Kernel)
+    AppState.reset(if (s.last() == Route.DevGroup(DevPart.Boot)) Route.Library else Route.DevGroup(DevPart.Boot))
     idle()
     layout()
     AppState.stack.clear()
@@ -566,8 +566,8 @@ class JourneyTest {
     shot(a, "detail-other-running")
     AppState.reset(Route.Detail(main.id), Route.Ksu(main.id))
     shot(a, "root")
-    AppState.reset(Route.Detail(main.id), Route.Engine(main.id))
-    shot(a, "engine")
+    AppState.reset(Route.Detail(main.id), Route.Trouble(main.id))
+    shot(a, "trouble")
     AppState.reset(Route.AppSettings, Route.Help)
     shot(a, "help")
     set("vm", null)
@@ -582,7 +582,10 @@ class JourneyTest {
     AppState.reset(Route.Detail(main.id), Route.VmSettings(main.id))
     shot(a, "vm-settings-mem")
     e.sysError = "手机空间不够"
-    AppState.reset(Route.NewSystem, Route.ImportGsi)
+    Importing.clear()
+    Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
+    Importing.began = true
+    AppState.reset(Route.NewSystem, Route.Import)
     shot(a, "gsi-failed")
     e.importingSys = true
     e.sysWhat = "解压 system.img"
@@ -590,5 +593,6 @@ class JourneyTest {
     e.sysAll = 100
     shot(a, "gsi-running")
     e.importingSys = false
+    Importing.clear()
   }
 }

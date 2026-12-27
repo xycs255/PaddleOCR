@@ -78,7 +78,7 @@ private fun ImportBackupBody() {
     val err = BackupUi.error
     if (need != null) Callout(
       "这个备份用的是导入的系统「$need」，这台手机上还没有。先导入同一个系统，再回来选这个备份。什么都没有改动。", Tone.Warn, Ic.Warn, CalloutStyle.Box,
-      action = "去导入" to { importGsi { } }, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
+      action = "去导入" to { importFile() }, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
     )
     else if (err != null) Callout("没导入成：$err。什么都没有改动。", Tone.Danger, Ic.Warn, CalloutStyle.Box, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
     Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp)) {

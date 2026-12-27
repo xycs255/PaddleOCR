@@ -79,7 +79,7 @@ private fun AccelStart(c: VmConfig) {
   val why = rememberOff<String?>("", c.id, AppState.tick) { e.cannotStart(c) }
   PillButton("用这些加速正常开机", {
     if (RunMode.policy(e.extraArgs().split(" ")).let { it != null && it != "all" }) {
-      AppState.host.toast("附加内核参数里写了 cohost=，先把它去掉")
+      AppState.host.toast("启动参数里写了 cohost=，先把它去掉")
     } else AppState.confirm(
       "带着加速开机？",
       (if (e.runMode() == 1) "" else "运行模式会改成同址模式。") + "打开 ${RunMode.ACCEL.size} 项同址加速，然后开「${c.name}」。" +

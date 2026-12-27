@@ -14,7 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// 性能探针（开发者选项 → 测试）：不开虚拟机，量几件决定内核下一步怎么改的事。做事的部分在 KPerfRun，对照门槛在 KPerf。
+// 性能探针（开发与测试 → 测试）：不开虚拟机，量几件决定内核下一步怎么改的事。做事的部分在 KPerfRun，对照门槛在 KPerf。
 
 @Composable
 internal fun KPerfScreen() {

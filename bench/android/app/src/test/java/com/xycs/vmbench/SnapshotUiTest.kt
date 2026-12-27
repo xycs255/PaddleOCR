@@ -175,6 +175,63 @@ class SnapshotUiTest {
     engine.current = null
   }
 
+  /** 开着时改过画面大小，拍完要重开 App 才开得了：答应过自动开机了，直接重开，不弹窗等人点 */
+  @Test fun reopensTheAppToBootAfterTheShot() {
+    val app = RuntimeEnvironment.getApplication()
+    val lib = File(app.cacheDir, "snaplib").apply { mkdirs() }
+    File(lib, "libumlandroid.so").apply { writeText("#!/bin/sh\nexit 1\n"); setExecutable(true) }
+    app.applicationInfo.nativeLibraryDir = lib.path
+    val st = open()
+    val d = File(app.filesDir, "android14").apply { mkdirs() }
+    for (p in listOf("READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img")) File(d, p).createNewFile()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    assertNull(engine.cannotStart(c))
+    val h = AppState.host
+    val again = ArrayList<String?>()
+    val said = ArrayList<String>()
+    AppState.host = object : Host by h {
+      override fun relaunch(bootId: String?) { again += bootId }
+      override fun toast(msg: String) { said += msg }
+    }
+    val w = VmGfx::class.java.getDeclaredField("startedWidth").apply { isAccessible = true }
+    val was = w.get(null)
+    try {
+      for (down in listOf(false, true)) {
+        engine.current = c
+        setVm(fakeProcess())
+        takeSnapshot(c)
+        w.set(null, 77)  // 这次启动渲染器时的宽，和这台现在的不一样
+        assertTrue(engine.needsRelaunch(c))
+        val ask = AppState.dialog!!
+        assertTrue(ask.check!!.on)
+        AppState.dialog = null
+        ask.onConfirm("开着拍的")
+        setVm(null)
+        engine.shuttingDown = false
+        engine.downloading = down
+        idle(3000)
+        waitJob()
+        idle()
+        if (!down) {
+          assertEquals(listOf<String?>(c.id), again)
+          assertNull("不该再等人点", AppState.dialog)
+          assertTrue(said.toString(), said.any { "重开 App 后自动开机" in it })
+        } else {  // 会打断下载的还是要问
+          assertEquals(1, again.size)
+          assertEquals("要重开 App", AppState.dialog!!.title)
+          assertTrue(said.toString(), said.any { "开机要先重开 App" in it })
+        }
+      }
+    } finally {
+      engine.downloading = false
+      w.set(null, was)
+      AppState.dialog = null
+      AppState.host = h
+      setVm(null)
+      engine.current = null
+    }
+  }
+
   @Test fun pendingRestoreBlocksEverythingButDelete() {
     val st = open()
     val c = StoreFixture.vm(st, "主力机", 1)

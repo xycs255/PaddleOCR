@@ -233,7 +233,7 @@ final class SystemImport {
     origin = "厂商包";
     String fs = checkFs(system());
     write(romFile(), rom.text());
-    if (!romReady()) throw new IOException("写下来的记录读不回来");  // 有 INFO 却用不了的，系统库里看不到，也删不掉
+    if (!romReady()) throw new IOException("写下来的记录读不回来");  // 有 INFO 却用不了的，「系统」页里看不到，也删不掉
     String line = line(rom.title(), fs, rom.bytes());
     write(new File(dir, "INFO"), line);  // 最后写：有它才算导入完
     SparseFiles.syncDir(dir);
@@ -393,7 +393,7 @@ final class SystemImport {
         && (size < 0 || size > (64L << 20));
   }
 
-  private static IOException noSystem(String kind, List<String> names) {
+  static IOException noSystem(String kind, List<String> names) {
     return new IOException(kind + " 里没有 system.img（里面有：" + String.join("、", names.subList(0, Math.min(names.size(), 12)))
         + (names.size() > 12 ? " 等 " + names.size() + " 个" : "") + "）");
   }
