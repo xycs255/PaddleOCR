@@ -312,7 +312,12 @@ static void slide(bool direct, bool on) {
     if (!direct && !egl) CHECK(drop == 0 && got == 39);
     CHECK(field(l, "lates") >= 1);  // 第 30 帧以后停了 90 毫秒
     // 那时手已经松开，应用一帧没交（快要合成了才交）：单独数。没有手机的合成器时应用交帧也看得到
-    CHECK(field(l, "v") == 3 && field(l, "rest") >= 1 && field(l, "miss3") < field(l, "miss") && field(l, "skip") >= 0);
+    // 假手机每 7 帧丢一帧，正好丢了停下以前的那一帧时，空档从再前一帧算起、里面有它那一次交帧（最长的那条明细里交了 2 次以上）：按规矩不算
+    const size_t bad = l.find(" bad=");
+    const std::string longest = bad == std::string::npos ? "" : l.substr(bad, l.find_first_of(",\n", bad) - bad);
+    const bool lost = egl && atoi(longest.c_str() + longest.rfind(':') + 1) >= 2;
+    CHECK(field(l, "v") == 3 && field(l, "skip") >= 0 && field(l, "rest") == (lost ? 0 : 1));
+    CHECK(lost ? field(l, "miss3") == field(l, "miss") : field(l, "miss3") < field(l, "miss"));
     for (int i = 0; i < 20; i++) frame(i), usleep(5000);
     usleep(300000);
     CHECK(openFds() <= fds + 4);  // 栅栏都关了

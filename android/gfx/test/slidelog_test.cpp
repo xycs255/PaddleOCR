@@ -357,6 +357,11 @@ static void rest() {
     for (auto& y : g) y.flush = y.flushLast = 0, y.flushes = 0;
     r = counted(g, "看不到应用");
     CHECK(r.skip == -1 && !r.flushes && r.bad[0].fresh == -1 && r.bad[0].before == -1 && r.bad[0].flushes == 0);
+    // 停下以前的最后一帧手机没显示：空档从再前一帧算起，里面有它那一次交帧，照旧算漏
+    g = f;
+    g[29].state = -1, g[29].present = 0;
+    r = analyzeSlide(k.s, g, k.moves);
+    CHECK(r.drop == 1 && r.rests == 0 && r.rested == 0 && r.miss > miss && r.bad[0].flushes == 2);
     // 不到 80 毫秒
     CHECK(analyzeSlide(k.s, later(k.f, 30, 50 * MS), k.moves).rests == 0);
     // 手指还按着（一直在动）
