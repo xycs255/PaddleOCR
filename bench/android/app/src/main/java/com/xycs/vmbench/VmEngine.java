@@ -5685,8 +5685,8 @@ public final class VmEngine {
   }
 
   /**
-   * App 自己到点跑、没人等着的小脚本（复看 Wi-Fi、点开应用的账、记网络断开）让着别的跑，并且记一笔用了多少 CPU。默认开；关掉时发的命令和以前一字不差。
-   * 用户点的、连 Wi-Fi 的那几步不让：前一种走 {@link GuestShell#run}，后一种 low 写 false，只记账
+   * App 自己到点跑、没人等着的小脚本（复看 Wi-Fi、点开应用的账）放进后台组，并且记一笔用了多少 CPU。默认开；关掉时发的命令和以前一字不差。
+   * 用户点的、连 Wi-Fi 的那几步、要赶着取的（记网络断开）不放：前一种走 {@link GuestShell#run}，后两种 low 写 false，只记账
    */
   static final String AUTO_PREF = "autoLow", AUTO_TITLE = "自动脚本让路";
   private final GuestShell.Bill bill = new GuestShell.Bill();
@@ -6273,7 +6273,8 @@ public final class VmEngine {
       long ago = (SystemClock.elapsedRealtime() - at) / 1000;
       String t;
       try {
-        t = auto("记网络断开", GuestShell.raw(WifiDrops.script(ago + 5)), 30_000, true).outText();
+        // 不放进后台组：从哪一秒取起，是脚本跑起来时拿虚拟机的钟往回减 ago 算的，只多留了 5 秒，排队等久了断开那一刻就取不到
+        t = auto("记网络断开", GuestShell.raw(WifiDrops.script(ago + 5)), 30_000, false).outText();
       } catch (IOException e) {
         t = "没取到：" + e.getMessage();
       }

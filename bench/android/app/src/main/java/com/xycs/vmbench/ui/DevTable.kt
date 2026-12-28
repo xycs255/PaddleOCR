@@ -249,7 +249,7 @@ internal val DEV: List<DevSection> = listOf(
       "刚到桌面那半分钟系统最忙，用同址模式开时（导入的厂商系统哪种模式都是），App 自己的几次诊断往后推 35 秒。只推 App 自己的，系统和应用照常。下次开机生效"
     },
     toggle(VmEngine.AUTO_PREF, VmEngine.AUTO_TITLE, true, "卡顿 开机后 后台 wifi autolow", trial = true) {
-      "App 自己到点跑的小脚本（复看 Wi-Fi、记点开应用、记网络断开）放进虚拟机的后台组，核不够时让着别的，Wi-Fi 连上以后也少看几遍；用了多少 CPU 写进日志。你点的、连 Wi-Fi 那几步不让。关掉就和以前一样。马上生效"
+      "App 自己到点跑的小脚本（复看 Wi-Fi、记点开应用）放进虚拟机的后台组，Wi-Fi 连上以后也少看几遍；用了多少 CPU 写进日志。系统给后台组分得少的（比如 Flyme）核不够时才真的让，分得一样多的用处很小。你点的、连 Wi-Fi 那几步不让。关掉就和以前一样。马上生效"
     },
     toggle(AppOpens.PREF, AppOpens.TITLE, true, "诊断摘要 冷启动 热启动 慢 openlog", trial = true) { "只记不改：每个应用打开花了多久，写进诊断摘要。从后台切回来的系统自己不记，这里也没有。手停下来以后才去读，一次开机最多十次。下次开机生效" },
   )),

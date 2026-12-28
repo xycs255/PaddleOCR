@@ -88,16 +88,16 @@ public class CrowdedDigestTest {
 
   /** v175 加长的两节，真机上大概这么长：排在「启动信息」前面，由调用方插进来 */
   private static final String EXTRA = SfTiming.section("sf timing ok period=8333333 sf=12500000 app=15666666 tight=0",
-      fill("合成服务：app 15666666、SF 12500000 纳秒", 210), fill("合成服务画了谁（只看停手那一刻）：8 层", 230))
+      fill("合成服务：app 15666666、SF 12500000 纳秒", 210), fill("合成服务画了谁（只看停手那一刻）：8 层", 300))
       + "==" + LogDigest.Kills.TITLE + "==\n" + fill("杀了 23 个，约第 181–193 秒", 60) + "\n" + fill("理由：", 80) + "\n" + fill("（虚拟机自己腾内存杀的", 60) + "\n";
 
-  /** 这两节自己也会让：真超了从后面的行去起，头一行都在 */
+  /** 这两节自己也会让：真超了从后面的行去起，头一行都在；合成服务的「画了谁」也在，让的是时长 */
   @Test public void theNewSectionsYieldToo() {
     StringBuilder b = new StringBuilder(LogDigest.insertTop(digest(log(true, true), 0), EXTRA));
     b.insert(b.indexOf("==崩溃线索==") + 9, fill("x y\n", 26_000).replace(" abcdefg abcdefg", " abc\n"));  // 不让的一节特别长
     String s = LogDigest.fit(b.toString());
     assertTrue(s, s.length() <= LogDigest.MAX_CHARS);
-    assertTrue(s, s.contains("\nsf timing ok period=8333333") && s.contains("\n杀了 23 个，约第 181–193 秒") && !s.contains("虚拟机自己腾内存杀的") && !s.contains("合成服务画了谁"));
+    assertTrue(s, s.contains("\nsf timing ok period=8333333") && s.contains("\n杀了 23 个，约第 181–193 秒") && !s.contains("虚拟机自己腾内存杀的") && s.contains("\n合成服务画了谁（只看停手那一刻）：8 层") && !s.contains("合成服务：app"));
     assertTrue(s, s.contains("init: the very last line\n==出错行==\n共 ") && s.contains(SlideCompare.PREFIX));
   }
 

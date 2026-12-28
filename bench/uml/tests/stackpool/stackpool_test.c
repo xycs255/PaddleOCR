@@ -44,6 +44,8 @@ static int refill_short;		/* the refill's do, as if it came too late */
 static int need_reclaim;		/* the refill's do that do not reclaim; 2: those that do as well, and all of them count */
 static unsigned long lights, heavies;	/* the refill's: without reclaim, with; by order: the least and the most the pool had then */
 static int light_least[NR_PAGE_ORDERS], heavy_most[NR_PAGE_ORDERS], light_bad;
+static unsigned long virt_us;		/* not 0: time is what virt_run() says, nobody sleeps, and a round of reclaim takes a while */
+static void virt_reclaim(void);
 static unsigned long mem_total = 4608UL << 8, mem_used, drains, no_retry_tries, zeroed_refills;
 
 unsigned long totalram_pages(void) { return mem_total; }
@@ -60,6 +62,8 @@ static void refill_seen(gfp_t gfp, unsigned int order)
 		heavy_most[order] = max(heavy_most[order], free);
 		if (need_reclaim)
 			um_stall_note(order);
+		if (need_reclaim && virt_us)
+			virt_reclaim();
 		if (gfp != (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN))
 			light_bad = 1;
 	} else {
@@ -134,6 +138,8 @@ static unsigned long now_ms(void)	/* the kernel's */
 {
 	struct timespec ts;
 
+	if (virt_us)
+		return virt_us / 1000;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000UL * SPEED + ts.tv_nsec * SPEED / 1000000;
 }
@@ -190,7 +196,7 @@ static void *wq_main(void *unused)
 		struct delayed_work *w = NULL;
 
 		pthread_mutex_lock(&wq_lock);
-		if (wq_work && jiffies >= wq_at) {
+		if (!READ_ONCE(virt_us) && wq_work && jiffies >= wq_at) {
 			w = wq_work;
 			wq_work = NULL;
 			wq_busy = 1;
@@ -385,6 +391,83 @@ static void storms(int threads, int have, int rounds)
 		pthread_join(t[i], NULL);
 }
 
+/*
+ * An app that makes threads while the refill has to reclaim each run it gets, on a clock of its own: how fast this computer is
+ * changes nothing. Both go on at the same time, but for one that finds a pool at its end: it reclaims, too, before it goes on.
+ */
+static struct cohost_child *crowd[400];
+static int crowd_n, crowd_left, crowd_gap, crowd_cost, crowd_before;	/* the last: reclaims of the refill before the many come */
+static unsigned long crowd_next;
+static struct task_struct crowd_app = { .signal = &app_sig, .comm = "crowd", .pid = 8 };
+
+static void crowd_until(unsigned long us)
+{
+	struct task_struct *was = current;
+	int err, missed;
+
+	current = &crowd_app;
+	for (; crowd_left && crowd_next <= us; crowd_left--) {
+		missed = cohost_entries.missed.v + cohost_tlses.missed.v;
+		OK((crowd[crowd_n++] = new_thread(&err)), "no thread: %d", err);
+		crowd_next += crowd_gap + crowd_cost * (cohost_entries.missed.v + cohost_tlses.missed.v - missed);
+	}
+	current = was;
+}
+static void virt_reclaim(void)
+{
+	crowd_until(virt_us + crowd_cost);
+	virt_us += crowd_cost;
+}
+static void virt_run(unsigned long us)
+{
+	unsigned long end = virt_us + us, at;
+
+	for (;;) {
+		struct delayed_work *w = wq_work;
+
+		at = w ? max(wq_at * 1000 / HZ * 1000, virt_us) : end;
+		if (crowd_left && crowd_next < at)
+			at = max(crowd_next, virt_us), w = NULL;
+		if (at >= end)
+			break;
+		virt_us = at;
+		if (w) {
+			wq_work = NULL;
+			w->fn(&w->work);
+		} else
+			crowd_until(at);
+	}
+	virt_us = max(virt_us, end);
+}
+/* `before` threads that stay, 4 s, then `more` of them, one each gap us; a round of reclaim takes cost us */
+static void crowd_make(int before, int more, int gap, int cost)
+{
+	pool_empty();
+	cohost_pool_init();
+	need_reclaim = 1;
+	refill_seen_clear();
+	crowd_n = 0, crowd_gap = gap, crowd_cost = cost;
+	WRITE_ONCE(virt_us, now_ms() * 1000);
+	usleep(1000);		/* the worker's last look */
+	crowd_left = before, crowd_next = virt_us;
+	virt_run(4000000);
+	OK(!crowd_left && !cohost_entries.missed.v && !cohost_tlses.missed.v, "%d of %d threads are not there, or missed a pool", crowd_left, before);
+	crowd_before = heavies;
+	refill_seen_clear();
+	crowd_left = more, crowd_next = virt_us;
+	virt_run(2000000);
+	OK(!crowd_left, "%d of %d threads are not there", crowd_left, more);
+}
+static void crowd_gone(void)
+{
+	need_reclaim = 0;
+	WRITE_ONCE(virt_us, 0);
+	wq_at = 0;
+	while (crowd_n)
+		reap(crowd[--crowd_n]);
+	check_balance("after a crowd");
+}
+
 static void *later(void *arg)		/* memory is back, or the clone is killed, after a while */
 {
 	sleep_ms(300);
@@ -403,7 +486,7 @@ int main(void)
 	unsigned long t0, ms;
 	unsigned char *core = calloc(1, PAGES);
 	pthread_t t, w;
-	int i, n, err;
+	int i, n, err, most_missed = 0;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	arena = mmap(NULL, (PAGES << PAGE_SHIFT) + COHOST_ENTRY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -547,7 +630,7 @@ int main(void)
 	OK(!mem_used, "%lu pages lost by clones that failed", mem_used);
 	printf("ok: 3 s and no more, a kill ends it at once, one drain\n");
 
-	/* 5a. the refill leaves reclaim to kswapd as long as there is half, and then does it at once */
+	/* 5a. the refill leaves the last quarter to kswapd, and reclaims at once when there is less than the rest */
 	cohost_clone_wait_ms = 0;
 	for (i = 0; i < 3; i++) {	/* small runs are there for the asking; they are not; they are not, and cohost_pool_reclaim=1 */
 		static struct cohost_child *many[400];
@@ -569,18 +652,17 @@ int main(void)
 		if (i == 1)	/* one nap is just beginning */
 			for (unsigned long was = lights; lights < was + 2; )
 				usleep(200);
-		OK(i != 1 || (!heavies && !um_stalls[UM_STALL_POOL].v && lights > 2 && lights <= 2 * 32 && cohost_entries.free == 256 - 70 && cohost_pool_short.v == (long)lights),
-		   "with %d of 256 and no memory without reclaim: %lu tries with it, %lu without, %ld in vain", cohost_entries.free, heavies, lights, cohost_pool_short.v);
+		OK(i != 1 || (heavies == 2 * (70 - 64) && lights > 2 && lights <= 2 * 32 && cohost_entries.free == 192 && cohost_tlses.free == 192 && cohost_pool_short.v == (long)lights),
+		   "70 threads and no memory without reclaim: %d there, %lu tries with it, %lu without, %ld in vain", cohost_entries.free, heavies, lights, cohost_pool_short.v);
 		for (; n < most; n++) {
 			many[n] = new_thread(&err);
-			usleep(READ_ONCE(cohost_entries.free) < 80 ? 1000 : 50);	/* a busy computer may keep the worker waiting */
+			usleep(50);
 		}
 		OK(!light_bad, "round %d: the refill asks with other flags", i);
-		OK(!cohost_entries.missed.v && !cohost_tlses.missed.v, "round %d: an app that wants %d found the pools at their end %d and %d times", i, most, cohost_entries.missed.v, cohost_tlses.missed.v);
 		if (i == 0)
-			OK(lights && !heavies, "with memory %lu tries of the refill reclaim, %lu do not", heavies, lights);
+			OK(lights && !cohost_pool_short.v, "with memory %lu tries of the refill may not reclaim, %ld in vain", lights, cohost_pool_short.v);
 		if (i == 1)
-			OK(heavies && heavy_most[4] == 127 && heavy_most[3] == 127 && light_least[4] > 100 && light_least[3] > 100,
+			OK(heavies && heavy_most[4] == 191 && heavy_most[3] == 191 && light_least[4] > 150 && light_least[3] > 150,
 			   "it reclaims with %d and %d in the pools at most; without it goes on down to %d and %d", heavy_most[4], heavy_most[3], light_least[4], light_least[3]);
 		if (i == 2)
 			OK(heavies && !lights && heavy_most[4] == 255, "cohost_pool_reclaim=1: %lu tries without", lights);
@@ -611,10 +693,53 @@ int main(void)
 		OK(!um_stalls[UM_STALL_POOL].v && !um_stalls[UM_STALL_RUN].v, "a stall of another work counts as the pool's, or one page as a run");
 		for (n = 0; n < most; n++)
 			reap(many[n]);
-		check_balance("after reclaim only below half");
+		check_balance("after reclaim only below three quarters");
 	}
 	cohost_pool_reclaim = false;
-	printf("ok: no reclaim for the pools down to half, then at once; cohost_pool_reclaim=1: always\n");
+	printf("ok: no reclaim for the last quarter of the pools, for the rest at once; cohost_pool_reclaim=1: always\n");
+
+	/*
+	 * And whether an app has to reclaim itself, with rounds of reclaim that take their time: a cold start of 100 threads never
+	 * does, whatever was taken before; of 150 not if it is no faster than one each 300 us; what is more is short of both alike.
+	 */
+	for (i = 0; i < 2 * 3 * 6; i++) {
+		static const int gaps[] = { 50, 100, 300 }, before[] = { 0, 40, 60, 70, 100, 128 };
+		int cost = i % 2 ? 1000 : 300, gap = gaps[i / 2 % 3], had = before[i / 6];
+
+		crowd_make(had, 100, gap, cost);
+		OK(crowd_before == 2 * max(had - 64, 0), "%d threads, one by one: %d rounds of reclaim", had, crowd_before);
+		OK(!cohost_entries.missed.v && !cohost_tlses.missed.v, "100 after %d, one each %d us, %d us a round: not in the pools %d and %d", had, gap, cost, cohost_entries.missed.v, cohost_tlses.missed.v);
+		crowd_gone();
+		crowd_make(had, gap == 300 ? 150 : 180, gap, cost);
+		OK(gap < 300 || (!cohost_entries.missed.v && !cohost_tlses.missed.v), "150 after %d, one each %d us, %d us a round: not in the pools %d and %d", had, gap, cost, cohost_entries.missed.v, cohost_tlses.missed.v);
+		OK(abs(cohost_entries.missed.v - cohost_tlses.missed.v) <= 4, "180 after %d: not in the pools %d and %d", had, cohost_entries.missed.v, cohost_tlses.missed.v);
+		if (gap < 300 && had >= 64)
+			most_missed = max(most_missed, cohost_entries.missed.v + cohost_tlses.missed.v);
+		crowd_gone();
+	}
+	OK(most_missed > 20, "180 at once and at most %d not in the pools: there is no hurry in this test", most_missed);
+	/* the old way: always full again, and all the entry stacks first */
+	cohost_pool_reclaim = true;
+	crowd_make(70, 150, 300, 300);
+	OK(crowd_before == 140 && !cohost_entries.missed.v && !cohost_tlses.missed.v, "cohost_pool_reclaim=1: 70 threads, %d rounds of reclaim", crowd_before);
+	crowd_gone();
+	crowd_make(64, 150, 100, 300);
+	OK(!crowd_before && !cohost_entries.missed.v && cohost_tlses.missed.v == 22, "cohost_pool_reclaim=1: not in the pools %d and %d", cohost_entries.missed.v, cohost_tlses.missed.v);
+	crowd_gone();
+	cohost_pool_reclaim = false;
+	/* no runs of 16 pages, but of 8 there are: the TLS are filled for all that */
+	pool_empty();
+	cohost_pool_init();
+	mem_short = 4;
+	for (n = 0; n < 100; n++)
+		crowd[n] = new_thread(&err);
+	sleep_ms(1500);
+	OK(cohost_entries.free == 156 && cohost_tlses.free >= 250, "without runs of 16 the pools have %d and %d", cohost_entries.free, cohost_tlses.free);
+	mem_short = 0;
+	while (n)
+		reap(crowd[--n]);
+	check_balance("after a time without runs of 16");
+	printf("ok: 100 threads at once are always in the pools, 150 in 45 ms, too; with 180 in 9 ms at most %d stacks are not\n", most_missed);
 
 	/* 5b. many in a row, threads and forks, for want of memory and of host threads: 3 s once, not each time */
 	cohost_clone_wait_ms = 3000;

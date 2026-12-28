@@ -58,7 +58,7 @@ struct SlideReport {
     // 另一种数法：两次上屏之间有不知道上没上屏的，不是整段扔掉，而是按隔了几个周期算。不知道的最多顶掉这么多次，还空着的才算少了；
     // 周期里放不下的，一定是没上屏就被盖住了（cover）
     int want2 = 0, miss2 = 0, cover = 0;
-    // 说不清的（rest）：松手以后空了 80 毫秒以上，整段里除了最后一拍应用一帧也没交。多半是滑完停下了，也可能是应用卡住了，两种长得一样。
+    // 说不清的（rest）：松手以后空了 80 毫秒以上，整段里应用只在最后一拍才交了一帧。多半是滑完停下了，也可能是应用卡住了，两种长得一样。
     // 照样算在 want、miss 里；want3、miss3 是去掉它们的。看不到应用交帧时没有这一项
     int rests = 0, rested = 0;        // 几处，一共少了几次
     int skip = 0;                     // 应用早就交了新的一帧，客户机的合成服务却整整一拍以上没合成，几次（疑似它在等显卡）。-1 = 看不到应用交帧
@@ -199,8 +199,9 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
     for (size_t i = 1; i < in.size() && r.flushes; i++) {
         const SlideFrame &a = in[i - 1], &b = in[i];
         if (!a.arrive || !b.arrive || (b.arrive - a.arrive) * 2 < P * 3) continue;
-        // 比平常晚了将近一拍以上；或者空档里没交、画面却变了：用的是上一次合成以前就交了的（太长的空档说不准，不算）
-        if (b.flush ? b.arrive - b.flush >= mlag + P * 3 / 4 : fresh[i] && b.arrive - a.arrive < kRest && a.flushLast && a.arrive - a.flushLast <= P) r.skip++;
+        // 比平常晚了将近一拍以上；或者空档里没交、画面却变了：用的是上一次合成以前就交了的。
+        // 太长的空档说不准，不算；可那以前交过两次以上，就是有一帧没画出来，空多长都算
+        if (b.flush ? b.arrive - b.flush >= mlag + P * 3 / 4 : fresh[i] && (a.flushes >= 2 || b.arrive - a.arrive < kRest) && a.flushLast && a.arrive - a.flushLast <= P) r.skip++;
     }
 
     std::vector<int64_t> gaps, behind;
@@ -253,7 +254,8 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
             if (!first) first = in[i].flush;
             flushes += in[i].flushes;
         }
-        if (r.flushes && cb > up && up - ca < still && gap >= kRest && (!first || cb - first <= kUsual)) r.rests++, r.rested += (int)turns - 1;
+        // 一次也没交、画面却变了，不是停下的样子：多半是上一次合成以前就交了的那一帧，合成晚了。照旧算漏
+        if (r.flushes && cb > up && up - ca < still && gap >= kRest && (first && cb - first <= kUsual)) r.rests++, r.rested += (int)turns - 1;
 
         // 这一帧本来该在 due 上屏。画好的时候还赶得上，就是手机的事；赶不上，看哪一段比平时多花得最多
         const int64_t due = ta + P;
