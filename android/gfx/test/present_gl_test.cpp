@@ -654,7 +654,8 @@ static int (*displays)(), (*liveAhb)();
 constexpr int kBeat = 8333, kFreeUs = 6000;
 // 一千帧，客户机一拍一帧；每 100 帧和手机错开 1 毫秒，八九种相位都走到。返回等了几次
 static int paced(int frames, const char* label) {
-    const long long s0 = stat("present_stuck"), ms0 = stat("present_stuck_ms");
+    call(OP_rcGetFBParam, {1}, 4);  // 前面送的都做完了再数
+    const long long s0 = stat("present_stuck"), ms0 = stat("present_stuck_ms"), d0 = stat("present_direct"), w0 = stat("swap");
     auto next = std::chrono::steady_clock::now();
     for (int i = 0; i < frames; i++) {
         next += std::chrono::microseconds(kBeat + (i % 100 == 99 ? 1000 : 0));
@@ -663,8 +664,14 @@ static int paced(int frames, const char* label) {
         turn();
     }
     const int n = (int)(stat("present_stuck") - s0);
+    CHECK(stat("present_direct") - d0 == frames && stat("swap") - w0 == frames);  // 「比一比」拿这两个数看直接送显在不在用
     printf("缓冲 %s：%d 帧，等了 %d 次，共 %lld 毫秒，第四块 %lld\n", label, frames, n, stat("present_stuck_ms") - ms0, stat("present_fourth"));
     return n;
+}
+// 三块够不够看和手机错开多少：每 100 帧换一种，九种走完总有不够的，那时才建第四块
+static bool fourth(const char* label) {
+    for (int i = 0; i < 10 && !stat("present_fourth"); i++) paced(100, label);
+    return stat("present_fourth") == 1;
 }
 static uint32_t same() {  // 画同一幅，看见的要一样
     Shared& s = gShared[gAt++ % 3];
@@ -693,7 +700,7 @@ static void pick() {
     // 新的挑法：第四块建出来以后一次也不等。机器忙的时候两帧挤在一起会等，留一点余地
     paced(100, "热身");
     const int fresh = paced(frames, "新的");
-    CHECK(stat("present_fourth") == 1);
+    CHECK(fourth("新的，再走走"));
     if (!quick) CHECK(fresh <= 5);
     vmgfx_tune("pick_old", 1);
     const long long ms = stat("present_stuck_ms");
@@ -701,9 +708,10 @@ static void pick() {
     CHECK(stat("present_fourth") == 0);
     if (!quick) CHECK(old >= 100 && stat("present_stuck_ms") - ms >= old / 2);  // 改回去就看得到以前的毛病
     vmgfx_tune("pick_old", 0);
+    paced(100, "又热身");
     const int again = paced(frames / 2, "又改回新的");
     if (!quick) CHECK(again <= 5);
-    CHECK(stat("present_fourth") == 1 && same() == shown);
+    CHECK(fourth("又改回新的，再走走") && same() == shown);
     asyncOrder();
 
     // 来回改、换尺寸、断开窗口、重画：不卡死，不漏
@@ -741,14 +749,13 @@ static void pick() {
     CHECK(stat("present_fourth") == 0);
     const int asked = displays();
     failDisplay(1000), vmgfx_tune("pick_old", 0);
-    paced(200, "没有第四块");
+    for (int i = 0; i < 10 && displays() == asked; i++) paced(100, "没有第四块");
     CHECK(displays() == asked + 1 && stat("present_fourth") == 0 && same() == shown && gOnLayer);
     failDisplay(0);
-    paced(50, "还是没有");
+    paced(quick ? 50 : 1000, "还是没有");
     CHECK(displays() == asked + 1 && stat("present_fourth") == 0);
     call(OP_rcFBPost, {small}, 0);
-    paced(200, "换过尺寸");
-    CHECK(stat("present_fourth") == 1 && same() == shown && gOnLayer);
+    CHECK(fourth("换过尺寸") && same() == shown && gOnLayer);
     usleep(100000);
     CHECK(openFds() <= fds + 4 && liveAhb() <= ahb + 1);
 }
@@ -917,6 +924,10 @@ int main(int argc, char** argv) {
     picture("快画以后");
     if (on) CHECK(gOnLayer && scShown() - shown0 > 70);
     if (mode == "off" && scShown) CHECK(scShown() == 0);
+    // 开关开着也可能没走成：退回画窗口的帧只加 swap，不加 present_direct
+    const long long d0 = stat("present_direct"), w0 = stat("swap");
+    for (int f = 0; f < 5; f++) frame(f * 11);
+    CHECK(stat("swap") - w0 == 5 && stat("present_direct") - d0 == (gOnLayer ? 5 : 0) && (mode != "off" || d0 == 0));
     if (on || mode == "off") slide(on, !getenv("SLIDE_OFF"));
     vmgfx_set_window(nullptr, 0, 0);
     if (scScreen) {

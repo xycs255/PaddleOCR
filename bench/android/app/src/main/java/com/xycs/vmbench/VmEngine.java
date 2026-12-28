@@ -5610,6 +5610,7 @@ public final class VmEngine {
   /** most = 最多让多久（毫秒），设置里写得更短的听设置的 */
   private void whenIdle(Runnable r, long since, long most) {
     long now = SystemClock.elapsedRealtime(), w = Math.min(slideWait(now, since), since + Math.min(most, Integer.MAX_VALUE) - now);
+    if (slideTest.comparingNow()) w = Math.max(w, SlideWatch.QUIET_MS);  // 「比一比」不到两分钟，插在哪一段里都会算到那一边头上：等它做完
     if (w <= 0) r.run();
     else ui.postDelayed(() -> whenIdle(r, since, most), w);
   }
@@ -5637,6 +5638,16 @@ public final class VmEngine {
     else ui.postDelayed(() -> whenIdle(() -> {
       if (vm == p && p != null && !stopping && !shuttingDown) r.run();
     }), late);
+  }
+
+  /** 开着的这一次：在虚拟机里点重启也算新的一次（{@link #startedAt} 那时不变）。没开着是 null */
+  Object thisBoot() {
+    return vm;
+  }
+
+  /** 到桌面多久了（毫秒） */
+  long deskFor() {
+    return SystemClock.elapsedRealtime() - bootDoneAt;
   }
 
   /** 还开着，也没有别的操作在跑 */

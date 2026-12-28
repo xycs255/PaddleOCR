@@ -48,6 +48,22 @@ public class AppOpensTest {
     for (String x : new String[] {"", "x", "12-28 00:00:01.515  1  1 I wm_activity_launch_time: [0,1,com.x/.Y,abc]", "12-28 00:00:01.515  1  1 I wm_activity_launch_time: [0"}) assertTrue(x, read(x, seen).isEmpty());
   }
 
+  /** 真机上的：计算器里点开设置页不是又打开了一次；开机向导一路点下去也不是 */
+  @Test public void aPageIsNotAnOpening() {
+    List<String> l = new ArrayList<>();
+    l.add("[    1.0] Linux version 7.2");
+    for (String x : read(EVENTS, new HashSet<>())) l.add(AppOpens.PREFIX + x);
+    for (int i = 0; i < 12; i++) l.add(AppOpens.PREFIX + "com.wizard cold=" + (i == 0 ? 1 : 0) + " ms=" + (100 + i) + " bind=-1 pid=0 at=" + String.format("%02d:%02d:%02d", (14280 + i * 40) / 3600, (14280 + i * 40) / 60 % 60, i * 40 % 60));
+    l.add(AppOpens.PREFIX + "com.wizard cold=0 ms=300 bind=-1 pid=0 at=04:30:00");  // 隔了很久
+    l.add(AppOpens.PREFIX + "com.android.dialer cold=0 ms=640 bind=-1 pid=0 at=04:30:10");
+    l.add(AppOpens.PREFIX + "com.wizard cold=0 ms=310 bind=-1 pid=0 at=04:30:20");  // 中间开过别的
+    l.add(AppOpens.PREFIX + "com.wizard cold=1 ms=900 bind=-1 pid=0 at=04:30:30");  // 进程是现起的，总是冷的
+    String s = section(l);
+    assertTrue(s, s.contains("\ncom.meizu.flyme.calculator：冷 1 次 657，起进程 70；换页 1 次 67\n"));
+    assertTrue(s, s.contains("\ncom.wizard：冷 2 次 900（中位 900）；新建界面 2 次 310（中位 310）；换页 11 次 111（中位 106）\n"));
+    assertTrue(s, s.contains("com.android.dialer：新建界面 2 次 640（中位 644）"));
+  }
+
   @Test public void aLineComesBackTheSame() {
     for (String l : read(EVENTS, new HashSet<>())) assertEquals(l, AppOpens.read(l).line());
     assertNull(AppOpens.read("com.x cold=2 ms=1 bind=-1 pid=0 at="));
@@ -81,9 +97,9 @@ public class AppOpensTest {
     for (int ms : new int[] {300, 100, 200}) l.add(AppOpens.PREFIX + "com.b cold=0 ms=" + ms + " bind=-1 pid=0 at=03:40:44");
     l.add(AppOpens.PREFIX + "com.c cold=0 ms=5000 bind=-1 pid=0 at=03:40:45");
     l.add(AppOpens.PREFIX + "坏的一行");
-    assertEquals("==点开应用==\n从系统收到「打开」到画出第一帧的毫秒数，写的是最近一次。冷 = 进程是现起的。隔一阵才读一次，会漏\n"
+    assertEquals("==点开应用==\n从系统收到「打开」到画出第一帧的毫秒数，写的是最近一次。冷 = 进程是现起的，新建界面 = 进程在、界面要重新建，换页 = 隔不到一分钟在同一个应用里又开了一页，不算打开。从后台切回来的系统不记，这里没有。隔一阵才读一次，会漏\n"
         + "com.google.android.apps.wellbeing：冷 1 次 900，起进程 60，头两秒所有线程一共等核 1352、用 CPU 220\n"
-        + "com.b：冷 1 次 700，头两秒所有线程一共等核 1684；热 3 次 200（中位 200）\ncom.c：热 1 次 5000", section(l));
+        + "com.b：冷 1 次 700，头两秒所有线程一共等核 1684；换页 3 次 200（中位 200）\ncom.c：新建界面 1 次 5000", section(l));
     for (int i = 0; i < 30; i++) l.add(AppOpens.PREFIX + "com.x" + i + " cold=1 ms=" + (1000 + i) + " bind=5 pid=" + (3000 + i) + " at=03:40:44");
     String s = section(l);
     assertEquals("一共 12 行", 13, s.split("\n").length);

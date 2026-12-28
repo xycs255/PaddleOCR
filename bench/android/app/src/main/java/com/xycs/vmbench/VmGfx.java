@@ -173,6 +173,8 @@ final class VmGfx {
   static volatile String testSlides = "";
   /** 测试给的可以现场改的数；空的 = 老的渲染器库 */
   static final Map<String, Integer> testTune = new java.util.concurrent.ConcurrentHashMap<>();
+  /** 单测：{@link #vmbufStats} 要答的；null = 问真的 */
+  static volatile String testStats;
 
   static synchronized void setForTest(Integer listen, String features) {
     fake = listen;
@@ -185,6 +187,7 @@ final class VmGfx {
     testSlideOn.clear();
     testTune.clear();
     testSlides = "";
+    testStats = null;
   }
 
   private VmGfx() {}
@@ -312,6 +315,7 @@ final class VmGfx {
 
   /** 画面缓冲服务的统计；没有是空串 */
   static String vmbufStats() {
+    if (testStats != null) return testStats;
     if (!loaded) return "";
     try {
       String s = nativeVmbufStats();
@@ -321,7 +325,7 @@ final class VmGfx {
     }
   }
 
-  private static final java.util.regex.Pattern PRESENT = java.util.regex.Pattern.compile("present_stuck=(\\d+) present_stuck_ms=(\\d+) present_fourth=([01])\\b");
+  private static final java.util.regex.Pattern PRESENT = java.util.regex.Pattern.compile("present_stuck=(\\d+) present_stuck_ms=(\\d+) present_fourth=([01]) present_direct=(\\d+)");
 
   /** 诊断摘要的「直接送显」一节：等缓冲等了多少。不管直通还是转发都有；没开、老的渲染器库是空串 */
   static String presentSection() {
@@ -331,7 +335,8 @@ final class VmGfx {
   static String presentSection(String stats) {
     java.util.regex.Matcher m = PRESENT.matcher(stats);
     if (!m.find()) return "";
-    return "==直接送显==\n挑中的缓冲手机还没用完 " + m.group(1) + " 次，一共等了 " + m.group(2) + " 毫秒，第四块缓冲" + (m.group(3).equals("1") ? "在" : "不在") + "（App 起来以后的总数；没走成、退回画窗口的不算）\n";
+    if (m.group(4).equals("0")) return "==直接送显==\n开关开着，但 App 起来以后还没有一帧这样送成，画面都画在窗口上（原因看日志里「直接送手机的合成器」那行）\n";
+    return "==直接送显==\n这样送成了 " + m.group(4) + " 帧。挑中的缓冲手机还没用完 " + m.group(1) + " 次，一共等了 " + m.group(2) + " 毫秒，第四块缓冲" + (m.group(3).equals("1") ? "在" : "不在") + "（App 起来以后的总数；没走成、退回画窗口的不算）\n";
   }
 
   /** 画面缓冲更新的统计（从虚拟机上次连上渲染器起），一行；没有是空串 */

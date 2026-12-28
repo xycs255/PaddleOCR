@@ -7,6 +7,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 滑动测试的「比一比」：同一次开机里把一个设置来回换，旧、新、新、旧各滑一段，按每一下滑动算差别是不是碰巧。
@@ -62,8 +64,34 @@ final class SlideCompare {
   static final Item MARGIN = new Item("margin", "给手机合成留的时间", "每次刷新提前几毫秒交给手机。留多了不容易错过，但虚拟机画画的时间就少了", "vsync_margin_us", null,
       new String[] {"3 毫秒", "5 毫秒"}, new int[] {3000, 5000}, "现在没有开关，默认 3 毫秒；5 毫秒真的更好，把结果发来再改", "");
   static final Item SHARE = new Item("share", "应用优先用核", "核不够用时，正在用的应用多分一点。画面合成和系统服务会相对变慢，所以也可能更卡", "cpu.shares", "/dev/cpuctl/top-app/cpu.shares",
-      new String[] {"1024", "4096"}, new int[] {1024, 4096}, "4096 是开发者选项「应用优先用核」；1024 是系统本来的，不用动", "这个系统没有给正在用的应用单独分组（安卓 10、11 是这样）");
+      new String[] {"1024", "4096"}, new int[] {1024, 4096}, "4096 是开发者选项「应用优先用核」；1024 是系统本来的，不用动", "虚拟机里没有这个文件。安卓 10、11 没有给正在用的应用单独分组，别的系统可能放在别处");
   static final List<Item> ITEMS = Collections.unmodifiableList(Arrays.asList(PICK, SHARE, PIN, MARGIN));
+
+  // ---- 真的用上了没有 ----
+
+  /** 要 root。allowed 只有 cohost_pin=2 时才是新的 */
+  static final String PIN_COUNTS = "grep '^pin mode ' /proc/cohost; echo cpus=$(grep -c ^processor /proc/cpuinfo)";
+  /** 格式见补丁 0154 的 cohost_stat_show() */
+  private static final Pattern PINS = Pattern.compile("pin mode -?\\d+ err (\\d+) allowed (?:0x)?([0-9a-f]+) sets (\\d+) fails (\\d+) (?s:.*)cpus=(\\d+)");
+  /** android/gfx/vmbuf_ahb.cpp：一共交出去几帧，其中几帧是直接送的 */
+  private static final Pattern SENT = Pattern.compile(" swap=(\\d+) .*present_direct=(\\d+)");
+
+  /** 这一段里，换上去的数为什么等于没用；null = 用上了，或者这一项不用看。before、after 是 {@link SlideTest.Knobs#counts} 在一段前后答的 */
+  static String unused(Item i, int value, String before, String after) {
+    if (i != PICK && i != PIN) return null;
+    Matcher a = (i == PICK ? SENT : PINS).matcher(before), b = (i == PICK ? SENT : PINS).matcher(after);
+    if (!a.find() || !b.find()) return "看不出它有没有用上";
+    if (i == PICK) {
+      long all = Long.parseLong(b.group(1)) - Long.parseLong(a.group(1)), direct = Long.parseLong(b.group(2)) - Long.parseLong(a.group(2));
+      if (direct <= 0) return "「直接送手机的合成器」开着，但没有在用，画面都画在窗口上（原因看日志）";
+      return direct * 10 < all * 9 ? "滑到一半，「直接送手机的合成器」退回画窗口了（原因看日志）" : null;
+    }
+    if (!b.group(1).equals("0")) return "手机不让固定（错误 " + b.group(1) + "）";
+    int may = Long.bitCount(Long.parseUnsignedLong(b.group(2), 16)), cpus = Integer.parseInt(b.group(5));
+    if (value == 2 && may < cpus) return "手机现在只让用 " + may + " 个核，不够虚拟机的 " + cpus + " 个，没法一直固定着";
+    long sets = Long.parseLong(b.group(3)) - Long.parseLong(a.group(3)), fails = Long.parseLong(b.group(4)) - Long.parseLong(a.group(4));
+    return sets <= 0 || fails * 2 >= sets ? "这一段里没有固定成（试了 " + sets + " 次，失败 " + fails + " 次）" : null;
+  }
 
   // ---- 一下滑动 ----
 
@@ -212,8 +240,8 @@ final class SlideCompare {
   // ---- 一次比较（最多三轮） ----
 
   final Item item;
-  /** 哪一次开机的：重开过就不能接着加 */
-  final long boot;
+  /** 哪一次开机的（{@link VmEngine#thisBoot}）：重开、重启过就不能接着加 */
+  final Object boot;
   final List<Swipe> all = new ArrayList<>();
   int rounds;
   /** 直接送显时等缓冲：旧、新各几次、几毫秒；拿不到是 null */
@@ -222,7 +250,7 @@ final class SlideCompare {
   int orig;
   String left = "";
 
-  SlideCompare(Item item, long boot) {
+  SlideCompare(Item item, Object boot) {
     this.item = item;
     this.boot = boot;
   }
@@ -284,14 +312,15 @@ final class SlideCompare {
     List<String> o = new ArrayList<>();
     if (!left.isEmpty()) o.add(left);
     if (!idle().isEmpty()) o.add(idle());
+    o.add("比的时候系统自己越来越顺（比如刚开完机），会偏向说「" + item.name[1] + "」更顺");
     o.add("就算两边一样，比二十次也会有一次碰巧说有差别：说有差别的，再比一轮还是这样才信");
     o.add("默认的设置没有改。想一直用：" + item.where);
     return o;
   }
 
-  /** 日志里 {@link #PREFIX} 开头的一行是不是要给人看的（结果、没换回去），不是每换一段记的那种 */
+  /** 日志里 {@link #PREFIX} 开头的一行是不是要给人看的（结果、比不了、没换回去），不是每换一段记的那种 */
   static boolean told(String line) {
-    return line.contains("每 100 次刷新少") || line.contains("没有换回");
+    return line.contains("每 100 次刷新少") || line.contains("没有换回") || line.contains("这次比不了") || line.contains("这台换不了");
   }
 
   /** 记进日志的一行 */

@@ -1482,7 +1482,7 @@ new file mode 100644
 index 0000000..a73fa10
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,142 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -1610,6 +1610,7 @@ index 0000000..a73fa10
 +    // 只有送显的线程写
 +    std::atomic<uint64_t> presentStuck{0}, presentStuckNs{0};
 +    std::atomic<bool> presentFourth{false};
++    std::atomic<uint64_t> presentDirect{0};  // 真的这样送出去的几帧：开关开着，也可能没走成、退回画窗口
 +    // 客户机 GPU 拿走过缓冲（拿过一次就一直是真）
 +    std::atomic<bool> guestGpuActive{false};
 +
@@ -2470,7 +2471,7 @@ new file mode 100644
 index 0000000..60947c9
 --- /dev/null
 +++ b/host/gl/direct_present.cpp
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,454 @@
 +#include "direct_present.h"
 +
 +#include <GLES2/gl2ext.h>
@@ -2903,6 +2904,7 @@ index 0000000..60947c9
 +    api().setOnComplete(t, new Done{mLayer, mBuffers, mLast, frame, gpuDone}, onComplete);
 +    api().apply(t);
 +    api().destroy(t);
++    ahbStats().presentDirect++;
 +    mLast = mDrawing;
 +    mDrawing = -1;
 +    mHidden = false;

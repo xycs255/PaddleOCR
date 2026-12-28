@@ -132,6 +132,30 @@ static void lock_taken(void)
 	CHECK(llabs((s64)(sched_clock() - a - 3 * SEC)) < 1000);
 }
 
+/*
+ * arm64 may read the counter before the map (cntvct()'s ISB should prevent it, a fence of the seqcount does not): the value is then from before a
+ * check that another CPU has just told, and that one still has the lock. The clock stands at that check, it does not jump to the end of the second.
+ */
+static void older_than_the_check(void)
+{
+	step = 0;
+	for (int by = 1; by <= 19200; by *= 10) {
+		boot(19200000, 1, 1, 0);
+		u64 a = sched_clock(), c = check_cnt + sim_hz + by;
+
+		atomic_store(&check_lock.v, 1);
+		sc_checked(c, sim_hz + by);
+		atomic_fetch_add(&awake, sim_hz);
+		u64 b = sched_clock();
+		CHECK(b >= a && b - a <= SEC + ns_of(by) + 1000, "%d cycles older: %llu ns", by, (unsigned long long)(b - a));
+		check_cnt = c;
+		atomic_fetch_add(&awake, 2 * by);
+		atomic_store(&check_lock.v, 0);
+		u64 d = sched_clock();
+		CHECK(d >= b && d - b <= ns_of(by) + 1000, "%d cycles older, then %lld ns", by, (long long)(d - b));
+	}
+}
+
 /* --- threads */
 static atomic_ullong seen;		/* the largest that any thread has got */
 static atomic_int run, ready;
@@ -226,12 +250,10 @@ static void switching(int rounds)
 		check_host = os_nsecs();
 		if (r & 1)
 			sc_start();
-		WRITE_ONCE(jiffies, j + rand() % 9);
-		if (!(r & 1)) {
-			WRITE_ONCE(jiffies, j);
+		WRITE_ONCE(jiffies, j + rand() % 9);	/* forward only, or the old clock itself goes back */
+		if (!(r & 1))
 			sc_start();
-			WRITE_ONCE(jiffies, j + 8);
-		}
+		WRITE_ONCE(jiffies, j + 8);
 		for (int i = 0; i < 20; i++) {
 			atomic_fetch_add(&awake, 19200);
 			sched_yield();
@@ -251,6 +273,7 @@ int main(int argc, char **argv)
 	sleeps();
 	frozen();
 	lock_taken();
+	older_than_the_check();
 	switching(300 * secs);
 	threads(secs);
 	if (atomic_load(&fail)) { printf("%d failed\n", atomic_load(&fail)); return 1; }

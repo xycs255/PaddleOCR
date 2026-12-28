@@ -248,7 +248,7 @@ internal val DEV: List<DevSection> = listOf(
     toggle(VmEngine.LATE_PREF, VmEngine.LATE_TITLE, true, "卡顿 开机后 推后 错开 diaglate", trial = true) {
       "刚到桌面那半分钟系统最忙，用同址模式开时（导入的厂商系统哪种模式都是），App 自己的几次诊断往后推 35 秒。只推 App 自己的，系统和应用照常。下次开机生效"
     },
-    toggle(AppOpens.PREF, AppOpens.TITLE, true, "诊断摘要 冷启动 热启动 慢 openlog", trial = true) { "只记不改：每个应用打开花了多久，写进诊断摘要。手停下来以后才去读，一次开机最多十次。下次开机生效" },
+    toggle(AppOpens.PREF, AppOpens.TITLE, true, "诊断摘要 冷启动 热启动 慢 openlog", trial = true) { "只记不改：每个应用打开花了多久，写进诊断摘要。从后台切回来的系统自己不记，这里也没有。手停下来以后才去读，一次开机最多十次。下次开机生效" },
   )),
   // ---------------- 测试 ----------------
   DevSection(DevPart.Test, "near", "常用", listOf(

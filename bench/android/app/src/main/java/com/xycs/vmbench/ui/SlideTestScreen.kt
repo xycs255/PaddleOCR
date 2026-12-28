@@ -58,11 +58,11 @@ private fun SlideCompareCard() {
   AppState.tick
   val e = engine
   val t = e.slideTest
-  val no = t.cannot()
+  val no = t.cannotCompare()
   val d by produceState<SlideCompare.Shown?>(null, t.seq) { value = withContext(UiIo.dispatcher) { t.compared() } }
   Column(Modifier.fillMaxWidth()) {
     SectionLabel(SlideCompare.TITLE)
-    FootNote("不用重开机：App 把一个设置来回换，旧、新、新、旧各滑一段，算出差别是不是碰巧。一轮约 2 分钟，手别碰屏幕。比完、没比完都会换回原来的，默认的设置不改。", Modifier.padding(bottom = 12.dp))
+    FootNote("不用重开机：App 把一个设置来回换，旧、新、新、旧各滑一段，算出差别是不是碰巧。一轮约 2 分钟，手别碰屏幕。到桌面三分钟以后才能比，再早系统还在忙，比不准。比完、没比完都会换回原来的，默认的设置不改。", Modifier.padding(bottom = 12.dp))
     ListGroup(Modifier.padding(bottom = 12.dp)) {
       SlideCompare.ITEMS.forEachIndexed { i, x ->
         val why = t.cannot(x)

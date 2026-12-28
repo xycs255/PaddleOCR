@@ -1124,6 +1124,24 @@ public class RomTrialEngineTest {
     }
   }
 
+  /** 在虚拟机里点了重启：startedAt 不变，但是另一次开机。「比一比」不能把两次的滑动加在一起 */
+  @Test public void aRestartInsideIsAnotherBoot() throws Exception {
+    c.system = VmConfig.STOCK;
+    c.save();
+    inUse();
+    kernel(UP + DESK + "if [ -f " + lib + "/again ]; then " + SIT + "fi; while [ ! -f " + lib + "/again ]; do sleep 0.05; done; "
+        + "echo \"init: Received sys.powerctl='reboot,userrequested' from pid: 900 (system_server)\"; exit 99");
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    Object first = e.thisBoot();
+    long started = e.startedAt;
+    assertTrue(new File(lib, "again").createNewFile());
+    until("又到桌面", () -> e.booted() && e.thisBoot() != first && e.thisBoot() != null);
+    assertEquals("所以不能拿它认", started, e.startedAt);
+    e.shutdown();
+    off();
+  }
+
   private String text(String name) throws Exception {
     return new String(Files.readAllBytes(new File(lib, name).toPath()), StandardCharsets.UTF_8).trim();
   }

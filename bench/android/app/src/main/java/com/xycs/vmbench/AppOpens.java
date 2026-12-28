@@ -18,7 +18,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 点开一个应用要多久。内核的「cohost: launch」（补丁 0156）开机时就把 40 条用光，人点开的一条也没有；这里到了桌面以后再给它加几批，
+ * 点开一个应用要多久。系统只记进程现起的（冷）、进程在但界面要新建的；从后台切回来、界面还在的，它不记，这里也就没有
+ * （看过一份安卓 16 的 ActivityMetricsLogger：只把前两种写进事件日志）。应用里自己开一个新页面，它记得和后一种一模一样。
+ * 内核的「cohost: launch」（补丁 0156）开机时就把 40 条用光，人点开的一条也没有；这里到了桌面以后再给它加几批，
  * 另外隔一阵读一次虚拟机的事件日志，拿到是哪个应用、进程是不是现起的、多少毫秒看到第一帧。只记，不改虚拟机里的任何东西。
  *
  * <p>上面一半是纯函数，{@link Digest} 是诊断摘要的「点开应用」一节；{@link Watch} 是引擎里到点去问的那一半。
@@ -131,8 +133,11 @@ final class AppOpens {
     static final int SHOW = 10, MAX = 1800;
     private static final Pattern COST = Pattern.compile("cohost: launch \\d+ pid (\\d{1,8}) .*? waits \\d+/(\\d{1,8})ms;(?:.*; cpu (\\d{1,8})ms by )?.*");
 
+    /** 同一个应用，中间没有开过别的，隔不到这么久又来一条、进程又不是现起的：当成应用里换了一页，不当成又打开一次 */
+    static final int PAGE_SEC = 60;
+
     private static final class App {
-      final List<Integer> cold = new ArrayList<>(), hot = new ArrayList<>();
+      final List<Integer> cold = new ArrayList<>(), warm = new ArrayList<>(), page = new ArrayList<>();
       int bind = -1, pid;
     }
 
@@ -140,7 +145,12 @@ final class AppOpens {
     /** 进程号 → {等核, 用了多少 CPU} 毫秒，内核记的头两秒 */
     private final Map<Integer, int[]> cost = new HashMap<>();
 
+    /** 上一条是哪个应用、几点（秒），-1 = 不知道 */
+    private String last;
+    private int lastAt = -1;
+
     void newBoot() {
+      last = null;
       apps.clear();
       cost.clear();
     }
@@ -150,10 +160,18 @@ final class AppOpens {
       One o = read(s);
       if (o == null) return;
       App a = apps.computeIfAbsent(o.pkg, k -> new App());
-      (o.cold ? a.cold : a.hot).add(o.ms);
+      int at = second(o.at);
+      boolean page = o.pkg.equals(last) && at >= 0 && lastAt >= 0 && Math.floorMod(at - lastAt, 86_400) < PAGE_SEC;
+      last = o.pkg;
+      lastAt = at;
+      (o.cold ? a.cold : page ? a.page : a.warm).add(o.ms);
       if (!o.cold) return;
       a.bind = o.bind;
       a.pid = o.pid;
+    }
+
+    private static int second(String at) {
+      return at.matches("\\d\\d:\\d\\d:\\d\\d") ? Integer.parseInt(at.substring(0, 2)) * 3600 + Integer.parseInt(at.substring(3, 5)) * 60 + Integer.parseInt(at.substring(6)) : -1;
     }
 
     /** 从 {@link #KERNEL} 起的一行 */
@@ -179,7 +197,7 @@ final class AppOpens {
       if (apps.isEmpty()) return l;
       List<Map.Entry<String, App>> es = new ArrayList<>(apps.entrySet());
       Collections.sort(es, (x, y) -> Integer.compare(rank(y.getValue()), rank(x.getValue())));
-      l.add("从系统收到「打开」到画出第一帧的毫秒数，写的是最近一次。冷 = 进程是现起的。隔一阵才读一次，会漏");
+      l.add("从系统收到「打开」到画出第一帧的毫秒数，写的是最近一次。冷 = 进程是现起的，新建界面 = 进程在、界面要重新建，换页 = 隔不到一分钟在同一个应用里又开了一页，不算打开。从后台切回来的系统不记，这里没有。隔一阵才读一次，会漏");
       for (int i = 0; i < es.size() && i < SHOW; i++) {
         App a = es.get(i).getValue();
         StringBuilder b = new StringBuilder(LogDigest.cut(es.get(i).getKey(), 60)).append("：");
@@ -189,7 +207,8 @@ final class AppOpens {
           int[] c = cost.get(a.pid);
           if (c != null) b.append("，头两秒所有线程一共等核 ").append(c[0]).append(c[1] < 0 ? "" : "、用 CPU " + c[1]);
         }
-        if (!a.hot.isEmpty()) b.append(a.cold.isEmpty() ? "" : "；").append(times("热", a.hot));
+        if (!a.warm.isEmpty()) b.append(a.cold.isEmpty() ? "" : "；").append(times("新建界面", a.warm));
+        if (!a.page.isEmpty()) b.append(a.cold.isEmpty() && a.warm.isEmpty() ? "" : "；").append(times("换页", a.page));
         l.add(b.toString());
       }
       if (es.size() > SHOW) l.add("（还有 " + (es.size() - SHOW) + " 个应用没列）");
@@ -197,7 +216,8 @@ final class AppOpens {
     }
 
     private static int rank(App a) {
-      return a.cold.isEmpty() ? a.hot.get(a.hot.size() - 1) - 10_000_000 : a.cold.get(a.cold.size() - 1);
+      if (!a.cold.isEmpty()) return a.cold.get(a.cold.size() - 1);
+      return a.warm.isEmpty() ? a.page.get(a.page.size() - 1) - 20_000_000 : a.warm.get(a.warm.size() - 1) - 10_000_000;
     }
   }
 
@@ -273,7 +293,7 @@ final class AppOpens {
         // 头一批不等人碰：等到那时，第一个点开的就已经漏了
         arm = idle && kernel && batches < BATCHES && (batches == 0 || got >= BATCH * batches && touched && now - quiet > armedAt);
         ask = idle && asks < ASKS && touched && now - quiet > askedAt && now - askedAt >= GAP_MS * asks;
-        if ((arm || ask) && e.memBusy() != null) arm = ask = false;  // 正在测试、装东西：过一会儿再说
+        if ((arm || ask) && (e.memBusy() != null || e.slideTest.comparingNow())) arm = ask = false;  // 正在测试、装东西、来回比：过一会儿再说
         busy |= arm || ask;
         if (asks >= ASKS && (!kernel || batches >= BATCHES)) return;
       }

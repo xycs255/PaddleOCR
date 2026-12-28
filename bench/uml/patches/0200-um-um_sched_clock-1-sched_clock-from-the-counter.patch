@@ -18,7 +18,7 @@ Without it the only difference is one load. Not in kernels with time travel, who
 their own. bench/uml/tests/schedclock. No phone has run this yet.
 
 diff --git a/arch/arm64/um/cntvct.c b/arch/arm64/um/cntvct.c
-index 19fa30bb2..152680104 100644
+index 19fa30bb2..b035effca 100644
 --- a/arch/arm64/um/cntvct.c
 +++ b/arch/arm64/um/cntvct.c
 @@ -29,14 +29,19 @@
@@ -41,7 +41,7 @@ index 19fa30bb2..152680104 100644
  #include <linux/spinlock.h>
  #include <linux/time.h>
  #include <linux/timekeeper_internal.h>
-@@ -81,12 +86,114 @@ static void publish_check(void)
+@@ -81,12 +86,117 @@ static void publish_check(void)
  	smp_store_release(&vv->check_cnt, check_cnt);
  }
  
@@ -106,6 +106,9 @@ index 19fa30bb2..152680104 100644
 +		m = s->map[seq & 1];
 +		d = cntvct() - m.last;
 +	} while (raw_read_seqcount_latch_retry(&s->seq, seq));
++	/* The counter may be read before the map is: then the check of another CPU is newer */
++	if ((s64)d < 0)
++		d = 0;
 +	*cycles = d;
 +	return m.ns + sc_ns(s, min(d, check_gap));
 +}
@@ -160,7 +163,7 @@ index 19fa30bb2..152680104 100644
  	c = cntvct();
  	h = os_nsecs();
  	if (c - check_cnt > check_gap) {
-@@ -97,15 +204,26 @@ static noinline u64 cntvct_read_slow(void)
+@@ -97,15 +207,26 @@ static noinline u64 cntvct_read_slow(void)
  		 * 2 ms plus 0.4% is a sleep the host's monotonic clock skipped.
  		 */
  		u64 slack = cntvct_hz / 500 + (moved >> 8);
@@ -189,7 +192,7 @@ index 19fa30bb2..152680104 100644
  	raw_spin_unlock_irqrestore(&check_lock, flags);
  	return ret;
  }
-@@ -120,6 +238,36 @@ static u64 cntvct_read(struct clocksource *cs)
+@@ -120,6 +241,36 @@ static u64 cntvct_read(struct clocksource *cs)
  	return c - READ_ONCE(cs_off);
  }
  
@@ -226,7 +229,7 @@ index 19fa30bb2..152680104 100644
  static struct clocksource cntvct_cs = {
  	.name	= "cntvct",
  	/* above UML's own "timer" (300) */
-@@ -221,6 +369,7 @@ static int __init um_cntvct_init(void)
+@@ -221,6 +372,7 @@ static int __init um_cntvct_init(void)
  	check_host = os_nsecs();
  	publish_check();
  	raw_spin_unlock_irqrestore(&check_lock, flags);

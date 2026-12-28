@@ -217,8 +217,9 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   worse direct_present.cpp 's/b.noFourth = true;//'                            # 建不出来每帧都再试
   worse direct_present.cpp 's/if (old) dropFourth();//'                        # 改回以前的，第四块还占着
   worse direct_present.cpp 's/close(std::exchange(mStuck, -1));/mStuck = -1;/' # 记账用的栅栏不关
+  worse direct_present.cpp 's/ahbStats().presentDirect++;//'                   # 送成了不记
   unset MODE
-  echo "  13 种改坏的都看得出来"
+  echo "  14 种改坏的都看得出来"
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
   mkdir "$T/full"

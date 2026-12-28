@@ -50,4 +50,5 @@ broken dilation-forgotten 's/cntvct_hz \* um_time_dilate)/cntvct_hz)/'
 broken never-checks 's/unlikely(d > check_gap) ? sched_clock_slow(now) : now/now/'
 broken always-on 's/^\tif (um_sched_clock != 1)$/\tif (0)/'
 broken the-check-is-not-told 's/^\t\tsc_checked(c, .*//'
+broken older-than-the-check 's/if ((s64)d < 0)/if (0)/'
 echo "all sched_clock checks passed"
