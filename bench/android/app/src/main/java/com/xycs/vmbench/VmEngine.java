@@ -1169,7 +1169,7 @@ public final class VmEngine {
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - ds.length() - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     co = ds + co;
-    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + sf.section() + co;
+    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + sf.section() + VmGfx.presentSection() + co;
     co = cs + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);

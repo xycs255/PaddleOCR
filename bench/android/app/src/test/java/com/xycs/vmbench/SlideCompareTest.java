@@ -374,8 +374,23 @@ public class SlideCompareTest {
     SlideCompare m = new SlideCompare(SlideCompare.MARGIN, 1);
     m.all.addAll(same.all);
     assertTrue(m.notes().toString(), m.notes().toString().contains("不算数"));
+    assertTrue(m.line(), m.line().contains("不算数"));
     m.all.get(0).locked = true;
+    assertFalse(m.line(), m.line().contains("不算数"));
     assertFalse(m.notes().toString(), m.notes().toString().contains("不算数"));
     assertEquals("没有比成", new SlideCompare(SlideCompare.PIN, 1).verdict());
+  }
+
+  /** 诊断摘要的「滑动」里带上最近一次比出来的，每换一段记的那几行不带 */
+  @Test public void digestKeepsTheLastResult() {
+    SlideCompare one = round(new Random(3), 0, 1), two = round(new Random(3), 9, 1);
+    two.stuck = new long[] {9, 80, 2, 11};
+    List<String> l = new ArrayList<>(Arrays.asList("Linux version 7", "[    1.0] a", SlideLog.PREFIX + SlideLogTest.LINE, one.line(), SlideCompare.PREFIX + "应用优先用核，第 1 段，共 4 段，换成 cpu.shares=1024", two.line(), SlideCompare.PREFIX + "应用优先用核，第 4 段，共 4 段，换成 cpu.shares=1024"));
+    String d = LogDigest.digest(l, "d", null, 0, null, 0);
+    assertTrue(d, d.contains(two.line()) && d.indexOf(two.line()) > d.indexOf("==滑动=="));
+    assertFalse(d, d.contains(one.line()) || d.contains("第 4 段"));
+    assertTrue("" + two.line().length(), two.line().length() < SlideCompare.MAX - 10);
+    l.add(SlideCompare.PREFIX + "「应用优先用核」没有换回原来的 1024（现在是 4096），虚拟机关机再开就好");
+    assertTrue(LogDigest.digest(l, "d", null, 0, null, 0).contains("没有换回原来的 1024"));
   }
 }

@@ -621,6 +621,8 @@ public final class LogDigest {
 
     private final Mem mem = new Mem();
     private final SlideLog slides = new SlideLog();
+    /** 最近一次「比一比」 */
+    private String compared;
     private final KernelStalls stalls = new KernelStalls();
     private final AppOpens.Digest opens = new AppOpens.Digest();
     /** init 停着等 ksud 的 post-fs-data，{到第几秒, 等了几秒} */
@@ -654,6 +656,10 @@ public final class LogDigest {
       }
       if (raw.startsWith(SlideLog.PREFIX)) {
         slides.add(raw.substring(SlideLog.PREFIX.length()));
+        return;
+      }
+      if (raw.startsWith(SlideCompare.PREFIX)) {  // 每换一段也有一行，只留比出来的；没换回去的那句结果里也有，没比成时才单独一行
+        if (SlideCompare.told(raw)) compared = raw;
         return;
       }
       if (raw.startsWith(AppOpens.PREFIX)) {
@@ -915,7 +921,9 @@ public final class LogDigest {
       section(out, "关机", shut.lines(), Shut.MAX);
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       before = out.length();
-      section(out, "滑动", slides.lines(), SlideLog.MAX);
+      List<String> sw = slides.lines();
+      if (compared != null) sw.add(cut(compared, SlideCompare.MAX - 10));
+      section(out, "滑动", sw, SlideLog.MAX + SlideCompare.MAX);
       section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
       section(out, OPENS, opens.lines(), AppOpens.Digest.MAX);
       section(out, WifiDrops.TITLE, drops.lines(), WifiDrops.MAX);

@@ -17,6 +17,8 @@ final class SlideCompare {
   static final String TITLE = "比一比";
   /** last.log 里的开头 */
   static final String PREFIX = "滑动比一比：";
+  /** 摘要里最多多少个字 */
+  static final int MAX = 700;
   static final int ROUNDS = 3;
   /** 一轮四段：是不是新的 */
   static final boolean[] ORDER = {false, true, true, false};
@@ -270,22 +272,33 @@ final class SlideCompare {
     return (d.real() ? "差得比碰巧多" : "看不出差别") + "（碰巧能差 " + num(d.bound) + "）";
   }
 
+  /** 换的这个数根本没用上时的一句，不然是空的 */
+  private String idle() {
+    if (item != MARGIN) return "";
+    for (Swipe s : all) if (s.locked) return "";
+    return "这几次虚拟机都没有跟着手机的 vsync，这个数没有用上，结果不算数";
+  }
+
   /** 表下面要说的 */
   List<String> notes() {
     List<String> o = new ArrayList<>();
     if (!left.isEmpty()) o.add(left);
-    int locked = 0;
-    for (Swipe s : all) if (s.locked) locked++;
-    if (item == MARGIN && locked == 0) o.add("这几次虚拟机都没有跟着手机的 vsync，这个数没有用上，结果不算数");
+    if (!idle().isEmpty()) o.add(idle());
     o.add("就算两边一样，比二十次也会有一次碰巧说有差别：说有差别的，再比一轮还是这样才信");
     o.add("默认的设置没有改。想一直用：" + item.where);
     return o;
+  }
+
+  /** 日志里 {@link #PREFIX} 开头的一行是不是要给人看的（结果、没换回去），不是每换一段记的那种 */
+  static boolean told(String line) {
+    return line.contains("每 100 次刷新少") || line.contains("没有换回");
   }
 
   /** 记进日志的一行 */
   String line() {
     StringBuilder b = new StringBuilder(PREFIX).append(item.title).append("（").append(item.key).append(' ').append(item.value[0]).append('/').append(item.value[1]).append("）：").append(verdict()).append("。");
     for (String[] r : table()) b.append(r[0]).append(' ').append(r[1]).append("；");
+    if (!idle().isEmpty()) b.append(idle()).append("；");
     return b.append(left).toString();
   }
 

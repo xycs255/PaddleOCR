@@ -159,8 +159,8 @@ internal val DEV: List<DevSection> = listOf(
     toggle(CommonTune.PREF, CommonTune.TITLE, true, "原版 gsi 卡顿 java 堆 内存 后台 commontune", trial = true, put = { engine.tune.set(it) }) { engine.tune.desc() },
     DevPick(MakerBoost.PREF, MakerBoost.TITLE, "一加 oppo realme 卡顿 新加速 压缩内存 zram", MakerBoost.NAME, { engine.boost.level() }, { engine.boost.set(it) }, { engine.boost.desc() }, choices = { MakerBoost.choices() }),
     toggle(MakerBoost.STOCK_PREF, MakerBoost.STOCK_TITLE, false, "原版 gsi 压缩内存 zram stockboost", trial = true, put = { engine.boost.setStock(it) }) { engine.boost.stockDesc() },
-    toggle("topShare", "应用优先用核", false, "卡顿 滑动 topshare cpu.shares 抢核 后台", trial = true, put = { makerSwitch("topShare", it) }) {
-      "处理器不够用时，正在用的应用多分几倍。画面合成和系统服务会相对变慢，所以也可能更卡：先在「滑动测试」里比一比。安卓 10、11 没有这个分组，不起作用。下次开机生效" + engine.extras.note()
+    toggle(VmEngine.TOP_SHARE_PREF, VmEngine.TOP_SHARE_TITLE, false, "卡顿 滑动 topshare cpu.shares 抢核 后台", trial = true, put = { makerSwitch(VmEngine.TOP_SHARE_PREF, it) }) {
+      "处理器不够用时，正在用的应用多分几倍。画面合成和系统服务会相对变慢，所以也可能更卡：先在「滑动测试」里比一比。只在同址模式里带；安卓 10、11 没有这个分组，不起作用。下次开机生效" + engine.extras.note()
     },
   )),
   DevSection(DevPart.Accel, "each", null, listOf(
@@ -183,8 +183,8 @@ internal val DEV: List<DevSection> = listOf(
       "新进程少调几次手机的内核" + if (pref(RunMode.ACCEL[1].pref)) "。「${RunMode.ACCEL[1].title}」已经带上它了" else ""
     },
     toggle("cohostTest", "同址模式测试", false, "cohost 自检") { "开机时加上 ${VmEngine.COHOST_TEST_ARGS}" },
-    toggle("schedClock", "准的调度时钟", false, "调度 时钟 um_sched_clock 卡顿 抢占", trial = true, put = { makerSwitch("schedClock", it) }) {
-      "内核算每个线程用了多久处理器，从 4 毫秒一格变成准的。分得更公平，但换线程会变多，不知道会更顺还是更卡。下次开机生效" + engine.extras.note()
+    toggle(VmEngine.SCHED_CLOCK_PREF, VmEngine.SCHED_CLOCK_TITLE, false, "调度 时钟 um_sched_clock 卡顿 抢占", trial = true, put = { makerSwitch(VmEngine.SCHED_CLOCK_PREF, it) }) {
+      "内核算每个线程用了多久处理器，从 4 毫秒一格变成准的。分得更公平，但换线程会变多，不知道会更顺还是更卡。只在同址模式里带，下次开机生效" + engine.extras.note()
     },
   ), fold = "默认就好"),
   // ---------------- 内存 ----------------
@@ -225,8 +225,8 @@ internal val DEV: List<DevSection> = listOf(
     toggle(CtxRelief.PREF, "图形上下文快用完时请后台应用放掉", true, "崩溃 opengl 32 闪退", trial = true) { "手机给每个 App 的个数有限，虚拟机里所有应用一起用。快满时请后台应用放掉，实在不够就结束几个缓存着的。关掉的话，应用开多了，新开的可能闪退。重开 App 后生效" },
     toggle(VmGfx.DIRECT_PREF, "直接送手机的合成器", false, "延迟 拷贝 帧", trial = true) { "每帧少拷贝一次。要安卓 10 以上，出了错会自动退回原来的办法。重开 App 后生效" },
     toggle(VmGfx.POST_ASYNC_PREF, "直接送时不等显卡画完", true, "延迟 卡顿 帧 gpu 直通 撕裂 花屏", trial = true) { "要开着上面那个，只管 GPU 直通的画面：交给手机时不再等显卡画完，等不到会自动退回。画面撕裂、花屏就关掉。重开 App 后生效" },
-    toggle("pickFour", "送显多备一块缓冲", true, "直接送 等缓冲 掉帧 卡顿 第四块", trial = true) { "要开着「直接送手机的合成器」：先挑手机真的用完了的缓冲，不够就再多备一块，多占一屏大小的内存。关掉就和以前一样只有三块。重开 App 后生效" },
-    toggle("binFmtZero", "应用别白存着色器", true, "gpu 程序 二进制 缓存 冷启动 打开应用 卡顿 opengl 转发", trial = true) { "只管不用 GPU 直通的画面。应用会把编好的 GPU 程序存起来，可手机收不回去，每次还是重编。开着时告诉应用不用存，第二次以后打开可能快一点；第一次不会变快。画面不对就关掉，重开 App 后生效" },
+    toggle(VmGfx.PICK_FOUR_PREF, "送显多备一块缓冲", true, "直接送 等缓冲 掉帧 卡顿 第四块", trial = true) { "要开着「直接送手机的合成器」：先挑手机真的用完了的缓冲，不够就再多备一块，多占一屏大小的内存。关掉就和以前一样只有三块。重开 App 后生效" },
+    toggle(VmGfx.BIN_FMT_PREF, "应用别白存着色器", true, "gpu 程序 二进制 缓存 冷启动 打开应用 卡顿 opengl 转发", trial = true) { "只管不用 GPU 直通的画面。应用会把编好的 GPU 程序存起来，可手机收不回去，每次还是重编。开着时告诉应用不用存，第二次以后打开可能快一点；第一次不会变快。画面不对就关掉，重开 App 后生效" },
     toggle(GuestRefresh.PIN_PREF, GuestRefresh.PIN_TITLE, true, "一加 oppo realme 120hz 高刷 帧率 卡顿", trial = true) {
       ONLY_OPLUS + "它们会自己换刷新率，滑动就一顿一顿的；开着时一直用这台设置里选的那一档。关掉就放回系统原来的设置。下次开机生效"
     },
@@ -248,7 +248,7 @@ internal val DEV: List<DevSection> = listOf(
     toggle(VmEngine.LATE_PREF, VmEngine.LATE_TITLE, true, "卡顿 开机后 推后 错开 diaglate", trial = true) {
       "刚到桌面那半分钟系统最忙，用同址模式开时（导入的厂商系统哪种模式都是），App 自己的几次诊断往后推 35 秒。只推 App 自己的，系统和应用照常。下次开机生效"
     },
-    toggle("openLog", "记下点开应用多久", true, "诊断摘要 冷启动 热启动 慢 openlog", trial = true) { "只记不改：每个应用打开花了多久，写进诊断摘要。手停下来以后才去读，一次开机最多十次。下次开机生效" },
+    toggle(AppOpens.PREF, AppOpens.TITLE, true, "诊断摘要 冷启动 热启动 慢 openlog", trial = true) { "只记不改：每个应用打开花了多久，写进诊断摘要。手停下来以后才去读，一次开机最多十次。下次开机生效" },
   )),
   // ---------------- 测试 ----------------
   DevSection(DevPart.Test, "near", "常用", listOf(

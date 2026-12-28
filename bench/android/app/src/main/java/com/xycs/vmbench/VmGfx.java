@@ -321,6 +321,19 @@ final class VmGfx {
     }
   }
 
+  private static final java.util.regex.Pattern PRESENT = java.util.regex.Pattern.compile("present_stuck=(\\d+) present_stuck_ms=(\\d+) present_fourth=([01])\\b");
+
+  /** 诊断摘要的「直接送显」一节：等缓冲等了多少。不管直通还是转发都有；没开、老的渲染器库是空串 */
+  static String presentSection() {
+    return direct ? presentSection(vmbufStats()) : "";
+  }
+
+  static String presentSection(String stats) {
+    java.util.regex.Matcher m = PRESENT.matcher(stats);
+    if (!m.find()) return "";
+    return "==直接送显==\n挑中的缓冲手机还没用完 " + m.group(1) + " 次，一共等了 " + m.group(2) + " 毫秒，第四块缓冲" + (m.group(3).equals("1") ? "在" : "不在") + "（App 起来以后的总数；没走成、退回画窗口的不算）\n";
+  }
+
   /** 画面缓冲更新的统计（从虚拟机上次连上渲染器起），一行；没有是空串 */
   static String camStats() {
     if (!loaded) return "";

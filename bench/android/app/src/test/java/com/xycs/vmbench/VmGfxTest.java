@@ -34,6 +34,14 @@ public class VmGfxTest {
     assertTrue(env(), env().contains("VMGFX_PICK_OLD=0") && env().contains("VMGFX_BINFMT=1"));
   }
 
+  /** vmbuf_ahb.cpp 打的那一行 → 摘要的「直接送显」；「比一比」的 SlideTest.stuck 认的是同一段 */
+  @Test public void waitingForABuffer() {
+    String s = VmGfx.presentSection("AHB 缓冲：feature=1 post_timeout=0 present_stuck=12 present_stuck_ms=34 present_fourth=1；vmbuf：x");
+    assertTrue(s, s.startsWith("==直接送显==\n挑中的缓冲手机还没用完 12 次，一共等了 34 毫秒，第四块缓冲在（") && s.endsWith("\n"));
+    assertEquals("", VmGfx.presentSection("AHB 缓冲：feature=1 post_timeout=0；vmbuf：x"));
+    assertEquals("没开", "", VmGfx.presentSection());
+  }
+
   /** 老的渲染器库、还没装进来：-1，不抛 */
   @Test public void tuneAnOldLibrary() {
     VmGfx.setForTest(null, null);
