@@ -8,6 +8,11 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 在虚拟机里跑一段脚本并拿到真实结果（退出码、标准输出、标准错误）。
@@ -57,6 +62,9 @@ public final class GuestShell {
   public static final class Res {
     public final int rc;
     public final byte[] out, err;
+    /** 用了多少 CPU（毫秒），没量、读不懂是 -1；{@link How#LOW} 的有没有真的放进后台组 */
+    long cpuMs = -1;
+    boolean low;
 
     Res(int rc, byte[] out, byte[] err) {
       this.rc = rc;
@@ -86,12 +94,94 @@ public final class GuestShell {
       + "(. ./cmd) </dev/null >out 2>err\n"
       + "echo $? >rc.tmp\nmv rc.tmp rc\n";
 
+  /** 怎么跑 */
+  enum How {
+    /** 和以前一字不差 */
+    PLAIN,
+    /** 多记一笔用了多少 CPU */
+    COUNT,
+    /** 没人等着它的结果：放进虚拟机的后台组，核不够时让着别的；也记账，时限放宽一半 */
+    LOW
+  }
+
+  /**
+   * 后台那一组。只动 cpu 组，不改 nice，也不绑核：绑到后台的几个核上它更慢、占得更久。
+   * 写 0 是「我自己」，而且写的是 tasks 不是 cgroup.procs：后一种要等全系统的 fork、exec 都停一下，这一种不用（内核 cgroup_procs_write_start）
+   */
+  static final String GROUP = "/dev/cpuctl/background/tasks";
+
+  /** 换到后台组；没有这个组、写不进就还在原来的组，不出声。换成了 _low 是 1 */
+  private static String join(String group) {
+    return "{ echo 0 >" + group + " && _low=1; } 2>/dev/null";
+  }
+
+  /** 换组、记账的 go.sh。times 要写 command：它是特殊内建命令，写不了文件时有的 sh 会整个退出，那就没有 rc 了 */
+  static String go(How how, String group) {
+    if (how == How.PLAIN) return GO_SH;
+    return (how == How.LOW ? join(group) + "\n" : "") + GO_SH.replace("mv rc.tmp rc\n", "echo \"low=$_low\" >cpu\ncommand times >>cpu\nmv rc.tmp rc\n");
+  }
+
+  private static final Pattern TIME = Pattern.compile("(\\d{1,6})m(\\d{1,2})\\.(\\d{1,9})s");
+
+  /** times 的两行（自己、收回来的子进程，各是用户态和系统态）加起来多少毫秒；读不懂是 -1 */
+  static long cpuMs(String times) {
+    Matcher m = TIME.matcher(times);
+    double s = 0;
+    int n = 0;
+    for (; m.find(); n++) s += Integer.parseInt(m.group(1)) * 60 + Double.parseDouble(m.group(2) + "." + m.group(3));
+    return n == 4 ? Math.round(s * 1000) : -1;
+  }
+
+  /** App 自己到点跑的脚本的账：每次一行，到桌面 {@link #SECS} 秒后一行合计 */
+  static final class Bill {
+    static final String PREFIX = "自动脚本：";
+    static final int SECS = 60;
+    /** 哪一段 → {几次, CPU 毫秒, 没读到 CPU 的几次} */
+    private final Map<String, long[]> by = new LinkedHashMap<>();
+
+    /** 又到桌面了 */
+    synchronized void begin() {
+      by.clear();
+    }
+
+    /** at = 到桌面后多少毫秒开始的；r 是 null = 没做完 */
+    synchronized String add(String who, long at, long took, Res r, boolean low) {
+      long[] a = by.computeIfAbsent(who, k -> new long[3]);
+      a[0]++;
+      long cpu = r == null ? -1 : r.cpuMs;
+      if (cpu < 0) a[2]++;
+      else a[1] += cpu;
+      return PREFIX + who + "，到桌面后 " + sec(at) + " 秒，用时 " + sec(took) + " 秒，" + (r == null ? "没做完" : cpu < 0 ? "CPU 没读到" : "CPU " + cpu + " 毫秒")
+          + (low && r != null && !r.low ? "，没能放进后台组" : "");
+    }
+
+    /** 一次都没有是 null */
+    synchronized String total() {
+      if (by.isEmpty()) return null;
+      long[] all = new long[3];
+      StringBuilder b = new StringBuilder();
+      for (Map.Entry<String, long[]> e : by.entrySet()) {
+        long[] a = e.getValue();
+        for (int i = 0; i < 3; i++) all[i] += a[i];
+        b.append(b.length() == 0 ? "" : "、").append(e.getKey()).append(' ').append(a[0]).append(" 次 ").append(a[1]);
+      }
+      return PREFIX + "到桌面 " + SECS + " 秒里一共 " + all[0] + " 次，CPU " + all[1] + " 毫秒（" + b + "）" + (all[2] == 0 ? "" : "，其中 " + all[2] + " 次没读到")
+          + "。这是下限：短命的小进程按时钟的格子算（一格 4 毫秒），单看一次不准；cmd、dumpsys 让系统服务干的活不在里面；自动诊断和别的脚本也没算";
+    }
+
+    private static String sec(long ms) {
+      return String.format(Locale.ROOT, "%.1f", ms / 1000.0);
+    }
+  }
+
   private final File share;
   private final Io io;
   private final SecureRandom rnd = new SecureRandom();
   /** 等脚本开始跑的时间（毫秒）：过了还没有 pid 文件，多半是控制台被前台命令占着。测试里调小 */
   long startTimeoutMs = 20_000;
   long pollMs = 200;
+  /** 测试里换成假的 */
+  String group = GROUP;
 
   public GuestShell(File share, Io io) {
     this.share = share;
@@ -125,11 +215,16 @@ public final class GuestShell {
 
   /** 控制台上敲的那一行（只有固定文字和十六进制编号） */
   static String line(String id) {
+    return line(id, null);
+  }
+
+  /** group 不为空：从这一行起的那个 sh 就换过去，后面 mkdir、nsenter、mount 这些也算进那一组 */
+  static String line(String id, String group) {
     // su 0 在 user 版 GSI 上是 vinit 定义的函数，会直接执行后面的 sh。
     // 不能写 nsenter -t 1 -m：官方 A14 的 toybox 0.8.9 选项有 7 个命名空间、存参数的数组只有 6 格，-t 的数被放错地方，
     // 它去开 /proc/0/ns/mnt，马上退出 1，脚本一次也跑不起来（v126–v129 都是这样）。直接给路径各版本都对。
     // 进不去就留在现在的挂载空间，文件类命令照样能用。标准错误留在控制台：nsenter、mount 出错时日志里看得到。
-    return "su 0 sh -c 'mkdir -p /mnt/vmshare; N=\"nsenter --mount=/proc/1/ns/mnt --\"; $N true || N=; "
+    return "su 0 sh -c '" + (group == null ? "" : join(group) + "; ") + "mkdir -p /mnt/vmshare; N=\"nsenter --mount=/proc/1/ns/mnt --\"; $N true || N=; "
         + "setsid $N sh -c \"grep -q \\\" /mnt/vmshare hostfs \\\" /proc/mounts || mount -t hostfs none /mnt/vmshare; "
         + "exec sh /mnt/vmshare/" + RUN_DIR + "/" + id + "/go.sh 2>/dev/null\" </dev/null >/dev/null &'";
   }
@@ -180,13 +275,20 @@ public final class GuestShell {
      * 没能开始、超时、虚拟机停了、被取消都抛 IOException（消息是能直接给人看的中文）；脚本自己失败看 {@link Res#rc}。
      */
     public Res exec(String script, long timeoutMs, Tick tick) throws IOException {
+      return exec(script, timeoutMs, tick, How.PLAIN);
+    }
+
+    Res exec(String script, long timeoutMs, Tick tick, How how) throws IOException {
+      boolean low = how == How.LOW;
+      long startMs = low ? startTimeoutMs * 3 / 2 : startTimeoutMs;
+      if (low) timeoutMs = timeoutMs * 3 / 2;
       Object ses = io.session();
       if (ses == null) throw new IOException("虚拟机没在运行");
-      for (String n : new String[] {"pid", "rc", "rc.tmp", "out", "err"}) new File(dir, n).delete();
+      for (String n : new String[] {"pid", "rc", "rc.tmp", "out", "err", "cpu"}) new File(dir, n).delete();
       write(new File(dir, "cmd"), (script + "\n").getBytes(RAW));
-      write(new File(dir, "go.sh"), GO_SH.getBytes(RAW));
+      write(new File(dir, "go.sh"), go(how, group).getBytes(RAW));
       File rc = new File(dir, "rc"), pid = new File(dir, "pid");
-      io.send(line(id));
+      io.send(line(id, low ? group : null));
       long t0 = System.nanoTime();
       boolean begun = false;
       while (!rc.exists()) {
@@ -194,7 +296,7 @@ public final class GuestShell {
         if (io.session() != ses) throw new IOException("虚拟机停了，没做完");
         if (!begun) {
           begun = pid.exists();
-          if (!begun && ms > startTimeoutMs) {
+          if (!begun && ms > startMs) {
             // 那一行还在控制台排队：close 会删掉目录，轮到它时找不到 go.sh 就自己结束，不会迟到地执行
             throw new IOException("虚拟机的控制台没有响应，或者脚本没能跑起来：刚开机时可能还在做自动诊断，过一会儿再试；一直这样就去日志页发 Ctrl-C，还不行就发诊断摘要");
           }
@@ -221,7 +323,17 @@ public final class GuestShell {
       } catch (NumberFormatException e) {
         throw new IOException("虚拟机里的脚本没有正常结束");
       }
-      return new Res(code, read(new File(dir, "out"), MAX_OUT), read(new File(dir, "err"), 64 << 10));
+      Res r = new Res(code, read(new File(dir, "out"), MAX_OUT), read(new File(dir, "err"), 64 << 10));
+      if (how != How.PLAIN) {
+        try {
+          String t = new String(read(new File(dir, "cpu"), 1024), RAW);
+          r.cpuMs = cpuMs(t);
+          r.low = t.startsWith("low=1\n");
+        } catch (IOException ignored) {
+          // 少一笔账，脚本的结果照样算
+        }
+      }
+      return r;
     }
 
     /** 结束整个会话（setsid 之后 go.sh 的 pid 就是进程组号）；还没开始就让它开始时读不到脚本 */

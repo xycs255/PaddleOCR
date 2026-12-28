@@ -29,6 +29,8 @@ final class AppOpens {
   static final String PREF = "openLog", TITLE = "记下点开应用多久";
   /** last.log 里点开一次一行，前面这几个字 */
   static final String PREFIX = "点开应用：";
+  /** 「自动脚本」的账里叫什么：别带 {@link #PREFIX}，摘要按那几个字认 */
+  static final String BILL = "点开应用的账";
   /** 内核的一行，格式见补丁 0156 的 um_launch.c */
   static final String KERNEL = "cohost: launch ";
 
@@ -315,7 +317,7 @@ final class AppOpens {
         f = from;
       }
       try {
-        out = e.guest.run((arm ? "[ -w " + knob + " ] && read u x </proc/uptime && echo " + BATCH + " >" + knob + " && echo \"armed=$u $(cat " + knob + ")\"\n" : "") + (ask ? events(f) : "") + "exit 0", 20_000).outText();
+        out = e.auto(BILL, (arm ? "[ -w " + knob + " ] && read u x </proc/uptime && echo " + BATCH + " >" + knob + " && echo \"armed=$u $(cat " + knob + ")\"\n" : "") + (ask ? events(f) : "") + "exit 0", 20_000, true).outText();
       } catch (IOException x) {
         // 这次没问到，下次再问；内核那边只试一次
       }

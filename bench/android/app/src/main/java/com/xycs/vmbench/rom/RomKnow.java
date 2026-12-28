@@ -57,7 +57,7 @@ final class RomKnow {
 
   /**
    * 开机后要挂上去的系统这一边的分区：谷歌的三个（只有这三个的是标准布局，{@link RomSlot}）；小米 mi_ext；OPLUS my_*；三星 prism、optics；传音 tr_*。
-   * 三星、vivo、荣耀、魅族现在的包有哪些分区，没有可靠的资料。不在名单里又装着文件的，不能当成「用不到」，见 RomFacts.unknown。
+   * 魅族 22 的 Flyme（安卓 16）见过一份，就是谷歌的那三个，在手机上能到桌面；别的机型没见过。三星、vivo、荣耀现在的包有哪些分区，没有可靠的资料。不在名单里又装着文件的，不能当成「用不到」，见 RomFacts.unknown。
    */
   static boolean isSystemPart(String n) {
     return n.equals("system") || n.equals("system_ext") || n.equals("product") || n.equals("mi_ext") || n.startsWith("my_")

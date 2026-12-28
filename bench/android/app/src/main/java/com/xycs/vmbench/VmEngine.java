@@ -5526,6 +5526,11 @@ public final class VmEngine {
         final Process bootedVm = vm;
         bootedAfter = (int) sec;
         bootDoneAt = SystemClock.elapsedRealtime();
+        bill.begin();
+        ui.postDelayed(() -> {
+          String s = vm == bootedVm && bootedVm != null ? bill.total() : null;
+          if (s != null) logOnly(s);
+        }, GuestShell.Bill.SECS * 1000L);
         direct.reached();
         boost.reached();
         tune.reached();
@@ -5677,6 +5682,35 @@ public final class VmEngine {
     else ui.postDelayed(() -> whenIdle(() -> {
       if (vm == p && p != null && !stopping && !shuttingDown) r.run();
     }), late);
+  }
+
+  /**
+   * App 自己到点跑、没人等着的小脚本（复看 Wi-Fi、点开应用的账、记网络断开）让着别的跑，并且记一笔用了多少 CPU。默认开；关掉时发的命令和以前一字不差。
+   * 用户点的、连 Wi-Fi 的那几步不让：前一种走 {@link GuestShell#run}，后一种 low 写 false，只记账
+   */
+  static final String AUTO_PREF = "autoLow", AUTO_TITLE = "自动脚本让路";
+  private final GuestShell.Bill bill = new GuestShell.Bill();
+
+  private boolean autoEasy() {
+    return store.prefs().getBoolean(AUTO_PREF, true);
+  }
+
+  GuestShell.Res auto(String who, String script, long ms, boolean low) throws IOException {
+    try (GuestShell.Task t = guest.open()) {
+      return auto(who, t, script, ms, low);
+    }
+  }
+
+  private GuestShell.Res auto(String who, GuestShell.Task t, String script, long ms, boolean low) throws IOException {
+    if (!autoEasy()) return t.exec(script, ms, null);
+    Process p = vm;
+    long t0 = SystemClock.elapsedRealtime(), at = t0 - bootDoneAt;
+    GuestShell.Res r = null;
+    try {
+      return r = t.exec(script, ms, null, low ? GuestShell.How.LOW : GuestShell.How.COUNT);
+    } finally {
+      if (vm == p) logOnly(bill.add(who, at, SystemClock.elapsedRealtime() - t0, r, low));
+    }
   }
 
   /** 开着的这一次：在虚拟机里点重启也算新的一次（{@link #startedAt} 那时不变）。没开着是 null */
@@ -6129,7 +6163,17 @@ public final class VmEngine {
     me[0] = new GuestWifi(w, store.wifiApi(c), appCode(), phoneMetered, new GuestWifi.Io() {
       @Override
       public GuestShell.Res run(String script, long ms) throws IOException {
-        return guest.run(script, ms);
+        return checkBusy ? guest.run(script, ms) : auto("连 Wi-Fi", script, ms, false);  // 自检也从这里问，那是用户点的
+      }
+
+      @Override
+      public GuestShell.Res low(String script, long ms) throws IOException {
+        return auto("复看 Wi-Fi", script, ms, true);
+      }
+
+      @Override
+      public boolean easy() {
+        return autoEasy();
       }
 
       @Override
@@ -6181,7 +6225,7 @@ public final class VmEngine {
       public String keep() throws IOException {
         try (GuestShell.Task t = guest.open()) {
           BootLoader.copyAsset(ctx, "vmclip.jar", t.file("j.jar"));
-          GuestShell.Res r = t.exec(GuestWifi.KEEP, 40_000, null);
+          GuestShell.Res r = auto("留住 Wi-Fi", t, GuestWifi.KEEP, 40_000, false);
           String s = r.outText() + " " + r.errText();
           return LogDigest.cut(s.trim().replaceAll("\\s+", " "), 160);
         }
@@ -6229,7 +6273,7 @@ public final class VmEngine {
       long ago = (SystemClock.elapsedRealtime() - at) / 1000;
       String t;
       try {
-        t = guest.run(GuestShell.raw(WifiDrops.script(ago + 5)), 30_000).outText();
+        t = auto("记网络断开", GuestShell.raw(WifiDrops.script(ago + 5)), 30_000, true).outText();
       } catch (IOException e) {
         t = "没取到：" + e.getMessage();
       }

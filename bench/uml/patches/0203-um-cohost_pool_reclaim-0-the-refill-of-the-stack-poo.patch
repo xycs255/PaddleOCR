@@ -1,0 +1,332 @@
+Subject: [PATCH] um: cohost_pool_reclaim=0 -- the refill of the stack pools leaves reclaim
+ to kswapd while there is half, and profile mem says who had to reclaim
+
+The pools of thread stacks (cohost_entry_pool=) are refilled from below three quarters on,
+with one round of direct reclaim for each run of 64 or 32 KiB that is not there. Android's
+lmkd takes direct reclaim, anybody's, for a reason to kill apps: on a phone that was short
+of memory it killed 23 in 12 s, each time "device is in direct reclaim and low on memory",
+with 610 stalls in those 30 s and four free blocks of 64 KiB left. How many of the stalls
+were the refill's is not known, nothing counted them.
+
+Now it asks without __GFP_DIRECT_RECLAIM, and not for the reserve either, as long as a pool
+has half of what it may have; kswapd is told, and it tries again after the same naps. Below
+half it reclaims as before. Not less than half: apps get nothing of the last quarter, and a
+clone that finds the pool at its end reclaims on its own. And at once, not after a nap of up
+to a second, in which an app that starts can take the other quarter. cohost_pool_reclaim=1,
+also while it runs, asks the old way always.
+
+"cohost: profile mem" has at its end what the pools have now, how many refills got nothing,
+and how many of the stalls in that line the refill made; then how many of them were for two
+pages and more in one piece, for 16 and more, and how often somebody stalled for compaction.
+Without um_compact=1, the default, the last one is always 0: whoever wants a run then goes
+straight to reclaim, so it is the numbers before it that tell what the stalls were for.
+
+It does nothing about kswapd's own work nor about a phone that takes the guest's memory.
+bench/uml/tests/stackpool, proflines. No phone has run this yet.
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index 3f50649..6aebe59 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -162,6 +162,9 @@ extern atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost,
+ extern atomic_t cohost_stat_threads, cohost_stat_thread_runs,
+ 		cohost_stat_threads_reaped;
+ extern atomic_long_t cohost_stat_held;
++/* the pools of thread stacks: how many each may have (0: off), and has now; refills that got no memory */
++extern int cohost_pool_now(int *entries, int *tlses);
++extern atomic_long_t cohost_pool_short;
+ /* 0058: clone and clone3 flags for the current task, see cohost.c */
+ extern u64 cohost_clone_flags(u64 flags, bool clone3);
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 5fb44ab..aa71224 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -42,6 +42,7 @@
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
++#include <linux/um_stalls.h>
+ #include <linux/kallsyms.h>
+ #include <linux/cpumask.h>
+ #include <linux/file.h>
+@@ -293,8 +294,8 @@ static unsigned long cohost_entry_hwm;		/* only the reaper writes it */
+ static atomic_long_t cohost_entry_freed;
+ 
+ /*
+- * This kernel has no compaction: with the file cache full, runs of 16 and
+- * of 8 pages are there by luck, and an app that starts wants a hundred of
++ * Without um_compact=1 nothing makes runs of pages: with the file cache full,
++ * those of 16 and of 8 are there by luck, and an app that starts wants a hundred of
+  * each at once. So some are taken at boot and kept, a pool for the entry
+  * stacks and one for the host TLS, and what a thread leaves behind goes
+  * back there first. Refilled in the background, below three quarters.
+@@ -307,18 +308,29 @@ static atomic_long_t cohost_entry_freed;
+  * (cohost_free_entry()), is marked so (page_private), and goes out first.
+  * Host TLS is not cleared: os_cohost_thread_create() writes all of it.
+  *
++ * The refill does not reclaim, kswapd does, as long as a pool has half of what
++ * it may have: Android's lmkd takes any direct reclaim for a reason to kill
++ * apps. Below that it does, one round for each run. Half, not less: apps get
++ * nothing of the last quarter, and one that finds the pool at its end has to
++ * reclaim in the middle of its clone. cohost_pool_reclaim=1: always, as ever.
++ * What it did itself is in um_stalls[UM_STALL_POOL].
++ *
+  * The locks: process context only, nothing sleeps under them.
+  */
+ static int cohost_entry_pool = 256;
+ core_param(cohost_entry_pool, cohost_entry_pool, int, 0444);
+ #define COHOST_POOL_SHARE	128
+ #define COHOST_POOL_RESERVE	64	/* for the system's own processes */
++static bool cohost_pool_reclaim;
++core_param(cohost_pool_reclaim, cohost_pool_reclaim, bool, 0644);
++atomic_long_t cohost_pool_short;
+ 
+ struct cohost_stack_pool {
+ 	spinlock_t lock;
+ 	struct list_head pages;
+ 	unsigned int order;
+ 	int free, low;			/* now, and the least there ever was */
++	bool light;			/* the refill got nothing, and did not reclaim for it */
+ 	atomic_t taken, missed;
+ };
+ static struct cohost_stack_pool cohost_entries = {
+@@ -353,6 +365,12 @@ static bool cohost_pool_put(struct cohost_stack_pool *pool, struct page *page, b
+ 	return kept;
+ }
+ 
++/* below this the refill reclaims */
++static int cohost_pool_half(void)
++{
++	return (cohost_pool_want + 1) / 2;
++}
++
+ static struct page *cohost_pool_get(struct cohost_stack_pool *pool)
+ {
+ 	/* no promise: a new app has zygote's oom_score_adj until it is given its own */
+@@ -370,21 +388,42 @@ static struct page *cohost_pool_get(struct cohost_stack_pool *pool)
+ 	}
+ 	spin_unlock(&pool->lock);
+ 	atomic_inc(page ? &pool->taken : &pool->missed);
+-	if (READ_ONCE(pool->free) < cohost_pool_want - cohost_pool_want / 4)
++	if (READ_ONCE(pool->light) && READ_ONCE(pool->free) < cohost_pool_half()) {
++		/* now it may reclaim: not after the nap, a pool is gone in less. Once for each vain try */
++		WRITE_ONCE(pool->light, false);
++		mod_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
++	} else if (READ_ONCE(pool->free) < cohost_pool_want - cohost_pool_want / 4) {
+ 		queue_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
++	}
+ 	return page;
+ }
+ 
+-/* false: no memory now. One round of reclaim, not more: those who wait for memory do enough */
+-static bool cohost_pool_fill(struct cohost_stack_pool *pool)
++/*
++ * One round of reclaim, not more: those who wait for memory do enough. And none
++ * at all while there is half: only what is free, not of the reserve either that
++ * is for those who cannot wait (NOMEMALLOC), and kswapd is told.
++ */
++static gfp_t cohost_pool_gfp(struct cohost_stack_pool *pool)
+ {
+ 	const gfp_t gfp = GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN;
+ 
++	if (READ_ONCE(cohost_pool_reclaim) || READ_ONCE(pool->free) < cohost_pool_half())
++		return gfp;
++	return (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NOMEMALLOC;
++}
++
++/* false: no memory now */
++static bool cohost_pool_fill(struct cohost_stack_pool *pool)
++{
+ 	while (READ_ONCE(pool->free) < cohost_pool_want) {
++		gfp_t gfp = cohost_pool_gfp(pool);
+ 		struct page *page = alloc_pages(gfp, pool->order);
+ 
+-		if (!page)
++		WRITE_ONCE(pool->light, !page && !gfpflags_allow_blocking(gfp));
++		if (!page) {
++			atomic_long_inc(&cohost_pool_short);
+ 			return false;
++		}
+ 		if (!cohost_pool_put(pool, page, false)) {
+ 			__free_pages(page, pool->order);
+ 			break;
+@@ -398,9 +437,14 @@ static void cohost_pool_refill(struct work_struct *w)
+ {
+ 	static long nap;
+ 	int had = READ_ONCE(cohost_entries.free) + READ_ONCE(cohost_tlses.free);
+-	bool entries = cohost_pool_fill(&cohost_entries);
+-
+-	if (cohost_pool_fill(&cohost_tlses) && entries)
++	bool entries, tlses;
++
++	/* one work, it never runs twice at a time */
++	WRITE_ONCE(um_stall_pool, current);
++	entries = cohost_pool_fill(&cohost_entries);
++	tlses = cohost_pool_fill(&cohost_tlses);
++	WRITE_ONCE(um_stall_pool, NULL);
++	if (tlses && entries)
+ 		return;
+ 	/* each round makes kswapd run, too: with nothing to be had, not ten times a second */
+ 	if (READ_ONCE(cohost_entries.free) + READ_ONCE(cohost_tlses.free) > had)
+@@ -431,6 +475,14 @@ static int __init cohost_pool_init(void)
+ }
+ late_initcall_sync(cohost_pool_init);
+ 
++/* reads, no more: also on the watchdog's host thread */
++int cohost_pool_now(int *entries, int *tlses)
++{
++	*entries = READ_ONCE(cohost_entries.free);
++	*tlses = READ_ONCE(cohost_tlses.free);
++	return cohost_pool_want;
++}
++
+ /* pool: to look there first, or NULL. again: not the first try of this clone, which drained */
+ static struct page *cohost_alloc_stack(struct cohost_stack_pool *pool, unsigned int order,
+ 				       gfp_t extra, bool again)
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index b5ba949..c227adf 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -73,6 +73,7 @@
+ #include <linux/sort.h>
+ #include <linux/spinlock.h>
+ #include <linux/swap.h>
++#include <linux/um_stalls.h>
+ #include <linux/vmalloc.h>
+ #include <linux/vmstat.h>
+ #include <linux/workqueue.h>
+@@ -1384,6 +1385,8 @@ enum {
+ 	/* mm/: pages, but for the stalls and the major faults */
+ 	PROF_SCAN_KSWAPD, PROF_STEAL_KSWAPD, PROF_SCAN_DIRECT, PROF_STEAL_DIRECT,
+ 	PROF_REFAULT_FILE, PROF_REFAULT_ANON, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
++	PROF_POOL_SHORT, PROF_UM_STALLS,	/* + enum um_stall */
++	PROF_UM_STALLS_END = PROF_UM_STALLS + UM_STALLS - 1, PROF_COMPACT_STALLS,
+ #ifdef CONFIG_UML_DIRECT
+ 	PROF_DIRECT,			/* + enum um_direct_cnt */
+ 	PROF_DIRECT_END = PROF_DIRECT + UMD_CNTS - 1,
+@@ -1451,6 +1454,13 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_MAJFAULT] = prof_vm_event(PGMAJFAULT);
+ 	v[PROF_SWPIN] = prof_vm_event(PSWPIN);
+ 	v[PROF_SWPOUT] = prof_vm_event(PSWPOUT);
++	v[PROF_POOL_SHORT] = atomic_long_read(&cohost_pool_short);
++	for (i = 0; i < UM_STALLS; i++)
++		v[PROF_UM_STALLS + i] = atomic_long_read(&um_stalls[i]);
++	v[PROF_COMPACT_STALLS] = 0;
++#ifdef CONFIG_COMPACTION
++	v[PROF_COMPACT_STALLS] = prof_vm_event(COMPACTSTALL);
++#endif
+ #ifdef CONFIG_UML_DIRECT
+ 	for (i = 0; i < UMD_CNTS; i++)
+ 		v[PROF_DIRECT + i] = atomic_long_read(&um_direct_cnt[i]);
+@@ -1543,8 +1553,8 @@ static unsigned long prof_mb(unsigned long pages)
+ static void prof_put_mem(struct prof_text *t, const long *v)
+ {
+ 	unsigned long wmark[3] = { }, blocks[NR_PAGE_ORDERS] = { };
++	int i, want, entries, tlses;
+ 	struct zone *zone;
+-	int i;
+ 
+ 	for_each_populated_zone(zone) {
+ 		wmark[0] += min_wmark_pages(zone);
+@@ -1574,6 +1584,17 @@ static void prof_put_mem(struct prof_text *t, const long *v)
+ 	for (i = 4; i < NR_PAGE_ORDERS; i++)
+ 		if (!prof_item(t, " %d:%lu", i, blocks[i]))
+ 			break;
++	/*
++	 * The pools of thread stacks: now, of how many; refills that got no
++	 * memory; stalls that the refill made itself. Then how many of all the
++	 * stalls above were for two pages and more in one piece, and for 16;
++	 * compaction for such a piece is in none of them (um_compact=1).
++	 */
++	want = cohost_pool_now(&entries, &tlses);
++	prof_item(t, "; pools entry %d tls %d of %d short %ld stalled %ld", entries, tlses, want,
++		  v[PROF_POOL_SHORT], v[PROF_UM_STALLS + UM_STALL_POOL]);
++	prof_item(t, "; stalled for 2+ %ld 16+ %ld compact %ld", v[PROF_UM_STALLS + UM_STALL_RUN],
++		  v[PROF_UM_STALLS + UM_STALL_BIG], v[PROF_COMPACT_STALLS]);
+ }
+ 
+ /*
+diff --git a/include/linux/um_stalls.h b/include/linux/um_stalls.h
+new file mode 100644
+index 0000000..ce956f3
+--- /dev/null
++++ b/include/linux/um_stalls.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * What the tasks that had to reclaim memory themselves wanted it for, as a part
++ * of the event allocstall_*: single pages, or pages in one piece, of which
++ * there may be none with a lot of memory free. mm/vmscan.c counts, the line
++ * "cohost: profile mem" says it.
++ */
++#ifndef _LINUX_UM_STALLS_H
++#define _LINUX_UM_STALLS_H
++
++#include <linux/atomic.h>
++#include <linux/compiler.h>
++#include <linux/sched.h>
++
++enum um_stall {
++	UM_STALL_RUN,		/* for two pages or more in one piece */
++	UM_STALL_BIG,		/* of those: for UM_STALL_BIG_ORDER and more */
++	UM_STALL_POOL,		/* of all: by the refill of the pools of thread stacks */
++	UM_STALLS
++};
++#define UM_STALL_BIG_ORDER	4	/* 64 KiB, an entry stack */
++
++extern atomic_long_t um_stalls[UM_STALLS];
++extern struct task_struct *um_stall_pool;	/* who refills right now (kernel/cohost.c), or NULL */
++
++/* current reclaims, for a block of that order */
++static inline void um_stall_note(int order)
++{
++	if (order > 0)
++		atomic_long_inc(&um_stalls[UM_STALL_RUN]);
++	if (order >= UM_STALL_BIG_ORDER)
++		atomic_long_inc(&um_stalls[UM_STALL_BIG]);
++	if (READ_ONCE(um_stall_pool) == current)
++		atomic_long_inc(&um_stalls[UM_STALL_POOL]);
++}
++
++#endif
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 95418ae..a1e7f4d 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -14,6 +14,9 @@
+ 
+ #include <linux/mm.h>
+ #include <linux/um_direct.h>
++#ifdef CONFIG_UML
++#include <linux/um_stalls.h>
++#endif
+ #include <linux/sched/mm.h>
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+@@ -6450,6 +6453,11 @@ static void snapshot_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
+ 	target_lruvec->refaults[WORKINGSET_FILE] = refaults;
+ }
+ 
++#ifdef CONFIG_UML
++atomic_long_t um_stalls[UM_STALLS];	/* linux/um_stalls.h */
++struct task_struct *um_stall_pool;
++#endif
++
+ /*
+  * This is the main entry point to direct page reclaim.
+  *
+@@ -6476,8 +6484,12 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
+ retry:
+ 	delayacct_freepages_start();
+ 
+-	if (!cgroup_reclaim(sc))
++	if (!cgroup_reclaim(sc)) {
+ 		__count_zid_vm_events(ALLOCSTALL, sc->reclaim_idx, 1);
++#ifdef CONFIG_UML
++		um_stall_note(sc->order);
++#endif
++	}
+ 
+ 	do {
+ 		if (!sc->proactive)

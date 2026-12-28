@@ -170,7 +170,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeSlideOn(JNIE
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeSlides(JNIEnv* env, jclass) {
-    char buf[8192];  // 只有 ASCII；一行五六百字节
+    char buf[32768];  // 只有 ASCII；一行最长约 1.2 KB
     vmgfx_slides(buf, sizeof(buf));
     return env->NewStringUTF(buf);
 }

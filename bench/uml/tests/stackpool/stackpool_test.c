@@ -41,11 +41,45 @@ static unsigned char taken[PAGES];	/* order + 1 at the first page of a run, 0xff
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static int mem_short;			/* orders from this on fail; 0: none do */
 static int refill_short;		/* the refill's do, as if it came too late */
+static int need_reclaim;		/* the refill's do that do not reclaim; 2: those that do as well, and all of them count */
+static unsigned long lights, heavies;	/* the refill's: without reclaim, with; by order: the least and the most the pool had then */
+static int light_least[NR_PAGE_ORDERS], heavy_most[NR_PAGE_ORDERS], light_bad;
 static unsigned long mem_total = 4608UL << 8, mem_used, drains, no_retry_tries, zeroed_refills;
 
 unsigned long totalram_pages(void) { return mem_total; }
 void *page_address(struct page *p) { return arena + ((p - pages) << PAGE_SHIFT); }
 void drain_all_pages(void *zone) { might_sleep(); __atomic_add_fetch(&drains, 1, __ATOMIC_SEQ_CST); }
+
+/* only the refill's worker is here, or the boot */
+static void refill_seen(gfp_t gfp, unsigned int order)
+{
+	int free = READ_ONCE((order == COHOST_ENTRY_ORDER ? &cohost_entries : &cohost_tlses)->free);
+
+	if (gfp & __GFP_DIRECT_RECLAIM) {
+		__atomic_add_fetch(&heavies, 1, __ATOMIC_SEQ_CST);
+		heavy_most[order] = max(heavy_most[order], free);
+		if (need_reclaim)
+			um_stall_note(order);
+		if (gfp != (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN))
+			light_bad = 1;
+	} else {
+		__atomic_add_fetch(&lights, 1, __ATOMIC_SEQ_CST);
+		light_least[order] = min(light_least[order], free);
+		if (gfp != ((GFP_KERNEL & ~__GFP_DIRECT_RECLAIM) | __GFP_NORETRY | __GFP_NOWARN | __GFP_NOMEMALLOC))
+			light_bad = 1;
+	}
+}
+static void refill_seen_clear(void)
+{
+	int o;
+
+	for (o = 0; o < NR_PAGE_ORDERS; o++)
+		light_least[o] = 9999, heavy_most[o] = -1;
+	lights = heavies = light_bad = 0;
+	for (o = 0; o < UM_STALLS; o++)
+		um_stalls[o].v = 0;
+	cohost_pool_short.v = 0;
+}
 
 struct page *alloc_pages(gfp_t gfp, unsigned int order)
 {
@@ -58,6 +92,9 @@ struct page *alloc_pages(gfp_t gfp, unsigned int order)
 		__atomic_add_fetch(&no_retry_tries, 1, __ATOMIC_SEQ_CST);
 		if (gfp & __GFP_ZERO)
 			__atomic_add_fetch(&zeroed_refills, 1, __ATOMIC_SEQ_CST);
+		refill_seen(gfp, order);
+		if ((gfp & __GFP_DIRECT_RECLAIM) ? need_reclaim == 2 : need_reclaim)
+			return NULL;
 	}
 	pthread_mutex_lock(&mem_lock);
 	if ((!mem_short || order < (unsigned)mem_short) && !(refill_short && (gfp & __GFP_NORETRY)))
@@ -129,6 +166,18 @@ bool queue_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
 	}
 	pthread_mutex_unlock(&wq_lock);
 	return queued;
+}
+
+bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
+{
+	bool was;
+
+	pthread_mutex_lock(&wq_lock);
+	was = wq_work;
+	wq_work = w;
+	wq_at = jiffies + delay;
+	pthread_mutex_unlock(&wq_lock);
+	return was;
 }
 
 static struct signal_struct system_sig = { -900 }, app_sig = { 100 };
@@ -285,6 +334,7 @@ static void pool_empty(void)		/* as at a boot with other parameters */
 		}
 		p->low = 0;
 		p->taken.v = p->missed.v = 0;
+		p->light = false;
 	}
 	cohost_pool_want = 0;
 	cohost_tlses.order = 0;
@@ -496,6 +546,75 @@ int main(void)
 	mem_short = 0;
 	OK(!mem_used, "%lu pages lost by clones that failed", mem_used);
 	printf("ok: 3 s and no more, a kill ends it at once, one drain\n");
+
+	/* 5a. the refill leaves reclaim to kswapd as long as there is half, and then does it at once */
+	cohost_clone_wait_ms = 0;
+	for (i = 0; i < 3; i++) {	/* small runs are there for the asking; they are not; they are not, and cohost_pool_reclaim=1 */
+		static struct cohost_child *many[400];
+		int most = i ? 400 : 100;
+
+		pool_empty();
+		cohost_pool_reclaim = i == 2;
+		cohost_entry_pool = 256;
+		cohost_pool_init();
+		refill_seen_clear();
+		current = &app;
+		if (i) {	/* the naps grow to a second */
+			need_reclaim = 1;
+			for (n = 0; n < 70; n++)
+				many[n] = new_thread(&err);
+			sleep_ms(3000);
+		} else
+			n = 0;
+		if (i == 1)	/* one nap is just beginning */
+			for (unsigned long was = lights; lights < was + 2; )
+				usleep(200);
+		OK(i != 1 || (!heavies && !um_stalls[UM_STALL_POOL].v && lights > 2 && lights <= 2 * 32 && cohost_entries.free == 256 - 70 && cohost_pool_short.v == (long)lights),
+		   "with %d of 256 and no memory without reclaim: %lu tries with it, %lu without, %ld in vain", cohost_entries.free, heavies, lights, cohost_pool_short.v);
+		for (; n < most; n++) {
+			many[n] = new_thread(&err);
+			usleep(READ_ONCE(cohost_entries.free) < 80 ? 1000 : 50);	/* a busy computer may keep the worker waiting */
+		}
+		OK(!light_bad, "round %d: the refill asks with other flags", i);
+		OK(!cohost_entries.missed.v && !cohost_tlses.missed.v, "round %d: an app that wants %d found the pools at their end %d and %d times", i, most, cohost_entries.missed.v, cohost_tlses.missed.v);
+		if (i == 0)
+			OK(lights && !heavies, "with memory %lu tries of the refill reclaim, %lu do not", heavies, lights);
+		if (i == 1)
+			OK(heavies && heavy_most[4] == 127 && heavy_most[3] == 127 && light_least[4] > 100 && light_least[3] > 100,
+			   "it reclaims with %d and %d in the pools at most; without it goes on down to %d and %d", heavy_most[4], heavy_most[3], light_least[4], light_least[3]);
+		if (i == 2)
+			OK(heavies && !lights && heavy_most[4] == 255, "cohost_pool_reclaim=1: %lu tries without", lights);
+		OK(um_stalls[UM_STALL_POOL].v == (i ? (long)heavies : 0) && um_stalls[UM_STALL_RUN].v == um_stalls[UM_STALL_POOL].v &&
+		   (!i || (um_stalls[UM_STALL_BIG].v > 0 && um_stalls[UM_STALL_BIG].v < um_stalls[UM_STALL_RUN].v)),
+		   "%lu tries that reclaimed, counted: pool %ld, runs %ld, big %ld", heavies, um_stalls[UM_STALL_POOL].v, um_stalls[UM_STALL_RUN].v, um_stalls[UM_STALL_BIG].v);
+		if (i == 1) {	/* nor is there any with it: naps, however many threads come and go */
+			struct cohost_child *back;
+
+			need_reclaim = 2;
+			OK((back = new_thread(&err)), "no thread: %d", err);
+			sleep_ms(3000);
+			heavies = 0;
+			for (n = 0; n < 200; n++) {
+				reap(back);
+				back = new_thread(&err);
+				usleep(1000);
+			}
+			OK(heavies <= 2 * 10, "%lu tries to reclaim while 200 threads come and go in 2 s", heavies);
+			reap(back);
+		}
+		need_reclaim = 0;
+		/* once the refill is done its worker may be anybody's; a single page is not a run */
+		wq_flush();
+		current = &first_task;
+		refill_seen_clear();
+		um_stall_note(0);
+		OK(!um_stalls[UM_STALL_POOL].v && !um_stalls[UM_STALL_RUN].v, "a stall of another work counts as the pool's, or one page as a run");
+		for (n = 0; n < most; n++)
+			reap(many[n]);
+		check_balance("after reclaim only below half");
+	}
+	cohost_pool_reclaim = false;
+	printf("ok: no reclaim for the pools down to half, then at once; cohost_pool_reclaim=1: always\n");
 
 	/* 5b. many in a row, threads and forks, for want of memory and of host threads: 3 s once, not each time */
 	cohost_clone_wait_ms = 3000;

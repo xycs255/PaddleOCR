@@ -26,6 +26,12 @@ final class GuestWifi {
     /** 在虚拟机里以 root 跑一段脚本（{@link GuestShell#raw} 过的） */
     GuestShell.Res run(String script, long ms) throws IOException;
 
+    /** 连上以后到点再看的那几眼，没人等着：让着别的跑。{@link #easy} 是 false 就和 run 一样 */
+    GuestShell.Res low(String script, long ms) throws IOException;
+
+    /** 「自动脚本让路」开着：到点看的让着别的跑，等「能上网」时也少看几遍 */
+    boolean easy();
+
     /** 往控制台敲一行：上面那条路不通时用 */
     void send(String line);
 
@@ -80,6 +86,8 @@ final class GuestWifi {
   static final long EVERY = 600_000;
   /** 设置页开着时最多隔这么久看一眼 */
   private static final long PEEK = 20_000;
+  /** 等安卓确认「能上网」：隔这么久轻看一眼，一共和以前那五遍差不多久 */
+  private static final long[] CONFIRM = {3000, 6000, 12_000};
 
   private final Io io;
   private final WifiSet set;
@@ -150,6 +158,10 @@ final class GuestWifi {
   /** 连着的时候隔一阵看的：不起 cmd、dumpsys */
   static final String GLANCE = "a=$(ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p' | head -n 1)\n[ -n \"$a\" ] && echo \"addr.wlan0=$a\"\n"
       + "echo \"dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1)\"\nexit 0";
+
+  /** 等它确认能上网时看的：只问一句还连着没有、确认了没有。Capabilities 前面有空格，别认成同一行里的 NetworkCapabilities */
+  static final String STATUS = "s=$(timeout 8 cmd wifi status 2>/dev/null)\ncase \"$s\" in *'Wifi is connected'*) echo up=1;; esac\n"
+      + "case \"$s\" in *' Capabilities: '*) c=${s#*' Capabilities: '}; echo \"caps=${c%%[!A-Z0-9_&]*}\";; esac\nexit 0";
 
   static final class Look {
     final List<String> ifs = new ArrayList<>();
@@ -252,18 +264,19 @@ final class GuestWifi {
       }
       if (moved && state == State.OK) after(true);
       else if (moved || asked || now >= next) {
+        boolean low = !asked;  // 设置页开着的，有人在等
         asked = false;
-        if (state != State.OK) still();
-        else if (now < next || i >= LATER.length ? !glance() : true) back();
+        if (state != State.OK) still(low);
+        else if (now < next || i >= LATER.length ? !glance(low) : true) back(low);
         if (now >= next) next = ++i < LATER.length ? from + LATER[i] : io.now() + EVERY;
       } else io.nap(Math.min(next, at != 0 ? at + SETTLE : next) - now);
     }
   }
 
   /** 轻看一眼：看不清的算没连着，后面会仔细看 */
-  private boolean glance() throws InterruptedException {
+  private boolean glance(boolean low) throws InterruptedException {
     try {
-      Look l = Look.of(io.run(GLANCE, CMD).outText());
+      Look l = Look.of((low ? io.low(GLANCE, CMD) : io.run(GLANCE, CMD)).outText());
       lastAt = io.now();
       if (!l.good()) return false;
       if (owed && !l.vpn()) after(false);
@@ -274,8 +287,8 @@ final class GuestWifi {
   }
 
   /** 现在没连着，而且说好了不去动它：看看你是不是打开了、它自己是不是好了 */
-  private void still() throws InterruptedException {
-    Look l = look();
+  private void still(boolean low) throws InterruptedException {
+    Look l = look(low);
     if (l == null || !io.alive()) return;
     if (l.good()) {
       if (done()) after(false);
@@ -298,9 +311,13 @@ final class GuestWifi {
   }
 
   private Look look() {
+    return look(false);
+  }
+
+  private Look look(boolean low) {
     for (int i = 0; i < 2 && io.alive(); i++) {
       try {
-        Look l = Look.of(io.run(LOOK, CMD).outText());
+        Look l = Look.of((low ? io.low(LOOK, CMD) : io.run(LOOK, CMD)).outText());
         lastAt = io.now();
         if (!l.ifs.isEmpty()) return last = l;
       } catch (IOException ignored) {
@@ -468,8 +485,8 @@ final class GuestWifi {
   }
 
   /** 后来断了（系统自己断的）：再连一次。用户关的不管；还连不上就换以太网 */
-  private void back() throws InterruptedException {
-    Look l = look();
+  private void back(boolean low) throws InterruptedException {
+    Look l = look(low);
     if (l == null || l.good() || !io.alive()) return;
     State off = userOff(l);
     if (off != null || l.wired()) {
@@ -484,10 +501,10 @@ final class GuestWifi {
   /** 连上以后：按流量计费的标记对不对；安卓认定「没有互联网」的，让它留着。fix = 看到断了就再连（手机刚换过网络） */
   private void after(boolean fix) throws InterruptedException {
     if (state != State.OK || !io.alive()) return;
-    Look l = look();
+    Look l = look(true);
     if (l == null) return;
     if (!l.good()) {
-      if (fix) back();
+      if (fix) back(true);
       return;
     }
     boolean want = metered();
@@ -502,7 +519,8 @@ final class GuestWifi {
       Boolean m = l == null || !l.good() ? null : l.metered();
       io.note(TAG + (m == null || m != want ? "按流量计费的标记没改成" : want ? "手机在用流量，虚拟机里也标成按流量计费" : "虚拟机里标成不按流量计费"));
     }
-    for (int i = 0; i < 5 && io.alive() && l != null && l.good() && !l.valid(); i++) {
+    if (io.easy()) l = confirm(l);
+    else for (int i = 0; i < 5 && io.alive() && l != null && l.good() && !l.valid(); i++) {
       io.nap(POLL);
       l = look();
     }
@@ -517,6 +535,26 @@ final class GuestWifi {
       say = "" + e.getMessage();
     }
     io.note(TAG + "安卓说它没有互联网（多半是检测地址连不上）；" + (say.contains("keep=ok") ? "已经让它留着这个网络" : "没能让它留着这个网络：" + (say.isEmpty() ? "没有回答" : say)));
+  }
+
+  /** 等安卓确认能上网：中间只问一句，说断了、没问成的才完整看；一直没确认，动手以前再完整看一遍。返回 null = 不用做什么了 */
+  private Look confirm(Look l) throws InterruptedException {
+    boolean light = false;
+    for (int i = 0; i < CONFIRM.length && l != null && l.good() && !l.valid(); i++) {
+      io.nap(CONFIRM[i]);
+      if (!io.alive()) return null;
+      String s = "";
+      try {
+        s = io.low(STATUS, CMD).outText();
+      } catch (IOException ignored) {
+        // 下面完整看一遍
+      }
+      Look q = Look.of(s);
+      light = !q.get("up").isEmpty();
+      if (!light) l = look(true);
+      else if (q.valid()) return null;
+    }
+    return light ? look(true) : l;
   }
 
   // ---- 给自检、界面 ----

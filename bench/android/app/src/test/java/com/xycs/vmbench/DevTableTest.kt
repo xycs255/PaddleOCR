@@ -193,7 +193,7 @@ class DevTableTest {
     part(null, MemGive.PREF, VmEngine.LEAN_PREF, CrashWatch.PREF)
     part(DevPart.Accel, CommonTune.PREF, MakerBoost.PREF, MakerBoost.STOCK_PREF, VmEngine.QUEUES_PREF, "topShare", "schedClock")
     part(DevPart.Memory, MemFlow.CACHE_PREF, MemFlow.TRIM_PREF, MemAuto.PREF)
-    part(DevPart.Graphics, GuestRefresh.PIN_PREF, GuestRefresh.ADOPT_PREF, GuestRefresh.HOLD_PREF, SlideWatch.WAIT_PREF, VmEngine.LATE_PREF)
+    part(DevPart.Graphics, GuestRefresh.PIN_PREF, GuestRefresh.ADOPT_PREF, GuestRefresh.HOLD_PREF, SlideWatch.WAIT_PREF, VmEngine.LATE_PREF, VmEngine.AUTO_PREF)
     part(DevPart.Boot, VmEngine.NO_STOPS_PREF)
     // → 同址加速
     part(DevPart.Accel, *RunMode.ACCEL.map { it.pref }.toTypedArray(), "each")

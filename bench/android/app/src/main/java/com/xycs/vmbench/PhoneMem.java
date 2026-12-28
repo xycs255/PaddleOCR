@@ -9,18 +9,27 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
- * 手机还剩多少内存、虚拟机占了多少，一行字：{@link HostWatch} 每分钟和系统提醒收内存时写进日志。
+ * 手机还剩多少内存、虚拟机要走了多少、这一段从手机的存储或压缩交换读回来几次，一行字：{@link HostWatch} 每分钟和系统提醒收内存时写进日志。
  *
  * <p>App 被杀的时候什么都来不及写，只有事先记下的能说明是不是内存不够。
  */
 class PhoneMem {
-  /** 虚拟机的内存是主进程里的一个 memfd（内核补丁 0001），名字是这个。它现在占着多少页就是虚拟机真的要走了多少 */
+  /**
+   * 虚拟机的内存是主进程里的一个 memfd（内核补丁 0001），名字是这个。它的文件块数是虚拟机要走了多少，不是现在占着手机多少：
+   * 手机把其中的页压进交换区时块数不减（mm/shmem.c 只加 swapped）。进程的 VmSwap 也不含共享内存，压走了多少哪里都看不到，
+   * 能看的是它回头读了几次（{@link #majflt}）。
+   */
   private static final String MEMFD = "uml-physmem";
 
   private final File proc;
   private final int vmPid;
   /** 找到过就不再找 */
   private String fd;
+  /** 两行之间不到这么多毫秒就不数读盘缺页：系统提醒收内存的行会插进来，几秒里的次数看不出什么 */
+  static final long FAULT_MS = 20_000;
+  /** 上次数读盘缺页时主进程的样子、那是什么时候；null = 还没数过 */
+  private HostProcs.Stat was;
+  private long wasAt;
 
   PhoneMem(int vmPid) {
     this(new File("/proc"), vmPid);
@@ -31,7 +40,7 @@ class PhoneMem {
     this.vmPid = vmPid;
   }
 
-  /** 这个文件现在占着的字节、一共多大；单元测试会换掉 */
+  /** 这个文件要走了的字节（含被压走的）、一共多大；单元测试会换掉 */
   long[] sizes(String path) throws Exception {
     StructStat s = Os.stat(path);
     return new long[] {s.st_blocks * 512, s.st_size};
@@ -41,7 +50,7 @@ class PhoneMem {
     return Os.readlink(path);
   }
 
-  /** {占着, 一共}，字节；读不到是 null */
+  /** {要走了, 一共}，字节；读不到是 null */
   private long[] vm() {
     if (vmPid <= 0) return null;
     String dir = proc + "/" + vmPid + "/fd";
@@ -65,7 +74,7 @@ class PhoneMem {
     return null;
   }
 
-  /** 虚拟机现在占着多少 MB；读不到是 -1 */
+  /** 虚拟机要走了多少 MB，被手机压走的也算在里面；读不到是 -1 */
   long heldMb() {
     long[] v = vm();
     return v == null ? -1 : v[0] >> 20;
@@ -83,7 +92,20 @@ class PhoneMem {
     }
   }
 
-  private String read(String path) {
+  /**
+   * 这个进程从起来到现在的读盘缺页（要从存储或压缩交换读回来的；/proc/PID/stat 第 12 项）；读不到是 -1。只读一个小文件。
+   * 同址模式下客户机的活在借用进程里，它们自己的缺页不在主进程的数里：主进程的数是下限。
+   */
+  static long majflt(File proc, int pid) {
+    HostProcs.Stat s = stat(proc, pid);
+    return s == null ? -1 : s.majflt;
+  }
+
+  private static HostProcs.Stat stat(File proc, int pid) {
+    return pid <= 0 ? null : HostProcs.parseStat(read(proc + "/" + pid + "/stat"));
+  }
+
+  private static String read(String path) {
     try (FileInputStream in = new FileInputStream(path)) {
       byte[] b = new byte[8192];
       int n = in.read(b);
@@ -102,15 +124,33 @@ class PhoneMem {
     }
   }
 
+  /** 单调钟，毫秒；单元测试会换掉 */
+  long now() {
+    return System.nanoTime() / 1_000_000;
+  }
+
+  /** 从上次数到这次，虚拟机主进程多了几次读盘缺页。头一次、进程换了没得比，不写；{@link LogDigest.Mem} 认这一句 */
+  private String faults() {
+    HostProcs.Stat s = stat(proc, vmPid);
+    if (s == null) return was == null ? "" : "；读盘缺页 读不到";
+    long at = now(), ms = at - wasAt;
+    boolean same = was != null && was.start == s.start;
+    if (same && ms < FAULT_MS) return "";
+    long n = same ? Math.max(0, s.majflt - was.majflt) : 0;
+    was = s;
+    wasAt = at;
+    return same ? String.format(Locale.ROOT, "；%s%d 次（%d 秒，每秒 %d）", LogDigest.FAULTS, n, Math.round(ms / 1000.0), Math.round(n * 1000.0 / ms)) : "";
+  }
+
   /** importance 是 App 进程现在的重要性。不抛异常 */
   String line(int importance) {
     String m = read(proc + "/meminfo");
     StringBuilder b = new StringBuilder("可用 ").append(mb(m, "MemAvailable")).append(" MB / 共 ").append(mb(m, "MemTotal")).append(" MB，交换区剩 ")
         .append(mb(m, "SwapFree")).append(" / ").append(mb(m, "SwapTotal")).append(" MB；");
     long[] v = vm();
-    if (v != null) b.append(String.format(Locale.ROOT, "虚拟机占 %d MB（给了 %d MB）", v[0] >> 20, v[1] >> 20));
+    if (v != null) b.append(String.format(Locale.ROOT, "虚拟机要走了 %d MB（给了 %d MB，被手机压走的也算）", v[0] >> 20, v[1] >> 20));
     else b.append("虚拟机主进程占 ").append(mb(read(proc + "/" + vmPid + "/status"), "VmRSS")).append(" MB");
-    return b.append("；App ").append(importance == 100 ? "在前台" : importance == 125 ? "在后台，有前台服务" : "重要性 " + importance).toString();
+    return b.append(faults()).append("；App ").append(importance == 100 ? "在前台" : importance == 125 ? "在后台，有前台服务" : "重要性 " + importance).toString();
   }
 
   /** onLowMemory：手机发给所有应用的一句，不是 onTrimMemory 的哪个级别，也没说轮到谁 */

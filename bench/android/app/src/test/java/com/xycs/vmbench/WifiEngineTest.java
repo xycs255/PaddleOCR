@@ -152,25 +152,56 @@ public class WifiEngineTest {
 
   /** 断开三秒后存一段系统日志：遮过名字，进完整日志；没到桌面的、下次开机以后的都不要 */
   @Test public void aDropKeepsABitOfTheLog() throws Exception {
+    String log = drop();
+    assertTrue(log, log.contains("自动脚本：记网络断开，到桌面后 ") && log.contains("CPU 30 毫秒"));
+    assertTrue(log, log.contains("自动脚本：到桌面 60 秒里一共 ") && log.contains("记网络断开 1 次 30"));
+    assertTrue("连的那几步也记账", log.contains("自动脚本：连 Wi-Fi，到桌面后 "));
+    int low = 0;
+    for (String[] x : ran) {
+      boolean bg = x[1].contains(GuestShell.GROUP);
+      if (bg) low++;
+      assertEquals(x[0], x[0].startsWith("logcat "), bg);  // 假的虚拟机里 Wi-Fi 一直没连上，没有「复看」
+    }
+    assertEquals(1, low);
+  }
+
+  /** 关了「自动脚本让路」：送进去的和以前一字不差，日志里也没有账 */
+  @Test public void withTheSwitchOffNothingChanges() throws Exception {
+    store.prefs().edit().putBoolean(VmEngine.AUTO_PREF, false).commit();
+    String log = drop();
+    assertFalse(log, log.contains("自动脚本："));
+    assertTrue(ran.size() > 1);
+    for (String[] x : ran) assertEquals(GuestShell.GO_SH, x[1]);
+    File in = new File(lib, "typed");
+    String typed = in.exists() ? new String(Files.readAllBytes(in.toPath()), StandardCharsets.UTF_8) : "";
+    assertTrue(typed, typed.contains("/go.sh") && !typed.contains("cpuctl"));
+  }
+
+  /** 送进虚拟机的 {cmd, go.sh} */
+  private final List<String[]> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+
+  /** 开机、到桌面、断一次、过 60 秒、关机；返回日志 */
+  private String drop() throws Exception {
     File lib = this.lib, f = new File(c.logs(), WifiDrops.FILE);
-    kernelIs("echo 'um_wifi: disconnected, reason 3, by init/1'\necho sys.boot_completed=1\nwhile [ ! -f " + lib + "/drop ]; do sleep 0.05; done\necho 'um_wifi: disconnected, reason 3, by kworker/u16:3/77'\n"
+    kernelIs("exec 3<&0; cat <&3 >" + lib + "/typed 2>/dev/null &\necho 'um_wifi: disconnected, reason 3, by init/1'\necho sys.boot_completed=1\nwhile [ ! -f " + lib + "/drop ]; do sleep 0.05; done\necho 'um_wifi: disconnected, reason 3, by kworker/u16:3/77'\n"
         + "while [ ! -f " + lib + "/go ]; do sleep 0.05; done\nexit 0");
     new File(lib, "drop").delete();
+    String log;
     e.start(c);
     until("到桌面", () -> e.booted());
     java.util.concurrent.atomic.AtomicBoolean end = new java.util.concurrent.atomic.AtomicBoolean();
-    List<String> cmds = java.util.Collections.synchronizedList(new ArrayList<>());
     Thread guest = new Thread(() -> {  // 虚拟机那一头：看到脚本就当跑完了
       while (!end.get()) {
         File[] ds = new File(e.shareDir(), ".run").listFiles();
         if (ds != null) for (File d : ds) try {
-          File cmd = new File(d, "cmd"), rc = new File(d, "rc");
-          if (rc.exists() || !new File(d, "go.sh").exists()) continue;
+          File cmd = new File(d, "cmd"), rc = new File(d, "rc"), go = new File(d, "go.sh");
+          if (rc.exists() || !go.exists()) continue;
           Thread.sleep(20);
-          String s = new String(Files.readAllBytes(cmd.toPath()), StandardCharsets.UTF_8);
-          cmds.add(s);
+          String s = new String(Files.readAllBytes(cmd.toPath()), StandardCharsets.UTF_8), g = new String(Files.readAllBytes(go.toPath()), StandardCharsets.UTF_8);
           Files.write(new File(d, "out").toPath(), (s.startsWith("logcat ") ? "wpa_supplicant: \"" + c.wifi.ssid + "\" gone" : "").getBytes(StandardCharsets.UTF_8));
+          if (g.contains("times")) Files.write(new File(d, "cpu").toPath(), "low=1\n0m00.01s 0m00.00s\n0m00.02s 0m00.00s\n".getBytes());
           Files.write(new File(d, "pid").toPath(), "9".getBytes());
+          ran.add(new String[] {s, g});
           Files.write(rc.toPath(), "0".getBytes());
         } catch (Exception x) {
           // 那次已经收拾掉了
@@ -192,10 +223,12 @@ public class WifiEngineTest {
       Thread.sleep(50);
       String t = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
       assertTrue(t, t.contains("wpa_supplicant: \"" + Identity.HIDDEN + "\" gone\n") && t.split("——").length == 3);
-      assertEquals("到桌面以前那次不存", 1, cmds.stream().filter(s -> s.startsWith("logcat ")).count());
+      assertEquals("到桌面以前那次不存", 1, ran.stream().filter(x -> x[0].startsWith("logcat ")).count());
+      shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(60));
       ByteArrayOutputStream o = new ByteArrayOutputStream();
       e.writeFullLog(c, o);
-      assertTrue(o.toString("UTF-8").contains("\n==Wi-Fi 断开时的系统日志==\n—— 约 "));
+      log = o.toString("UTF-8");
+      assertTrue(log.contains("\n==Wi-Fi 断开时的系统日志==\n—— 约 "));
     } finally {
       end.set(true);
       assertTrue(new File(lib, "go").createNewFile());
@@ -205,6 +238,7 @@ public class WifiEngineTest {
     kernelIs("exit 0");
     boot();
     assertFalse("上次开机的不留", f.exists());
+    return log;
   }
 
   /** 开着时改了联网方式、名字：说得出下次开机要换什么，撤销就回到这次开机用的；当场就改的（按流量计费）不算 */

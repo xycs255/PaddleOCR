@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
 import androidx.annotation.RequiresApi;
@@ -16,6 +17,11 @@ final class PhoneVsync {
   static final String PREF = "vsyncAlign", TITLE = "跟着手机的屏幕刷新", ARG = "vm.vsync=";
   private static final String LINE = "vinit: vsync patch ";
   static final long EVERY_MS = 1000;
+  /** 手指按下时问，离上次至少这么久 */
+  static final long TOUCH_MS = 200;
+  /** 问到的多半还是老的一档时，隔这么久再问，一回最多这么多次 */
+  static final long AGAIN_MS = 100;
+  static final int AGAIN = 5;
 
   /** 问到的节奏交到这：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒 */
   interface Got {
@@ -26,6 +32,11 @@ final class PhoneVsync {
   interface Screen {
     /** 等下一次 vsync，把节奏交给 g（可以不叫） */
     void ask(Got g);
+
+    /** 屏幕自己报的周期（纳秒），0 = 不知道。手机刚升刷新率时，{@link #ask} 问到的还会是老的 */
+    default long says() {
+      return 0;
+    }
   }
 
   /** 收的那头 */
@@ -42,6 +53,11 @@ final class PhoneVsync {
   private Handler handler;
   /** 加一就作废前面排着的、还没回来的 */
   private int turn;
+  /** 上次问、下次要问的时刻（uptimeMillis）；没排着是 MAX_VALUE */
+  private long askedAt, due = Long.MAX_VALUE;
+  /** 上次问到的周期，0 = 还没问到过；还能多问几次 */
+  private long last;
+  private int more;
 
   PhoneVsync(Screen screen, Out out) {
     this.screen = screen;
@@ -64,7 +80,31 @@ final class PhoneVsync {
 
   /** 刷新率变了、画面刚接上：马上报一次，不等下一秒 */
   synchronized void kick() {
-    if (th != null) next(0);
+    if (th == null) return;
+    more = AGAIN;
+    next(0);
+  }
+
+  /** 手指按下了：手机闲着时降过刷新率的话，这时正要升回去。刚问过就等满 {@link #TOUCH_MS} 再问，已经排着更早的就不用再排 */
+  synchronized void touch() {
+    if (th == null) return;
+    more = AGAIN;
+    long now = SystemClock.uptimeMillis(), at = Math.max(now, askedAt + TOUCH_MS);
+    if (due > at) next(at - now);
+  }
+
+  private static boolean differ(long a, long b) {
+    return a > 0 && b > 0 && Math.abs(a - b) > b / 50;
+  }
+
+  /** 问到了：和屏幕说的对不上，或者和上次的不一样，手机多半正在换，过一会儿再问；对上了就不再多问 */
+  private void heard(long period, long says) {
+    boolean moving = differ(period, says) || differ(period, last);
+    last = period;
+    if (!moving) more = 0;
+    if (more <= 0) return;
+    more--;
+    next(AGAIN_MS);
   }
 
   synchronized boolean on() {
@@ -78,22 +118,31 @@ final class PhoneVsync {
     th.quitSafely();
     th = null;
     handler = null;
+    last = 0;
+    more = 0;
+    due = Long.MAX_VALUE;
   }
 
   private synchronized void next(long ms) {
     final int t = ++turn;
+    due = SystemClock.uptimeMillis() + ms;
     handler.postDelayed(() -> run(t), ms);
   }
 
   private void run(int t) {
     boolean shown = out.shown();  // 不能拿着锁问：它要的锁，kick 的那边正拿着
     synchronized (this) {
-      if (t != turn || !shown) return;  // 接上时 kick 会再叫起来
+      if (t != turn) return;
+      due = Long.MAX_VALUE;
+      if (!shown) return;  // 接上时 kick 会再叫起来
+      askedAt = SystemClock.uptimeMillis();
       next(EVERY_MS);
     }
     screen.ask((deadline, period) -> {
+      long says = screen.says();
       synchronized (this) {
         if (th == null) return;
+        heard(period, says);
       }
       out.vsync(deadline, period);
     });
@@ -117,14 +166,23 @@ final class PhoneVsync {
   }
 
   static Screen phone(Context ctx) {
-    return g -> {
-      Display d = PhoneScreen.main(ctx);
-      float hz = d == null ? 0 : d.getRefreshRate();
-      if (!(hz >= 20 && hz <= 500)) return;
-      long p = Math.round(1e9 / hz);
-      Choreographer c = Choreographer.getInstance();
-      if (Build.VERSION.SDK_INT >= 33) Tiramisu.ask(c, p, g);
-      else c.postFrameCallback(t -> g.vsync(deadline(t, d.getAppVsyncOffsetNanos(), d.getPresentationDeadlineNanos(), p), p));
+    return new Screen() {
+      @Override
+      public long says() {
+        Display d = PhoneScreen.main(ctx);
+        float hz = d == null ? 0 : d.getRefreshRate();
+        return hz >= 20 && hz <= 500 ? Math.round(1e9 / hz) : 0;
+      }
+
+      @Override
+      public void ask(Got g) {
+        Display d = PhoneScreen.main(ctx);
+        long p = says();
+        if (d == null || p == 0) return;
+        Choreographer c = Choreographer.getInstance();
+        if (Build.VERSION.SDK_INT >= 33) Tiramisu.ask(c, p, g);
+        else c.postFrameCallback(t -> g.vsync(deadline(t, d.getAppVsyncOffsetNanos(), d.getPresentationDeadlineNanos(), p), p));
+      }
     };
   }
 

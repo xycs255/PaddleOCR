@@ -2,6 +2,7 @@ package com.xycs.vmbench;
 
 import android.os.SystemClock;
 import android.view.Display;
+import java.io.File;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -23,6 +24,21 @@ final class SlideWatch {
   /** 手指按着；上次离开的时刻（SystemClock.elapsedRealtime），0 = 还没碰过 */
   private static volatile boolean touching;
   private static volatile long upAt;
+
+  /** 手指按下时虚拟机主进程已经读盘缺页几次；-1 = 不知道。按下、取回都在 {@link #POOL} 的线程上读，不占界面线程 */
+  private static final class Press {
+    long faults = -1;
+  }
+
+  private static volatile Press press;
+
+  /** 「滑动时的渲染器」一行：至少隔这么久、一次开机最多几行；别人取过渲染器统计（取一次清零一次），这么久以内不动它 */
+  static final String STATS = "滑动时的渲染器：";
+  static final int STATS_EVERY_MS = 30_000, STATS_MOST = 10, STATS_AWAY_MS = 300_000;
+  private static volatile long takenAt;
+  private static long statsAt;
+  private static int statsN;
+  private static java.lang.ref.WeakReference<Object> statsBoot = new java.lang.ref.WeakReference<>(null);
 
   private static final ScheduledThreadPoolExecutor POOL = pool();
 
@@ -67,7 +83,12 @@ final class SlideWatch {
   /** 手指要按下了（事件送进虚拟机以前叫） */
   static void down(VmEngine e, Display d, boolean force) {
     touching = true;
-    if (VmGfx.canSlides()) VmGfx.slideOn(force || e.store.prefs().getBoolean(PREF, true) ? 1 : 0, mhz(d), e.guestVsyncHz());
+    e.phoneVsync.touch();
+    if (!VmGfx.canSlides()) return;
+    boolean on = force || e.store.prefs().getBoolean(PREF, true);
+    Press p = press = on ? new Press() : null;
+    if (on) POOL.execute(() -> p.faults = faults(e));
+    VmGfx.slideOn(on ? 1 : 0, mhz(d), e.guestVsyncHz());
   }
 
   /** 全抬起来了。手机可能一松手就降刷新率：惯性滑动快完的时候再看一眼 */
@@ -76,17 +97,73 @@ final class SlideWatch {
     touching = false;
     if (!VmGfx.canSlides()) return;
     POOL.schedule(() -> VmGfx.slideOn(-1, mhz(d), 0), 800, TimeUnit.MILLISECONDS);
-    POOL.schedule(() -> drain(e), SETTLE_MS, TimeUnit.MILLISECONDS);
+    Press p = press;
+    POOL.schedule(() -> drain(e, p), SETTLE_MS, TimeUnit.MILLISECONDS);
+  }
+
+  private static long faults(VmEngine e) {
+    HostProcs p = e.procs();
+    return p == null ? -1 : PhoneMem.majflt(new File("/proc"), p.vmPid);
+  }
+
+  /**
+   * 接在渲染器那一行后面的两个数：从按下到取回来，手机上虚拟机主进程多了几次读盘缺页；手机现在可用多少 MB。读不到的不写。
+   * 接着又滑时会有一小段算在两下里
+   */
+  static String host(long before, long now, long avail) {
+    return (before < 0 || now < before ? "" : " flt=" + (now - before)) + (avail < 0 ? "" : " avail=" + avail);
   }
 
   /** 滑完了的取回来 */
-  static synchronized void drain(VmEngine e) {
+  static void drain(VmEngine e) {
+    drain(e, null);
+  }
+
+  /** p 是哪一次按下的，null = 不知道。一般一次就取回那一下；积了好几下时只有最后一下能对上 */
+  private static synchronized void drain(VmEngine e, Press p) {
     String s = VmGfx.slides();
     if (s.isEmpty()) return;
-    for (String l : s.split("\n")) {
+    String[] all = s.split("\n");
+    for (int i = 0; i < all.length; i++) {
+      String l = i < all.length - 1 || p == null ? all[i] : all[i] + host(p.faults, faults(e), PhoneMem.availMb(new File("/proc")));
       e.logOnly(SlideLog.PREFIX + l);
       e.slideTest.got(l);
     }
-    e.sf.slid(s.split("\n").length);
+    e.sf.slid(all.length);
+    stats(e);
+  }
+
+  /** 别人要取渲染器统计了（测画面、远程实验室、自检） */
+  static void statsTaken() {
+    takenAt = Math.max(1, SystemClock.elapsedRealtime());
+  }
+
+  private static void stats(VmEngine e) {
+    long now = SystemClock.elapsedRealtime();
+    Object boot = e.thisBoot();
+    boolean first = boot == null || statsBoot.get() != boot;
+    if (first) statsN = 0;
+    if (boot == null || statsN >= STATS_MOST || !first && now - statsAt < STATS_EVERY_MS) return;
+    if (takenAt != 0 && now - takenAt < STATS_AWAY_MS || e.measuring() || e.slideTest.comparingNow()) return;
+    String l = statsLine(VmGfx.slideStats());
+    if (l.isEmpty()) return;
+    statsBoot = new java.lang.ref.WeakReference<>(boot);
+    statsAt = now;
+    statsN++;
+    e.logOnly(STATS + l + (first ? "（这一行从开机算起）" : ""));
+  }
+
+  /** vmgfx_stats 的一大段里只留：多少秒、往返几次多久、哪几个调用最多、每次合成对应几次往返。认不出来是空串 */
+  static String statsLine(String raw) {
+    int colon = raw.indexOf(" 秒：");
+    if (colon <= 0) return "";
+    StringBuilder b = new StringBuilder(raw.substring(0, colon)).append(" 秒");
+    int n = 0;
+    for (String p : raw.split("；"))
+      if (p.startsWith("往返 ") || p.startsWith("往返最多的调用") || p.startsWith("全部 pipe 往返")) {
+        b.append("；").append(p);
+        n++;
+      }
+    return n == 0 ? "" : b.toString();
   }
 }

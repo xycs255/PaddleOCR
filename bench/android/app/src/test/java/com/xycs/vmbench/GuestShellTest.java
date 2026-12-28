@@ -3,6 +3,7 @@ package com.xycs.vmbench;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -23,6 +24,7 @@ public class GuestShellTest {
   private volatile Object session = new Object();
   private boolean dead;
   private GuestShell sh;
+  private String shell = "sh";
 
   @Before public void setUp() throws Exception {
     base = Files.createTempDirectory("gsh").toFile();
@@ -32,7 +34,7 @@ public class GuestShellTest {
         if (dead) return;
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("/\\.run/([0-9a-f]{8})/go\\.sh").matcher(line);
         try {
-          if (m.find()) new ProcessBuilder("setsid", "sh", new File(base, ".run/" + m.group(1) + "/go.sh").getPath()).start();
+          if (m.find()) new ProcessBuilder("setsid", shell, new File(base, ".run/" + m.group(1) + "/go.sh").getPath()).start();
           else if (line.contains("kill -9")) new ProcessBuilder("sh", "-c", line.substring("su 0 sh -c '".length(), line.lastIndexOf('\''))).start().waitFor();
         } catch (Exception e) {
           throw new RuntimeException(e);
@@ -92,6 +94,8 @@ public class GuestShellTest {
     runConsoleLine("exit 1");
   }
 
+  private String lineGroup;
+
   private void runConsoleLine(String nsenter) throws Exception {
     File d = new File(base, ".run/0123abcd");
     d.mkdirs();
@@ -105,7 +109,7 @@ public class GuestShellTest {
       Files.write(x.toPath(), ("#!/bin/sh\n" + f[1] + "\n").getBytes(StandardCharsets.UTF_8));
       x.setExecutable(true);
     }
-    ProcessBuilder pb = new ProcessBuilder("sh", "-c", GuestShell.line("0123abcd").replace("/mnt/vmshare/.run", base.getPath() + "/.run"));
+    ProcessBuilder pb = new ProcessBuilder("sh", "-c", (lineGroup == null ? GuestShell.line("0123abcd") : GuestShell.line("0123abcd", lineGroup)).replace("/mnt/vmshare/.run", base.getPath() + "/.run"));
     pb.environment().put("PATH", bin.getPath() + ":" + System.getenv("PATH"));
     pb.start().waitFor();
     for (int i = 0; i < 200 && !new File(base, "mark").exists(); i++) Thread.sleep(20);
@@ -140,6 +144,121 @@ public class GuestShellTest {
     }
     Thread.sleep(700);
     assertFalse(mark.exists());
+  }
+
+  // ---- 自动脚本让路 ----
+
+  /** 手机上的 sh 是 mksh；机器上没有就只测 sh */
+  private static List<String> shells() {
+    List<String> l = new ArrayList<>(java.util.Arrays.asList("sh", "bash"));
+    if (new File("/usr/bin/mksh").exists()) l.add("mksh");
+    return l;
+  }
+
+  private GuestShell.Res how(String script, GuestShell.How how) throws Exception {
+    try (GuestShell.Task t = sh.open()) {
+      return t.exec(script, 10_000, null, how);
+    }
+  }
+
+  /** 平常的那一种：控制台那行、go.sh 和 v174 一字不差 */
+  @Test public void plainIsWordForWordAsBefore() throws Exception {
+    String go = "cd \"${0%/*}\" || exit 1\necho $$ >pid.tmp\nmv pid.tmp pid\n(. ./cmd) </dev/null >out 2>err\necho $? >rc.tmp\nmv rc.tmp rc\n";
+    assertEquals(go, GuestShell.go(GuestShell.How.PLAIN, "x"));
+    String line = "su 0 sh -c 'mkdir -p /mnt/vmshare; N=\"nsenter --mount=/proc/1/ns/mnt --\"; $N true || N=; setsid $N sh -c \"grep -q \\\" /mnt/vmshare hostfs \\\" /proc/mounts || mount -t hostfs none /mnt/vmshare; "
+        + "exec sh /mnt/vmshare/.run/0123abcd/go.sh 2>/dev/null\" </dev/null >/dev/null &'";
+    assertEquals(line, GuestShell.line("0123abcd"));
+    GuestShell.Res r = sh.run("cat ../*/go.sh; ls", 10_000);
+    assertEquals(go + "cmd\nerr\ngo.sh\nout\npid", r.outText());
+    assertEquals(-1, r.cpuMs);
+    r = how("true", GuestShell.How.COUNT);
+    for (String l : sent) assertFalse("只记账的也不换组", l.contains("cpuctl"));
+    assertTrue(r.cpuMs >= 0 && !r.low);
+  }
+
+  @Test public void lowJoinsTheBackgroundGroup() throws Exception {
+    File g = new File(base, "tasks");
+    sh.group = g.getPath();
+    for (String s : shells()) {
+      shell = s;
+      Files.write(g.toPath(), new byte[0]);
+      GuestShell.Res r = how("echo out; echo bad >&2; exit 7", GuestShell.How.LOW);
+      assertEquals(s, "7 out bad", r.rc + " " + r.outText() + " " + r.errText());
+      assertTrue(s, r.low);
+      assertEquals(s, "0\n", new String(Files.readAllBytes(g.toPath()), StandardCharsets.UTF_8));
+    }
+    String l = sent.get(sent.size() - 1);
+    assertTrue(l, l.startsWith("su 0 sh -c '{ echo 0 >" + g + " && _low=1; } 2>/dev/null; mkdir -p "));
+    assertTrue(GuestShell.line("0123abcd", GuestShell.GROUP).length() < 1000);
+  }
+
+  /** 没有那一组、写不进（目录；写的时候才出错的）：照样跑完，不多说一个字 */
+  @Test public void lowWithoutTheGroupStillRuns() throws Exception {
+    for (String s : shells()) for (String g : new String[] {base + "/none/tasks", base.getPath(), "/dev/full"}) {
+      shell = s;
+      sh.group = g;
+      GuestShell.Res r = how("echo out; exit 3", GuestShell.How.LOW);
+      assertEquals(s + g, "3 out ", r.rc + " " + r.outText() + " " + r.errText());
+      assertFalse(s + g, r.low);
+      assertTrue(s + g, r.cpuMs >= 0);
+      Process p = new ProcessBuilder(s, "-c", "{ echo 0 >" + g + " && _low=1; } 2>/dev/null; echo on").redirectErrorStream(true).start();
+      assertEquals("on\n", new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+    }
+  }
+
+  /** 控制台那一行带上换组以后，引号还是配对的 */
+  @Test public void theLowConsoleLineParses() throws Exception {
+    File g = new File(base, "tasks");
+    lineGroup = g.getPath();
+    runConsoleLine("exit 1");
+    assertEquals("0\n", new String(Files.readAllBytes(g.toPath()), StandardCharsets.UTF_8));
+  }
+
+  @Test public void theCpuOfTheScriptIsCounted() throws Exception {
+    for (String s : shells()) {
+      shell = s;
+      GuestShell.Res r = how("sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'", GuestShell.How.COUNT);
+      assertTrue(s + r.cpuMs, r.cpuMs >= 20 && r.cpuMs < 10_000);
+      // 记账的那个文件写不了：结果照样回来
+      r = how("mkdir cpu; exit 5", GuestShell.How.LOW);
+      assertEquals(s, 5, r.rc);
+      assertEquals(s, -1, r.cpuMs);
+    }
+    assertEquals(63_130, GuestShell.cpuMs("0m00.01s 0m00.02s\n1m02.10s 0m01.00s\n"));  // mksh
+    assertEquals(1_006, GuestShell.cpuMs("0m0.000000s 0m0.001000s\n0m1.000000s 0m0.005000s\n"));  // dash
+    for (String bad : new String[] {"", "low=1\n", "0m0.1s 0m0.1s\n", "user 0.1\nsys 0.2", "0m0,01s 0m0,01s\n0m0,01s 0m0,01s"}) assertEquals(bad, -1, GuestShell.cpuMs(bad));
+  }
+
+  /** 让着跑的等得久一半：等它开始、等它做完都是 */
+  @Test public void lowGetsMoreTime() throws Exception {
+    sh.group = base + "/none";
+    try (GuestShell.Task t = sh.open()) {
+      assertEquals(0, t.exec("sleep 1.1", 1000, null, GuestShell.How.LOW).rc);
+      t.exec("sleep 1.1", 1000, null, GuestShell.How.COUNT);
+      fail();
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("已停止"));
+    }
+  }
+
+  @Test public void theBill() {
+    GuestShell.Bill b = new GuestShell.Bill();
+    assertNull(b.total());
+    GuestShell.Res r = new GuestShell.Res(0, new byte[0], new byte[0]);
+    r.cpuMs = 40;
+    r.low = true;
+    assertEquals("自动脚本：复看 Wi-Fi，到桌面后 12.1 秒，用时 0.6 秒，CPU 40 毫秒", b.add("复看 Wi-Fi", 12_100, 600, r, true));
+    r.low = false;
+    assertTrue(b.add("复看 Wi-Fi", 0, 0, r, true).endsWith("CPU 40 毫秒，没能放进后台组"));
+    assertTrue(b.add("连 Wi-Fi", 0, 0, r, false).endsWith("CPU 40 毫秒"));
+    r.cpuMs = -1;
+    assertTrue(b.add("连 Wi-Fi", 0, 0, r, false).endsWith("CPU 没读到"));
+    assertTrue(b.add("连 Wi-Fi", 0, 0, null, true).endsWith("没做完"));
+    String t = b.total();
+    assertTrue(t, t.startsWith("自动脚本：到桌面 60 秒里一共 5 次，CPU 120 毫秒（复看 Wi-Fi 2 次 80、连 Wi-Fi 3 次 40），其中 2 次没读到。这是下限"));
+    assertFalse("不能被当成出错行", VmEngine.ERR_LINE.matcher(t).find());
+    b.begin();
+    assertNull(b.total());
   }
 
   @Test public void vmStoppedFailsPending() throws Exception {

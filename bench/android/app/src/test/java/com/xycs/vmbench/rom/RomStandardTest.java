@@ -123,7 +123,7 @@ public class RomStandardTest {
         + "<component-override package=\"com.flyme.auto.launcherflow\"><component class=\"com.flyme.auto.launcherflow.LauncherFlowService\" enabled=\"false\"/></component-override></config>\n";
     assertEquals("vmrom 1\nlayout standard\n" + props + off + "end\n", s.plan(false));
     String boot = s.plan(true).substring(("vmrom 1\nlayout standard\n" + props).length());
-    assertTrue(boot, boot.startsWith("prop ro.radio.noril=true\n" + off));
+    assertTrue(boot, boot.startsWith("prop ro.radio.noril=true\nprop log.tag.CompositionEngine=W\n" + off));
     boot = boot.substring(boot.indexOf(off) + off.length());
     assertTrue(boot, boot.startsWith("file /product/etc/sysconfig/com.vm.boot.xml <config><component-override package=\"com.mediatek.omacp\">") && boot.endsWith("</config>\nend\n") && boot.split("\n").length == 2);
     assertTrue(s.plan(false, true).contains("\nprop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\n"));
