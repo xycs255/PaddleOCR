@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,9 +50,10 @@ static VkQueue queue;
 #define NEXT(n) ((PFN_vk##n)(gdpa ? gdpa(dev, "vk" #n) : NULL))
 #define NEXT_I(n) ((PFN_vk##n)gipa(inst, "vk" #n))
 
-/* 第三个 lavapipe 认得但在没有 /dev/udmabuf 的机器上不报，线性图照样能导入 */
-static const char *const extra[] = { "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_EXT_image_drm_format_modifier" };
-#define NEXTRA (fault("nomodifier") ? 2u : 3u)
+/* 最后一个 lavapipe 认得但在没有 /dev/udmabuf 的机器上不报，线性图照样能导入 */
+static const char *const extra[] = { "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_AMD_buffer_marker", "VK_EXT_image_drm_format_modifier" };
+enum { ALL_EXTRA = sizeof(extra) / sizeof(*extra) };
+#define NEXTRA (fault("nomodifier") ? ALL_EXTRA - 1u : ALL_EXTRA + 0u)
 
 static VkResult VKAPI_CALL f_EnumerateDeviceExtensionProperties(VkPhysicalDevice p, const char *l, uint32_t *n, VkExtensionProperties *e)
 {
@@ -80,10 +82,13 @@ static VkResult VKAPI_CALL f_CreateDevice(VkPhysicalDevice p, const VkDeviceCrea
 	VkDeviceCreateInfo c = *ci;
 	VkResult r;
 	c.enabledExtensionCount = 0;
-	for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
-		if (strcmp(ci->ppEnabledExtensionNames[i], extra[0]) && strcmp(ci->ppEnabledExtensionNames[i], extra[1]) &&
-		    strcmp(ci->ppEnabledExtensionNames[i], extra[2]))
+	for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+		unsigned k = 0;
+		while (k < ALL_EXTRA && strcmp(ci->ppEnabledExtensionNames[i], extra[k]))
+			k++;
+		if (k == ALL_EXTRA)
 			on[c.enabledExtensionCount++] = ci->ppEnabledExtensionNames[i];
+	}
 	c.ppEnabledExtensionNames = on;
 	if (fault("nodevice"))
 		return VK_ERROR_INITIALIZATION_FAILED;
@@ -148,7 +153,7 @@ static VkRenderPassBeginInfo rp_now; /* 正在画的通道，后面借它再开�
 static VkRect2D in_layer; /* 正在画一张矮的离屏图：它的范围 */
 /* 哪些图是线性的、每个 framebuffer 多大：日志里要说 */
 static struct { VkImage i; int linear; } imgs[64];
-static struct { VkImageView v; int linear; } views[64];
+static struct { VkImageView v; VkImage i; int linear; } views[64];
 static struct { VkFramebuffer f; uint32_t w, h; int linear; } fbs[64];
 static unsigned nimgs, nviews, nfbs;
 /* 从最新的往回找：句柄会重复用 */
@@ -200,10 +205,147 @@ static unsigned nbufs;
 static uint32_t *grab, grab_w, grab_h;
 /* 第一次画之前内存里的样子（没人写的地方就还是它） */
 static uint32_t *before;
+/* texels.h 的「大半屏坏」：每 7 次提交有一次，屏幕那张图的上面那一块（1440 行）变成 0。只在 TU_DEBUG 里有 gmem 时：
+     bigwrote = 就这样了，重画才好；biglate = 40 毫秒以后自己好；bigcache = 刷 CPU 缓存才好（刷到哪好到哪）；
+     bigevict = 同 bigcache，另外测试自己抄整张图也会好（十几 MB，把 CPU 缓存里旧的挤掉了）；bigidle = 等到设备空了才好；
+     bigmap = GPU 抄出来是好的，CPU 一直看着坏；bigflush = GPU 一抄，CPU 看着也好了；bigbare = 只有没写标记的那些提交坏；
+     bigpics = 同 bigwrote，坏的那一帧字形图也传错了；bighang = 同 bigwrote，坏了以后一等设备空就卡死；bigcut = 尾标记也没到；bigdraw = 第 7 次以后每次都坏；bigonce = 只有头一个进程的头一次；
+     bigearly = 没画完就说画完了；bigref = 图是对的，底稿被改了（每 7 次）；bigtail = 图是对的，尾标记没到；bigsys = 同 bigwrote，分不分块都坏 */
+static int big(const char *f) { return fault(f) && tu("rplog") && (tu("gmem") || !strcmp(f, "bigsys")); }
+static int any_big(void)
+{
+	static const char *const all[] = { "bigwrote", "biglate", "bigcache", "bigidle", "bigmap", "bigcut", "bigdraw", "bigonce", "bigsys",
+						  "bigevict", "bigflush", "bigbare", "bigpics", "bighang" };
+	for (unsigned i = 0; i < sizeof(all) / sizeof(*all); i++)
+		if (big(all[i]))
+			return 1;
+	return 0;
+}
+static unsigned nth(void);
+static struct lins { VkImage i; VkFramebuffer fb; VkDeviceMemory m; uint32_t *px; size_t pitch; uint32_t w, h; } lins[4], *hurt;
+static unsigned nlins, shots; /* 交过几次画屏幕那张图的 */
+static VkCommandBuffer cut_cb;
+static struct { VkCommandBuffer c; VkFence f; struct lins *l; unsigned n; int bare; } subs[8];
+static struct { VkCommandBuffer c; int now; } marks[8]; /* 写过标记的命令缓冲，这一次写没写 */
+static struct lins *peek; /* bigmap：抄的时候是好的，抄完接着坏 */
+static uint32_t *saved, *refs[8];
+static unsigned nrefs;
+static pthread_mutex_t heal_lock = PTHREAD_MUTEX_INITIALIZER;
+enum { TILE = 1440 };
+static void heal(void)
+{
+	pthread_mutex_lock(&heal_lock);
+	if (hurt)
+		memcpy(hurt->px, saved, hurt->pitch * TILE);
+	hurt = NULL;
+	pthread_mutex_unlock(&heal_lock);
+}
+/* 只有 off 起的 size 个字节变好 */
+static void heal_part(VkDeviceMemory m, size_t off, size_t size)
+{
+	pthread_mutex_lock(&heal_lock);
+	if (hurt && hurt->m == m && off < hurt->pitch * TILE)
+		memmove((char *)hurt->px + off, (char *)saved + off, size < hurt->pitch * TILE - off ? size : hurt->pitch * TILE - off);
+	pthread_mutex_unlock(&heal_lock);
+}
+static void *heal_later(void *x)
+{
+	usleep(40000);
+	heal();
+	return x;
+}
+static void harm(struct lins *l)
+{
+	pthread_t t;
+	if (!saved)
+		saved = malloc(l->pitch * TILE);
+	pthread_mutex_lock(&heal_lock);
+	memcpy(saved, l->px, l->pitch * TILE);
+	memset(l->px, 0, l->pitch * TILE);
+	hurt = l;
+	pthread_mutex_unlock(&heal_lock);
+	if (fault("biglate") && !pthread_create(&t, NULL, heal_later, NULL))
+		pthread_detach(t);
+}
+void *memcpy(void *d, const void *s, size_t n)
+{
+	memmove(d, s, n);
+	if (n >= 1296u * 4 * 2852 && hurt && s == (void *)hurt->px && big("bigevict"))
+		heal();
+	return d;
+}
+/* 底稿是主程序 calloc 的，从大小认出来 */
+extern void *__libc_calloc(size_t, size_t);
+void *calloc(size_t n, size_t m)
+{
+	void *p = __libc_calloc(n, m);
+	if (n == 1296 * 4 && m == 2852 && nrefs < 8)
+		refs[nrefs++] = p;
+	return p;
+}
+/* 头尾标记 */
+static void VKAPI_CALL f_CmdWriteBufferMarkerAMD(VkCommandBuffer c, VkPipelineStageFlagBits st, VkBuffer b, VkDeviceSize o, uint32_t v)
+{
+	static unsigned count;
+	for (unsigned k = 0; k < 8; k++)
+		if (!marks[k].c || marks[k].c == c) {
+			marks[k].c = c, marks[k].now = 1;
+			break;
+		}
+	if (st == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT && (big("bigcut") || big("bigtail")) && ++count % 5 == 4) {
+		cut_cb = c;
+		return;
+	}
+	NEXT(CmdUpdateBuffer)(c, b, o, 4, &v); /* lavapipe 没有这个扩展。它按录的次序一条条做，写在哪就是到哪 */
+}
+static VkResult VKAPI_CALL f_DeviceWaitIdle(VkDevice d)
+{
+	VkResult r = NEXT(DeviceWaitIdle)(d);
+	if (big("bighang") && hurt)
+		for (;;)
+			pause();
+	if (big("bigidle"))
+		heal();
+	return r;
+}
+static VkResult VKAPI_CALL f_InvalidateMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r)
+{
+	if ((big("bigcache") || big("bigevict")) && r->size == VK_WHOLE_SIZE)
+		heal();
+	else if (big("bigcache") || big("bigevict"))
+		heal_part(r->memory, r->offset, r->size);
+	return NEXT(InvalidateMappedMemoryRanges)(d, n, r);
+}
+/* 等到了 f：该不该弄坏它画的那张 */
+static void big_done(VkFence f)
+{
+	const unsigned every = getenv("GH_BIG") ? (unsigned)atoi(getenv("GH_BIG")) : 7; /* GH_BIG：改成每这么多次有一次 */
+	for (unsigned k = 0; k < 8; k++) {
+		if (subs[k].f != f || !subs[k].l)
+			continue;
+		if (big("bigref") && subs[k].n % 7 == 6)
+			for (unsigned i = 0; i < nrefs; i++)
+				for (unsigned p = 0; p < 1296 * 1440; p++)
+					refs[i][p] ^= 0x00010101;
+		if (any_big() && (big("bigcut") ? subs[k].c == cut_cb : big("bigdraw") ? subs[k].n >= 6 : big("bigonce") ? subs[k].n == 6 && !nth() : big("bigbare") ? subs[k].bare : subs[k].n % every == every - 1))
+			harm(subs[k].l);
+		if (subs[k].c == cut_cb)
+			cut_cb = VK_NULL_HANDLE;
+		subs[k].l = NULL;
+	}
+}
 static VkResult VKAPI_CALL f_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f)
 {
 	static int count;
 	count++;
+	if (tu("rplog") && n && s->commandBufferCount && f)
+		for (unsigned k = 0; k < 8; k++)
+			if (subs[k].c == s->pCommandBuffers[0] && subs[k].l) {
+				subs[k].f = f, subs[k].n = shots++, subs[k].bare = 0;
+				for (unsigned j = 0; j < 8; j++)
+					if (marks[j].c == subs[k].c)
+						subs[k].bare = !marks[j].now, marks[j].now = 0;
+			}
 	if (lin_px && !before && tu("rplog")) {
 		VkSubresourceLayout l;
 		VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
@@ -243,6 +385,12 @@ static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPas
 		if (fbs[i % 64].f == bi->framebuffer) {
 			w = fbs[i % 64].w, h = fbs[i % 64].h, linear = fbs[i % 64].linear;
 			break;
+		}
+	for (unsigned l = 0, k; l < nlins && tu("rplog"); l++)
+		if (lins[l].fb == bi->framebuffer) {
+			for (k = 0; k < 7 && subs[k].c && subs[k].c != c; k++)
+				;
+			subs[k].c = c, subs[k].l = &lins[l], subs[k].f = VK_NULL_HANDLE;
 		}
 	/* 驱动的算法：宽按 96 对齐，高平分，按 32 对齐；小图一块就够 */
 	n = h < 1216 ? 1 : now->n;
@@ -309,6 +457,8 @@ static void VKAPI_CALL f_CmdCopyBufferToImage(VkCommandBuffer c, VkBuffer b, VkI
 	memcpy(x, r, n * sizeof(*r));
 	if (fault("uprand") && tu("rplog") && unlucky() && !--n)
 		return;
+	if (big("bigpics") && shots % 7 == 6 && n && r->imageExtent.width <= 64)
+		x[0].bufferOffset += 4;
 	if (++count % 701 == 700) {
 		if ((bad_tex("updrop") || (fault("uponce") && tu("rplog") && getenv("GH_ONCE") && nth() < (unsigned)atoi(getenv("GH_ONCE")))) && !--n)
 			return;
@@ -374,12 +524,14 @@ static VkResult VKAPI_CALL f_CreateImage(VkDevice d, const VkImageCreateInfo *ci
 	imgs[nimgs % 64].i = *i, imgs[nimgs++ % 64].linear = ci->tiling == VK_IMAGE_TILING_LINEAR;
 	if (ci->tiling == VK_IMAGE_TILING_LINEAR)
 		lin = *i, lin_w = ci->extent.width, lin_h = ci->extent.height;
+	if (ci->tiling == VK_IMAGE_TILING_LINEAR && lin_w == 1296 && lin_h == 2852 && nlins < 4)
+		lins[nlins++] = (struct lins){ .i = *i, .w = lin_w, .h = lin_h };
 	return r;
 }
 static VkResult VKAPI_CALL f_CreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *v)
 {
 	VkResult r = NEXT(CreateImageView)(d, ci, a, v);
-	views[nviews % 64].v = *v, views[nviews % 64].linear = 0;
+	views[nviews % 64].v = *v, views[nviews % 64].i = ci->image, views[nviews % 64].linear = 0;
 	NEWEST(k, nimgs)
 		if (imgs[k % 64].i == ci->image) {
 			views[nviews % 64].linear = imgs[k % 64].linear;
@@ -395,6 +547,9 @@ static VkResult VKAPI_CALL f_CreateFramebuffer(VkDevice d, const VkFramebufferCr
 	NEWEST(k, nviews)
 		if (views[k % 64].v == ci->pAttachments[0]) {
 			fbs[nfbs % 64].linear = views[k % 64].linear;
+			for (unsigned l = 0; l < nlins; l++)
+				if (lins[l].i == views[k % 64].i)
+					lins[l].fb = *f;
 			break;
 		}
 	nfbs++;
@@ -404,6 +559,9 @@ static VkResult VKAPI_CALL f_BindImageMemory(VkDevice d, VkImage i, VkDeviceMemo
 {
 	if (i == lin)
 		lin_mem = m;
+	for (unsigned k = 0; k < nlins; k++)
+		if (lins[k].i == i)
+			lins[k].m = m;
 	return NEXT(BindImageMemory)(d, i, m, o);
 }
 static VkResult VKAPI_CALL f_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize n, VkMemoryMapFlags f, void **p)
@@ -411,6 +569,13 @@ static VkResult VKAPI_CALL f_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSiz
 	VkResult r = NEXT(MapMemory)(d, m, o, n, f, p);
 	if (lin_mem && m == lin_mem)
 		lin_px = *p;
+	for (unsigned k = 0; k < nlins; k++)
+		if (lins[k].m == m) {
+			VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+			VkSubresourceLayout l;
+			NEXT(GetImageSubresourceLayout)(d, lins[k].i, &sr, &l);
+			lins[k].px = *p, lins[k].pitch = l.rowPitch;
+		}
 	for (unsigned i = 0; i < 64; i++)
 		if (bufs[i].m == m)
 			bufs[i].p = *p;
@@ -425,7 +590,11 @@ static void VKAPI_CALL f_CmdCopyImageToBuffer(VkCommandBuffer c, VkImage i, VkIm
 {
 	for (unsigned k = 0; k < 64 && tu("rplog"); k++)
 		if (bufs[k].b == b)
-			grab = bufs[k].p, grab_w = r->imageExtent.width, grab_h = r->imageExtent.height;
+			grab = any_big() ? NULL : bufs[k].p, grab_w = r->imageExtent.width, grab_h = r->imageExtent.height;
+	if (big("bigmap") && hurt)
+		peek = hurt;
+	if (big("bigmap") || big("bigflush"))
+		heal();
 	NEXT(CmdCopyImageToBuffer)(c, i, l, b, n, r);
 }
 static void VKAPI_CALL f_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks *a)
@@ -515,6 +684,20 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 	late(); /* 第一次等画完就记下开跑的时刻 */
 	if (getenv("GH_SLOW") && tu("rplog"))
 		usleep((useconds_t)atoi(getenv("GH_SLOW")) * 1000);
+	if (n == 1 && (any_big() || big("bigref") || big("bigtail"))) {
+		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
+		if (peek)
+			memset(peek->px, 0, peek->pitch * TILE), peek = NULL;
+		big_done(*f);
+		return r;
+	}
+	if (n == 1 && big("bigearly"))
+		for (unsigned k = 0; k < 8; k++)
+			if (subs[k].f == *f && subs[k].l) {
+				subs[k].l = NULL;
+				if (subs[k].n % 7 == 6)
+					return VK_SUCCESS;
+			}
 	if (grab) {
 		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
 		if (store0(1))
@@ -589,13 +772,13 @@ static PFN_vkVoidFunction hook(const char *n)
 	H(CreateSemaphore) H(GetSemaphoreFdKHR) H(ImportSemaphoreFdKHR) H(GetFenceFdKHR) H(ImportFenceFdKHR) H(QueueSubmit) H(GetFenceStatus)
 	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
 	H(CreateImageView) H(CreateFramebuffer) H(CreateRenderPass) H(CmdBeginRenderPass) H(CmdClearAttachments) H(BindBufferMemory) H(CmdCopyImageToBuffer)
-	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass)
+	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass) H(CmdWriteBufferMarkerAMD) H(DeviceWaitIdle) H(InvalidateMappedMemoryRanges)
 #undef H
 	return NULL;
 }
 static PFN_vkVoidFunction VKAPI_CALL f_GetDeviceProcAddr(VkDevice d, const char *n)
 {
-	PFN_vkVoidFunction p = hook(n);
+	PFN_vkVoidFunction p = fault("nomarker") && !strcmp(n, "vkCmdWriteBufferMarkerAMD") ? NULL : hook(n);
 	return p ? p : gdpa(d, n);
 }
 static PFN_vkVoidFunction VKAPI_CALL f_GetInstanceProcAddr(VkInstance i, const char *n)

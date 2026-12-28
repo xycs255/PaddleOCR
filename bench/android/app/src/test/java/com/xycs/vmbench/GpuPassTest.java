@@ -94,7 +94,7 @@ public class GpuPassTest {
   /** 12-24 的几份日志：命令一多，渲染器的计数、出错的命令和被拒的调用全被「还有 N 行略」吞了 */
   @Test public void liveKeepsWhatMatters() {
     StringBuilder o = new StringBuilder("GLES: Google, ANGLE (Turnip)\n  Total missed frame count: 236\negl=angle hwui=skiavk\nkgslpt: kgslpt v1\n");
-    for (String s : new String[] {"state gate=ok", "calls total=35968 ok=35967 host_err=1", "hosterrs kinds=1 again=7", "fence live=433 made=7466 live_max=440", "wait n=45", "mem used=129482752"})
+    for (String s : new String[] {"state gate=ok", "calls total=35968 ok=35967 host_err=1", "hosterrs kinds=1 again=7", "fence live=433 made=7466 live_max=440", "wait n=45", "mem used=129482752", "hostfaults looks=5 faults=0 no=-95"})
       o.append("kgslpt: ").append(s).append(" x".repeat(60)).append('\n');
     String pf = " pf=5 pf0=0x4000100000/0x5 pf1=0x4000101000/0x5 pf2=0x4000102000/0x5 pf3=0x4000103000/0x5";
     String he = "kgslpt: hosterr 0 cmd=GPU_COMMAND err=-35 ctx=12 stat=0 n=1 pid=940 comm=RenderThread tgid=805 proc=ndroid.systemui first_ms=22001 last_ms=22003" + " ".repeat(30).replace(" ", "x") + pf;
@@ -105,7 +105,7 @@ public class GpuPassTest {
     for (int i = 0; i < 32; i++) o.append("kgslpt: unknown ").append(i).append(" cmd=0xc0300945 kind=einval seq=").append(i).append(" pid=700 comm=RenderEngine n=1\n");
     String t = GpuPass.live(o.toString(), "AHB 缓冲：made=3", GpuPass.LIVE_BUDGET);
     assertTrue(t, t.length() < GpuPass.LIVE_BUDGET + 30);
-    for (String want : new String[] {"missed frame count: 236", "渲染器：AHB 缓冲：made=3", he + "\n", "live_max=440", "cmd GPU_COMMAND cmd=0xc040094a n=341 err=1", "refused=1212", "CMD0 100、CMD1 101", "CMD17 117\n", "unknown cmd=0xc0300945 kind=einval comm=RenderEngine 次数=32 线程=32\n"})
+    for (String want : new String[] {"missed frame count: 236", "渲染器：AHB 缓冲：made=3", he + "\n", "live_max=440", "hostfaults looks=5 faults=0 no=-95", "cmd GPU_COMMAND cmd=0xc040094a n=341 err=1", "refused=1212", "CMD0 100、CMD1 101", "CMD17 117\n", "unknown cmd=0xc0300945 kind=einval comm=RenderEngine 次数=32 线程=32\n"})
       assertTrue(want + "\n----\n" + t, t.contains(want));
     assertTrue("要紧的在前", t.indexOf("hosterr 0") < t.indexOf("渲染器：") && t.indexOf("渲染器：") < t.indexOf("CMD0"));
   }
@@ -137,10 +137,10 @@ public class GpuPassTest {
     for (int i = 0; i < 16; i++) o.append("kgslpt: hosterr ").append(i).append(" cmd=GPU_COMMAND ").append(x).append('\n');
     for (int i = 0; i < 60; i++) o.append("kgslpt: cmd C").append(i).append(" cmd=0x1 n=9 err=5 ").append(x).append('\n');
     for (int i = 0; i < 32; i++) o.append("kgslpt: unknown ").append(i).append(" cmd=0x").append(i).append(" kind=einval seq=1 pid=1 comm=T").append(i).append(" n=1\n");
-    for (String s : new String[] {"state", "calls", "hosterrs", "fence"}) for (int i = 0; i < 5; i++) o.append("kgslpt: ").append(s).append(" no=").append(i).append(' ').append(x).append('\n');
+    for (String s : new String[] {"state", "calls", "hosterrs", "fence", "hostfaults"}) for (int i = 0; i < 5; i++) o.append("kgslpt: ").append(s).append(" no=").append(i).append(' ').append(x).append('\n');
     String t = GpuPass.live(o.toString(), x, GpuPass.LIVE_BUDGET);
     assertTrue(t.length() + "", t.length() <= GpuPass.LIVE_BUDGET + GpuPass.ERR_BUDGET + 40);
-    for (String s : new String[] {"state no=0", "calls no=0", "hosterrs no=0", "fence no=0", "hosterr 5 ", "行略）"}) assertTrue(s, t.contains(s));
+    for (String s : new String[] {"state no=0", "calls no=0", "hosterrs no=0", "fence no=0", "hostfaults no=0", "hosterr 5 ", "行略）"}) assertTrue(s, t.contains(s));
   }
 
   /** hosterr 和驱动的说明再多，也不能把丢进程、现场的行挤掉 */
@@ -198,7 +198,7 @@ public class GpuPassTest {
     assertTrue(l.toString(), l.size() == 3 && l.get(0).contains("不是出错") && l.get(1).endsWith(up) && l.get(2).endsWith(st));
   }
 
-  // ---- 字形图一分钟（gpu-hello 的 texels.h）----
+  // ---- 字形图五分钟（gpu-hello 的 texels.h）----
 
   private static final String[] TEX_OK = {"GPU load PASS entry=HMI", "GPU tiles.layer PASS info=clean bins=1x2 frames=900 ms=15000", "GPU tiles.glyph PASS info=clean bins=1x2 frames=2400 ms=15000 uploads=500000",
       "GPU tiles.junk SKIP info=corrupt bins=1x2 frames=1 ms=300 where=atlas why=shift shift=+16:+4 tex=r8 bad=9", "GPU tiles.texels PASS info=clean ok=4/4 ms=52000 beside=4000 junk=corrupt", "GPU done pass=8 fail=0 skip=1"},
@@ -232,9 +232,9 @@ public class GpuPassTest {
   @Test public void glyphMinuteOnlyClaimsWhatItSaw() {
     GpuCheck.Report r = glyphs(TEX_OK, inVm(TEX_OK));
     assertTrue(r.glyph && r.passed() && !r.corrupt() && !r.bad());
-    assertEquals("各画了一分钟，字和透明层都没画错。只能说这样用没坏，不等于不会花", r.summary());
+    assertEquals("各画了两分半，字和透明层都没画错。只能说这次没碰到，不等于不会花", r.summary());
     assertNull(r.advice());
-    assertTrue(r.full(), r.full().contains("\n字形图一分钟 ") && !r.full().contains("GPU 直通测试 "));
+    assertTrue(r.full(), r.full().contains("\n字形图五分钟 ") && !r.full().contains("GPU 直通测试 "));
     // 格子不算项数
     assertEquals("通过 2 项", r.parts[0].why);
   }
@@ -267,6 +267,65 @@ public class GpuPassTest {
       assertEquals(w[1], judged(GpuCheck.PHONE, "GPU load PASS", "GPU tiles.texels SKIP info=corrupt ok=3/4 ms=1 " + w[0], "GPU done pass=1 fail=0 skip=1").why);
   }
 
+  /** 坏了当场查的：像什么、够不够三次；头两次的几行排在前面，后面的让位 */
+  @Test public void glyphSaysWhatItLooksLike() {
+    String[][] want = {
+        {"say=late:3 where=screen bad=glyph fix=none", "画坏了：字形图（分块）。当场查的：说画完了，内容过一会才到内存，换了几种选项还是坏"},
+        {"say=wrote:1 where=screen bad=glyph.alone/layer.pause fix=sleep/uncached", "画坏了：字形图（分块，旁边没有别的在画）、离屏层（分块，画画停停）。当场查的：写进内存的就是错的，重画就好（只有 1 次，还不能算），换成 画完多等 5 毫秒、不带缓存的内存 重跑没坏"},
+        {"say=flush:3 where=screen bad=layer/glyph/+2 fix=none", "画坏了：离屏层（分块）、字形图（分块）、另外 2 种。当场查的：GPU 又动了一次那张图，CPU 才看到对的，像是没写到内存，换了几种选项还是坏"},
+        {"say=map:3 where=screen bad=glyph fix=untested untried=sysmem", "画坏了：字形图（分块）。当场查的：GPU 那边是对的，CPU 看到的一直不对，换选项重跑的画得不够多，看不出哪个有用"},
+        {"say=unsure:1 where=screen bad=glyph fix=none untried=sleep", "画坏了：字形图（分块）。当场查的：没查出来，换选项重跑的画得不够多，看不出哪个有用"}};
+    for (String[] w : want)
+      assertEquals(w[1], judged(GpuCheck.PHONE, "GPU load PASS", "GPU tiles.texels SKIP info=corrupt ok=5/6 ms=1 again=corrupt " + w[0], "GPU done pass=1 fail=0 skip=1").why);
+    List<String> many = new ArrayList<>(Arrays.asList(TEX_BAD));
+    for (int i = 1; i <= 6; i++) for (String part : new String[] {"", ".pix", ".look"}) many.add(1, "GPU tiles.hit" + i + part + " SKIP bad=1866240 up=1866240 low=0 rows=0-1439 map=0001ffff");
+    String s = glyphs(TEX_OK, inVm(many.toArray(new String[0]))).section(2400);
+    assertTrue(s, s.contains("tiles.hit1.look") && s.contains("tiles.hit2.pix") && s.indexOf("tiles.texels") < s.indexOf("tiles.hit2") && s.contains("tiles.layer SKIP") && (!s.contains("tiles.hit3") || s.indexOf("tiles.layer SKIP") < s.indexOf("tiles.hit3")));
+    // 画面是对的，可是没画完就说画完了：不算没过，但要说
+    TEX_OK[4] = TEX_OK[4].replace(" beside", " early=3 beside");
+    try {
+      GpuCheck.Report r = glyphs(TEX_OK, inVm(TEX_BAD));
+      assertTrue(r.summary(), r.summary().startsWith("手机上没画错，但有 3 帧没画完就说画完了；"));
+      r = glyphs(TEX_OK, inVm(TEX_OK));
+      assertTrue(r.summary(), r.passed() && r.summary().endsWith("不等于不会花。手机上有 3 帧没画完就说画完了，虚拟机里有 3 帧没画完就说画完了"));
+    } finally {
+      TEX_OK[4] = TEX_OK[4].replace(" early=3", "");
+    }
+  }
+
+  /** 手机的 GPU 出错计数：前后各读一遍；读不到就写原因 */
+  @Test public void gpuCounters() throws Exception {
+    File d = Files.createTempDirectory("kgsl").toFile(), dev = new File(d, "device");
+    assertTrue(dev.mkdir());
+    Files.write(new File(d, "reset_count").toPath(), "2\n".getBytes(StandardCharsets.UTF_8));
+    Files.write(new File(dev, "pagefaults").toPath(), "     Total|      READ|     WRITE\n         7          3          4\n".getBytes(StandardCharsets.UTF_8));
+    String[] was = GpuCheck.counters(d);
+    assertEquals(Arrays.asList("ENOENT", "2", "7"), Arrays.asList(was));
+    assertEquals(Arrays.asList("手机的 GPU 出错计数：gpufaults 读不到（ENOENT），reset_count 2→2，pagefaults 7→7"), GpuCheck.moved(was, was));
+    Fake h = new Fake("echo 3 >" + d + "/reset_count\n" + echo("GPU load PASS", "GPU done pass=1 fail=0 skip=0"), echo(VM_OK));
+    h.gpu = d;
+    GpuCheck k = new GpuCheck(h);
+    k.tick = 20;
+    GpuCheck.Report r = k.run(new GpuCheck.Report(1, "174", ""));
+    assertTrue(r.full(), r.passed() && r.full().contains("手机 手机的 GPU 出错计数：gpufaults 读不到（ENOENT），reset_count 2→3，pagefaults 7→7。这一步里 GPU 出过错（也可能是别的 App 弄的）\n")
+        && r.full().contains("虚拟机 手机的 GPU 出错计数：gpufaults 读不到（ENOENT），reset_count 3→3，pagefaults 7→7\n"));
+    assertEquals(Collections.emptyList(), GpuCheck.moved(null, null));
+    // gpufaults 一行八个数，一种出错一个（公开的一加 13 内核源码 gpufaults_show）：不是头一种涨也要看得见
+    java.nio.file.Path faults = new File(d, "gpufaults").toPath();
+    Files.write(faults, "0 0 0 0 0 0 0 0 \n".getBytes(StandardCharsets.UTF_8));
+    was = GpuCheck.counters(d);
+    assertEquals("0/0/0/0/0/0/0/0", was[0]);
+    assertFalse(GpuCheck.moved(was, was).get(0).contains("出过错"));
+    Files.write(faults, "0 1 0 0 0 2 0 0 \n".getBytes(StandardCharsets.UTF_8));
+    assertEquals(Arrays.asList("手机的 GPU 出错计数：gpufaults 0/0/0/0/0/0/0/0→0/1/0/0/0/2/0/0（涨的是硬错、GMU），reset_count 3→3，pagefaults 7→7。这一步里 GPU 出过错（也可能是别的 App 弄的）"),
+        GpuCheck.moved(was, GpuCheck.counters(d)));
+    // 种数和源码里的不一样：照样报，多出来的写第几种
+    assertTrue(GpuCheck.moved(new String[] {"0/0/0", "1", "0"}, new String[] {"0/1/0", "1", "0"}).get(0).contains("gpufaults 0/0/0→0/1/0（涨的是硬错），reset_count 1→1，pagefaults 0→0。这一步里 GPU 出过错"));
+    assertTrue(GpuCheck.moved(new String[] {"0/0/0/0/0/0/0/0/0", "1", "0"}, new String[] {"0/0/0/0/0/0/0/0/4", "1", "0"}).get(0).contains("（涨的是第 9 种）"));
+    // 前面没读到、后面读到了：比不了，写前面的原因
+    assertTrue(GpuCheck.moved(new String[] {"EACCES", "1", "0"}, new String[] {"0/0", "1", "0"}).get(0).contains("gpufaults 读不到（EACCES）"));
+  }
+
   /** 卡死、崩溃比花字还重：要说出来，那一步标没过 */
   @Test public void glyphMinuteHangsAndCrashes() {
     String[] dead = {"GPU load PASS entry=HMI", "GPU tiles.layer SKIP info=hang bins=1x2 frames=3 ms=6000 wait_ms=6000", "GPU tiles.glyph SKIP info=crash frames=1 ms=300 signal=11",
@@ -287,7 +346,7 @@ public class GpuPassTest {
     GpuCheck.Report r = report(judge(0, CohostCheck.ENDED, 0, TEX_BAD), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
     assertTrue(r.passed() && r.troubled() && !r.bad());
     assertEquals("两步都通过，但画字或透明层时不对：手机上画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
-    assertTrue(r.advice(), r.advice().contains("复制") && r.advice().contains("字形图一分钟"));
+    assertTrue(r.advice(), r.advice().contains("复制") && r.advice().contains("字形图五分钟"));
     r = report(judge(0, CohostCheck.ENDED, 0, TEX_OK), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
     assertTrue(r.summary(), r.summary().startsWith("两步都通过，可以到") && r.advice() == null);
   }
@@ -347,8 +406,8 @@ public class GpuPassTest {
 
   @Test public void glyphMinuteArguments() {
     assertEquals(Arrays.asList("/h.so", "/d.so"), GpuCheck.phoneArgs("/h.so", "/d.so", false));
-    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "60000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
-    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=60000"));
+    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "150000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
+    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=150000"));
     assertFalse(GpuCheck.vmArgs("/s", "/v", null, "").toString().contains("vm.gpu.glyph"));
     assertTrue("手机上那步放得下", GpuCheck.GLYPH_MS + 30_000 < GpuCheck.PHONE_MS);
   }
@@ -502,7 +561,7 @@ public class GpuPassTest {
     assertTrue(p.lines.toString(), p.lines.get(0).startsWith("CANNOT LINK"));
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 0), GpuCheck.FAIL, "没有结果");
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, "GPU load SKIP", "GPU done pass=0 fail=0 skip=1"), GpuCheck.FAIL, "全都跳过了");
-    bad(judge(GpuCheck.PHONE, CohostCheck.LATE, -1, "GPU load PASS"), GpuCheck.TIMEOUT, "120 秒没测完", "没跑完");
+    bad(judge(GpuCheck.PHONE, CohostCheck.LATE, -1, "GPU load PASS"), GpuCheck.TIMEOUT, "200 秒没测完", "没跑完");
     // 丢了一行失败：以程序自己的总数为准
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 1, "GPU load PASS", "GPU done pass=1 fail=2 skip=0"), GpuCheck.FAIL, "2 项没过");
     // 都过了但退出时崩：也要说
@@ -720,6 +779,8 @@ public class GpuPassTest {
     }
     @Override public void save(GpuCheck.Report r) { saved.add(r.end + r.cur); }
     @Override public void line(int p, String l) {}
+    File gpu;
+    @Override public File gpuDir() { return gpu; }
     @Override public String stats() { return "gets=1"; }
     @Override public long now() { return System.nanoTime() / 1_000_000; }
   }

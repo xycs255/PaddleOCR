@@ -30,7 +30,7 @@ internal class Running(val title: String, val frac: Float?, val text: String, va
 /** 引擎后台活的进度（jobDone / jobAll）；不知道一共多少时是 null */
 internal fun jobFrac(): Float? = if (engine.jobAll > 0) (engine.jobDone.toFloat() / engine.jobAll).coerceIn(0f, 1f) else null
 
-/** 要做什么 + 开始按钮；测着的时候换成进度和取消。why = 现在不能开始的原因，写在按钮下面 */
+/** 要做什么 + 开始按钮；测着的时候换成进度和取消。why = 现在不能开始的原因，写在按钮上面：按钮是灰的，先看到为什么 */
 @Composable
 internal fun RunCard(title: String, text: String, button: String, why: String?, running: Running?, onCancel: () -> Unit = { engine.cancelJob() }, onRun: () -> Unit) {
   val p = LocalPal.current
@@ -44,8 +44,8 @@ internal fun RunCard(title: String, text: String, button: String, why: String?, 
     }
     Txt(title, Ty.Section)
     Txt(text, Ty.Body, p.grey, Modifier.padding(top = 4.dp))
+    if (why != null) Callout(why, Tone.Warn, Ic.Warn, modifier = Modifier.padding(top = 12.dp))
     PillButton(button, onRun, Modifier.fillMaxWidth().padding(top = 16.dp), enabled = why == null)
-    if (why != null) Txt(why, Ty.Small, p.grey, Modifier.padding(top = 10.dp))
   }
 }
 

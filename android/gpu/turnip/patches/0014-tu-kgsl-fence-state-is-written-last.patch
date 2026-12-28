@@ -1,0 +1,208 @@
+tu/kgsl: a fence says that it has a timestamp only once the timestamp is there
+
+vkWaitForFences and vkGetFenceStatus read the state of a fence without a lock.
+Another thread that submits wrote the state first, then the queue and the
+timestamp, with nothing that keeps the order. The waiting thread could see
+"timestamp" and still read the queue (NULL, a crash) or the timestamp
+(UINT32_MAX, a wait for the wrong one) of before.
+
+Now the state is written last, with release semantics, in one place, and read
+first with acquire semantics everywhere.
+
+Found by reading the code. Nobody has shown that this happens in the VM, and it
+is not the cause of wrong pixels in gpu-hello: there one thread submits and
+waits. The kgsl-sync-test runs it with two threads under ThreadSanitizer.
+
+--- a/src/freedreno/vulkan/tu_kgsl_sync.h
++++ b/src/freedreno/vulkan/tu_kgsl_sync.h
+@@ -13,6 +13,10 @@
+  *  - state == FD implies fd >= 0. Import turns a negative fd into SIGNALED.
+  *  - Running out of fds or a failing sync ioctl is no reason to lose
+  *    synchronization: the affected fence is waited for on the CPU instead.
++ *  - state says which of the other fields mean something, and a thread that
++ *    waits for a fence reads it without a lock while another one submits. So it
++ *    is written last, by kgsl_syncobj_set() only, and read with
++ *    kgsl_syncobj_get_state() before any other field.
+  */
+ 
+ #ifndef TU_KGSL_SYNC_H
+@@ -39,6 +43,7 @@
+ #include "util/os_file.h"
+ #include "util/os_time.h"
+ #include "util/timespec.h"
++#include "util/u_atomic.h"
+ 
+ #include "tu_device.h"
+ #include "tu_queue.h"
+@@ -83,15 +88,29 @@
+    int fd;
+ };
+ 
++static enum kgsl_syncobj_state
++kgsl_syncobj_get_state(const struct kgsl_syncobj *s)
++{
++   return p_atomic_read(&s->state);
++}
++
++/* The payload first, then the state that makes it valid. */
+ static void
+-kgsl_syncobj_init(struct kgsl_syncobj *s, bool signaled)
++kgsl_syncobj_set(struct kgsl_syncobj *s, enum kgsl_syncobj_state state,
++                 struct tu_queue *queue, uint32_t timestamp, int fd)
+ {
+-   s->state =
+-      signaled ? KGSL_SYNCOBJ_STATE_SIGNALED : KGSL_SYNCOBJ_STATE_UNSIGNALED;
++   s->queue = queue;
++   s->timestamp = timestamp;
++   s->fd = fd;
++   p_atomic_set(&s->state, state);
++}
+ 
+-   s->queue = NULL;
+-   s->timestamp = UINT32_MAX;
+-   s->fd = -1;
++static void
++kgsl_syncobj_init(struct kgsl_syncobj *s, bool signaled)
++{
++   kgsl_syncobj_set(
++      s, signaled ? KGSL_SYNCOBJ_STATE_SIGNALED : KGSL_SYNCOBJ_STATE_UNSIGNALED,
++      NULL, UINT32_MAX, -1);
+ }
+ 
+ static void
+@@ -105,6 +124,24 @@
+    kgsl_syncobj_init(s, false);
+ }
+ 
++/* Any payload that s had must be gone (kgsl_syncobj_reset). Takes ownership of
++ * the fd of v.
++ */
++static void
++kgsl_syncobj_give(struct kgsl_syncobj *s, const struct kgsl_syncobj *v)
++{
++   kgsl_syncobj_set(s, v->state, v->queue, v->timestamp, v->fd);
++}
++
++/* s stands for a timestamp that has been submitted. */
++static void
++kgsl_syncobj_set_timestamp(struct kgsl_syncobj *s, struct tu_queue *queue,
++                           uint32_t timestamp)
++{
++   kgsl_syncobj_reset(s);
++   kgsl_syncobj_set(s, KGSL_SYNCOBJ_STATE_TS, queue, timestamp, -1);
++}
++
+ static void
+ kgsl_syncobj_destroy(struct kgsl_syncobj *s)
+ {
+@@ -281,7 +318,7 @@
+                            const struct kgsl_syncobj *s,
+                            uint64_t abs_timeout_ns)
+ {
+-   switch (s->state) {
++   switch (kgsl_syncobj_get_state(s)) {
+    case KGSL_SYNCOBJ_STATE_SIGNALED:
+       return VK_SUCCESS;
+ 
+@@ -354,7 +391,8 @@
+    while (true) {
+       uint32_t pending = 0;
+       for (uint32_t i = 0; i < count; i++) {
+-         if (syncobjs[i]->state != KGSL_SYNCOBJ_STATE_UNSIGNALED)
++         if (kgsl_syncobj_get_state(syncobjs[i]) !=
++             KGSL_SYNCOBJ_STATE_UNSIGNALED)
+             pending++;
+       }
+ 
+@@ -389,7 +427,7 @@
+                   struct kgsl_syncobj *s,
+                   uint64_t abs_timeout_ns)
+ {
+-   if (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
++   if (kgsl_syncobj_get_state(s) == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+       /* A simple poll does not have to wait for a submit in progress. */
+       if (abs_timeout_ns == 0)
+          return VK_TIMEOUT;
+@@ -421,7 +459,7 @@
+    for (uint32_t i = 0; i < count; i++) {
+       const struct kgsl_syncobj *sync = syncobjs[i];
+ 
+-      switch (sync->state) {
++      switch (kgsl_syncobj_get_state(sync)) {
+       case KGSL_SYNCOBJ_STATE_SIGNALED:
+          return VK_SUCCESS;
+ 
+@@ -565,12 +603,10 @@
+ kgsl_syncobj_import(struct kgsl_syncobj *s, int fd)
+ {
+    kgsl_syncobj_reset(s);
+-   if (fd >= 0) {
+-      s->state = KGSL_SYNCOBJ_STATE_FD;
+-      s->fd = fd;
+-   } else {
+-      s->state = KGSL_SYNCOBJ_STATE_SIGNALED;
+-   }
++   if (fd >= 0)
++      kgsl_syncobj_set(s, KGSL_SYNCOBJ_STATE_FD, NULL, UINT32_MAX, fd);
++   else
++      kgsl_syncobj_init(s, true);
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -715,7 +715,7 @@
+    struct vk_kgsl_syncobj *d = container_of(dst, struct vk_kgsl_syncobj, vk);
+    struct vk_kgsl_syncobj *s = container_of(src, struct vk_kgsl_syncobj, vk);
+    kgsl_syncobj_reset(&d->syncobj);
+-   d->syncobj = s->syncobj;
++   kgsl_syncobj_give(&d->syncobj, &s->syncobj);
+    kgsl_syncobj_init(&s->syncobj, false);
+    return VK_SUCCESS;
+ }
+@@ -977,11 +977,8 @@
+ 
+       struct kgsl_syncobj last_submit_sync = {};
+       kgsl_syncobj_init(&last_submit_sync, true);
+-      if (queue->fence >= 0) {
+-         last_submit_sync.state = KGSL_SYNCOBJ_STATE_TS;
+-         last_submit_sync.queue = queue;
+-         last_submit_sync.timestamp = queue->fence;
+-      }
++      if (queue->fence >= 0)
++         kgsl_syncobj_set_timestamp(&last_submit_sync, queue, queue->fence);
+ 
+       wait_semaphores[wait_count] = &last_submit_sync;
+ 
+@@ -997,7 +994,7 @@
+                 ->syncobj;
+ 
+          kgsl_syncobj_reset(signal_sync);
+-         *signal_sync = wait_sync;
++         kgsl_syncobj_give(signal_sync, &wait_sync);
+       } else {
+          for (uint32_t i = 0; i < signal_count; i++) {
+             struct kgsl_syncobj *signal_sync =
+@@ -1005,7 +1002,9 @@
+                    ->syncobj;
+ 
+             kgsl_syncobj_reset(signal_sync);
+-            *signal_sync = kgsl_syncobj_dup(queue->device, &wait_sync);
++            struct kgsl_syncobj dup =
++               kgsl_syncobj_dup(queue->device, &wait_sync);
++            kgsl_syncobj_give(signal_sync, &dup);
+          }
+ 
+          kgsl_syncobj_destroy(&wait_sync);
+@@ -1214,10 +1213,7 @@
+          &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
+              ->syncobj;
+ 
+-      kgsl_syncobj_reset(signal_sync);
+-      signal_sync->state = KGSL_SYNCOBJ_STATE_TS;
+-      signal_sync->queue = queue;
+-      signal_sync->timestamp = timestamp;
++      kgsl_syncobj_set_timestamp(signal_sync, queue, timestamp);
+    }
+ 
+    if (u_trace_submission_data) {

@@ -1021,6 +1021,39 @@ static void add_name(struct names *l, const char *s)
 		l->v[l->n++] = s;
 }
 
+/* 往 b（写了 n 个字符）后面接几串名单，一共不超过 max 个字符：地方不够先截最长的。alt[i]：不写名单，写这个词；都没有就不写这一串 */
+static void put_lists(char *b, size_t n, size_t max, int lists, const char *const *key, const struct names *l, const char *const *alt)
+{
+	size_t cap[8] = { 0 };
+	int room = (int)max - (int)n;
+	for (int i = 0; i < lists; i++) {
+		char t[300];
+		if (!l[i].n && !alt[i])
+			continue;
+		cap[i] = (alt[i] ? strlen(alt[i]) : put_names(t, sizeof(t), &l[i])) + 1;
+		room -= (int)strlen(key[i]) + 2;
+	}
+	for (;;) {
+		int sum = 0, most = 0;
+		for (int i = 0; i < lists; i++) {
+			sum += cap[i] ? (int)cap[i] - 1 : 0;
+			if (cap[i] > cap[most])
+				most = i;
+		}
+		if (sum <= room || cap[most] <= 6)
+			break;
+		cap[most]--;
+	}
+	for (int i = 0; i < lists; i++)
+		if (cap[i]) {
+			n += (size_t)sprintf(b + n, " %s=", key[i]);
+			if (alt[i])
+				n += (size_t)sprintf(b + n, "%s", alt[i]);
+			else
+				n += put_names(b + n, cap[i], &l[i]);
+		}
+}
+
 static int st_matrix(void)
 {
 	/* 结论里的几串名单：画错的格、没跑成的格、没轮到的格、有用的修法、没试成的修法 */
@@ -1032,7 +1065,8 @@ static int st_matrix(void)
 	uint32_t tried = 0, seen = 0; /* 有了结果的修法、格（按表里的号） */
 	const char *full = NULL, *old = NULL, *def = NULL, *sig = NULL, *info;
 	char b[200];
-	size_t n, cap[LISTS], room;
+	const char *alt[LISTS];
+	size_t n;
 	if (!opt_gmem || mxp.pid < 0) {
 		report(S_MATRIX, "SKIP", "reason=%s", opt_gmem ? "no_fork" : "not_asked");
 		return 0;
@@ -1140,33 +1174,10 @@ static int st_matrix(void)
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " full=%s", full);
 	if (l[BAD].n)
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " again=%s%s%s", verdicts[again], sig ? " sig=" : "", sig ? sig : "");
-	/* 一行不能超过 199 字节：剩下的地方几串分，先截最长的 */
-	room = 199 - strlen("GPU tiles.matrix SKIP ") - n;
-	for (int i = 0; i < LISTS; i++) {
-		char t[300];
-		cap[i] = !l[i].n && !(i == FIX && l[BAD].n) ? 0 : (l[i].n ? put_names(t, sizeof(t), &l[i]) : strlen("untested")) + 1;
-		room -= cap[i] ? strlen(key[i]) + 2 : 0;
-	}
-	for (;;) {
-		size_t sum = 0;
-		int most = 0;
-		for (int i = 0; i < LISTS; i++) {
-			sum += cap[i] ? cap[i] - 1 : 0;
-			if (cap[i] > cap[most])
-				most = i;
-		}
-		if (sum <= room)
-			break;
-		cap[most]--;
-	}
+	/* 一行不能超过 199 字节 */
 	for (int i = 0; i < LISTS; i++)
-		if (cap[i]) {
-			n += (size_t)snprintf(b + n, sizeof(b) - n, " %s=", key[i]);
-			if (l[i].n)
-				n += put_names(b + n, cap[i], &l[i]);
-			else
-				n += (size_t)snprintf(b + n, sizeof(b) - n, "%s", tried ? "none" : "untested");
-		}
+		alt[i] = i == FIX && l[BAD].n && !l[FIX].n ? tried ? "none" : "untested" : NULL;
+	put_lists(b, n, 199 - strlen("GPU tiles.matrix SKIP "), LISTS, key, l, alt);
 	report(S_MATRIX, !strcmp(info, "clean") ? "PASS" : "SKIP", "%s", b);
 	return 0;
 }

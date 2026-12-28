@@ -5190,7 +5190,7 @@ public final class VmEngine {
   // ---- GPU 直通测试（GpuCheck）：和同址逐项测试一样，单独起进程，占着 job ----
 
   volatile boolean gpuCheckBusy;
-  /** 正在做的是「字形图一分钟」 */
+  /** 正在做的是「字形图五分钟」 */
   volatile boolean gpuCheckGlyph;
   /** 正在做哪一步（给界面） */
   volatile int gpuCheckPart;
@@ -5200,7 +5200,7 @@ public final class VmEngine {
   public String cannotGpuCheck(VmConfig c) {
     if (!nativeLib(GpuPass.DRIVER).isFile() || !nativeLib(GpuPass.HELLO).isFile()) return GpuPass.NO_DRIVER;
     if (store.apiOf(c) > 0) return GpuPass.OLD_SYSTEM;
-    if (store.isMaker(c)) return MAKER_GFX;
+    if (store.isMaker(c) && !store.image.ready()) return "要先下载自带的系统，这个测试用它开虚拟机";
     return cannotCohostCheck(c);
   }
 
@@ -5240,7 +5240,7 @@ public final class VmEngine {
     return gpuCheckRun(c, false);
   }
 
-  /** glyph = 「字形图一分钟」 */
+  /** glyph = 「字形图五分钟」 */
   public boolean gpuCheckRun(VmConfig c, boolean glyph) {
     String why = cannotGpuCheck(c);
     if (why != null) {
@@ -5298,8 +5298,9 @@ public final class VmEngine {
           VmGfx.logTo(gl);
           int r = VmGfx.vmbufListen(vmbufSock().getPath());
           if (r != 0) line(part, "渲染器的缓冲服务没起来（" + r + "），画面缓冲那几项会没过");
-          BootLoader.prepareInitrd(ctx, c.dir, rd, nativeLib(GpuPass.DRIVER), nativeLib(GpuPass.HELLO), false);
-          SystemImport gsi = store.gsiOf(c);
+          BootLoader.prepareInitrd(ctx, c.dir, rd, nativeLib(GpuPass.DRIVER), nativeLib(GpuPass.HELLO), store.isMaker(c));
+          // 厂商系统的分区和 init 对不上这个测试（只挂 system、vendor，不进安卓）：测的是手机的 GPU，和装的哪家系统无关，用自带的
+          SystemImport gsi = store.isMaker(c) ? null : store.gsiOf(c);
           cmd = checkCmd(rd, cpus, mem);
           cmd.addAll(GpuCheck.vmArgs((gsi != null ? gsi.system() : store.image.part("system")).getPath(), store.image.part("vendor").getPath(),
               r == 0 ? vmbufSock().getPath() : null, gpuDebug(), glyph));
@@ -5364,9 +5365,14 @@ public final class VmEngine {
           out.write(line);
           out.write('\n');
           out.flush();
-          if (glyph && line.contains("GPU tiles.")) file.getFD().sync();  // 一分钟才十来行；手机要是重启了，就靠它知道画坏过
+          if (glyph && line.contains("GPU tiles.")) file.getFD().sync();  // 两分半才几十行；手机要是重启了，就靠它知道画坏过
         } catch (IOException ignored) {
         }
+      }
+
+      @Override
+      public File gpuDir() {
+        return new File("/sys/class/kgsl/kgsl-3d0");
       }
 
       @Override

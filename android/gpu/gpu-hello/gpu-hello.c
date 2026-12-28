@@ -221,7 +221,7 @@ static int count_fds(void)
 	X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDispatch) X(GetImageSubresourceLayout) X(CmdClearAttachments) X(CmdExecuteCommands) \
 	X(CmdCopyBufferToImage) X(FlushMappedMemoryRanges) X(ResetDescriptorPool)
 /* 有扩展才取，没有就是 NULL */
-#define EXT_FNS(X) X(GetSemaphoreFdKHR) X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(ImportFenceFdKHR) X(GetMemoryFdPropertiesKHR)
+#define EXT_FNS(X) X(GetSemaphoreFdKHR) X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(ImportFenceFdKHR) X(GetMemoryFdPropertiesKHR) X(CmdWriteBufferMarkerAMD)
 
 #define DECL(n) static PFN_vk##n vk##n;
 INST_FNS(DECL)
@@ -292,7 +292,7 @@ static struct {
 	VkPhysicalDeviceDriverProperties drv;
 	VkPhysicalDeviceMemoryProperties mem;
 	uint32_t n_ext;
-	bool dmabuf, modifier, semfd, fencefd, foreign, api11;
+	bool dmabuf, modifier, semfd, fencefd, foreign, marker, api11;
 	VkCommandPool pool;
 	VkRenderPass rp; /* 清屏 → 画 → GENERAL */
 	VkRenderPass rp_load; /* 同上，但留着原来的内容（GENERAL）接着画 */
@@ -313,7 +313,7 @@ static char why[200];
 struct push { float w, h, side; uint32_t seed; };
 struct cpush { uint32_t first, count, seed, rounds; };
 
-struct buf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceSize size; bool coherent; };
+struct buf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceSize size; bool coherent, cached; };
 struct img { VkImage i; VkDeviceMemory m; VkImageView v; VkFramebuffer fb; uint32_t w, h; };
 
 /* CPU 侧的标准答案：跟 shaders/tri.frag、fill.comp 同一条公式 */
@@ -375,6 +375,16 @@ static void free_buf(struct buf *b)
 }
 
 /* 给 CPU 读的缓冲：优先带缓存的内存，不一致就读前作废 */
+/* CPU 要读的内存：带缓存的快。plain_mem：偏要 CPU 不缓存、自己就一致的（texels.h 的标记和对照），没有再退回来 */
+static bool plain_mem;
+static int host_type(uint32_t bits)
+{
+	int t = plain_mem ? mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : -1;
+	if (t < 0)
+		t = mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+	return t < 0 ? mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0) : t;
+}
+
 static int new_buf(struct buf *b, VkDeviceSize size, VkBufferUsageFlags usage)
 {
 	VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage };
@@ -384,12 +394,11 @@ static int new_buf(struct buf *b, VkDeviceSize size, VkBufferUsageFlags usage)
 	memset(b, 0, sizeof(*b));
 	TRY(vkCreateBuffer(g.dev, &bi, NULL, &b->b));
 	vkGetBufferMemoryRequirements(g.dev, b->b, &mr);
-	t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-	if (t < 0)
-		t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+	t = host_type(mr.memoryTypeBits);
 	if (t < 0)
 		FAILF("err=no_host_visible_memory");
 	b->coherent = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	b->cached = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 	b->size = ai.allocationSize = mr.size;
 	ai.memoryTypeIndex = (uint32_t)t;
 	TRY(vkAllocateMemory(g.dev, &ai, NULL, &b->m));
@@ -778,7 +787,7 @@ static int st_device(void)
 	uint32_t n = 1, nq = 16, ne = 0;
 	VkQueueFamilyProperties qf[16];
 	VkExtensionProperties *ex = NULL;
-	const char *on[8];
+	const char *on[12];
 	uint32_t non = 0;
 	double t_dev;
 	VkResult r = vkEnumeratePhysicalDevices(g.inst, &n, &g.pdev);
@@ -809,6 +818,7 @@ static int st_device(void)
 			g.semfd |= !strcmp(e, "VK_KHR_external_semaphore_fd");
 			g.fencefd |= !strcmp(e, "VK_KHR_external_fence_fd");
 			g.foreign |= !strcmp(e, "VK_EXT_queue_family_foreign");
+			g.marker |= !strcmp(e, "VK_AMD_buffer_marker");
 			drv |= !strcmp(e, "VK_KHR_driver_properties");
 		}
 		g.dmabuf = memfd && dmabuf;
@@ -823,6 +833,8 @@ static int st_device(void)
 			on[non++] = "VK_KHR_external_fence_fd";
 		if (g.foreign)
 			on[non++] = "VK_EXT_queue_family_foreign";
+		if (g.marker)
+			on[non++] = "VK_AMD_buffer_marker";
 		g.props = (VkPhysicalDeviceProperties2){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = drv ? &g.drv : NULL };
 		g.drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
 		vkGetPhysicalDeviceProperties2(g.pdev, &g.props);
@@ -846,6 +858,7 @@ static int st_device(void)
 	g.semfd = g.semfd && vkGetSemaphoreFdKHR && vkImportSemaphoreFdKHR &&
 		  sync_fd_ok(VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT);
 	g.fencefd = g.fencefd && vkGetFenceFdKHR && vkImportFenceFdKHR;
+	g.marker = g.marker && vkCmdWriteBufferMarkerAMD;
 	vkGetDeviceQueue(g.dev, g.qfam, 0, &g.q);
 	{
 		VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g.qfam };
@@ -878,10 +891,10 @@ static int st_info(void)
 		if ((g.mem.memoryTypes[i].propertyFlags & 14) == 14) /* 可见、一致、带缓存 */
 			cached = 1;
 	report(S_INFO, p->limits.maxImageDimension2D >= 4096 && heap ? "PASS" : "FAIL",
-	       "api=%u.%u.%u driver=%s id=%x:%x heap_mb=%llu types=%u cached=%u ext=%u dmabuf=%d mod=%d semfd=%d fencefd=%d foreign=%d",
+	       "api=%u.%u.%u driver=%s id=%x:%x heap_mb=%llu types=%u cached=%u ext=%u dmabuf=%d mod=%d semfd=%d fencefd=%d foreign=%d marker=%d",
 	       VK_API_VERSION_MAJOR(p->apiVersion), VK_API_VERSION_MINOR(p->apiVersion), VK_API_VERSION_PATCH(p->apiVersion),
 	       clean(g.drv.driverInfo[0] ? g.drv.driverInfo : "none", a, 40), p->vendorID, p->deviceID, (unsigned long long)(heap >> 20),
-	       g.mem.memoryTypeCount, cached, g.n_ext, g.dmabuf, g.modifier, g.semfd, g.fencefd, g.foreign);
+	       g.mem.memoryTypeCount, cached, g.n_ext, g.dmabuf, g.modifier, g.semfd, g.fencefd, g.foreign, g.marker);
 	return 0;
 }
 
@@ -1752,13 +1765,12 @@ static int new_linear(struct img *im, struct buf *b, VkSubresourceLayout *sl, ui
 	im->w = w, im->h = h;
 	TRY(vkCreateImage(g.dev, &ci, NULL, &im->i));
 	vkGetImageMemoryRequirements(g.dev, im->i, &mr);
-	t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-	if (t < 0)
-		t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+	t = host_type(mr.memoryTypeBits);
 	if (t < 0)
 		FAILF("err=no_host_visible_memory");
 	b->coherent = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
+	b->cached = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+	b->size = ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
 	TRY(vkAllocateMemory(g.dev, &ai, NULL, &im->m));
 	TRY(vkBindImageMemory(g.dev, im->i, im->m, 0));
 	TRY(vkMapMemory(g.dev, im->m, 0, VK_WHOLE_SIZE, 0, &b->p));

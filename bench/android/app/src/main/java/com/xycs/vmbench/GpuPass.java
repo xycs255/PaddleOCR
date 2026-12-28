@@ -22,7 +22,7 @@ final class GpuPass {
   /** 手机的驱动没答应的调用（hosterr）最多列几种 */
   private static final int HOSTERRS = 6;
   /** 问到了就一定要有的几行，各取第一行 */
-  private static final String[] ALWAYS = {"kgslpt: state ", "kgslpt: calls ", "kgslpt: fence ", "kgslpt: hosterrs "};
+  private static final String[] ALWAYS = {"kgslpt: state ", "kgslpt: calls ", "kgslpt: fence ", "kgslpt: hosterrs ", "kgslpt: hostfaults "};
 
   /** 装在原生库目录里的驱动和测试程序（android/build-app.sh 放进去的） */
   static final String DRIVER = "libvulkan_vm.so", HELLO = "libgpuhello.so";
@@ -131,7 +131,8 @@ final class GpuPass {
       int a = 0;
       while (a < ALWAYS.length && !s.startsWith(ALWAYS[a])) a++;
       if (a < ALWAYS.length && always[a] == null) {
-        always[a] = s;
+        // 出错次数那行本来就短（三个数）；真来了长的，不能把上面几种和 hosterr 挤过 ERR_BUDGET
+        always[a] = ALWAYS[a].equals("kgslpt: hostfaults ") ? clean(raw, 120) : s;
         continue;
       }
       if (s.startsWith("kgslpt: hosterr ")) {
@@ -180,7 +181,7 @@ final class GpuPass {
   private static final Pattern QUIET = Pattern.compile("^kgslpt: cmd (\\S+) cmd=\\S+ n=(\\d+) err=0(?: |$)");
   private static final Pattern UNKNOWN = Pattern.compile("^kgslpt: unknown \\d+ cmd=(\\S+) kind=(\\S+) seq=\\d+ pid=-?\\d+ comm=(\\S*)(?: n=(\\d{1,10}))?$");
   /** 不是 0 就是出过错的计数。timeouts、slow、late 这些平时也有，不算 */
-  private static final Pattern BAD = Pattern.compile(" (?:err|refused|host_err|unknown|mismatch|e2big|einval|enomem|efault_pre|efault_post|rollback|rollback_fail|acl_denied|quota_refused|fd_err|errs|mmap_err|fault_sigbus|open_refused|protect_refused|close_err)=-?[1-9]");
+  private static final Pattern BAD = Pattern.compile(" (?:err|refused|host_err|unknown|mismatch|e2big|einval|enomem|efault_pre|efault_post|rollback|rollback_fail|acl_denied|quota_refused|fd_err|errs|mmap_err|fault_sigbus|open_refused|protect_refused|close_err|broken)=-?[1-9]");
 
   /** 转发那几行里出了错的：有错或被拒的命令、哪个错误计数不是 0 */
   private static boolean bad(String s) {

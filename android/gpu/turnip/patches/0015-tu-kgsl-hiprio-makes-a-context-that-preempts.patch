@@ -1,0 +1,24 @@
+tu/kgsl: TU_DEBUG=hiprio makes a context that preempts others
+
+The word asks for a queue of high priority, but the kgsl backend dropped the
+priority, so on kgsl it did nothing. With it a second process can preempt a
+test that draws in tiles, whose GMEM the GPU then has to save and restore: one
+of the ways in which a large part of a picture could go wrong.
+
+Only with the word. No queue that an application asks for changes.
+
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -42,6 +42,12 @@
+               KGSL_CONTEXT_PREAMBLE,
+    };
+ 
++   /* 1 is the highest, 0 leaves it to the kernel (8). The submissions of such a
++    * context preempt those of the others.
++    */
++   if (TU_DEBUG(HIPRIO))
++      req.flags |= 1 << KGSL_CONTEXT_PRIORITY_SHIFT;
++
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+    if (ret)
+       return ret;

@@ -603,17 +603,60 @@ static void test_export()
 	}
 }
 
-int main()
+/* 补丁 0014：一条线程提交（写时间戳、最后才写「有时间戳了」），另一条不拿锁就在等。上游先写状态：等的一方会看到「有时间戳了」
+ * 却读到空的队列。单线程照样要对；--race 用 -fsanitize=thread 编，顺序没人管的话它会报（check.sh 也拿改回去的代码试过它报得出来）。
+ * 编出来的机器上两次写挨得很近，x86 又不会乱序，光靠碰运气看不到，所以要靠 TSan */
+static void test_race(int rounds)
+{
+	cur = "race: 提交和等在两条线程";
+	Case::reset();
+	pthread_mutex_lock(&K);
+	retired[1] = 1u << 30;
+	pthread_mutex_unlock(&K);
+	std::vector<struct kgsl_syncobj> v(rounds);
+	for (auto &s : v)
+		kgsl_syncobj_init(&s, false);
+	int bad = 0;
+	std::thread t([&] {
+		for (int i = 0; i < rounds; i++) {
+			VkResult r;
+			/* 轮询（vkGetFenceStatus）和真的等，都不拿锁 */
+			while ((r = kgsl_syncobj_wait(&dev, &v[i], i & 1 ? 0 : in_ms(1))) == VK_TIMEOUT)
+				sched_yield();
+			bad += r != VK_SUCCESS || v[i].queue != &q1 || v[i].timestamp != (uint32_t)i + 1;
+		}
+	});
+	for (int i = 0; i < rounds; i++) {
+		pthread_mutex_lock(&dev.submit_mutex);
+		kgsl_syncobj_set_timestamp(&v[i], &q1, i + 1);
+		pthread_cond_broadcast(&dev.timeline_cond);
+		pthread_mutex_unlock(&dev.submit_mutex);
+		if (i % 16 == 0)
+			usleep(50);
+	}
+	t.join();
+	CHECK(bad == 0);
+	pthread_mutex_lock(&K);
+	retired.clear();
+	pthread_mutex_unlock(&K);
+}
+
+int main(int argc, char **argv)
 {
 	alarm(60);
 	pthread_condattr_t a;
 	pthread_condattr_init(&a);
 	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
 	pthread_cond_init(&dev.timeline_cond, &a);
-	test_merge();
-	test_wait();
-	test_any();
-	test_export();
+	if (argc > 1 && !strcmp(argv[1], "--race")) {
+		test_race(4000);
+	} else {
+		test_merge();
+		test_wait();
+		test_any();
+		test_export();
+		test_race(200);
+	}
 	printf("kgsl-sync-test: %d 项检查，%d 项不对\n", checks, fails);
 	return fails != 0;
 }
