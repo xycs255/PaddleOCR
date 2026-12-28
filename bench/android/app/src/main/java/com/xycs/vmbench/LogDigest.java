@@ -147,7 +147,7 @@ public final class LogDigest {
    */
   private static String squeeze(String d, int max) {
     Object[][] yield = {{"重复最多的行", 100}, {WifiDrops.TITLE, 120}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
-        {PHONE_NET, 250}, {"手机内存", 300}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}};
+        {PHONE_NET, 250}, {OPENS, 100}, {"手机内存", 300}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}, {"启动信息", 160}};  // 都让完还超：启动信息每行只留 160 字
     for (Object[] y : yield) {
       int over = d.length() - max;
       if (over <= 0) return d;
@@ -158,13 +158,26 @@ public final class LogDigest {
       int end = d.indexOf("\n==", from - 1);
       end = end < 0 ? d.length() : end + 1;
       String body = d.substring(from, end), b;
+      int cmp = y[0].equals("滑动") ? body.indexOf(SlideCompare.PREFIX) : -1;
+      if (cmp >= 0) {  // 「比一比」那行结论在最前面，后面的明细先让；那行本身不让
+        int nl = body.indexOf('\n', cmp);
+        if (nl > cmp + 300) {
+          String s = body.substring(0, cmp + 299) + "…" + body.substring(nl);
+          d = d.substring(0, from) + s + d.substring(end);
+          end -= body.length() - s.length();
+          over = d.length() - max;
+          body = s;
+          if (over <= 0) return d;
+        }
+      }
       if (y[0].equals("里程碑")) {
         b = body.replaceAll(" \\| .*", "");  // 时间都留着，只去掉原文
       } else if (y[0].equals("启动信息")) {
-        b = body.replaceAll("(Kernel command line:.{100}).+", "$1…");  // 和「启动：」那行说的一样
+        b = (Integer) y[1] > 0 ? body.replaceAll("(?m)^(.{" + y[1] + "}).+$", "$1…") : body.replaceAll("(Kernel command line:.{100}).+", "$1…");  // 和「启动：」那行说的一样
       } else {
         int keep = Math.max((Integer) y[1], body.length() - over - YIELDED.length());
         int runs = y[0].equals("同址统计") ? body.indexOf("runs co-hosted 共") : -1;
+        if (cmp >= 0) keep = Math.max(keep, body.indexOf('\n', cmp) + 1);
         if (runs >= 0) keep = Math.max(keep, body.indexOf('\n', runs) + 1);  // 前面的几行映射账不能少
         if (keep >= body.length()) continue;
         b = body.substring(0, Math.max(body.lastIndexOf('\n', keep - 1), body.indexOf('\n')) + 1) + YIELDED;
@@ -926,7 +939,7 @@ public final class LogDigest {
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       before = out.length();
       List<String> sw = slides.lines();
-      if (compared != null) sw.add(cut(compared, SlideCompare.MAX - 10));
+      if (compared != null) sw.add(Math.min(1, sw.size()), cut(compared, SlideCompare.MAX - 10));  // 紧跟在结论后面：这一节让的时候从末尾去
       section(out, "滑动", sw, SlideLog.MAX + SlideCompare.MAX);
       section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
       section(out, OPENS, opens.lines(), AppOpens.Digest.MAX);

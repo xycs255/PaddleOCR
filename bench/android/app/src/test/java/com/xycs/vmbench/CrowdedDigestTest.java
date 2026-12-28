@@ -39,6 +39,11 @@ public class CrowdedDigestTest {
       l.add("vmnet: level=info msg=" + fill(LogDigest.Names.BAD + ".cn 12 次", 300));
       l.add("vmnet: level=info msg=DNS：手机系统的解析器正常（4ms）");
     }
+    if (fresh) {
+      for (int i = 0; i < 11; i++) l.add(AppOpens.PREFIX + "com.example.a.long.name.app" + (char) ('a' + i) + " cold=1 ms=" + (600 + i) + " bind=70 pid=" + (900 + i) + " at=12:00:0" + i % 10);
+      l.add(SlideCompare.PREFIX + fill("缓冲挑法（pick_old 1/0）：看不出差别。旧的每 100 次刷新少 6.0 次；", 700));
+      l.add(CrashWatch.STORM + "com.example.crash 30 10");
+    }
     for (int i = 0; i < 3000; i++) {
       String x = "" + (char) ('a' + i % 26) + (char) ('a' + i / 26 % 26) + (char) ('a' + i / 676);
       l.add("[  " + (40 + i / 100) + ".0] " + (i % 7 == 0 ? "init: Service 'svc" + x + "' (pid " + i + ") received signal 6" : i % 11 == 0 ? "E/w" + x + ": failed 失败 " + x : fill("w" + x + " all different", 120)));
@@ -73,7 +78,8 @@ public class CrowdedDigestTest {
           assertTrue("最后几行 " + who, size(s, "==最后 ", "==出错行==") >= 800);
           assertTrue("出错行 " + who, size(s, "==出错行==", null) >= 800);
           assertTrue("崩溃线索 " + who, size(s, "==崩溃线索==", "==时间空档==") >= 700);
-          for (String t : new String[] {"滑动", "虚拟机有核停住", "手机网络解析不了的域名", "手机的网络", "手机内存", "里程碑", maker ? LogDigest.PERF_NAME : "滑动"}) assertTrue(t + " " + who, s.contains("\n==" + t + "==\n"));
+          assertTrue("比一比 " + who, s.contains(SlideCompare.PREFIX + "缓冲挑法（pick_old 1/0）：看不出差别"));
+          for (String t : new String[] {"滑动", "点开应用", "虚拟机有核停住", "手机网络解析不了的域名", "手机的网络", "手机内存", "里程碑", maker ? LogDigest.PERF_NAME : "滑动"}) assertTrue(t + " " + who, s.contains("\n==" + t + "==\n"));
         }
       }
     }

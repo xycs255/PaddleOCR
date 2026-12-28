@@ -118,7 +118,7 @@ final class GpuPass {
    */
   static String live(String out, String rendererStats, int budget) {
     List<String> l = new ArrayList<>(Arrays.asList((out == null ? "" : out).split("\n")));
-    if (rendererStats != null) for (String s : rendererStats.split("\n")) l.add("渲染器：" + s);
+    if (rendererStats != null) for (String s : rendererStats.split("\n|；(?=vmbuf：)")) l.add("渲染器：" + s);  // 一行放不下两样，每行只留 480 字
     String[] always = new String[ALWAYS.length];
     List<String> host = new ArrayList<>(), errs = new ArrayList<>();
     List<List<String>> by = new ArrayList<>();

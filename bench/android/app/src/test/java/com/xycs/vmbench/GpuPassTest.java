@@ -40,6 +40,14 @@ public class GpuPassTest {
     assertFalse(l.toString().contains("userdata") || l.toString().contains("ubd2"));
   }
 
+  /** 渲染器的统计是一整行，v174 又长了：后半段 vmbuf 的错误计数不能被每行 480 字截掉 */
+  @Test public void rendererStatsKeepTheVmbufHalf() {
+    StringBuilder s = new StringBuilder("AHB 缓冲：feature=1");
+    while (s.length() < 470) s.append(" made=12345");
+    String t = GpuPass.live("", s + " present_stuck=12 present_stuck_ms=34 present_fourth=1 present_direct=99；vmbuf：live=3 get=9 enoent=0 notahb=0 einval=0 eio=7 enospc=0", 4000);
+    assertTrue(t, t.contains("\n渲染器：vmbuf：live=3") && t.contains("eio=7 enospc=0"));
+  }
+
   @Test public void rendererFeatures() {
     assertEquals("A:enabled,AhbColorBuffer:enabled", GpuPass.withFeature("A:enabled", true));
     assertEquals("AhbColorBuffer:enabled", GpuPass.withFeature("", true));
