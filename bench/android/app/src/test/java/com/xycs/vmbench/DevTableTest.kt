@@ -191,14 +191,14 @@ class DevTableTest {
     part(DevPart.Memory, RunMode.DIRECT_PREF, "direct-del")
     // → 厂商系统
     part(null, MemGive.PREF, VmEngine.LEAN_PREF, CrashWatch.PREF)
-    part(DevPart.Accel, CommonTune.PREF, MakerBoost.PREF, MakerBoost.STOCK_PREF, VmEngine.QUEUES_PREF)
+    part(DevPart.Accel, CommonTune.PREF, MakerBoost.PREF, MakerBoost.STOCK_PREF, VmEngine.QUEUES_PREF, "topShare", "schedClock")
     part(DevPart.Memory, MemFlow.CACHE_PREF, MemFlow.TRIM_PREF, MemAuto.PREF)
     part(DevPart.Graphics, GuestRefresh.PIN_PREF, GuestRefresh.ADOPT_PREF, GuestRefresh.HOLD_PREF, SlideWatch.WAIT_PREF, VmEngine.LATE_PREF)
     part(DevPart.Boot, VmEngine.NO_STOPS_PREF)
     // → 同址加速
     part(DevPart.Accel, *RunMode.ACCEL.map { it.pref }.toTypedArray(), "each")
     // → 图形
-    part(DevPart.Graphics, "gfxMode", "gpuDebug", VmScreen.TOUCH_NOW_PREF, VmScreen.TOUCH_AGE_PREF, PhoneVsync.PREF, SfTiming.PREF, VmGfx.ONE_GO_PREF, VmGfx.CTX_GUARD_PREF, CtxRelief.PREF, VmGfx.DIRECT_PREF, VmGfx.POST_ASYNC_PREF, SlideWatch.PREF, "swipe", "atrace")
+    part(DevPart.Graphics, "gfxMode", "gpuDebug", VmScreen.TOUCH_NOW_PREF, VmScreen.TOUCH_AGE_PREF, PhoneVsync.PREF, SfTiming.PREF, VmGfx.ONE_GO_PREF, VmGfx.CTX_GUARD_PREF, CtxRelief.PREF, VmGfx.DIRECT_PREF, VmGfx.POST_ASYNC_PREF, SlideWatch.PREF, "swipe", "atrace", "pickFour", "binFmtZero", "openLog")
     // → 测试
     part(DevPart.Test, "cmp", "net", "vib", "slide", "gap", "gpu", "kcheck", "disk", "rom", "m0", "bench", "kperf", "scene", "m1", "c0", "g0", "g0c", "qti", "g0b", "ramp")
     // 内核页：版本、KernelSU、内置参数、启动参数、安全模式、详细日志、SELinux
@@ -219,6 +219,21 @@ class DevTableTest {
     go(Route.Developer)
     lay(9000)
     assertTrue("远程测试" in texts())
+  }
+
+  /** 滑动测试页：比一比的四样都在，没开机点不动；上次比出来的在下面 */
+  @Test fun slideCompareRows() {
+    val r = SlideCompare(SlideCompare.SHARE, 1)
+    for (neu in SlideCompare.ORDER) for (i in 0 until 7) r.all += SlideCompare.Swipe().apply { pos = i; this.neu = neu; want = 100.0; miss = (if (neu) 3.0 else 12.0) + i % 3; late = 1.0; late90 = 3.0 }
+    r.rounds = 1
+    store.prefs().edit().putString("slideVs", "${System.currentTimeMillis()}\n${r.text("App 1。甲")}").commit()
+    go(Route.Developer, Route.SlideTest)
+    lay(9000)
+    val t = texts()
+    for (x in SlideCompare.ITEMS) assertTrue(x.title, x.title in t)
+    assertTrue("$t", "比出来的：应用优先用核" in t && t.any { it.startsWith("「4096」更顺：") } && t.any { "现在比不了：先开机" in it })
+    assertTrue("$t", t.any { "默认的设置没有改" in it })
+    shot("slide-compare")
   }
 
   // ---- 「改动过的」 ----
