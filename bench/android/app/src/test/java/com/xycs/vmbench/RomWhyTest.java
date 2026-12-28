@@ -732,4 +732,32 @@ public class RomWhyTest {
     String t = why(l.toArray(new String[0]));
     assertTrue(t, t.contains("【应用自己崩】1 个：com.a.b 1 次\n") && !t.contains("系统服务没有崩"));
   }
+
+  private static String kill(String at, String app, String why) {
+    return "12-28 " + at + "   265   265 I lowmemorykiller: Kill '" + app + "' (2354), uid 10211, oom_score_adj 995 to free 100156kB rss, 48kB swap; reason: " + why;
+  }
+
+  private static final String LOW = "device is in direct reclaim and low on memory";
+  /** v174 那份日志里的：安卓 16，交换区在第 13、14 项 */
+  private static final String INFO16 = "[4137,2000,985,200,73036,11,140100,1968224,0,13796,0,11136,124060,2359292,2199388,137164,1489560,1046956,818356,72408,160640,49748,116336,0,0,0,6188,100,64,0,2680,0,0,0,1.930000,1.600000,3.350000,2.320000,9.970000]";
+
+  /** 虚拟机里的系统为了腾内存杀后台：几个、第几秒、为什么、交换区还空多少、日志收到哪 */
+  @Test public void whatTheSystemKilled() throws Exception {
+    String boot = "12-28 17:36:54.867   438   438 I boot_progress_start: 4075", end = "12-28 17:40:04.862   265   265 E lowmemorykiller: Zone: Normal pgskip_deltas_val: 0";
+    String[] real = {boot, "12-28 17:36:52.519   265   265 I lowmemorykiller: Process reaper initialized with 2 threads in the pool",
+        "12-28 17:39:52.221   265   265 I killinfo: [2354,10211,995,200,100156,11,158504,1544816,0,15996,0,13492,124056,2359292,2298588,110800,1840140,901248,568756,72540,173136]",
+        kill("17:39:52.221", "com.android.soundrecorder", LOW), "12-28 17:40:03.843   265   265 I killinfo: " + INFO16, kill("17:40:03.843", "com.android.shell", LOW), end};
+    assertEquals("==虚拟机里杀后台==\n杀了 2 个，约第 181–193 秒；那时虚拟机的交换区最少还空 2147 / 2303 MB\n理由：" + LOW + " 2 次\n"
+        + "（虚拟机自己腾内存杀的，不是手机杀的；系统日志只收到约第 194 秒，后面的不知道）\n", why(real));
+    // 没有杀的不写；别人冒名的、写了一半的不算
+    assertEquals("", why(boot, end));
+    assertEquals("", why(boot, "12-28 17:39:52.221   265   265 I lowmemorykiller: Kill 'a", "12-28 17:39:52.221   900   900 I Other   : " + kill("17:39:52.221", "a", LOW).substring(60), end));
+    // 不知道哪一刻开的机就写几点；理由括号里的数每次不一样，算同一种；安卓 14 的交换区在第 12、13 项
+    String t = why(kill("23:59:58.000", "a", "low watermark is breached and swap is low (120kB < 456kB)"), kill("23:59:59.000", "b", "low watermark is breached and swap is low (99kB < 456kB)"),
+        "12-28 23:59:59.500   265   265 I killinfo: [1,2,995,200,100156,11,158504,1544816,0,15996,13492,124056,2359296,1048576,110800,1840140,901248]", kill("23:59:59.900", "c", LOW));
+    assertTrue(t, t.contains("杀了 3 个，23:59:58–23:59:59；那时虚拟机的交换区最少还空 1024 / 2304 MB\n理由：low watermark is breached and swap is low 2 次；" + LOW + " 1 次\n") && t.contains("系统日志只收到 23:59:59，"));
+    // 过了半夜；没有交换区的不说
+    t = why("12-28 23:59:50.000   438   438 I boot_progress_start: 4000", kill("00:00:10.000", "a", LOW), "12-29 00:00:10.000   265   265 I killinfo: [1,2,995,200,100156,11,158504,1544816,0,15996,0,13492,124056,0,0,110800,1840140]");
+    assertTrue(t, t.contains("杀了 1 个，约第 24 秒\n理由"));
+  }
 }

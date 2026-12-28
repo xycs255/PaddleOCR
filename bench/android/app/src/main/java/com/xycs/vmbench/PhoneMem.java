@@ -25,6 +25,11 @@ class PhoneMem {
   private final int vmPid;
   /** 找到过就不再找 */
   private String fd;
+  /** 两行之间不到这么多毫秒就不数读盘缺页：系统提醒收内存的行会插进来，几秒里的次数看不出什么 */
+  static final long FAULT_MS = 20_000;
+  /** 上次数读盘缺页时主进程的样子、那是什么时候；null = 还没数过 */
+  private HostProcs.Stat was;
+  private long wasAt;
 
   PhoneMem(int vmPid) {
     this(new File("/proc"), vmPid);
@@ -119,15 +124,33 @@ class PhoneMem {
     }
   }
 
+  /** 单调钟，毫秒；单元测试会换掉 */
+  long now() {
+    return System.nanoTime() / 1_000_000;
+  }
+
+  /** 从上次数到这次，虚拟机主进程多了几次读盘缺页。头一次、进程换了没得比，不写；{@link LogDigest.Mem} 认这一句 */
+  private String faults() {
+    HostProcs.Stat s = stat(proc, vmPid);
+    if (s == null) return was == null ? "" : "；读盘缺页 读不到";
+    long at = now(), ms = at - wasAt;
+    boolean same = was != null && was.start == s.start;
+    if (same && ms < FAULT_MS) return "";
+    long n = same ? Math.max(0, s.majflt - was.majflt) : 0;
+    was = s;
+    wasAt = at;
+    return same ? String.format(Locale.ROOT, "；%s%d 次（%d 秒，每秒 %d）", LogDigest.FAULTS, n, Math.round(ms / 1000.0), Math.round(n * 1000.0 / ms)) : "";
+  }
+
   /** importance 是 App 进程现在的重要性。不抛异常 */
   String line(int importance) {
     String m = read(proc + "/meminfo");
     StringBuilder b = new StringBuilder("可用 ").append(mb(m, "MemAvailable")).append(" MB / 共 ").append(mb(m, "MemTotal")).append(" MB，交换区剩 ")
         .append(mb(m, "SwapFree")).append(" / ").append(mb(m, "SwapTotal")).append(" MB；");
     long[] v = vm();
-    if (v != null) b.append(String.format(Locale.ROOT, "虚拟机占 %d MB（给了 %d MB）", v[0] >> 20, v[1] >> 20));
+    if (v != null) b.append(String.format(Locale.ROOT, "虚拟机要走了 %d MB（给了 %d MB，被手机压走的也算）", v[0] >> 20, v[1] >> 20));
     else b.append("虚拟机主进程占 ").append(mb(read(proc + "/" + vmPid + "/status"), "VmRSS")).append(" MB");
-    return b.append("；App ").append(importance == 100 ? "在前台" : importance == 125 ? "在后台，有前台服务" : "重要性 " + importance).toString();
+    return b.append(faults()).append("；App ").append(importance == 100 ? "在前台" : importance == 125 ? "在后台，有前台服务" : "重要性 " + importance).toString();
   }
 
   /** onLowMemory：手机发给所有应用的一句，不是 onTrimMemory 的哪个级别，也没说轮到谁 */

@@ -329,8 +329,9 @@ public final class RomSlot {
   }
 
   /**
-   * 标准布局在手机上走到过哪：v171 的两份真机日志。头一次卡在引导的指纹那页，后来进了桌面。
-   * 没写进 {@link RomKnow#BOOTED}：不知道引导是走完的还是手工停的，而且那次一直有常驻的程序在崩。
+   * 标准布局在手机上走到过哪，都是魅族 22 的 Flyme：v171 头一次卡在引导的指纹那页，后来进了桌面；v173 引导走得完，常驻的 starrynet
+   * 因为没有蓝牙适配器一直崩；v174 进桌面、没再反复崩，触感会振（用户确认）。只有这一个机型、一个版本，还有不好用的地方，
+   * 所以结论照旧不保证，也没写进 {@link RomKnow#BOOTED}（那张表按一加的布局说话）。
    */
   static final String SEEN = "在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方";
 
@@ -559,7 +560,7 @@ public final class RomSlot {
    * 标准布局的那一份，只收真机日志里崩过、又不用它的（同一份清单给各家用，没有这个包就不起作用）。
    * 都是没有蓝牙、碰到空的蓝牙适配器，服务一建就崩，从来没有起来过，所以不启动不会少什么。魅族的耳机和智能家居是控制中心的设备控制去连的；
    * launcherflow（看名字是连车机的）是桌面一起来就去连的。包留着。
-   * v174 起标准布局有蓝牙适配器了，状态一直是关（vinit 的 rom_keeps_bt），它们多半不会再崩；没在手机上看过，先照旧不启动。
+   * v174 起标准布局有蓝牙适配器了，状态一直是关（vinit 的 rom_keeps_bt），在手机上 starrynet 不再反复崩；这三个一直没启动，还会不会崩不知道，照旧。
    */
   static final String[] STANDARD_OFF = {
       "com.meizu.earphone com.meizu.earphone.biz.devicecontrol.TWSControlService", "com.meizu.smarthome com.meizu.smarthome.AndroidDevicesService",
@@ -694,8 +695,11 @@ public final class RomSlot {
   private static final String[] OPLUS_PROPS = {"ro.soc.model=", "ro.config.wallpaper_component=", "persist.sys.assert.panic=", "persist.sys.saupwk_test=",
       "ro.oplus.", "ro.logd.flowctrl.", "persist.logd.", "ro.logd.log."};
 
-  /** 标准布局的减负：没有基带这一条是安卓自己的，来由见 {@link #LEAN_PROPS} */
-  static final String[] STANDARD_LEAN = {"ro.radio.noril=true"};
+  /**
+   * 标准布局的减负，两条都是安卓自己认的，来由见 {@link #LEAN_PROPS}。CompositionEngine 那句在 Flyme 上滑动时差不多每合成一帧写一行
+   * （v174 真机日志：三分多钟一万一千多行），以前就是靠它数合成了几帧，现在看滑动记录里的 skip。「Enabling backpressure」是别的标签，照样有。
+   */
+  static final String[] STANDARD_LEAN = {"ro.radio.noril=true", "log.tag.CompositionEngine=W"};
 
   /** 标准布局要写的属性：{@link #PROPS} 里安卓自己的那些，再加一条 */
   static List<String> standardProps() {
