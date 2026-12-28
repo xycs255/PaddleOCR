@@ -43,7 +43,7 @@ public class PhoneMemTest {
         return new long[] {8912L << 20, 9728L << 20};
       }
     };
-    assertEquals("可用 3120 MB / 共 15234 MB，交换区剩 1024 / 8192 MB；虚拟机占 8912 MB（给了 9728 MB）；App 在后台，有前台服务", m.line(125));
+    assertEquals("可用 3120 MB / 共 15234 MB，交换区剩 1024 / 8192 MB；虚拟机要走了 8912 MB（给了 9728 MB，被手机压走的也算）；App 在后台，有前台服务", m.line(125));
     assertEquals(8912, m.heldMb());
     assertEquals(3120, PhoneMem.availMb(tmp.getRoot()));
     assertEquals(-1, PhoneMem.availMb(new File(tmp.getRoot(), "none")));
@@ -59,8 +59,77 @@ public class PhoneMemTest {
     for (int l : new int[] {5, 10, 15, 40, 60, 80}) assertFalse(PhoneMem.trim(l).contains(LogDigest.HIDDEN));
   }
 
+  /** /proc/PID/stat 的样子：名字里可以有空格和括号，第 12 项是读盘缺页，第 22 项是什么时候起的 */
+  private static String stat(int pid, long flt, long start) {
+    return pid + " (a) b (c) S 1 2 3 0 -1 4194560 100 0 " + flt + " 0 5 6 0 0 20 0 13 0 " + start + " 999 88\n";
+  }
+
+  @Test public void faultsOfOneProcess() throws Exception {
+    put("77/stat", stat(77, 58969, 400));
+    assertEquals(58969, PhoneMem.majflt(tmp.getRoot(), 77));
+    assertEquals(-1, PhoneMem.majflt(tmp.getRoot(), 78));
+    assertEquals(-1, PhoneMem.majflt(tmp.getRoot(), 0));
+    put("79/stat", "79 (x) S 1\n");
+    assertEquals(-1, PhoneMem.majflt(tmp.getRoot(), 79));
+  }
+
+  /** 手机内存那行里的读盘缺页：头一次、隔得太近、读不到、进程换了 */
+  @Test public void faultsSinceTheLastLine() throws Exception {
+    long[] now = {1_000};
+    put("77/stat", stat(77, 200, 400));
+    PhoneMem m = new PhoneMem(tmp.getRoot(), 77) {
+      @Override long now() {
+        return now[0];
+      }
+    };
+    assertFalse("头一次没得比", m.line(100).contains("缺页"));
+    now[0] += 60_100;
+    put("77/stat", stat(77, 200 + 58969, 400));
+    String l = m.line(100);
+    assertTrue(l, l.endsWith("；读盘缺页 58969 次（60 秒，每秒 981）；App 在前台"));
+    // 系统提醒插进来的那行隔得太近：不数，也不占掉下一段的
+    now[0] += 5_000;
+    put("77/stat", stat(77, 60_000, 400));
+    assertFalse(m.line(100).contains("缺页"));
+    // 读不到一次：下一次按真的隔了多久算
+    now[0] += 25_000;
+    put("77/stat", "77 (x");
+    assertTrue(m.line(100).endsWith("；读盘缺页 读不到；App 在前台"));
+    now[0] += 30_000;
+    put("77/stat", stat(77, 59_169 + 120, 400));
+    l = m.line(100);
+    assertTrue(l, l.contains("；读盘缺页 120 次（60 秒，每秒 2）；"));
+    // 同一个编号换了一个进程：从头来
+    now[0] += 60_000;
+    put("77/stat", stat(77, 7, 900));
+    assertFalse(m.line(100).contains("缺页"));
+    now[0] += 60_000;
+    assertTrue(m.line(100).contains("；读盘缺页 0 次（60 秒，每秒 0）；"));
+  }
+
+  /** 摘要里写读盘缺页最密的一段，挤的时候也在；一次都没有就不写 */
+  @Test public void digestSaysWhenItWasReadBack() {
+    int[] n = {1209, 58969, 300, 40};  // v174 真机日志里头两段的数
+    List<String> l = new ArrayList<>();
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0, 3336, ""));
+    for (int i = 0; i < n.length; i++) l.add(at(120 + 60 * i, 1753 - 100 * i, "").replace("；App", "；读盘缺页 " + n[i] + " 次（60 秒，每秒 " + Math.round(n[i] / 60.0) + "）；App"));
+    l.add("[ 301.0] init: hello");
+    String want = " 180.0  读盘缺页最多的一段：60 秒里 58969 次，每秒 983（从存储或压缩交换读回来的，只数主进程）\n";
+    for (int reserve : new int[] {0, 14_000}) {
+      String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), reserve);
+      assertTrue(d, d.contains(want));
+    }
+    // 重启过就不算以前的
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0.2, 3000, ""));
+    l.add(at(60.2, 3000, "").replace("；App", "；读盘缺页 0 次（60 秒，每秒 0）；App"));
+    String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
+    assertFalse(d, d.contains("最多的一段"));
+  }
+
   private static String at(double s, int free, String why) {
-    return PhoneMem.log(s, why + "可用 " + free + " MB / 共 15234 MB，交换区剩 1 / 2 MB；虚拟机占 3 MB（给了 4 MB）；App 在前台");
+    return PhoneMem.log(s, why + "可用 " + free + " MB / 共 15234 MB，交换区剩 1 / 2 MB；虚拟机要走了 3 MB（给了 4 MB，被手机压走的也算）；App 在前台");
   }
 
   /** 一份日志里开了两次机：只说最后一次的，谁先写到日志里都一样 */

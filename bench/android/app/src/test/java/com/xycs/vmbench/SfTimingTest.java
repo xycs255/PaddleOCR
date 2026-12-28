@@ -82,9 +82,95 @@ public class SfTimingTest {
   }
 
   @Test public void theSummary() {
-    assertEquals("", SfTiming.section(null, null));
-    assertEquals("==合成服务的时长==\n没有另外设（用系统自己的）\nx\n（「GPU 没赶上」是系统自己记的，不等于手机的显卡慢；GPU 直通时一直是 0。卡不卡看「滑动」那一节）\n", SfTiming.section(null, "x"));
-    assertEquals("==合成服务的时长==\nsf timing off\n还没滑过，没问\n", SfTiming.section("sf timing off", null));
-    assertTrue("日志里的字不能冒充标题", !SfTiming.section("a\n==b==", null).contains("\n==b"));
+    assertEquals("", SfTiming.section(null, null, null));
+    assertEquals("==合成服务的时长==\n没有另外设（用系统自己的）\nx\n（「GPU 没赶上」是系统自己记的，不等于手机的显卡慢；GPU 直通时一直是 0。卡不卡看「滑动」那一节）\n", SfTiming.section(null, "x", null));
+    assertEquals("==合成服务的时长==\nsf timing off\n还没滑过，没问\n", SfTiming.section("sf timing off", null, null));
+    String two = SfTiming.section(null, "x", "画了谁\n==启动信息==");
+    assertTrue(two, two.contains("\nx\n画了谁 = =启动信息= =\n（「GPU"));
+    assertTrue("日志里的字不能冒充标题", !SfTiming.section("a\n==b==", null, "z").contains("\n==b"));
+  }
+
+  /** 合成服务说的一层；写法是从三份程序里的格式串拼出来的，不是手机上抄来的 */
+  private static String out(String ptr, String name, boolean force, String comp) {
+    return "  - Output Layer " + ptr + "(" + name + ")\n        Region visibleRegion (this=" + ptr + ", count=1)\n    [  0,   0, 1080, 2376]\n"
+        + "        forceClientComposition=" + force + " clearClientTarget=false displayFrame=[0 0 1080 2376] sourceCrop=[0.000000 0.000000 1080.000000 2376.000000] bufferTransform=0 (0) dataspace=BT709 sRGB Full range (142671872) override buffer=0x0 \n"
+        + "      hwc: layer=0x08b4000079 " + (comp == null ? "" : "composition=" + comp + " ") + "\n";
+  }
+
+  private static String layer14(String name, int blur, String regions, String color) {
+    return "* Layer 0xb40000712(" + name + ")\n      isSecure=false geomUsesSourceCrop=true geomLayerBounds=[0.000000 0.000000 1080.000000 2376.000000] shadowRadius=0.000000 \n"
+        + "      blend=PREMULTIPLIED (2) alpha=1.000000 backgroundBlurRadius=" + blur + " \n" + regions
+        + "      composition type=DEVICE (2) \n      buffer: buffer=0xb4 \n      isOpaque=false dataspace=BT709 (1) colorTransform=" + color + " caching hint=Enabled \n";
+  }
+
+  private static final String SAME = "[[1.000,0.000,0.000,0.000][0.000,1.000,-0.000,0.000][0.000,0.000,1.000,0.000][0.000,0.000,0.000,1.000]]",
+      GREY = "[[0.300,0.300,0.300,0.000][0.590,0.590,0.590,0.000][0.110,0.110,0.110,0.000][0.000,0.000,0.000,1.000]]";
+  /** 安卓 14：模糊、颜色变换在「* Layer」那几段里，圆角没有 */
+  private static final String L14 = "Composition layers\n" + layer14("a", 0, "", SAME) + layer14("b", 30, "", GREY)
+      + layer14("c", 0, "      blurRegions {\n           {radius=20u, cornerRadii=[1.000000, 1.000000, 1.000000, 1.000000], alpha=1.000000, rect=[0, 0, 9, 9]\n      }\n", SAME)
+      + out("0xb1", "Wallpaper BBQ wrapper#57", false, "DEVICE (2)") + out("0xb2", "StatusBar#81", true, "CLIENT (1)") + out("0xb3", "4f1a2b3 com.a.b/com.a.b.Main#99", false, "CLIENT (1)");
+
+  private static String snap(int id, boolean visible, String why, String more) {
+    return "  Layer [" + id + "] x#" + id + "\n    " + (visible ? "visible" : "invisible") + " reason=" + why + "\n    bounds={0,0,1080,2376} toDisplayTransform={tx=0,ty=0}\n" + more + "    input{(0x0) touchableRegion={0,0,1080,2376}}\n";
+  }
+
+  /** 安卓 16：模糊在「visible reason=」那行，有才写；一加的多一行圆角 */
+  private static String l16(boolean oplus) {
+    return "\nComposition list\n" + snap(1, true, " buffer=12 frame=3 alpha=1", oplus ? "    cornerRadius=0\n" : "") + snap(2, true, " buffer=13 alpha=0.5 backgroundBlurRadius=60 blurRegions.size()=0", oplus ? "    cornerRadius=36.5\n" : "")
+        + snap(3, false, "hidden by parent or layer flag backgroundBlurRadius=9", "")
+        + out("0xc1", "Wallpaper#1", false, "DEVICE (2)") + out("0xc2", "NavigationBar0#2", true, "CLIENT (1)") + out("0xc3", "Dim#3", false, "SOLID_COLOR (3)") + out("0xc1", "Wallpaper#1", false, "DEVICE (2)");
+  }
+
+  /** 安卓 17：Output Layer 里 hwc 前面多几段 */
+  private static final String L17 = "\nComposition list (top to bottom)\n" + snap(1, true, " buffer=12 alpha=1 blurRegions.size()=2", "    opaqueRegion={0,0,1080,2376} \n") + snap(2, true, " buffer=13", "")
+      + out("0xd1", "A#1", false, "DEVICE (2)").replace("\n      hwc", "\n      appLuts: \n      generatedLuts: \n      hwc") + out("0xd2", "B#2", false, null);
+
+  private static String told(String s) {
+    SfTiming.Layers l = SfTiming.layers(s);
+    return l == null ? null : SfTiming.say(l, 1, l.mine);
+  }
+
+  @Test public void whoDrawsEachLayer() {
+    String head = "合成服务画了谁（只看停手那一刻）：";
+    assertEquals(head + "3 层，主机画 1、自己画 2（它自己定的 1、主机要它画的 1）：StatusBar、com.a.b.Main；圆角 ?、模糊 2、颜色变换 1 层（? = 这一版不写）", told(L14));
+    assertEquals("重复写的那一层只数一次", head + "3 层，主机画 2、自己画 1（它自己定的 1、主机要它画的 0）：NavigationBar0；圆角 ?、模糊 1、颜色变换 ? 层（? = 这一版不写）", told(l16(false)));
+    assertTrue(told(l16(true)), told(l16(true)).contains("；圆角 1、模糊 1、颜色变换 ? 层"));
+    assertEquals(head + "2 层，主机画 1、自己画 0；没说谁画的 1；圆角 ?、模糊 1、颜色变换 ? 层（? = 这一版不写）", told(L17));
+    for (String x : new String[] {"", OUT, "Permission Denial", "  - Output Layer", "      hwc: composition=CLIENT (1)"}) assertNull(x, SfTiming.layers(x));
+    assertEquals("前面的数还是一样认", 120, SfTiming.parse(OUT + L14).miss[0]);
+    // 名字里什么都可能有；说出错的弹窗不能让摘要当成崩溃
+    assertEquals("出错的弹窗", SfTiming.brief("Application Error: Fatal signal 11"));
+    assertEquals("没有名字的", SfTiming.brief("#12"));
+    assertEquals("Surface(name=x)/ - animation-leash", SfTiming.brief("Surface(name=x)/@0x1f2e - animation-leash#7"));
+    assertTrue(SfTiming.brief(new String(new char[300]).replace('\0', 'z')).length() <= 41);
+  }
+
+  /** 命令真的留下了要的那些行，不要的（几十行区域、整棵树）没带回来 */
+  @Test public void theProbeKeepsThoseLines() throws Exception {
+    for (String s : new String[] {L14, l16(false), l16(true), L17}) {
+      Process p = new ProcessBuilder("sh", "-c", "dumpsys() { cat; }\n" + SfTiming.PROBE).redirectErrorStream(true).start();
+      try (java.io.OutputStream o = p.getOutputStream()) {
+        o.write((OUT + s).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      }
+      StringBuilder b = new StringBuilder();
+      try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+        for (String l; (l = r.readLine()) != null; ) b.append(l).append('\n');
+      }
+      assertEquals(told(s), told(b.toString()));
+      assertArrayEquals(SfTiming.parse(OUT).miss, SfTiming.parse(b.toString()).miss);
+      assertArrayEquals(SfTiming.parse(OUT).sf, SfTiming.parse(b.toString()).sf);
+      assertTrue(b.toString(), !b.toString().contains("visibleRegion") && !b.toString().contains("bounds="));
+    }
+  }
+
+  /** 每次都是自己画的那一层才点名；重开一次从头数 */
+  @Test public void theLayerThatIsAlwaysDrawnHere() {
+    SfTiming.Watch w = new SfTiming.Watch(null);
+    String a = w.count(SfTiming.layers(L14)), b = w.count(SfTiming.layers(L14.replace("StatusBar#81", "Popup#82").replace("Main#99", "Main#120"))), c = w.count(SfTiming.layers(l16(false)));
+    assertTrue(a, !a.contains("问了"));
+    assertTrue(b, b.contains("Popup、com.a.b.Main；问了 2 次，每次都自己画的：com.a.b.Main；圆角"));
+    assertTrue(c, c.contains("；问了 3 次，每次都自己画的：没有；"));
+    w.boot();
+    assertEquals(a, w.count(SfTiming.layers(L14)));
   }
 }

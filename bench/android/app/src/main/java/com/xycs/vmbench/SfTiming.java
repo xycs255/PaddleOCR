@@ -30,8 +30,12 @@ final class SfTiming {
 
   // ---- 有没有用 ----
 
-  /** 只读，几百毫秒。各版本的写法一样（14、17 和一加的 16 都核对过） */
-  static final String PROBE = "dumpsys SurfaceFlinger 2>/dev/null | grep -E 'app duration:|missed frame count' | head -n 8";
+  /**
+   * 只读，几百毫秒。前两样各版本的写法一样（14、17 和一加的 16 都核对过）；后面的是每一层谁画的，见 {@link Layers}：
+   * 都在同一次 dumpsys 里，只是多留几行。
+   */
+  static final String PROBE = "dumpsys SurfaceFlinger 2>/dev/null | grep -E 'app duration:|missed frame count|- Output Layer |forceClientComposition=|^ *hwc: "
+      + "| visible reason=|backgroundBlurRadius=|^ *blurRegions |cornerRadius=|colorTransform=\\[\\[' | head -n 600";
   private static final Pattern TIME = Pattern.compile("(?m)^\\s*(|early |GL early )app duration:\\s*(-?\\d{1,12}) ns\\s+(?:|early |GL early )SF duration:\\s*(-?\\d{1,12}) ns"),
       MISS = Pattern.compile("(?m)^\\s*(Total|HWC|GPU) missed frame count:\\s*(\\d{1,12})\\b");
   private static final String[] KIND = {"", "early ", "GL early "}, COUNT = {"Total", "HWC", "GPU"};
@@ -52,6 +56,110 @@ final class SfTiming {
     }
     for (Matcher m = MISS.matcher(out); m.find(); ) for (int i = 0; i < 3; i++) if (COUNT[i].equals(m.group(1)) && s.miss[i] < 0) s.miss[i] = Long.parseLong(m.group(2));
     return s.app[0] < 0 && s.miss[0] < 0 ? null : s;
+  }
+
+  /**
+   * 停手那一刻每一层是谁画的。「主机画」= 硬件合成（DEVICE 那几种），「自己画」= 合成服务用图形画（CLIENT）：只要有一层自己画，就多画一遍整屏。
+   *
+   * <p>写法照 14、一加的 16、17 三份合成服务的程序核对过（反查哪几个字在同一个函数里、什么先后），没有在手机上看过真的输出：
+   * <ul>
+   *   <li>三版都有「- Output Layer 地址(名字)」，下面一行里有 forceClientComposition=（合成服务自己就定了要画），再下面「hwc: … composition=DEVICE (2)」；
+   *   <li>模糊：14 在每层的 backgroundBlurRadius=数 和 blurRegions 那一段；16 起在「visible reason=…」那行，有才写；
+   *   <li>颜色变换只有 14 一定会写；圆角 14、17 都不写，一加的 16 自己加了 cornerRadius=。没写的说「?」，不当成 0。
+   * </ul>
+   */
+  static final class Layers {
+    private static final Pattern LAYER = Pattern.compile("\\s*- Output Layer (\\S+?)\\((.*)\\)\\s*"), FORCED = Pattern.compile("(?:^|\\s)forceClientComposition=(true|false)\\b"),
+        HWC = Pattern.compile("\\s*hwc: .*?\\bcomposition=([A-Za-z_]+)\\b.*"), BLUR = Pattern.compile("\\balpha=\\S+ backgroundBlurRadius=(\\d{1,9})\\b"),
+        WHY_BLUR = Pattern.compile(" (?:backgroundBlurRadius|blurRegions\\.size\\(\\))=[1-9]"), ROUND = Pattern.compile("\\s+cornerRadius=([-0-9.]{1,20})"),
+        COLOR = Pattern.compile("\\bcolorTransform=((?:\\[?\\[[-0-9.,]{1,80}\\]){4})");
+    private static final String SAME = "[[1.000,0.000,0.000,0.000][0.000,1.000,0.000,0.000][0.000,0.000,1.000,0.000][0.000,0.000,0.000,1.000]";
+    /** 一共几层；主机画的、自己画的、没说的；自己画的里合成服务自己就定了的 */
+    int all, host, own, unknown, forced;
+    /** 有圆角、模糊、颜色变换的各几层；-1 = 这一版没写 */
+    int round = -1, blur = -1, color = -1;
+    /** 自己画的那几层的名字，去掉每次都变的编号 */
+    final java.util.Set<String> mine = new java.util.LinkedHashSet<>();
+  }
+
+  /** 一层都没看到是 null */
+  static Layers layers(String out) {
+    Layers r = new Layers();
+    java.util.Set<String> seen = new java.util.HashSet<>();
+    String name = null, force = null;
+    boolean open = false, plain = false;  // 正在看哪一层，还没说谁画的；14 的上一行说没有整层的模糊
+    int why = -1, each = -1;
+    for (String l : out.split("\n")) {
+      Matcher m = Layers.LAYER.matcher(l);
+      if (m.matches()) {
+        open = seen.add(m.group(1));  // 同一层在别的段里又写一遍的不重复数
+        name = m.group(2);
+        force = null;
+        if (open) {
+          r.all++;
+          r.unknown++;
+        }
+        continue;
+      }
+      if (open && force == null && (m = Layers.FORCED.matcher(l)).find()) force = m.group(1);
+      if (open && (m = Layers.HWC.matcher(l)).matches()) {
+        open = false;
+        String how = m.group(1).toUpperCase(java.util.Locale.ROOT);
+        if (how.equals("INVALID")) continue;
+        r.unknown--;
+        if (how.equals("CLIENT")) {
+          r.own++;
+          if ("true".equals(force)) r.forced++;
+          r.mine.add(brief(name));
+        } else r.host++;
+        continue;
+      }
+      if (l.contains(" visible reason=")) {
+        why = Math.max(0, why) + (Layers.WHY_BLUR.matcher(l).find() ? 1 : 0);
+        continue;
+      }
+      if ((m = Layers.BLUR.matcher(l)).find()) {
+        plain = Integer.parseInt(m.group(1)) == 0;
+        each = Math.max(0, each) + (plain ? 0 : 1);
+      } else if (plain && l.trim().startsWith("blurRegions ")) {
+        plain = false;
+        each++;
+      }
+      if ((m = Layers.ROUND.matcher(l)).lookingAt()) r.round = Math.max(0, r.round) + (m.group(1).matches(".*[1-9].*") ? 1 : 0);
+      if ((m = Layers.COLOR.matcher(l)).find()) r.color = Math.max(0, r.color) + (m.group(1).replace("-0.000", "0.000").equals(Layers.SAME) ? 0 : 1);
+    }
+    r.blur = Math.max(why, each);
+    return r.all == 0 ? null : r;
+  }
+
+  /** 层的名字：「a1b2c3 包名/界面类#123」→「界面类」。编号每次都不一样，去掉才认得出是不是同一层 */
+  static String brief(String name) {
+    if (LogDigest.isCrash(name)) return "出错的弹窗";  // 摘要会把这一行当成崩溃
+    String s = name.replaceAll("#\\d+|@?0x[0-9a-fA-F]+|\\b(?=[0-9a-f]*\\d)[0-9a-f]{5,8}\\b", "").trim();
+    int at = s.lastIndexOf('/');
+    if (at >= 0 && s.length() - at > 3 && Character.isLetter(s.charAt(at + 1))) s = s.substring(at + 1);
+    return s.isEmpty() ? "没有名字的" : LogDigest.cut(s, 40);
+  }
+
+  /** 写进日志的一行。asks = 这次开机问到几次；always = 每次都是自己画的那几层 */
+  static String say(Layers r, int asks, java.util.Collection<String> always) {
+    StringBuilder b = new StringBuilder("合成服务画了谁（只看停手那一刻）：").append(r.all).append(" 层，主机画 ").append(r.host).append("、自己画 ").append(r.own);
+    if (r.own > 0) b.append("（它自己定的 ").append(r.forced).append("、主机要它画的 ").append(r.own - r.forced).append("）：").append(some(r.mine));
+    if (asks > 1) b.append("；问了 ").append(asks).append(" 次，每次都自己画的：").append(always.isEmpty() ? "没有" : some(always));
+    if (r.unknown > 0) b.append("；没说谁画的 ").append(r.unknown);
+    b.append("；圆角 ").append(n(r.round)).append("、模糊 ").append(n(r.blur)).append("、颜色变换 ").append(n(r.color)).append(" 层");
+    if (r.round < 0 || r.blur < 0 || r.color < 0) b.append("（? = 这一版不写）");
+    return b.toString();
+  }
+
+  private static String some(java.util.Collection<String> l) {
+    StringBuilder b = new StringBuilder();
+    int i = 0;
+    for (String s : l) {
+      if (i == 4) return b.append(" 等 ").append(l.size()).append(" 个").toString();
+      b.append(i++ == 0 ? "" : "、").append(s);
+    }
+    return b.toString();
   }
 
   /** 写进日志的一行。old = 上一次问到的（null = 第一次）；sec = 隔了几秒；slides = 这中间滑了几下 */
@@ -81,10 +189,13 @@ final class SfTiming {
   /** Flyme 转发时数到上千，真的漏帧和直通的原版差不多：它说的是到点时上一帧的栅栏响没响，不是显卡快慢 */
   private static final String MISS_NOTE = "（「GPU 没赶上」是系统自己记的，不等于手机的显卡慢；GPU 直通时一直是 0。卡不卡看「滑动」那一节）";
 
-  /** 摘要里的一段：vinit 怎么说、最近一次问到的 */
-  static String section(String vinit, String last) {
+  /** 摘要里那一节的名字；挤的时候要让位（{@link LogDigest#squeeze}） */
+  static final String NAME = "合成服务的时长";
+
+  /** 摘要里的一段：vinit 怎么说、最近一次问到的、那时每一层谁画的（null = 没看到） */
+  static String section(String vinit, String last, String layers) {
     if (vinit == null && last == null) return "";
-    return "==合成服务的时长==\n" + (vinit == null ? "没有另外设（用系统自己的）" : GpuPass.clean(vinit)) + "\n" + (last == null ? "还没滑过，没问" : GpuPass.clean(last) + "\n" + MISS_NOTE) + "\n";
+    return "==" + NAME + "==\n" + (vinit == null ? "没有另外设（用系统自己的）" : GpuPass.clean(vinit)) + "\n" + (last == null ? "还没滑过，没问" : GpuPass.clean(last) + "\n" + (layers == null ? "" : GpuPass.clean(layers) + "\n") + MISS_NOTE) + "\n";
   }
 
   /** 滑动测试比设置时用的一句：看最终的命令行，用户自己写的也算 */
@@ -110,7 +221,10 @@ final class SfTiming {
     private long oldAt;
     private int slides, asks;
     private boolean waiting;
-    private String vinit, last;
+    private String vinit, last, layers;
+    /** 自己画的层 → 几次看到它自己画；一共看到几次 */
+    private final java.util.Map<String, Integer> own = new java.util.LinkedHashMap<>();
+    private int looks;
 
     Watch(VmEngine e) {
       this.e = e;
@@ -119,7 +233,9 @@ final class SfTiming {
     synchronized void boot() {
       turn++;
       old = null;
-      vinit = last = null;
+      vinit = last = layers = null;
+      own.clear();
+      looks = 0;
       slides = asks = 0;
       waiting = false;
     }
@@ -177,15 +293,19 @@ final class SfTiming {
 
     private void ask(int t, int n) {
       Seen s;
+      Layers y;
       try {
-        s = parse(e.guest.run(PROBE, 10_000).outText());
+        String out = e.guest.run(PROBE, 10_000).outText();
+        s = parse(out);
+        y = layers(out);
       } catch (IOException x) {
         return;  // 问不到就下次再问
       }
       if (s == null) return;
-      String l;
+      String l, who;
       synchronized (this) {
         if (t != turn) return;
+        who = y == null ? null : (layers = count(y));
         long at = SystemClock.elapsedRealtime();
         last = l = say(s, old, (at - oldAt) / 1000, n);
         old = s;
@@ -193,10 +313,20 @@ final class SfTiming {
         slides = Math.max(0, slides - n);
       }
       e.logOnly(l);
+      if (who != null) e.logOnly(who);
+    }
+
+    /** 记下这一次，好知道哪一层每次都是自己画的：逼着整屏多画一遍的多半就是它 */
+    synchronized String count(Layers y) {
+      looks++;
+      for (String s : y.mine) if (own.size() < 200 || own.containsKey(s)) own.merge(s, 1, Integer::sum);
+      java.util.List<String> always = new java.util.ArrayList<>();
+      for (java.util.Map.Entry<String, Integer> x : own.entrySet()) if (x.getValue() == looks) always.add(x.getKey());
+      return say(y, looks, always);
     }
 
     synchronized String section() {
-      return SfTiming.section(vinit, last);
+      return SfTiming.section(vinit, last, layers);
     }
   }
 }

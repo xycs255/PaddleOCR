@@ -34,7 +34,7 @@ import java.util.Map;
  */
 class HostProcs {
   static final String LEGEND = "（CPU 都是这一段时间里的秒数。用户 = 客户机程序 + 客户机内核，两者各多少看内核采样的 guest / bkern；系统 = 手机的内核。"
-      + "等核 = 能跑但没轮到核，只算各进程的主线程，最忙的两个进程算全部线程。读盘缺页 = 要从存储或压缩交换读回来的，换出 = 现在被换走的内存）";
+      + "等核 = 能跑但没轮到核，只算各进程的主线程，最忙的两个进程算全部线程。读盘缺页 = 要从存储或压缩交换读回来的，换出 = 现在被换走的内存，不含虚拟机自己的：那是共享内存，被手机压走了这里也看不到）";
   /** 第二忙的进程的线程那一行的开头 */
   static final String SECOND = "    第二忙的 ";
   static final int TOP_PROCS = 4, TOP_THREADS = 5, SECOND_THREADS = 3;

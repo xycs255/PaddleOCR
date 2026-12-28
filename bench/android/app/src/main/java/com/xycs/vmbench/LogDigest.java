@@ -147,7 +147,7 @@ public final class LogDigest {
    */
   private static String squeeze(String d, int max) {
     Object[][] yield = {{"重复最多的行", 100}, {WifiDrops.TITLE, 120}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
-        {PHONE_NET, 250}, {OPENS, 100}, {"手机内存", 300}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}, {"启动信息", 160}};  // 都让完还超：启动信息每行只留 160 字
+        {PHONE_NET, 250}, {OPENS, 100}, {Kills.TITLE, 60}, {SfTiming.NAME, 280}, {"手机内存", 380}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}, {"启动信息", 160}};  // 都让完还超：启动信息每行只留 160 字
     for (Object[] y : yield) {
       int over = d.length() - max;
       if (over <= 0) return d;
@@ -2051,6 +2051,8 @@ public final class LogDigest {
   static final String SCAN = "宿主扫描：";
   /** {@link PhoneMem} 每分钟写的一行的开头（时间后面）：App 没了以后，看得出是不是内存不够 */
   static final String MEM = "手机内存：";
+  /** 上面那种行里，虚拟机主进程这一段的读盘缺页：「读盘缺页 58969 次（60 秒，每秒 983）」 */
+  static final String FAULTS = "读盘缺页 ";
   /** {@link MemFlow} 每 20 秒写的一行的开头（时间后面）：虚拟机的内存都是什么、还了多少。不能以 {@link #MEM} 开头 */
   static final String FLOW = "内存账：";
   /** {@link MemGive} 记的一行的开头。放在这里：tools 里的测试单独编 LogDigest，不能带上整个 App */
@@ -2080,8 +2082,10 @@ public final class LogDigest {
   /** 手机内存那几行：开头一行、可用最少的一行、最后几行、最近几次系统提醒和归还。中途重启过的只说最后一次开机 */
   static final class Mem {
     static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2, FLOWS = 9, FLOW_LAST = 3, FLOW_EACH = 260;
-    private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB");
-    private String first, low, hidden, look, miss, tight;
+    private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB"), FLT = Pattern.compile(FAULTS + "(\\d{1,12}) 次（(\\d{1,6}) 秒");
+    private String first, low, hidden, look, miss, tight, fault;
+    /** 读盘缺页最密的那一段，每秒几次 */
+    private double rate;
     private long lowMb;
     private int n, tights;
     private double lastTs;
@@ -2097,7 +2101,8 @@ public final class LogDigest {
     }
 
     private void clear() {
-      first = low = hidden = look = miss = tight = null;
+      first = low = hidden = look = miss = tight = fault = null;
+      rate = 0;
       tights = 0;
       lowMb = Long.MAX_VALUE;
       n = 0;
@@ -2150,6 +2155,14 @@ public final class LogDigest {
     void add(String text, double ts, double seen) {
       fresh(ts, seen);
       String l = String.format(Locale.ROOT, "%6s  %s", t(ts), cut(text, 200));
+      Matcher f = FLT.matcher(text);
+      if (f.find()) {
+        long k = Long.parseLong(f.group(1)), s = Math.max(1, Long.parseLong(f.group(2)));
+        if ((double) k / s > rate) {
+          rate = (double) k / s;
+          fault = String.format(Locale.ROOT, "%6s  读盘缺页最多的一段：%d 秒里 %d 次，每秒 %.0f（从存储或压缩交换读回来的，只数主进程）", t(ts), s, k, rate);
+        }
+      }
       if (text.startsWith(TRIM)) {
         if (text.contains(HIDDEN)) {  // 每次切到后台都有：只留最后一次，别挤掉真的提醒
           hidden = l;
@@ -2185,6 +2198,7 @@ public final class LogDigest {
       if (lean) {
         if (low != null && !low.equals(last.peekLast())) l.add(low + "（可用最少的一次）");
         if (n > 0) l.add(last.peekLast());
+        if (fault != null) l.add(fault);
         l.addAll(trims);
         if (tight != null) l.add(tight());
         if (!gives.isEmpty()) l.add(gives.peekLast());
@@ -2200,6 +2214,7 @@ public final class LogDigest {
         if (low != null && !last.contains(low) && !low.equals(first)) l.add(low + "（可用最少的一次）");
         l.addAll(last);
       }
+      if (fault != null) l.add(fault);
       l.addAll(trims);
       if (tight != null) l.add(tight());
       if (look != null) l.add(look);
@@ -2210,6 +2225,83 @@ public final class LogDigest {
       l.addAll(flows);
       l.addAll(flowEnd);
       return l;
+    }
+  }
+
+  /**
+   * 虚拟机里的安卓（lmkd）为了腾内存杀了几个后台。只有厂商系统的那份系统日志里有（{@link RomWhy} 一行行喂进来），而且到桌面几分钟后就不收了，
+   * 所以收到哪一秒也写上。日志里是几点几分，换成开机后的秒数靠 zygote 起来的那行（boot_progress_start，后面是开机后的毫秒）。
+   */
+  static final class Kills {
+    static final String TITLE = "虚拟机里杀后台";
+    private static final long DAY = 86_400_000;
+    private static final Pattern KILL = Pattern.compile("Kill '[^']{0,200}' \\(\\d{1,9}\\).{0,200}?; reason: (.{1,300})");
+    private int n;
+    /** 一天里的第几毫秒：头一个、最后一个、日志的最后一行、开机那一刻；-1 = 没有 */
+    private long first = -1, last = -1, end = -1, boot = -1;
+    /** 杀的时候交换区最少还空多少、一共多少，MB */
+    private long free = Long.MAX_VALUE, total;
+    private final Map<String, Integer> why = new LinkedHashMap<>();
+
+    /** now = 这一行是一天里的第几毫秒。每一行都来，好知道收到了什么时候 */
+    void add(long now, String tag, String msg) {
+      end = now;
+      if (tag.equals("boot_progress_start")) {
+        if (msg.matches("\\d{1,9}")) boot = now - Long.parseLong(msg);
+      } else if (tag.equals("killinfo")) info(msg);
+      else if (tag.equals("lowmemorykiller")) {
+        Matcher m = KILL.matcher(msg);
+        if (!m.matches()) return;
+        n++;
+        if (first < 0) first = now;
+        last = now;
+        String w = cut(m.group(1).replaceAll(" ?\\([^)]*\\)", "").trim(), 80);  // 括号里是当时的数，每次都不一样
+        if (why.size() < 50 || why.containsKey(w)) why.merge(w, 1, Integer::sum);
+      }
+    }
+
+    /**
+     * 事件日志里杀每一个时的内存账。交换区的「一共、还空」安卓 14 在第 12、13 项，16 前面多了一项：
+     * 按「还空的不会比一共的多」认，认不出就不说。
+     */
+    private void info(String msg) {
+      if (!msg.startsWith("[") || !msg.endsWith("]")) return;
+      String[] f = msg.substring(1, msg.length() - 1).split(",");
+      if (f.length < 16) return;
+      try {
+        for (int i = 12; i < 14; i++) {
+          long t = Long.parseLong(f[i].trim()), e = Long.parseLong(f[i + 1].trim());
+          if (t <= 0 || e < 0 || e > t || e == 0 && f[i + 2].trim().equals("0")) continue;
+          total = t / 1024;
+          free = Math.min(free, e / 1024);
+          return;
+        }
+      } catch (NumberFormatException ignored) {
+        // 别的写法
+      }
+    }
+
+    private String at(long now) {
+      return String.format(Locale.ROOT, "%.0f", Math.floorMod(now - boot, DAY) / 1000.0);
+    }
+
+    private static String clock(long now) {
+      return String.format(Locale.ROOT, "%02d:%02d:%02d", now / 3_600_000, now / 60_000 % 60, now / 1000 % 60);
+    }
+
+    /** 摘要里的一节；一个都没杀是空串 */
+    String section() {
+      if (n == 0) return "";
+      StringBuilder b = new StringBuilder("==" + TITLE + "==\n杀了 ").append(n).append(" 个，");
+      if (boot == -1) b.append(clock(first)).append(n > 1 ? "–" + clock(last) : "");
+      else b.append("约第 ").append(at(first)).append(n > 1 ? "–" + at(last) : "").append(" 秒");
+      if (free != Long.MAX_VALUE) b.append("；那时虚拟机的交换区最少还空 ").append(free).append(" / ").append(total).append(" MB");
+      List<Map.Entry<String, Integer>> l = new ArrayList<>(why.entrySet());
+      Collections.sort(l, (x, y) -> y.getValue() - x.getValue());
+      b.append("\n理由：");
+      for (int i = 0; i < l.size() && i < 3; i++) b.append(i == 0 ? "" : "；").append(l.get(i).getKey()).append(' ').append(l.get(i).getValue()).append(" 次");
+      return b.append(l.size() > 3 ? " 等" : "").append("\n（虚拟机自己腾内存杀的，不是手机杀的；系统日志只收到").append(boot == -1 ? " " + clock(end) : "约第 " + at(end) + " 秒")
+          .append("，后面的不知道）\n").toString();
     }
   }
 
