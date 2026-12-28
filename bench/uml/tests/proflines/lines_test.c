@@ -44,6 +44,7 @@ typedef struct { long c; } atomic_long_t; typedef struct { int c; } atomic_t;
 #define TASK_COMM_LEN 16
 #define CATCH_EINTR(e) while ((errno = 0, ((e) < 0)) && errno == EINTR)
 #define CONFIG_VM_EVENT_COUNTERS
+#define CONFIG_COMPACTION 1
 #include "hdr.inc"
 #include "direct.inc"
 static int scnprintf(char *b, int len, const char *f, ...) { va_list ap; int n; va_start(ap, f); n = vsnprintf(b, len, f, ap); va_end(ap); return n < len ? n : len - 1; }
@@ -66,10 +67,12 @@ static void um_fault_counts(long v[UM_FLT_KINDS][3]) { memcpy(v, flt, sizeof(flt
 static long gfas[GF_MAP_CNTS];
 static void um_gfas_counts(long v[GF_MAP_CNTS]) { memcpy(v, gfas, sizeof(gfas)); }
 static const char *um_fault_kind_name(int k) { static const char *const n[] = { "ref", "again", "anon", "zero", "cowzero", "cow", "file", "mkwrite", "swap", "bad" }; _Static_assert(sizeof(n) / sizeof(*n) == UM_FLT_KINDS, "names"); return n[k]; }
+static atomic_long_t cohost_pool_short, um_stalls[UM_STALLS];
+static int cohost_pool_now(int *entries, int *tlses) { *entries = 188; *tlses = 190; return 256; }
 static unsigned long long os_prof_ns(unsigned long long t) { return t; }
 static unsigned long long os_prof_clock(void) { static unsigned long long t; return t += 1000000; }
 enum { ZONE_NORMAL, ZONE_MOVABLE, MAX_NR_ZONES };
-enum { ALLOCSTALL_NORMAL, ALLOCSTALL_MOVABLE, PGMAJFAULT, PSWPIN, PSWPOUT, NR_VM_EVENT_ITEMS };
+enum { ALLOCSTALL_NORMAL, ALLOCSTALL_MOVABLE, PGMAJFAULT, PSWPIN, PSWPOUT, COMPACTSTALL, NR_VM_EVENT_ITEMS };
 struct vm_event_state { unsigned long event[NR_VM_EVENT_ITEMS]; };
 static struct vm_event_state events[2];
 #define per_cpu(v, c) events[c]
@@ -122,6 +125,8 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
 	for (i = 0; i < UMD_CNTS; i++) um_direct_cnt[i].c = NEXT;
 	for (i = 0; i < GF_MAP_CNTS; i++) gfas[i] = NEXT;
+	cohost_pool_short.c = NEXT;
+	for (i = 0; i < UM_STALLS; i++) um_stalls[i].c = NEXT;
 	for (i = 0; i < 5; i++) node[i] = NEXT;
 	node[WORKINGSET_REFAULT_ANON] = NEXT;
 	return from;
@@ -183,6 +188,13 @@ static void lines(void)
 		char gfx[200]; snprintf(gfx, sizeof(gfx), "; gfx maps %ld pages %ld dirty %ld", v[PROF_GFAS + GF_MAPS], v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]);
 		if (!strstr(t.line[9], PROF_HEAD "faults ") || !strstr(t.line[9], gfx)) die("no \"%s\": %s", gfx, t.line[9]);
 		{ static struct prof_text u; x = v[PROF_GFAS + GF_MAPS]; v[PROF_GFAS + GF_MAPS] = 0; prof_put_more(&u, v, 0); v[PROF_GFAS + GF_MAPS] = x; if (strstr(u.line[0], "gfx")) die("gfx, and there is none: %s", u.line[0]); }
+		/* at the end of the memory's line: the pools of thread stacks, and what the stalls were for; the app reads what is before */
+		const long *st = &v[PROF_UM_STALLS]; char pool[300]; const char *end;
+		snprintf(pool, sizeof(pool), "; pools entry 188 tls 190 of 256 short %ld stalled %ld; stalled for 2+ %ld 16+ %ld compact %ld", v[PROF_POOL_SHORT], st[UM_STALL_POOL], st[UM_STALL_RUN], st[UM_STALL_BIG], v[PROF_COMPACT_STALLS]);
+		if (v[PROF_POOL_SHORT] < 123456 || v[PROF_COMPACT_STALLS] < 123456) die("refills in vain %ld, compactions %ld: not counted", v[PROF_POOL_SHORT], v[PROF_COMPACT_STALLS]);
+		for (i = 0; i < t.n && strncmp(t.line[i], PROF_HEAD "mem mb ", strlen(PROF_HEAD "mem mb ")); i++);
+		if (i == t.n || !(end = strstr(t.line[i], pool)) || strcmp(end, pool) || end < strstr(t.line[i], "; free blocks 4:")) die("no \"%s\" at the end: %s", pool, i < t.n ? t.line[i] : "");
+		if (strstr(strstr(t.line[i], " stalls ") + 1, " stalls ") || strstr(end, " free ") || strstr(end, " low ") || strstr(end, " file ") || strstr(end, " anon ")) die("a word that the app looks for is there twice: %s", t.line[i]);
 		/* nothing is left out, each since the last report */
 #if HAS_DIRECT
 		/* the app reads this one: DirectMap.STAT */

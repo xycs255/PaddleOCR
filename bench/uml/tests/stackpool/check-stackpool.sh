@@ -13,10 +13,10 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="${KSRC:-$HERE/../../.work/src}/arch/um"
-K="$S/kernel/cohost.c" H="$S/os-Linux/cohost.c"
+K="$S/kernel/cohost.c" H="$S/os-Linux/cohost.c" U="$S/../../include/linux/um_stalls.h"
 [ -n "${1:-}" ] && OUT="$1" || { OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT; }
 mkdir -p "$OUT"
-for f in "$K" "$H"; do [ -s "$f" ] || { echo "FAIL: no $f (KSRC= names a kernel tree)" >&2; exit 1; }; done
+for f in "$K" "$H" "$U"; do [ -s "$f" ] || { echo "FAIL: no $f (KSRC= names a kernel tree)" >&2; exit 1; }; done
 part() { # part <file> <first line's pattern> <last line's pattern>
 	sed -n "/^$2/,/^$3/p" "$1" > "$OUT/one"
 	[ -s "$OUT/one" ] || { echo "FAIL: $1 has no '$2' where it was" >&2; exit 1; }
@@ -32,6 +32,9 @@ part() { # part <file> <first line's pattern> <last line's pattern>
 	part "$H" '#define COHOST_PAGE' '#define COHOST_ROUND'
 	part "$H" '#define BIONIC_TLS_SPACE' 'static unsigned long bionic_thread_space'
 	part "$H" '#define BIONIC_NEXT' '}' | sed 's/asm volatile("mrs %0, tpidr_el0" : "=r" (tp));/tp = fake_tp;/'
+	part "$U" 'enum um_stall {' '#define UM_STALL_BIG_ORDER'
+	echo 'static atomic_long_t um_stalls[UM_STALLS]; static struct task_struct *um_stall_pool;	/* mm/vmscan.c */'
+	part "$U" 'static inline void um_stall_note' '}'
 	part "$K" 'struct cohost_child {' '};'
 	part "$K" 'static int cohost_fail_stack;' 'static long cohost_entry_account('
 	part "$K" 'static long cohost_entry_account(' '}' | tail -n +2
@@ -67,7 +70,18 @@ b no-lock '/^static struct page \*cohost_pool_get/,/^}/s/spin_\(un\)\?lock(&pool
 b alloc-under-lock '/^static struct page \*cohost_pool_get/,/^}/s/^\tspin_unlock/\tif (!page) page = alloc_pages(GFP_KERNEL, pool->order);\n&/'
 b nothing-for-the-system 's/min(COHOST_POOL_RESERVE, cohost_pool_want \/ 4)/0/'
 b any-memory-size 's/totalram_pages() \/ COHOST_POOL_SHARE/totalram_pages()/'
-b refill-touches '/^static bool cohost_pool_fill/,/^}/s/__GFP_NOWARN;/& gfp_t zero = __GFP_ZERO;/;/^static bool cohost_pool_fill/,/^}/s/alloc_pages(gfp,/alloc_pages(gfp | zero,/'
+b refill-touches '/^static bool cohost_pool_fill/,/^}/s/alloc_pages(gfp,/alloc_pages(gfp | __GFP_ZERO,/'
+b refill-always-reclaims '/^static gfp_t cohost_pool_gfp/,/^}/s/^\tif (.*/\tif (1)/'
+b refill-never-reclaims '/^static gfp_t cohost_pool_gfp/,/^}/s/^\tif (.*/\tif (0)/'
+b reclaims-too-late '/^static int cohost_pool_half/,/^}/s/return .*/return cohost_pool_want \/ 4;/'
+b half-has-to-wait 's/if (READ_ONCE(pool->light) \&\&/if (0 \&\&/'
+b half-not-the-refill-s-fault 's/WRITE_ONCE(pool->light, !page \&\& .*/WRITE_ONCE(pool->light, !page);/'
+b takes-the-reserve 's/ | __GFP_NOMEMALLOC;/;/'
+b kswapd-not-told 's/~__GFP_DIRECT_RECLAIM/~(__GFP_DIRECT_RECLAIM | __GFP_KSWAPD_RECLAIM)/'
+b knob-does-nothing 's/READ_ONCE(cohost_pool_reclaim)/0/'
+b pool-s-stalls-not-its-own 's/WRITE_ONCE(um_stall_pool, current);//'
+b pool-s-name-stays 's/WRITE_ONCE(um_stall_pool, NULL);//'
+b short-not-counted 's/^\t\t\tatomic_long_inc(&cohost_pool_short);//'
 b refill-all-the-time 's/nap = clamp(nap \* 2, HZ \/ 10, HZ);/nap = 1;/'
 b refill-gives-up '/^static void cohost_pool_refill/,/^}/s/^\tqueue_delayed_work.*//'
 b fail-knob-behind-the-pool 's/if (unlikely(cohost_fail_stack > 0/if (unlikely(!cohost_pool_want \&\& cohost_fail_stack > 0/'
