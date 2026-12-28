@@ -26,7 +26,7 @@ import org.robolectric.annotation.Config;
 
 /**
  * 常驻的系统程序一起来就崩、停不下来：给当前用户停用整个包。什么时候停、什么时候绝不停、怎么放回。
- * 日志的样子照 v173 魅族 22 的那份：com.upuphone.starrynet 头一回活了约二十秒，以后每回不到半秒，每秒崩三次多
+ * 日志的样子照 v173 魅族 22 的那份：com.upuphone.starrynet 每回不到半秒，每秒崩三次多
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
@@ -147,10 +147,10 @@ public class CrashAppTest {
     }
   }
 
-  /** 照真的来：头一回活二十秒，然后每秒三回，看几眼 */
+  /** 照真的来：每秒三回，看几眼 */
   private void run(String pkg, int uid, int flags) {
     open();
-    crash(pkg, uid, flags, 20_000, "null object");
+    crash(pkg, uid, flags, 360, "null object");
     for (int i = 0; i < 4 && ran.isEmpty(); i++) {
       storm(pkg, uid, flags, 30);
       tick();
@@ -169,7 +169,7 @@ public class CrashAppTest {
 
   @Test public void stopsTheWholePackage() {
     open();
-    crash(STAR, 1000, PERSISTENT, 20_000, "null object");
+    crash(STAR, 1000, PERSISTENT, 360, "null object");
     storm(STAR, 1000, PERSISTENT, 32);
     tick();
     assertTrue("隔一眼再看，先不动，也先不说「没有停」", ran.isEmpty() && told.isEmpty());
@@ -379,15 +379,15 @@ public class CrashAppTest {
       if (i % 5 == 4) tick();
     }
     never("一分钟不到三十回");
-    // 有一回好好跑了一分钟
+    // 有一回跑了六秒
     setUp();
     open();
-    crash(STAR, 1000, PERSISTENT, 60_000, "null object");
+    crash(STAR, 1000, PERSISTENT, 6_000, "null object");
     for (int i = 0; i < 4; i++) {
       storm(STAR, 1000, PERSISTENT, 30);
       tick();
     }
-    never("活过一分钟");
+    never("活过五秒");
     // 隔一会儿就有一回能跑十来秒
     setUp();
     open();

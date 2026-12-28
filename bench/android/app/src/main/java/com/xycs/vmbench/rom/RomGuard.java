@@ -49,11 +49,11 @@ public final class RomGuard {
   public static final long WATCH_MS = 2 * 60_000L;
 
   /**
-   * 整个包的门槛：{@link #FAST_MS} 里同一句话崩了 {@link #FAST} 回，每一回都活不过 {@link #SHORT_MS}；这次开机里也没有哪一回活过 {@link #LONG_MS}。
-   * 后一个放宽到半分钟：starrynet 头一回要等开机引导走完才去碰蓝牙，活了约二十秒，以后每回不到半秒（v173 的日志）
+   * 整个包的门槛：{@link #FAST_MS} 里同一句话崩了 {@link #FAST} 回，这次开机里也没有哪一回活过 {@link #SHORT_MS}。
+   * v173 的日志里 starrynet 每回都不到半秒，头一回也是（引导走完以前系统根本不起它）
    */
   static final int FAST = 30;
-  static final long FAST_MS = 60_000, SHORT_MS = 5_000, LONG_MS = 30_000;
+  static final long FAST_MS = 60_000, SHORT_MS = 5_000;
   /** 停整个包以后，头这么久里它自己再崩不算没停住：pm 还没做完，正要起的也可能再崩一回 */
   static final long SETTLE_MS = 15_000;
   /** 每秒崩到这么多回，就在日志里记一笔，摘要的「滑动」一节要提醒 */
@@ -255,7 +255,7 @@ public final class RomGuard {
 
   private static String looper(Log g, Boot b, Known k, RomAdapt a, String p, String sys) {
     Life x = g.lives.get(p);
-    if (x == null || x.odd || x.longest > LONG_MS || x.from >= 0 && g.last - x.from > LONG_MS) return null;
+    if (x == null || x.odd || x.longest > SHORT_MS || x.from >= 0 && g.last - x.from > SHORT_MS) return null;
     if (!RomTrial.whole(p, k.keep()) || k.own.contains(p) || RomTrial.core(p, k) || a.touched(p) || !a.free(Act.app(p))) return null;  // 带冒号的不是主进程，whole() 不认
     Crash best = null;
     for (Crash c : b.crashes) {
@@ -267,14 +267,12 @@ public final class RomGuard {
     Event last = null;
     for (Event e : g.events) if (e.proc.equals(p)) last = e;
     if (last == null || g.last - last.at > STORM_MS) return null;
-    int n = 0, slow = 0;
+    int n = 0;
     long most = 0;
     for (Event e : g.events) {
       if (!e.proc.equals(p) || last.at - e.at > FAST_MS || e.at > last.at) continue;
       // 头一回可能起在收日志以前；别的都要知道活了多久
       if (!e.what.equals(last.what) || !e.by.equals(sys) || !e.user.equals("0") || (e.flags & 1) == 0 || (e.flags & 8) == 0 && !x.uid.equals("1000")) return null;
-      if (e.life > SHORT_MS && ++slow > 1) return null;  // 等开机引导的那一回正好在这一分钟里
-      if (e.life > SHORT_MS) continue;
       n++;
       most = Math.max(most, e.life);
     }
