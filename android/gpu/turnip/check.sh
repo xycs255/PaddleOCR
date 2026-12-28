@@ -286,26 +286,49 @@ luck once '^GPU tiles.texels SKIP info=corrupt .* again=clean say=wrote:[0-9]+ w
 # 用户截图里的样子：16x4、16x16 的坏块
 # 大半屏坏：坏了当场查的，每一种毛病要落在该落的那一行（texels.h 的 tx_look；毛病见 fake-hal.c 的 big*）
 big() { # <毛病> <期望的 say> <期望的 .look 行> [期望的第一行]
-  run "texels-$1" 0 "^GPU tiles.texels SKIP info=corrupt .* say=$2:[0-9]+ where=" 5 env GH_FAKE="$1" "${HAL[@]}" --glyph-only --glyph-ms 9000 --other "$OUT/nothere.so"
-  hast "$1" "^GPU tiles.hit1 SKIP info=corrupt cell=[a-z.]+ .* say=$2 ${4:-fence=ready wait=[0-9]+ head=ok tail=ok$}"
+  run "texels-$1" 0 "^GPU tiles.texels SKIP info=corrupt .* say=$2:[0-9]+ where=" 5 env GH_FAKE="$1" "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so"
+  hast "$1" "^GPU tiles.hit1 SKIP info=corrupt cell=[a-z.]+ .* say=($2) ${4:-fence=ready wait=[0-9]+ head=ok tail=ok$}"
   hast "$1" "^GPU tiles.hit1.look SKIP $3$"
 }
 B=1866240 # 1296x1440：上面那一整块
-big bigwrote wrote "first=$B now=$B soon=$B later=$B inval=$B idle=$B gpu=$B ref=same redraw=0 tails=ok/ok/ok/ok"
+R=row=1296/1296/1296 # 头一个坏的那一行：头一眼 / 马上重读 / 只刷这一行的 CPU 缓存以后
+big bigwrote wrote "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=same redraw=0 tails=ok/ok/ok/ok"
 hast bigwrote "^GPU tiles.hit1.pix SKIP bad=$B up=$B low=0 rows=0-1439 map=0001ffff prev=0 zero=$B clear=0 bin=0 other=0 at=0:0 got=00000000 want=ff[0-9a-f]{6}$"
-hast bigwrote '^GPU tiles.glyph SKIP info=corrupt .* hits=3 say=wrote:3 '
+hast bigwrote '^GPU tiles.glyph SKIP info=corrupt .* hits=([23]) say=wrote:\1 where=screen .* pics=ok '
+hast bigwrote '^GPU tiles.layer SKIP info=corrupt .* hits=([23]) say=wrote:\1 where=screen .* pics=ok '
 # 坏得多：换的是写回、等待、缓存、插队那几样，不是压缩格式那几样；原样的不许把时间用完
-for t in sysmem storesync sleep hiprio; do hast bigwrote "^GPU tiles.retry.$t SKIP .* frames=[1-9][0-9]* .* runs=[1-9]"; done
-hast bigwrote '^GPU tiles.retry.uncached SKIP info=skip .* reason=no_plain_memory$' # lavapipe 只有一种内存
-! grep -q '^GPU tiles.retry.noubwc' "$OUT/texels-bigwrote.txt" || fail "texels-bigwrote：换错了选项"
-big biglate late "first=$B now=[0-9]+ soon=[0-9]+ later=0 inval=0 idle=0 gpu=0 ref=same redraw=0 tails=ok/ok/ok/ok"
-big bigcache cache "first=$B now=$B soon=$B later=$B inval=0 idle=0 gpu=0 ref=same redraw=0 tails=ok/ok/ok/ok"
-big bigidle idle "first=$B now=$B soon=$B later=$B inval=$B idle=0 gpu=0 ref=same redraw=0 tails=ok/ok/ok/ok"
-big bigmap map "first=$B now=$B soon=$B later=$B inval=$B idle=$B gpu=0 ref=same redraw=0 tails=ok/ok/ok/ok"
-big bigcut cut "first=$B now=$B soon=$B later=$B inval=$B idle=$B gpu=$B ref=same redraw=0 tails=no/no/no/no" 'fence=ready wait=[0-9]+ head=ok tail=no$'
-big bigdraw draw "first=$B now=$B soon=$B later=$B inval=$B idle=$B gpu=$B ref=same redraw=$B tails=ok/ok/ok/ok"
-big bigref ref "first=$B now=$B soon=$B later=$B inval=$B idle=$B gpu=$B ref=diff redraw=0 tails=ok/ok/ok/ok"
-big bigearly early 'first=[0-9]+ .* idle=0 gpu=0 ref=same redraw=0 tails=no/.*/ok' 'fence=busy wait=[0-9]+ head=(ok|no) tail=no$'
+run texels-bigtries 0 "^GPU tiles.texels SKIP info=corrupt .* again=corrupt " 5 env GH_BIG=3 GH_FAKE=bigwrote "${HAL[@]}" --glyph-only --glyph-ms 15000 --other "$OUT/nothere.so"
+for t in sysmem storesync sleep hiprio; do hast bigtries "^GPU tiles.retry.$t (SKIP|PASS) .* frames=[1-9][0-9]* .* runs=[1-9]"; done
+hast bigtries '^GPU tiles.retry.uncached SKIP info=skip .* reason=no_plain_memory$' # lavapipe 只有一种内存
+! grep -q '^GPU tiles.retry.noubwc' "$OUT/texels-bigtries.txt" || fail "texels-bigtries：换错了选项"
+big biglate late "first=$B $R now=[0-9]+ soon=[0-9]+ later=0 inval=0 idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
+C=$((B - 1296 - 48)) # 只刷了一行（刷的长度凑成 256 字节的整倍数，多带了 48 个像素），别的还是旧的
+big bigcache cache "first=$B row=1296/1296/0 now=$C soon=$C later=$C inval=0 idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
+# 旧缓存被测试自己抄图挤掉了：马上就好，也不能说成「数据晚到」
+big bigevict cache "first=$B row=1296/1296/0 now=0 soon=0 later=0 inval=0 idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
+big bigidle idle "first=$B $R now=$B soon=$B later=$B inval=$B idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
+# GPU 抄出来是好的：抄完 CPU 看着还坏才是映射，也好了就是那一抄把它写到了内存
+big bigmap map "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=0 cpu2=$B ref=same redraw=0 tails=ok/ok/ok/ok"
+big bigflush flush "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
+big bigcut cut "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=same redraw=0 tails=no/no/no/no" 'fence=ready wait=[0-9]+ head=ok tail=no$'
+big bigdraw draw "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=same redraw=$B tails=ok/ok/ok/ok"
+big bigref ref "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=diff redraw=0 tails=ok/ok/ok/ok"
+big bigearly early 'first=[0-9]+ .* idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=no/.*/ok' 'fence=busy wait=[0-9]+ head=(ok|no) tail=no$'
+# 只有不写标记的那些批坏：都落在 bare= 里。字形图不写标记的批里，三帧连着交的和只交一帧的都有，和写标记的一样
+big bigbare '[a-z]+' "first=$B $R .*tails=none" 'fence=ready wait=[0-9]+ head=none tail=none$'
+hast bigbare '^GPU tiles.glyph SKIP info=corrupt .* hits=([2-9]) .* bare=\1/[0-9]+$'
+for t in 1 3; do hast bigbare "^GPU tiles.hit[1-6] SKIP info=corrupt cell=glyph .* batch=$t .* head=none"; done
+# 第一个坏点在底色上，图也坏了：不能说图是好的
+run texels-bigpics 0 '^GPU tiles.glyph SKIP info=corrupt .* where=screen .* pics=[1-9][0-9]* mode=' 5 env GH_FAKE=bigpics "${HAL[@]}" --glyph-only --glyph-ms 9000 --other "$OUT/nothere.so"
+# 查到一半卡死：前面看到的照样要报，还要说停在哪一步
+run texels-bighang 0 '^GPU tiles.texels SKIP info=corrupt ' 5 env GH_FAKE=bighang "${HAL[@]}" --glyph-only --glyph-ms 9000 --other "$OUT/nothere.so"
+hast bighang '^GPU tiles.hit1 SKIP info=corrupt cell=layer .* say=unsure .* tail=ok cut_at=idle$'
+hast bighang "^GPU tiles.hit1.pix SKIP bad=$B "
+hast bighang "^GPU tiles.hit1.look SKIP first=$B $R now=$B soon=$B later=$B inval=$B idle=none gpu=none cpu2=none ref=none redraw=none tails=ok/ok/ok/none$"
+hast bighang '^GPU tiles.layer SKIP info=corrupt .* then=(hang|skip)'
+# 坏得稀，时间不够比几个开关：写明，时间拿去原样再跑
+run texels-rare 0 '^GPU tiles.texels SKIP info=corrupt .* again=corrupt say=wrote:[0-9]+ where=screen bad=[a-z./]+ fix=untested untried=' 5 env GH_BIG=40 GH_FAKE=bigwrote "${HAL[@]}" --glyph-only --glyph-ms 16000 --other "$OUT/nothere.so"
+hast rare '^GPU tiles.retry.hiprio SKIP info=skip cell=[a-z.]+ .* reason=too_rare$'
 # 只坏一次：查得出，但只有一次；原样没再坏，不许说哪个选项有用
 rm -f "$OUT/once.seed"
 run texels-bigonce 0 '^GPU tiles.texels SKIP info=corrupt ok=5/6 .* again=clean say=wrote:1 where=screen bad=layer fix=unsure( untried=.*)?$' 5 env GH_SEED="$OUT/once.seed" GH_FAKE=bigonce \

@@ -72,7 +72,7 @@ final class GpuCheck {
       {"layer.alone", "离屏层（分块，旁边没有别的在画）"}, {"glyph.alone", "字形图（分块，旁边没有别的在画）"}, {"layer.pause", "离屏层（分块，画画停停）"}, {"glyph.pause", "字形图（分块，画画停停）"}};
   /** 坏了当场查出来像什么（texels.h 的 tx_look）。连着三次一样才算数 */
   private static final String[][] TEX_SAY = {{"ref", "拿来比的底稿自己变了，是内存或 CPU 那边的问题，画得对不对说不准"}, {"early", "没画完就说画完了"}, {"late", "说画完了，内容过一会才到内存"}, {"healed", "过一会自己就好了"},
-      {"cache", "CPU 看到的是旧的缓存"}, {"idle", "要等 GPU 全停下来才对"}, {"map", "GPU 那边是对的，CPU 看到的不对"}, {"cut", "GPU 画到一半没画完就停了"}, {"wrote", "写进内存的就是错的，重画就好"},
+      {"cache", "CPU 看到的是旧的缓存"}, {"idle", "要等 GPU 全停下来才对"}, {"flush", "GPU 又动了一次那张图，CPU 才看到对的，像是没写到内存"}, {"map", "GPU 那边是对的，CPU 看到的一直不对"}, {"cut", "GPU 画到一半没画完就停了"}, {"wrote", "写进内存的就是错的，重画就好"},
       {"draw", "重画还是错"}, {"unsure", "没查出来"}};
   private static final Pattern HIT = Pattern.compile("^tiles\\.hit(\\d)");
 
@@ -98,7 +98,8 @@ final class GpuCheck {
 
   private static String texName(String n) {
     for (String[] t : TEX_NAMES) if (t[0].equals(n)) return t[1];
-    return n;
+    // 一行放不下时 gpu-hello 只写头几个，最后是 +还剩几个
+    return n.matches("\\+\\d+") ? "另外 " + n.substring(1) + " 种" : n;
   }
 
   /** 画字和透明层那一步怎么样了，一句话 */
@@ -597,27 +598,32 @@ final class GpuCheck {
     r.parts[r.cur] = j.partial(r.parts[r.cur].why);
   }
 
-  /** 手机内核给 GPU 记的几个计数。pagefaults 在哪一级没在手机上看过，两处都找 */
+  /** 手机内核给 GPU 记的几个计数。照公开的一加 13 内核源码，三个都在这一级；手机上没看过，device/ 下也找 */
   private static final String[] COUNTS = {"gpufaults", "reset_count", "pagefaults"};
+  /** gpufaults 一行好几个数，一种出错一个；次序照同一份源码（adreno.h 的 ADRENO_*_FAULT）。别的内核可能不一样，所以原样的数也写出来 */
+  private static final String[] FAULTS = {"软错", "硬错", "超时", "缺页时停住", "抢占", "GMU", "上下文关不掉", "GMU（没留现场）"};
 
   /** 读一遍；读不到的写成原因，不猜 */
   static String[] counters(File dir) {
     if (dir == null) return null;
     String[] r = new String[COUNTS.length];
     for (int i = 0; i < r.length; i++) {
-      r[i] = counter(new File(dir, COUNTS[i]));
-      if (r[i].equals("ENOENT")) r[i] = counter(new File(dir, "device/" + COUNTS[i]));
+      r[i] = counter(new File(dir, COUNTS[i]), i == 0);
+      if (r[i].equals("ENOENT")) r[i] = counter(new File(dir, "device/" + COUNTS[i]), i == 0);
     }
     return r;
   }
 
-  private static String counter(File f) {
+  /** all：几个数都要，写成 0/1/0；不然只要头一个 */
+  private static String counter(File f, boolean all) {
     try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
       byte[] b = new byte[4096];
       int n = in.read(b);
       // pagefaults 是一张小表：上面一行名字，下面一行数，头一个是总数
       Matcher m = Pattern.compile("\\d+").matcher(n <= 0 ? "" : new String(b, 0, n, StandardCharsets.UTF_8));
-      return m.find() ? m.group() : "空的";
+      List<String> l = new ArrayList<>();
+      while (m.find() && (all || l.isEmpty())) l.add(m.group());
+      return l.isEmpty() ? "空的" : String.join("/", l);
     } catch (IOException e) {
       String s = String.valueOf(e.getMessage());
       return s.contains("Permission denied") ? "EACCES" : s.contains("No such file") ? "ENOENT" : GpuPass.clean(s);
@@ -630,11 +636,21 @@ final class GpuCheck {
     List<String> l = new ArrayList<>();
     boolean up = false;
     for (int i = 0; i < COUNTS.length; i++) {
-      boolean num = was[i].matches("\\d+") && now[i].matches("\\d+");
+      boolean num = was[i].matches(NUMS) && now[i].matches(NUMS);
       up |= num && !was[i].equals(now[i]);
-      l.add(COUNTS[i] + " " + (num ? was[i] + "→" + now[i] : "读不到（" + now[i] + "）"));
+      l.add(COUNTS[i] + " " + (num ? was[i] + "→" + now[i] + (i == 0 ? grown(was[i], now[i]) : "") : "读不到（" + (now[i].matches(NUMS) ? was[i] : now[i]) + "）"));
     }
     return Collections.singletonList("手机的 GPU 出错计数：" + String.join("，", l) + (up ? "。这一步里 GPU 出过错（也可能是别的 App 弄的）" : ""));
+  }
+
+  private static final String NUMS = "\\d+(/\\d+)*";
+
+  /** gpufaults 涨的是哪几种。没涨、个数对不上：空串 */
+  private static String grown(String was, String now) {
+    String[] a = was.split("/"), b = now.split("/");
+    List<String> l = new ArrayList<>();
+    for (int i = 0; i < b.length && a.length == b.length; i++) if (!a[i].equals(b[i])) l.add(i < FAULTS.length ? FAULTS[i] : "第 " + (i + 1) + " 种");
+    return l.isEmpty() ? "" : "（涨的是" + String.join("、", l) + "）";
   }
 
   static final int MAX_GFX = 16;

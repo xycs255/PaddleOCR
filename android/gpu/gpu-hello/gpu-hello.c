@@ -1770,7 +1770,7 @@ static int new_linear(struct img *im, struct buf *b, VkSubresourceLayout *sl, ui
 		FAILF("err=no_host_visible_memory");
 	b->coherent = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 	b->cached = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-	ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
+	b->size = ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
 	TRY(vkAllocateMemory(g.dev, &ai, NULL, &im->m));
 	TRY(vkBindImageMemory(g.dev, im->i, im->m, 0));
 	TRY(vkMapMemory(g.dev, im->m, 0, VK_WHOLE_SIZE, 0, &b->p));

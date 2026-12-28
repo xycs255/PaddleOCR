@@ -272,6 +272,8 @@ public class GpuPassTest {
     String[][] want = {
         {"say=late:3 where=screen bad=glyph fix=none", "画坏了：字形图（分块）。当场查的：说画完了，内容过一会才到内存，换了几种选项还是坏"},
         {"say=wrote:1 where=screen bad=glyph.alone/layer.pause fix=sleep/uncached", "画坏了：字形图（分块，旁边没有别的在画）、离屏层（分块，画画停停）。当场查的：写进内存的就是错的，重画就好（只有 1 次，还不能算），换成 画完多等 5 毫秒、不带缓存的内存 重跑没坏"},
+        {"say=flush:3 where=screen bad=layer/glyph/+2 fix=none", "画坏了：离屏层（分块）、字形图（分块）、另外 2 种。当场查的：GPU 又动了一次那张图，CPU 才看到对的，像是没写到内存，换了几种选项还是坏"},
+        {"say=map:3 where=screen bad=glyph fix=untested untried=sysmem", "画坏了：字形图（分块）。当场查的：GPU 那边是对的，CPU 看到的一直不对，换选项重跑的画得不够多，看不出哪个有用"},
         {"say=unsure:1 where=screen bad=glyph fix=none untried=sleep", "画坏了：字形图（分块）。当场查的：没查出来，换选项重跑的画得不够多，看不出哪个有用"}};
     for (String[] w : want)
       assertEquals(w[1], judged(GpuCheck.PHONE, "GPU load PASS", "GPU tiles.texels SKIP info=corrupt ok=5/6 ms=1 again=corrupt " + w[0], "GPU done pass=1 fail=0 skip=1").why);
@@ -308,6 +310,20 @@ public class GpuPassTest {
     assertTrue(r.full(), r.passed() && r.full().contains("手机 手机的 GPU 出错计数：gpufaults 读不到（ENOENT），reset_count 2→3，pagefaults 7→7。这一步里 GPU 出过错（也可能是别的 App 弄的）\n")
         && r.full().contains("虚拟机 手机的 GPU 出错计数：gpufaults 读不到（ENOENT），reset_count 3→3，pagefaults 7→7\n"));
     assertEquals(Collections.emptyList(), GpuCheck.moved(null, null));
+    // gpufaults 一行八个数，一种出错一个（公开的一加 13 内核源码 gpufaults_show）：不是头一种涨也要看得见
+    java.nio.file.Path faults = new File(d, "gpufaults").toPath();
+    Files.write(faults, "0 0 0 0 0 0 0 0 \n".getBytes(StandardCharsets.UTF_8));
+    was = GpuCheck.counters(d);
+    assertEquals("0/0/0/0/0/0/0/0", was[0]);
+    assertFalse(GpuCheck.moved(was, was).get(0).contains("出过错"));
+    Files.write(faults, "0 1 0 0 0 2 0 0 \n".getBytes(StandardCharsets.UTF_8));
+    assertEquals(Arrays.asList("手机的 GPU 出错计数：gpufaults 0/0/0/0/0/0/0/0→0/1/0/0/0/2/0/0（涨的是硬错、GMU），reset_count 3→3，pagefaults 7→7。这一步里 GPU 出过错（也可能是别的 App 弄的）"),
+        GpuCheck.moved(was, GpuCheck.counters(d)));
+    // 种数和源码里的不一样：照样报，多出来的写第几种
+    assertTrue(GpuCheck.moved(new String[] {"0/0/0", "1", "0"}, new String[] {"0/1/0", "1", "0"}).get(0).contains("gpufaults 0/0/0→0/1/0（涨的是硬错），reset_count 1→1，pagefaults 0→0。这一步里 GPU 出过错"));
+    assertTrue(GpuCheck.moved(new String[] {"0/0/0/0/0/0/0/0/0", "1", "0"}, new String[] {"0/0/0/0/0/0/0/0/4", "1", "0"}).get(0).contains("（涨的是第 9 种）"));
+    // 前面没读到、后面读到了：比不了，写前面的原因
+    assertTrue(GpuCheck.moved(new String[] {"EACCES", "1", "0"}, new String[] {"0/0", "1", "0"}).get(0).contains("gpufaults 读不到（EACCES）"));
   }
 
   /** 卡死、崩溃比花字还重：要说出来，那一步标没过 */

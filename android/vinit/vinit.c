@@ -1257,7 +1257,7 @@ static void gpu_hello(void) {
         say("gpu-hello 没跑：放不进新根（%s）", strerror(errno));
         return;
     }
-    // vm.gpu.glyph=毫秒：别的都不测，只画字形图和离屏层这么久（gpu-hello 的 texels.h）。App 的「字形图一分钟」传它
+    // vm.gpu.glyph=毫秒：别的都不测，只画字形图和离屏层这么久（gpu-hello 的 texels.h）。App 的「字形图五分钟」传它
     char glyph[16] = "";
     long gms = cmdline_get("vm.gpu.glyph", glyph, sizeof glyph) ? strtol(glyph, NULL, 10) : 0;
     if (gms < 0 || gms > 600000) gms = 0;
