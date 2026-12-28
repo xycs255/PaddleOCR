@@ -16,6 +16,7 @@
 //   feature-off <那份配置> <名字>            画面合成的功能表（只认 ROM_FEATURES 这一份）里的这一项关掉。表里没有、本来就关着的不动
 //   haptics <波形表> <功能> <功能> <功能>     登记厂商的触感功能（只认 ROM_WAVES 和 ROM_LMOTOR 起的三个）。换上了 vmvib 才登记，见 rom_waves()；
 //                                          这一行不算在 rom done 里，结果在 vmvib rom 那一行
+//   hapfiles <目录> <后缀> <名字,名字…>        只有标准布局能写。放一个厂商找波形文件的目录，见 hapfile.h；也不算在 rom done 里
 //   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
@@ -179,11 +180,12 @@ static int rom_sysconfig(const char *p) {
     return 0;
 }
 
+static int hapf_line(char *const w[]);   // 见 hapfile.h
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
-    static const struct { const char *verb; int words, oplus; } V[] = {   // words：0 = 后面整段算一个；oplus：标准布局不认
+    static const struct { const char *verb; int words, oplus; } V[] = {   // words：0 = 后面整段算一个；oplus：1 = 标准布局不认，-1 = 只有标准布局认
         { "disk", 2, 1 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
-        { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "group", 0, 0 }, { "passwd", 0, 0 },
+        { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "hapfiles", 3, -1 }, { "group", 0, 0 }, { "passwd", 0, 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -193,7 +195,8 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     if (!V[i].words && s) l->w[n++] = s;
     while (V[i].words && s && n < 4) l->w[n++] = strsep(&s, " ");
     if (n != (V[i].words ? V[i].words : 1) || (V[i].words && s)) return "字数不对";
-    if (rom_std && V[i].oplus) return "标准布局没有这一行";
+    if (rom_std && V[i].oplus > 0) return "标准布局没有这一行";
+    if (!rom_std && V[i].oplus < 0) return "只有标准布局有这一行";
     char **w = l->w;
     int good;
     switch (l->verb[0]) {
@@ -204,7 +207,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     case 'b': good = l->verb[1] == 'l' ? rom_blankable(w[0]) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
     case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
                      w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
-    case 'h': good = !strcmp(w[0], ROM_WAVES) && !strcmp(w[1], ROM_LMOTOR) && !strcmp(w[2], ROM_QMOTOR) && !strcmp(w[3], ROM_XMOTOR); break;
+    case 'h': good = l->verb[3] == 'f' ? hapf_line(w) : !strcmp(w[0], ROM_WAVES) && !strcmp(w[1], ROM_LMOTOR) && !strcmp(w[2], ROM_QMOTOR) && !strcmp(w[3], ROM_XMOTOR); break;
     case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
     default: good = w[0][0] && w[0][0] != ' ';
     }
@@ -345,7 +348,7 @@ static int rom_write(const char *to, int from, const char *text, size_t n) {
     return bad ? -1 : 0;
 }
 
-// 往只读的目录里添一个文件：换成 tmpfs，原来的每一项各绑回去，再绑上新的。文件还是原来文件系统里的那个，
+// 往只读的目录里添一个文件（file 是目录就添一个目录）：换成 tmpfs，原来的每一项各绑回去，再绑上新的。文件还是原来文件系统里的那个，
 // apexd 照样能在它上面开循环设备，也不占内存。全做好了才挪过去盖住，中间出错（包括本来就有同名的）时原来的目录没有动过
 static int rom_add(const char *dir, const char *name, int file) {
     char q[32], link[256];
@@ -376,7 +379,7 @@ static int rom_add(const char *dir, const char *name, int file) {
         if (f >= 0) close(f);
         errno = err;
     }
-    bad = bad || mknodat(t, name, S_IFREG | 0644, 0) < 0 || rom_mount(file, openat(t, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
+    bad = bad || fstat(file, &st) < 0 || (S_ISDIR(st.st_mode) ? mkdirat(t, name, 0755) : mknodat(t, name, S_IFREG | 0644, 0)) < 0 || rom_mount(file, openat(t, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
           mount(NULL, ROM_DIR, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) < 0 ||
           mount(ROM_DIR, rom_fd(d, q), NULL, MS_MOVE, NULL) < 0;
     int e = errno;

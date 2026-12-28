@@ -293,6 +293,18 @@ static int t_exec(const char *path, char *const argv[]) {
         printf("XML %s\n", access(XML, F_OK) ? "没有" : cat(XML));
         const char *undo = strstr(cat("/system/etc/init/hw/init.rc"), "\non property:init.svc.vendor.vibrator-default=restarting\n    rm ");
         CHECK(!undo == !!access(XML, F_OK) && (!undo || strstr(undo, "    rm /mnt/vendor/my_company/etc/extension/com.vm.vibrator.xml\n")), "登记了才有退路");
+    } else if (!strncmp(which, "hap", 3)) {   // 标准布局：厂商自己读波形文件的
+        printf("VIB %s%s", cat("/vendor/bin/hw/android.hardware.vibrator-service.example"), cat("/vendor/etc/init/vibrator-default.rc"));
+        int on = !strcmp(which, "hap"), there = !strcmp(which, "hap-there");
+        CHECK(at(mounts, "/vendor/etc", m) == on, "%s", m);
+        CHECK(same("/vendor/etc/group", "vendor_x::5001:\n") && strstr(cat("/vendor/etc/fstab.ranchu"), "vinit") && strstr(cat("/vendor/etc/vintf/manifest.xml"), "<manifest"), "原来的都在");
+        if (on) {
+            CHECK(!strcmp(ls("/vendor/etc/awa"), "10_back.he A_simple_password.he D_click.he vm_try.he") && ro("/vendor/etc") && at(mounts, "/vendor/etc/awa", m) == 1, "%s %s", ls("/vendor/etc/awa"), m);
+            CHECK(!stat("/vendor/etc/awa/10_back.he", &st) && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0755 && !*ls("/vendor/etc/awa/10_back.he") && !stat("/vendor/etc/awa/vm_try.he", &st) && (st.st_mode & 07777) == 0755, "要是空目录：%o", st.st_mode);
+            CHECK(!mkdir("/vendor/etc/awa/new.he", 0755), "开着机还要能添");
+            // 起不来时 init 照退路揭掉的两处还在原来的路径上，揭得掉
+            CHECK(!umount("/vendor/bin/hw/android.hardware.vibrator-service.example") && !umount("/vendor/etc/init/vibrator-default.rc") && same("/vendor/bin/hw/android.hardware.vibrator-service.example", "SAMPLE\n"), "退路");
+        } else CHECK(access("/vendor/etc/awa", F_OK) == (there ? 0 : -1) && (!there || same("/vendor/etc/awa/10_back.he", "maker\n")), "不该动");
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
         CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);
@@ -455,6 +467,7 @@ static int bad_plans(void) {
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", NULL },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml", WORDS }, { "haptics /etc/a.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", OUT },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_richctap oplus.hardware.vibrator_xlinear_type", OUT },
+        { "hapfiles /vendor/etc/awa .he a", "只有标准布局有这一行" },
         { "feature-off", WORDS }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml", WORDS }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml A b", WORDS },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", NULL }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml ", OUT },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml a\"b", OUT }, { "feature-off /my_product/vendor/etc/a.xml Sharpness", OUT }, { "feature-off /vendor/etc/fstab.ranchu Sharpness", OUT },
@@ -471,6 +484,10 @@ static int bad_plans(void) {
         { "disk my_a /mnt/vendor/my_a", STD }, { "empty /mnt/vendor/my_company", STD }, { "bind /mnt/vendor/my_a /my_a", STD }, { "blank /system_ext/etc/a.xml", STD },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", STD },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", STD },
+        { "hapfiles /vendor/etc/awa .he 10_back,A.b-c,x", NULL }, { "hapfiles /vendor/etc/awa .he", WORDS }, { "hapfiles /vendor/etc/awa .he a b", WORDS },
+        { "hapfiles /vendor/etc/awa .he a,", OUT }, { "hapfiles /vendor/etc/awa .he ,a", OUT }, { "hapfiles /vendor/etc/awa .he a,,b", OUT }, { "hapfiles /vendor/etc/awa .he ..", OUT }, { "hapfiles /vendor/etc/awa .he a,.b", OUT },
+        { "hapfiles /vendor/etc/awa .he a/b", OUT }, { "hapfiles /vendor/etc/awa .he 0123456789012345678901234567890123456789012345678901234567890", OUT }, { "hapfiles /vendor/etc/awa he a", OUT }, { "hapfiles /vendor/etc/awa ./he a", OUT },
+        { "hapfiles /vendor/etc .he a", OUT }, { "hapfiles /vendor/etc/ .he a", OUT }, { "hapfiles /vendor/etc/.. .he a", OUT }, { "hapfiles /vendor/etc/a/b .he a", OUT }, { "hapfiles /system/etc/awa .he a", OUT }, { "hapfiles  .he a", OUT },
         { "file /product/etc/sysconfig/com.vm.a.xml x", NULL }, { "file /system_ext/etc/sysconfig/com.vm.a.xml x", NULL }, { "file /system/etc/sysconfig/com.vm.a.xml x", NULL },
         { "file /mnt/vendor/my_company/etc/sysconfig/com.vm.a.xml x", OUT }, { "file /product/etc/sysconfig/a.xml x", OUT }, { "file /product/etc/sysconfig/com.vm.xml x", OUT },
         { "file /product/etc/sysconfig/com.vm.a/b.xml x", OUT }, { "file /product/etc/sysconfig/com.vm./../a.xml x", OUT }, { "file /product/etc/sysconfig/com.vm.a.txt x", OUT },

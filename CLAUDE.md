@@ -208,6 +208,10 @@
     **登记和 `vmvib` 认厂商的编号要一起有、一起没有**：只登记，系统会改用 `setAmplitude(1–2)` + `perform(波形编号)`，不认的话现在能振的也不振。所以由 vinit 在换上 `vmvib` 以后才登记，不能写进普通的功能文件。`vm.vib_rom=0` 退回。
     编号和安卓的 `Effect` 重着，只能靠紧挨着的那句强度分；所以有波形表时总要报能调强弱。厂商不看 `perform` 的返回值，也不等回调，自己按表里的时长叫 `off`。登记以后来电、通知要 `vibrate_when_ringing`=1，`VmEngine.RING_BUZZ` 每台打开一次。
     `vinit: vmvib …` 那几行 `VibHub.vinit` 在读，改了两边一起改；`rom:`、`odd:` 两种话也是。改了跑 `rom-test.sh`、`vmvib-test.sh`、`VibHubTest`、`RomTrialEngineTest`。`richtap` 要另一个 HAL，没做。
+  - 厂商自己读波形文件的触感（v174，魅族 Flyme，没在手机上跑过；真机日志只证明了它打开 `/vendor/etc/awa/<名字>.he`、没有就算了）：清单里的 `hapfiles` 一行（`HapFiles.line` 写，`rom.h`、`vinit/hapfile.h` 读，只有标准布局认）放一个目录，里面的名字都是**空目录**；`vmvib` 用 inotify 看着它（`vinit/vmvib-hapfile.h`），按名字分轻重，说给 App 的是 `own:<名字>;<次数>;<一句>`。「试震动」只打开自己的 `vm_try`（`hapfile.h`、`vmvib-hapfile.h`、`HapFiles.TRY` 三处一样），不算进「系统打开了 N 次」：那个数是 Flyme 真的走了这条路的唯一证据，别的东西不要算进去。
+    **不要换成读得懂的 `.he` 文件**：那样系统会接着去叫不在的 `vendor.awa.reality.IRealityTap`，在系统服务的主线程里。那个接口不要猜着实现，厂商的波形文件不拷贝、不仿写。不要用 FUSE 代替目录：它卡一下，系统服务的主线程就跟着卡。
+    名字记在导入目录的 `HAPFILES`（跟着那套系统），找和学在 `rom/HapFiles.java`，什么时候找在 `MakerBuzz`；改了找法把 `HEAD` 的号加一。加别的厂商在 `HapFiles.KINDS` 加一行，目录要在 `/vendor/etc` 下。`vinit: vmvib files …` 那两种话 `VibHub.vinit` 在读。
+    改了跑 `rom-test.sh`、`vmvib-test.sh`、`sel-test.sh`、`HapFilesTest`、`VibHubTest`、`RomImportTest`。`HapFilesTest` 设 `VM_HAP_SYSTEM=<放 system.img 的目录>` 可以拿真的系统量时间。
 - **优化应用**（v169，自动的默认开）没在手机上跑过。引擎在 `AppCompile`，界面在 `ui/AppCompileRows.kt`（这台的设置 → 性能）。`View.line` 直接显示，几/几、还剩几个引擎都拼好了，界面别再拼；`view()` 和四个按钮都要等引擎的锁，不在界面线程上调。「充电时自动优化」是一个开关管所有虚拟机。界面里叫「优化应用」，日志和摘要里叫「应用编译」。按钮按下时 `start/pause/resume/cancel` 自己把 `line` 换好，不等那条线程转过来；安卓 13 及以前编着的停不下来，这句由 `line()` 现拼。
 - **着色器的账**（v169）没在手机上跑过。`android/gfx/vmshader.h` 挂在 `GLDispatch` 的函数表上，只记数；摘要认渲染器日志里开头是「着色器」的行（`VmEngine.shaderLines`），改了要一起改。**不要打开 `GlProgramBinaryLinkStatus`**，原因在 `vmshader.h` 开头。测试是 `shader_gl_test`，在 `check-gfx.sh modes` 里，只证明 Mesa。
 - **滑动的四样**（v170，全都没在手机上跑过，写法见 `android/README.md` 的 v170；漏帧能少多少只是推测，不要写成「变顺了」）：

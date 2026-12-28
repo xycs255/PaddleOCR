@@ -2527,7 +2527,8 @@ public final class VmEngine {
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
         if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
+        String buzzFiles = MakerBuzz.line(gsi, rom, RomLog.old(c), this::note);
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)), buzzFiles),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -5485,6 +5486,9 @@ public final class VmEngine {
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
         if (romOplus) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
         if (vib.makerOn()) onceBooted("「响铃时振动」没打开", RING_BUZZ);
+        vib.booted();
+        final Process buzzVm = vm;
+        if (romLogs && !romOplus && !trialBoot) for (long ms : MakerBuzz.LEARN_MS) ui.postDelayed(() -> whenIdle(() -> learnBuzz(buzzVm)), ms);
         identBooted(c);
         wifiBooted(c);
         apps = trialBoot || labBoot ? null : AppCompile.booted(this, c);
@@ -7553,6 +7557,7 @@ public final class VmEngine {
       }
       SystemClock.sleep(500);
     }
+    if (vib.filesOn()) more += tryFiles();
     vib.trying(0);
     String[] phone = {"手机没答"};
     java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(1);
@@ -7568,6 +7573,25 @@ public final class VmEngine {
     return "第一下，从虚拟手机里发的：" + said + "。\n" + more + "最后一下，直接从手机发的：" + phone[0] + "。\n\n"
         + (off.isEmpty() ? "" : "虚拟手机里：" + off + "。\n") + (muted.isEmpty() ? "" : "手机这边：" + muted + "。\n")
         + "都写着「已经叫手机振」，却一下也没感觉到：看看手机的振动开关、振动强度。只感觉到最后一下：把诊断摘要发给开发者。";
+  }
+
+  /** 「试震动」里再加一下：厂商自己读波形文件的，像系统那样打开一次 */
+  private String tryFiles() {
+    int before = vib.tried(), sent = vib.sent();
+    String no = null;
+    try {
+      GuestShell.Res r = guest.run(com.xycs.vmbench.rom.HapFiles.tryScript(), 10_000);
+      if (r.rc != 0) no = r.errText().isEmpty() ? "退出码 " + r.rc : r.errText().split("\n")[0];
+    } catch (IOException e) {
+      no = e.getMessage();
+    }
+    for (int i = 0; no == null && vib.tried() == before && i < 10; i++) SystemClock.sleep(100);
+    SystemClock.sleep(100);
+    VmConfig c = current;
+    SystemImport s = c == null ? null : store.gsiOf(c);
+    if (s != null && romLogs && !romOplus) MakerBuzz.learn(s.dir, guest::run, this::note);
+    return "再一下，厂商自己读波形文件的触感：" + (no != null ? "没试成（" + no + "）" : vib.tried() == before ? "没有传到 App" : vib.sent() > sent ? "传到了，已经叫手机振" : "传到了，没叫手机振" + (vib.lastDrop().isEmpty() ? "" : "：" + vib.lastDrop()))
+        + "；这次开机系统自己打开过 " + vib.opened() + " 次。\n";
   }
 
   /** 虚拟手机自己的几个开关里关着的。上面那几下不看它们，平常用的时候看 */
@@ -7700,6 +7724,16 @@ public final class VmEngine {
       + "w=$(timeout 5 settings get global vmbench_blur_set) || exit 1\n"
       + "[ \"$w\" = $v ] && exit 0\n[ $v = 1 ] && [ \"$w\" != 0 ] && exit 0\n"
       + "timeout 5 settings put system system_material_blur_enable $v && timeout 5 settings put global vmbench_blur_set $v";
+
+  /** 厂商自己读波形文件的触感：看系统日志里有没有还不认识的名字 */
+  private void learnBuzz(Process p) {
+    VmConfig c = current;
+    SystemImport s = c == null ? null : store.gsiOf(c);
+    if (vm != p || p == null || stopping || s == null) return;
+    Thread t = new Thread(() -> MakerBuzz.learn(s.dir, guest::run, this::note), "maker-buzz");
+    t.setDaemon(true);
+    t.start();
+  }
 
   /** 到桌面以后在后台跑一段改设置的脚本。没做成就记一行，下次开机再试 */
   private void onceBooted(String sorry, String script) {

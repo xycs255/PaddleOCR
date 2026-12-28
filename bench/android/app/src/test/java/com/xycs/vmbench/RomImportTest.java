@@ -343,7 +343,7 @@ public class RomImportTest {
     Files.write(ota.toPath(), pkg);
     checked(rep = RomSamples.standardReport(pkg));
     SystemImport s = install();
-    assertEquals("INFO ROM product.img system.img system_ext.img", ls(s.dir));
+    assertEquals("HAPFILES INFO ROM product.img system.img system_ext.img", ls(s.dir));
     assertTrue(s.ready() && s.maker() && !s.ownVendor() && !s.rom().oplus());
     List<String> disks = VmEngine.diskArgs(e.store.image, s, new File("/d/userdata.img"), new File("/d/init_boot.img"));
     assertTrue(disks.toString(), disks.contains("vm.disks=system,vendor,system_ext,product,vndksrc,userdata,init_boot"));
@@ -366,6 +366,59 @@ public class RomImportTest {
     assertTrue("型号、序列号照给", iso.contains("prop ro.product.marketname=X1 Pro\n") && iso.contains("prop ro.boot.serialno="));
     assertFalse("手机信息里也没有那一条", iso.contains("prop " + Identity.OPLUS_MARKET));
     assertFalse("不当成一加的去定刷新率", e.refresh.view(true).maker);
+  }
+
+  /** 厂商自己读波形文件的触感：以前导入的没有记过，头一次开机从上次的系统日志里认出来，清单里就多那一行；一加的包不受影响 */
+  @Test public void namesTheMakerOpensGoIntoThePlan() throws Exception {
+    stock();
+    pkg = RomSamples.standardOta();
+    Files.write(ota.toPath(), pkg);
+    checked(rep = RomSamples.standardReport(pkg));
+    SystemImport s = install();
+    File rec = new File(s.dir, com.xycs.vmbench.rom.HapFiles.FILE);
+    assertTrue("导入时找过了，没有", rec.length() > 0 && !com.xycs.vmbench.rom.HapFiles.read(s.dir).any());
+    assertTrue(rec.delete());
+    VmConfig c = vm(s);
+    StoreFixture.put(new File(RomLog.kept(c.dir), "boot.txt.1"), "W RealityTapManager: Failed to play HE file. File not found: /vendor/etc/awa/12_new.he\n".getBytes(StandardCharsets.UTF_8));
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    String iso = new String(rd, StandardCharsets.ISO_8859_1);
+    String plan = new String(BootLoader.cpioFile(Arrays.copyOf(rd, iso.indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan"), StandardCharsets.UTF_8), was = s.rom().plan(true);
+    assertEquals(was.substring(0, was.length() - 4) + "hapfiles /vendor/etc/awa .he 10_back,12_new,A_simple_password,D_click\nend\n", plan);
+    assertTrue(e.exportLog(), e.exportLog().contains("头一次在这套系统里找厂商自己的触感：有，4 个名字"));
+    // 一加的：不找、不记、不等
+    SystemImport o = new SystemImport(dir.newFolder("o"));
+    assertNull(MakerBuzz.line(o, RomSamples.oplusReport(RomSamples.oplusOta()).slot(), new java.util.ArrayList<>(), x -> { throw new AssertionError(x); }));
+    assertEquals("", ls(o.dir));
+  }
+
+  /** 头一次补找没在几秒里找完：不再等，让它到后台慢慢找 */
+  @Test public void aLongSearchMovesOutOfTheWay() throws Exception {
+    File log = new File(dir.newFolder("f"), "boot.txt");  // 没有人往里写的管道：读到它就一直停在那里
+    assertEquals(0, new ProcessBuilder("mkfifo", log.getPath()).start().waitFor());
+    SystemImport o = new SystemImport(dir.newFolder("o"));
+    java.util.List<String> said = new java.util.ArrayList<>();
+    assertNull(MakerBuzz.line(o, RomSamples.standardReport(RomSamples.standardOta()).slot(), java.util.Collections.singletonList(log), said::add));
+    assertTrue(said.toString(), said.get(0).contains("还没找完，下次开机再用"));
+    Thread t = Thread.getAllStackTraces().keySet().stream().filter(x -> x.getName().equals("maker-buzz")).findFirst().get();
+    assertEquals(Thread.MIN_PRIORITY, t.getPriority());
+    new java.io.FileOutputStream(log).close();
+    t.join(5000);
+    assertFalse(t.isAlive());
+    assertTrue(com.xycs.vmbench.rom.HapFiles.read(o.dir).whole);
+  }
+
+  /** 开着机时从系统日志里学到的：记下来，说一声；同一个不说第二遍；虚拟机没答就下次 */
+  @Test public void namesLearnedWhileRunning() throws Exception {
+    File d = dir.newFolder("l");
+    java.util.List<String> said = new java.util.ArrayList<>();
+    MakerBuzz.Shell sh = (x, ms) -> new GuestShell.Res(0, "/vendor/etc/awa/10_back.he\n/vendor/etc/awa/5_x.he\n".getBytes(StandardCharsets.UTF_8), new byte[0]);
+    for (int i = 0; i < 2; i++) MakerBuzz.learn(d, sh, said::add);
+    MakerBuzz.learn(d, (x, ms) -> { throw new java.io.IOException("忙"); }, said::add);
+    assertEquals("[厂商自己的触感又认识了 1 个：5_x]", said.toString());
+    assertTrue(com.xycs.vmbench.rom.HapFiles.read(d).line().contains("5_x"));
   }
 
   private List<String> bootsInSameAddressMode(VmConfig c) throws Exception {

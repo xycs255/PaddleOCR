@@ -11,7 +11,7 @@ NDK="$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64 | tail -1)"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/inc/android"
 for h in binder_ibinder binder_parcel binder_status; do cp "$NDK/sysroot/usr/include/android/$h.h" "$T/inc/android/"; done
-F=(-O1 -g -Wall -Wextra -Wno-nullability-completeness -I"$T/inc" "-D__INTRODUCED_IN(x)=" "-D__INTRODUCED_IN_LLNDK(x)=")
+F=(-O1 -g -D_GNU_SOURCE -Wall -Wextra -Wno-nullability-completeness -I"$T/inc" "-D__INTRODUCED_IN(x)=" "-D__INTRODUCED_IN_LLNDK(x)=")
 clang "${F[@]}" -c -o "$T/vmvib.o" -Dopen=vib_open -Dmain=vmvib_main "$HERE/vmvib.c"
 G=()
 if [ -n "${1:-}" ]; then
@@ -24,6 +24,7 @@ fi
 clang++ -std=c++17 "${F[@]}" -Wno-unused-parameter -rdynamic -o "$T/t" "$HERE/vmvib-test.cpp" "$T/vmvib.o" ${G[@]+"${G[@]}"} -lpthread -ldl
 "$T/t"
 for k in all few none; do "$T/t" $k; done
+for k in all few none bare gone; do rm -rf "$T/awa"; [ $k = gone ] || mkdir "$T/awa"; "$T/t" $k "$T/awa"; done
 
 # vinit 那一步：换上、不认识就不碰，起不来时 init 照我们写的几条揭掉以后剩下的是原来的
 HAL=vendor/bin/hw/android.hardware.vibrator-service.example RC=vendor/etc/init/vibrator-default.rc INIT=system/etc/init/hw/init.rc
