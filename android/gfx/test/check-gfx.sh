@@ -121,7 +121,10 @@ sbroken 's/a.flushLast \&\& a.arrive - a.flushLast <= P)/false)/'           # �
 sbroken 's/a.arrive - a.flushLast <= P)/true)/'                             # 早过一拍的也算
 sbroken 's/>= mlag + P \* 3 \/ 4/>= 0/'                                     # 应用自己晚了也赖合成
 sbroken 's/if (!r.flushes) r.skip = -1;//'                                  # 看不到的写成 0 次
-echo "  32 种改坏的都看得出来"
+sbroken 's/(first \&\& cb - first <= kUsual)/(!first || cb - first <= kUsual)/'  # 空档里一帧没交、画面却变了，当成停下了
+sbroken 's/(a.flushes >= 2 || b.arrive - a.arrive < kRest)/b.arrive - a.arrive < kRest/'  # 卡得越久越看不见
+sbroken 's/a.flushes >= 2 ||/a.flushes >= 1 ||/'                            # 只交过一次的也敢说
+echo "  35 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 

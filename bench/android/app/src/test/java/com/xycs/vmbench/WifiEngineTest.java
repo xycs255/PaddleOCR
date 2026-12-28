@@ -156,13 +156,16 @@ public class WifiEngineTest {
     assertTrue(log, log.contains("自动脚本：记网络断开，到桌面后 ") && log.contains("CPU 30 毫秒"));
     assertTrue(log, log.contains("自动脚本：到桌面 60 秒里一共 ") && log.contains("记网络断开 1 次 30"));
     assertTrue("连的那几步也记账", log.contains("自动脚本：连 Wi-Fi，到桌面后 "));
-    int low = 0;
+    int logs = 0;
     for (String[] x : ran) {
-      boolean bg = x[1].contains(GuestShell.GROUP);
-      if (bg) low++;
-      assertEquals(x[0], x[0].startsWith("logcat "), bg);  // 假的虚拟机里 Wi-Fi 一直没连上，没有「复看」
+      if (x[0].startsWith("logcat ")) {
+        logs++;
+        assertTrue("照样记账", x[1].contains("times"));
+      }
+      // 取日志的起点按跑起来那一刻往回算，进了后台组去排队就取不到断开那一刻了。假的虚拟机里 Wi-Fi 一直没连上，没有「复看」
+      assertFalse(x[0], x[1].contains(GuestShell.GROUP));
     }
-    assertEquals(1, low);
+    assertEquals(1, logs);
   }
 
   /** 关了「自动脚本让路」：送进去的和以前一字不差，日志里也没有账 */

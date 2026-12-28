@@ -185,11 +185,29 @@ public class GuestShellTest {
       GuestShell.Res r = how("echo out; echo bad >&2; exit 7", GuestShell.How.LOW);
       assertEquals(s, "7 out bad", r.rc + " " + r.outText() + " " + r.errText());
       assertTrue(s, r.low);
+      assertEquals("没有份额那个文件", 0, r.back + r.top);
       assertEquals(s, "0\n", new String(Files.readAllBytes(g.toPath()), StandardCharsets.UTF_8));
     }
     String l = sent.get(sent.size() - 1);
     assertTrue(l, l.startsWith("su 0 sh -c '{ echo 0 >" + g + " && _low=1; } 2>/dev/null; mkdir -p "));
     assertTrue(GuestShell.line("0123abcd", GuestShell.GROUP).length() < 1000);
+  }
+
+  /** 两组各分多少，跟着记账一起带回来：后台组不比前台低就没让出什么 */
+  @Test public void theSharesOfTheGroups() throws Exception {
+    File bg = new File(base, "background"), top = new File(base, "top-app");
+    assertTrue(bg.mkdirs() && top.mkdirs());
+    sh.group = bg + "/tasks";
+    Files.write(new File(bg, "cpu.shares").toPath(), "512\n".getBytes());
+    Files.write(new File(top, "cpu.shares").toPath(), "4096\n".getBytes());
+    for (String s : shells()) {
+      shell = s;
+      GuestShell.Res r = how("exit 4", GuestShell.How.LOW);
+      assertEquals(s, "4 true 512 4096", r.rc + " " + r.low + " " + r.back + " " + r.top);
+      assertTrue(s, r.cpuMs >= 0);
+      r = how("true", GuestShell.How.COUNT);
+      assertEquals(s, 0, r.back + r.top);
+    }
   }
 
   /** 没有那一组、写不进（目录；写的时候才出错的）：照样跑完，不多说一个字 */
@@ -257,6 +275,14 @@ public class GuestShellTest {
     String t = b.total();
     assertTrue(t, t.startsWith("自动脚本：到桌面 60 秒里一共 5 次，CPU 120 毫秒（复看 Wi-Fi 2 次 80、连 Wi-Fi 3 次 40），其中 2 次没读到。这是下限"));
     assertFalse("不能被当成出错行", VmEngine.ERR_LINE.matcher(t).find());
+    r.back = 512;
+    r.top = 4096;
+    b.add("复看 Wi-Fi", 0, 0, r, true);
+    assertTrue(b.total(), b.total().contains("其中 3 次没读到；后台组的份额 512、前台应用的 4096。这是下限"));
+    r.back = r.top = 1024;
+    b.add("复看 Wi-Fi", 0, 0, r, true);
+    b.add("连 Wi-Fi", 0, 0, null, false);
+    assertTrue(b.total(), b.total().contains("；后台组的份额 1024、前台应用的 1024（不比前台低，让不出多少）。这是下限"));
     b.begin();
     assertNull(b.total());
   }

@@ -352,11 +352,27 @@ static void rest() {
     // 只在中间合成过一次、应用没交：还是说不清
     g[30].flush = g[30].flushLast = 0, g[30].flushes = 0;
     CHECK(analyzeSlide(k.s, g, k.moves).rests == 1);
+    // 停下以前的那次合成一共交了两帧，后面一次没交、画面却变了：后一帧早就在了，是合成卡住。空多久都照旧算漏，也算「有东西没合成」
+    for (int64_t by : {60, 100, 200}) {
+        g = later(k.f, 30, by * MS);
+        g[29].flushLast = g[29].arrive - MS, g[29].flushes = 2, g[30].flush = g[30].flushLast = 0, g[30].flushes = 0;
+        r = analyzeSlide(k.s, g, k.moves);
+        CHECK(r.skip == 1 && r.rests == 0 && r.rested == 0 && r.miss >= 3 && r.late == 1 && whyOf(r) == kCompose);
+        CHECK(fabs(r.bad[0].before - 1) < 0.01 && r.bad[0].fresh == -1 && r.bad[0].flushes == 0);
+        // 只交过一次：说不准那一帧是谁的，不算「有东西」；画面变了却没有交帧，也不敢说是停下
+        g[29].flush = g[29].flushLast, g[29].flushes = 1;
+        r = analyzeSlide(k.s, g, k.moves);
+        CHECK(r.skip == (by < 80) && r.rests == 0 && r.miss >= 3);
+    }
     // 看不到应用交帧（GPU 直通）
     g = f;
     for (auto& y : g) y.flush = y.flushLast = 0, y.flushes = 0;
     r = counted(g, "看不到应用");
     CHECK(r.skip == -1 && !r.flushes && r.bad[0].fresh == -1 && r.bad[0].before == -1 && r.bad[0].flushes == 0);
+    // 只有零星几帧看得到（多半是别的窗口）：也不敢说
+    g[30].flush = f[30].flush, g[30].flushLast = f[30].flushLast, g[30].flushes = 1;
+    r = counted(g, "只看得到一帧");
+    CHECK(r.skip == -1 && !r.flushes);
     // 停下以前的最后一帧手机没显示：空档从再前一帧算起，里面有它那一次交帧，照旧算漏
     g = f;
     g[29].state = -1, g[29].present = 0;

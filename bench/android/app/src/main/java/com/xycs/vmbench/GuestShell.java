@@ -65,6 +65,8 @@ public final class GuestShell {
     /** 用了多少 CPU（毫秒），没量、读不懂是 -1；{@link How#LOW} 的有没有真的放进后台组 */
     long cpuMs = -1;
     boolean low;
+    /** 后台组、前台应用那一组的 cpu.shares：前一个低才真的让。没有、没读是 0 */
+    int back, top;
 
     Res(int rc, byte[] out, byte[] err) {
       this.rc = rc;
@@ -100,7 +102,7 @@ public final class GuestShell {
     PLAIN,
     /** 多记一笔用了多少 CPU */
     COUNT,
-    /** 没人等着它的结果：放进虚拟机的后台组，核不够时让着别的；也记账，时限放宽一半 */
+    /** 没人等着它的结果：放进虚拟机的后台组。系统给那一组的份额低时，核不够用就让着别的，份额一样就让不出多少；也记账，时限放宽一半 */
     LOW
   }
 
@@ -115,10 +117,20 @@ public final class GuestShell {
     return "{ echo 0 >" + group + " && _low=1; } 2>/dev/null";
   }
 
+  /** 两组各分多少（_b、_t），都是 sh 自己读，不多起进程；没有就空着 */
+  private static String shares(String group) {
+    String d = group.substring(0, Math.max(0, group.lastIndexOf('/')));
+    return "{ read _b <" + d + "/cpu.shares; read _t <" + d + "/../top-app/cpu.shares; } 2>/dev/null";
+  }
+
+  private static final Pattern SHARES = Pattern.compile("(?m)^shares=(\\d{1,7}) (\\d{1,7})$");
+
   /** 换组、记账的 go.sh。times 要写 command：它是特殊内建命令，写不了文件时有的 sh 会整个退出，那就没有 rc 了 */
   static String go(How how, String group) {
     if (how == How.PLAIN) return GO_SH;
-    return (how == How.LOW ? join(group) + "\n" : "") + GO_SH.replace("mv rc.tmp rc\n", "echo \"low=$_low\" >cpu\ncommand times >>cpu\nmv rc.tmp rc\n");
+    boolean low = how == How.LOW;
+    return (low ? join(group) + "\n" + shares(group) + "\n" : "")
+        + GO_SH.replace("mv rc.tmp rc\n", "echo \"low=$_low\" >cpu\ncommand times >>cpu\n" + (low ? "echo \"shares=$_b $_t\" >>cpu\n" : "") + "mv rc.tmp rc\n");
   }
 
   private static final Pattern TIME = Pattern.compile("(\\d{1,6})m(\\d{1,2})\\.(\\d{1,9})s");
@@ -138,10 +150,12 @@ public final class GuestShell {
     static final int SECS = 60;
     /** 哪一段 → {几次, CPU 毫秒, 没读到 CPU 的几次} */
     private final Map<String, long[]> by = new LinkedHashMap<>();
+    private int back, top;
 
     /** 又到桌面了 */
     synchronized void begin() {
       by.clear();
+      back = top = 0;
     }
 
     /** at = 到桌面后多少毫秒开始的；r 是 null = 没做完 */
@@ -151,6 +165,10 @@ public final class GuestShell {
       long cpu = r == null ? -1 : r.cpuMs;
       if (cpu < 0) a[2]++;
       else a[1] += cpu;
+      if (r != null && r.back > 0 && r.top > 0) {
+        back = r.back;
+        top = r.top;
+      }
       return PREFIX + who + "，到桌面后 " + sec(at) + " 秒，用时 " + sec(took) + " 秒，" + (r == null ? "没做完" : cpu < 0 ? "CPU 没读到" : "CPU " + cpu + " 毫秒")
           + (low && r != null && !r.low ? "，没能放进后台组" : "");
     }
@@ -166,7 +184,7 @@ public final class GuestShell {
         b.append(b.length() == 0 ? "" : "、").append(e.getKey()).append(' ').append(a[0]).append(" 次 ").append(a[1]);
       }
       return PREFIX + "到桌面 " + SECS + " 秒里一共 " + all[0] + " 次，CPU " + all[1] + " 毫秒（" + b + "）" + (all[2] == 0 ? "" : "，其中 " + all[2] + " 次没读到")
-          + "。这是下限：短命的小进程按时钟的格子算（一格 4 毫秒），单看一次不准；cmd、dumpsys 让系统服务干的活不在里面；自动诊断和别的脚本也没算";
+          + (back == 0 ? "" : "；后台组的份额 " + back + "、前台应用的 " + top + (back < top ? "" : "（不比前台低，让不出多少）")) + "。这是下限：短命的小进程按时钟的格子算（一格 4 毫秒），单看一次不准；cmd、dumpsys 让系统服务干的活不在里面；自动诊断和别的脚本也没算";
     }
 
     private static String sec(long ms) {
@@ -329,6 +347,11 @@ public final class GuestShell {
           String t = new String(read(new File(dir, "cpu"), 1024), RAW);
           r.cpuMs = cpuMs(t);
           r.low = t.startsWith("low=1\n");
+          Matcher m = SHARES.matcher(t);
+          if (m.find()) {
+            r.back = Integer.parseInt(m.group(1));
+            r.top = Integer.parseInt(m.group(2));
+          }
         } catch (IOException ignored) {
           // 少一笔账，脚本的结果照样算
         }

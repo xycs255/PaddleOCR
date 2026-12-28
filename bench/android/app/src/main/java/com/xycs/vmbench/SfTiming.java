@@ -141,14 +141,19 @@ final class SfTiming {
     return s.isEmpty() ? "没有名字的" : LogDigest.cut(s, 40);
   }
 
-  /** 写进日志的一行。asks = 这次开机问到几次；always = 每次都是自己画的那几层 */
+  /**
+   * 写进日志的一行。asks = 这次开机问到几次；always = 每次都是自己画的那几层。
+   * 层的名字又多又长，放在最后，每次都有的在前：摘要只留得下前面 {@link #WHO} 个字
+   */
   static String say(Layers r, int asks, java.util.Collection<String> always) {
     StringBuilder b = new StringBuilder("合成服务画了谁（只看停手那一刻）：").append(r.all).append(" 层，主机画 ").append(r.host).append("、自己画 ").append(r.own);
-    if (r.own > 0) b.append("（它自己定的 ").append(r.forced).append("、主机要它画的 ").append(r.own - r.forced).append("）：").append(some(r.mine));
-    if (asks > 1) b.append("；问了 ").append(asks).append(" 次，每次都自己画的：").append(always.isEmpty() ? "没有" : some(always));
+    if (r.own > 0) b.append("（它自己定的 ").append(r.forced).append("、主机要它画的 ").append(r.own - r.forced).append("）");
     if (r.unknown > 0) b.append("；没说谁画的 ").append(r.unknown);
     b.append("；圆角 ").append(n(r.round)).append("、模糊 ").append(n(r.blur)).append("、颜色变换 ").append(n(r.color)).append(" 层");
     if (r.round < 0 || r.blur < 0 || r.color < 0) b.append("（? = 这一版不写）");
+    boolean same = r.own > 0 && always.size() == r.mine.size() && always.containsAll(r.mine);
+    if (asks > 1) b.append("；问了 ").append(asks).append(" 次，每次都自己画的：").append(always.isEmpty() ? "没有" : some(always)).append(same ? "，这次也就这些" : "");
+    if (r.own > 0 && !(asks > 1 && same)) b.append(asks > 1 ? "；这次自己画的：" : "；自己画的：").append(some(r.mine));
     return b.toString();
   }
 
@@ -192,10 +197,13 @@ final class SfTiming {
   /** 摘要里那一节的名字；挤的时候要让位（{@link LogDigest#squeeze}） */
   static final String NAME = "合成服务的时长";
 
-  /** 摘要里的一段：vinit 怎么说、最近一次问到的、那时每一层谁画的（null = 没看到） */
+  /** 「画了谁」那一行在摘要里最多几个字：加上 vinit 那行，让到最少时（{@link LogDigest#squeeze} 的 280）也还放得下 */
+  static final int WHO = 210;
+
+  /** 摘要里的一段：vinit 怎么说、最近一次问到的、那时每一层谁画的（null = 没看到）。挤的时候从后面的行去起，所以谁画的在前 */
   static String section(String vinit, String last, String layers) {
     if (vinit == null && last == null) return "";
-    return "==" + NAME + "==\n" + (vinit == null ? "没有另外设（用系统自己的）" : GpuPass.clean(vinit)) + "\n" + (last == null ? "还没滑过，没问" : GpuPass.clean(last) + "\n" + (layers == null ? "" : GpuPass.clean(layers) + "\n") + MISS_NOTE) + "\n";
+    return "==" + NAME + "==\n" + (vinit == null ? "没有另外设（用系统自己的）" : GpuPass.clean(vinit)) + "\n" + (last == null ? "还没滑过，没问" : (layers == null ? "" : LogDigest.cut(GpuPass.clean(layers), WHO) + "\n") + GpuPass.clean(last) + "\n" + MISS_NOTE) + "\n";
   }
 
   /** 滑动测试比设置时用的一句：看最终的命令行，用户自己写的也算 */

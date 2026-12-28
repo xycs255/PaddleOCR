@@ -86,7 +86,7 @@ public class SfTimingTest {
     assertEquals("==合成服务的时长==\n没有另外设（用系统自己的）\nx\n（「GPU 没赶上」是系统自己记的，不等于手机的显卡慢；GPU 直通时一直是 0。卡不卡看「滑动」那一节）\n", SfTiming.section(null, "x", null));
     assertEquals("==合成服务的时长==\nsf timing off\n还没滑过，没问\n", SfTiming.section("sf timing off", null, null));
     String two = SfTiming.section(null, "x", "画了谁\n==启动信息==");
-    assertTrue(two, two.contains("\nx\n画了谁 = =启动信息= =\n（「GPU"));
+    assertTrue(two, two.contains("\n画了谁 = =启动信息= =\nx\n（「GPU"));
     assertTrue("日志里的字不能冒充标题", !SfTiming.section("a\n==b==", null, "z").contains("\n==b"));
   }
 
@@ -132,8 +132,8 @@ public class SfTimingTest {
 
   @Test public void whoDrawsEachLayer() {
     String head = "合成服务画了谁（只看停手那一刻）：";
-    assertEquals(head + "3 层，主机画 1、自己画 2（它自己定的 1、主机要它画的 1）：StatusBar、com.a.b.Main；圆角 ?、模糊 2、颜色变换 1 层（? = 这一版不写）", told(L14));
-    assertEquals("重复写的那一层只数一次", head + "3 层，主机画 2、自己画 1（它自己定的 1、主机要它画的 0）：NavigationBar0；圆角 ?、模糊 1、颜色变换 ? 层（? = 这一版不写）", told(l16(false)));
+    assertEquals(head + "3 层，主机画 1、自己画 2（它自己定的 1、主机要它画的 1）；圆角 ?、模糊 2、颜色变换 1 层（? = 这一版不写）；自己画的：StatusBar、com.a.b.Main", told(L14));
+    assertEquals("重复写的那一层只数一次", head + "3 层，主机画 2、自己画 1（它自己定的 1、主机要它画的 0）；圆角 ?、模糊 1、颜色变换 ? 层（? = 这一版不写）；自己画的：NavigationBar0", told(l16(false)));
     assertTrue(told(l16(true)), told(l16(true)).contains("；圆角 1、模糊 1、颜色变换 ? 层"));
     assertEquals(head + "2 层，主机画 1、自己画 0；没说谁画的 1；圆角 ?、模糊 1、颜色变换 ? 层（? = 这一版不写）", told(L17));
     for (String x : new String[] {"", OUT, "Permission Denial", "  - Output Layer", "      hwc: composition=CLIENT (1)"}) assertNull(x, SfTiming.layers(x));
@@ -168,9 +168,25 @@ public class SfTimingTest {
     SfTiming.Watch w = new SfTiming.Watch(null);
     String a = w.count(SfTiming.layers(L14)), b = w.count(SfTiming.layers(L14.replace("StatusBar#81", "Popup#82").replace("Main#99", "Main#120"))), c = w.count(SfTiming.layers(l16(false)));
     assertTrue(a, !a.contains("问了"));
-    assertTrue(b, b.contains("Popup、com.a.b.Main；问了 2 次，每次都自己画的：com.a.b.Main；圆角"));
-    assertTrue(c, c.contains("；问了 3 次，每次都自己画的：没有；"));
+    assertTrue(b, b.endsWith("；问了 2 次，每次都自己画的：com.a.b.Main；这次自己画的：Popup、com.a.b.Main"));
+    assertTrue(c, c.endsWith("；问了 3 次，每次都自己画的：没有；这次自己画的：NavigationBar0"));
     w.boot();
     assertEquals(a, w.count(SfTiming.layers(L14)));
+    assertTrue("一样的不写两遍", w.count(SfTiming.layers(L14)).endsWith("；问了 2 次，每次都自己画的：StatusBar、com.a.b.Main，这次也就这些"));
+    assertTrue(w.count(SfTiming.layers(L17)).endsWith("；问了 3 次，每次都自己画的：没有"));
+  }
+
+  /** 层多、名字长：进摘要要截短，截掉的只能是名字。几层、圆角模糊、每次都有的头几个还在 */
+  @Test public void longNamesDoNotPushTheNumbersOut() {
+    StringBuilder b = new StringBuilder(snap(1, true, " buffer=1 backgroundBlurRadius=60", "    cornerRadius=36.5\n"));
+    String[] names = {"com.example.maker.launcher/com.example.maker.launcher.Launcher", "StatusBar", "NavigationBar0", "com.android.systemui.ImageWallpaper", "ScreenDecorOverlayBottomAndMoreWords", "InputMethodWindowOfSomething", "Taskbar"};
+    for (int i = 0; i < names.length; i++) b.append(out("0xe" + i, names[i] + "#" + i, true, "CLIENT (1)"));
+    SfTiming.Watch w = new SfTiming.Watch(null);
+    String l = null;
+    for (int i = 0; i < 3; i++) l = w.count(SfTiming.layers(b + out("0xf" + i, (char) ('A' + i) + "TransientWindowWithQuiteALongName", false, "CLIENT (1)")));
+    assertTrue(l, l.length() > SfTiming.WHO + 30);
+    String[] d = SfTiming.section("sf timing ok period=8333333 sf=12500000 app=15666666 tight=0", "合成服务：app 1、SF 2 纳秒", l).split("\n");
+    assertTrue(d[2], d[2].length() <= SfTiming.WHO + 1 && d[1].length() + d[2].length() + 2 <= 280);
+    assertTrue(d[2], d[2].contains("8 层，主机画 0、自己画 8（它自己定的 7、主机要它画的 1）；圆角 1、模糊 1、颜色变换 ? 层") && d[2].contains("；问了 3 次，每次都自己画的：com.example.maker.launcher.Launcher、StatusBar、"));
   }
 }

@@ -1,5 +1,5 @@
-Subject: [PATCH] um: cohost_pool_reclaim=0 -- the refill of the stack pools leaves reclaim
- to kswapd while there is half, and profile mem says who had to reclaim
+Subject: [PATCH] um: cohost_pool_reclaim=0 -- the refill of the stack pools reclaims for three
+ quarters, not for all, both by turns, and profile mem says who had to reclaim
 
 The pools of thread stacks (cohost_entry_pool=) are refilled from below three quarters on,
 with one round of direct reclaim for each run of 64 or 32 KiB that is not there. Android's
@@ -8,12 +8,20 @@ of memory it killed 23 in 12 s, each time "device is in direct reclaim and low o
 with 610 stalls in those 30 s and four free blocks of 64 KiB left. How many of the stalls
 were the refill's is not known, nothing counted them.
 
-Now it asks without __GFP_DIRECT_RECLAIM, and not for the reserve either, as long as a pool
-has half of what it may have; kswapd is told, and it tries again after the same naps. Below
-half it reclaims as before. Not less than half: apps get nothing of the last quarter, and a
-clone that finds the pool at its end reclaims on its own. And at once, not after a nap of up
-to a second, in which an app that starts can take the other quarter. cohost_pool_reclaim=1,
-also while it runs, asks the old way always.
+Now it reclaims only until there are three quarters again. For the last one it asks without
+__GFP_DIRECT_RECLAIM, and not for the reserve either; kswapd is told, and it tries again
+after naps of up to a second, but at once when a pool goes below three quarters meanwhile.
+A pool that was at 188 of 256, the least on that phone, costs 4 rounds and not 68.
+
+Not less than three quarters: apps get nothing of the last 64, and one that finds the pool at
+its end reclaims on its own, in the middle of its clone. A model of an app that starts (the
+test: 0.3 or 1 ms a round, a thread each 50 to 300 us) showed 28 of 150 threads do that when
+the refill let the pools go down to half; from three quarters on 100 never do, at any speed.
+
+And the pools are refilled by turns, that which has less first. It was all the entry stacks
+and then the TLS, so that in a rush the TLS got nothing: 22 of 150 did not find one, starting
+at 192, where the old way might be, too. With an app that wants more than there is the entry
+stacks run out as well now. cohost_pool_reclaim=1, also while it runs, is the old way in both.
 
 "cohost: profile mem" has at its end what the pools have now, how many refills got nothing,
 and how many of the stalls in that line the refill made; then how many of them were for two
@@ -39,7 +47,7 @@ index 3f50649..6aebe59 100644
  extern u64 cohost_clone_flags(u64 flags, bool clone3);
  
 diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
-index 5fb44ab..aa71224 100644
+index 5fb44ab..b099189 100644
 --- a/arch/um/kernel/cohost.c
 +++ b/arch/um/kernel/cohost.c
 @@ -42,6 +42,7 @@
@@ -61,14 +69,15 @@ index 5fb44ab..aa71224 100644
   * each at once. So some are taken at boot and kept, a pool for the entry
   * stacks and one for the host TLS, and what a thread leaves behind goes
   * back there first. Refilled in the background, below three quarters.
-@@ -307,18 +308,29 @@ static atomic_long_t cohost_entry_freed;
+@@ -307,18 +308,30 @@ static atomic_long_t cohost_entry_freed;
   * (cohost_free_entry()), is marked so (page_private), and goes out first.
   * Host TLS is not cleared: os_cohost_thread_create() writes all of it.
   *
-+ * The refill does not reclaim, kswapd does, as long as a pool has half of what
-+ * it may have: Android's lmkd takes any direct reclaim for a reason to kill
-+ * apps. Below that it does, one round for each run. Half, not less: apps get
-+ * nothing of the last quarter, and one that finds the pool at its end has to
++ * The refill reclaims, one round for each run, until a pool has three quarters
++ * again, where it began; the last quarter is only what is free or what kswapd
++ * makes: Android's lmkd takes any direct reclaim for a reason to kill apps. Not
++ * less than three quarters: apps get nothing of the first one, a cold start
++ * wants a hundred of each, and one that finds the pool at its end has to
 + * reclaim in the middle of its clone. cohost_pool_reclaim=1: always, as ever.
 + * What it did itself is in um_stalls[UM_STALL_POOL].
 + *
@@ -91,30 +100,33 @@ index 5fb44ab..aa71224 100644
  	atomic_t taken, missed;
  };
  static struct cohost_stack_pool cohost_entries = {
-@@ -353,6 +365,12 @@ static bool cohost_pool_put(struct cohost_stack_pool *pool, struct page *page, b
+@@ -353,6 +366,12 @@ static bool cohost_pool_put(struct cohost_stack_pool *pool, struct page *page, b
  	return kept;
  }
  
-+/* below this the refill reclaims */
-+static int cohost_pool_half(void)
++/* below this the refill begins, and reclaims */
++static int cohost_pool_least(void)
 +{
-+	return (cohost_pool_want + 1) / 2;
++	return cohost_pool_want - cohost_pool_want / 4;
 +}
 +
  static struct page *cohost_pool_get(struct cohost_stack_pool *pool)
  {
  	/* no promise: a new app has zygote's oom_score_adj until it is given its own */
-@@ -370,21 +388,42 @@ static struct page *cohost_pool_get(struct cohost_stack_pool *pool)
+@@ -370,37 +389,83 @@ static struct page *cohost_pool_get(struct cohost_stack_pool *pool)
  	}
  	spin_unlock(&pool->lock);
  	atomic_inc(page ? &pool->taken : &pool->missed);
 -	if (READ_ONCE(pool->free) < cohost_pool_want - cohost_pool_want / 4)
-+	if (READ_ONCE(pool->light) && READ_ONCE(pool->free) < cohost_pool_half()) {
-+		/* now it may reclaim: not after the nap, a pool is gone in less. Once for each vain try */
-+		WRITE_ONCE(pool->light, false);
-+		mod_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
-+	} else if (READ_ONCE(pool->free) < cohost_pool_want - cohost_pool_want / 4) {
- 		queue_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
+-		queue_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
++	if (READ_ONCE(pool->free) < cohost_pool_least()) {
++		if (READ_ONCE(pool->light)) {
++			/* now it may reclaim: not after the nap, a pool is gone in less. Once for each vain try */
++			WRITE_ONCE(pool->light, false);
++			mod_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
++		} else {
++			queue_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
++		}
 +	}
  	return page;
  }
@@ -123,53 +135,84 @@ index 5fb44ab..aa71224 100644
 -static bool cohost_pool_fill(struct cohost_stack_pool *pool)
 +/*
 + * One round of reclaim, not more: those who wait for memory do enough. And none
-+ * at all while there is half: only what is free, not of the reserve either that
++ * at all for the last quarter: only what is free, not of the reserve either that
 + * is for those who cannot wait (NOMEMALLOC), and kswapd is told.
 + */
 +static gfp_t cohost_pool_gfp(struct cohost_stack_pool *pool)
  {
  	const gfp_t gfp = GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN;
  
-+	if (READ_ONCE(cohost_pool_reclaim) || READ_ONCE(pool->free) < cohost_pool_half())
+-	while (READ_ONCE(pool->free) < cohost_pool_want) {
+-		struct page *page = alloc_pages(gfp, pool->order);
++	if (READ_ONCE(cohost_pool_reclaim) || READ_ONCE(pool->free) < cohost_pool_least())
 +		return gfp;
 +	return (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NOMEMALLOC;
 +}
-+
-+/* false: no memory now */
-+static bool cohost_pool_fill(struct cohost_stack_pool *pool)
-+{
- 	while (READ_ONCE(pool->free) < cohost_pool_want) {
-+		gfp_t gfp = cohost_pool_gfp(pool);
- 		struct page *page = alloc_pages(gfp, pool->order);
  
 -		if (!page)
-+		WRITE_ONCE(pool->light, !page && !gfpflags_allow_blocking(gfp));
-+		if (!page) {
-+			atomic_long_inc(&cohost_pool_short);
- 			return false;
-+		}
- 		if (!cohost_pool_put(pool, page, false)) {
- 			__free_pages(page, pool->order);
- 			break;
-@@ -398,9 +437,14 @@ static void cohost_pool_refill(struct work_struct *w)
+-			return false;
+-		if (!cohost_pool_put(pool, page, false)) {
+-			__free_pages(page, pool->order);
+-			break;
+-		}
+-		cond_resched();
++/* one more for it. false: no memory now */
++static bool cohost_pool_more(struct cohost_stack_pool *pool)
++{
++	gfp_t gfp = cohost_pool_gfp(pool);
++	struct page *page = alloc_pages(gfp, pool->order);
++
++	WRITE_ONCE(pool->light, !page && !gfpflags_allow_blocking(gfp));
++	if (!page) {
++		atomic_long_inc(&cohost_pool_short);
++		return false;
+ 	}
++	if (!cohost_pool_put(pool, page, false))
++		__free_pages(page, pool->order);
+ 	return true;
+ }
+ 
++/*
++ * The one that has less first, and so by turns: a thread takes one of each, and
++ * one pool filled up helps nobody who finds the other at its end. The old way
++ * (cohost_pool_reclaim=1) was all the entry stacks, then the TLS. False: there
++ * is not enough in both, and no memory now for the one or the other.
++ */
++static bool cohost_pool_fill(void)
++{
++	bool entries = true, tlses = true;	/* got all they asked for */
++
++	for (;;) {
++		int e = entries ? READ_ONCE(cohost_entries.free) : INT_MAX;
++		int t = tlses ? READ_ONCE(cohost_tlses.free) : INT_MAX;
++
++		if (e >= cohost_pool_want && t >= cohost_pool_want)
++			return entries && tlses;
++		if (READ_ONCE(cohost_pool_reclaim) ? e < cohost_pool_want : e <= t)
++			entries = cohost_pool_more(&cohost_entries);
++		else
++			tlses = cohost_pool_more(&cohost_tlses);
++		cond_resched();
++	}
++}
++
+ static void cohost_pool_refill(struct work_struct *w)
  {
  	static long nap;
  	int had = READ_ONCE(cohost_entries.free) + READ_ONCE(cohost_tlses.free);
 -	bool entries = cohost_pool_fill(&cohost_entries);
--
++	bool full;
+ 
 -	if (cohost_pool_fill(&cohost_tlses) && entries)
-+	bool entries, tlses;
-+
 +	/* one work, it never runs twice at a time */
 +	WRITE_ONCE(um_stall_pool, current);
-+	entries = cohost_pool_fill(&cohost_entries);
-+	tlses = cohost_pool_fill(&cohost_tlses);
++	full = cohost_pool_fill();
 +	WRITE_ONCE(um_stall_pool, NULL);
-+	if (tlses && entries)
++	if (full)
  		return;
  	/* each round makes kswapd run, too: with nothing to be had, not ten times a second */
  	if (READ_ONCE(cohost_entries.free) + READ_ONCE(cohost_tlses.free) > had)
-@@ -431,6 +475,14 @@ static int __init cohost_pool_init(void)
+@@ -431,6 +496,14 @@ static int __init cohost_pool_init(void)
  }
  late_initcall_sync(cohost_pool_init);
  
