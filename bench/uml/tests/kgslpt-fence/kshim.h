@@ -25,6 +25,7 @@
 
 typedef uint32_t u32;
 typedef int32_t s32;
+typedef long long s64;
 typedef unsigned long long u64;
 typedef u64 ktime_t;
 
@@ -35,6 +36,11 @@ typedef u64 ktime_t;
 #define core_param(name, var, type, perm) struct kshim_dummy_##name { int x; }
 #define device_initcall(fn) int shim_##fn(void) { return fn(); }
 #define pr_err(...) fprintf(stderr, __VA_ARGS__)
+extern int shim_once;		/* how many of these have been said */
+#define pr_err_once(...) do { static int s_; if (!__atomic_exchange_n(&s_, 1, __ATOMIC_SEQ_CST)) { \
+	__atomic_add_fetch(&shim_once, 1, __ATOMIC_SEQ_CST); printf("  said once: " __VA_ARGS__); } } while (0)
+#define cmpxchg64(p, o, n) ({ __typeof__(*(p)) o_ = (o); \
+	__atomic_compare_exchange_n(p, &o_, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); o_; })
 #define WARN_ON_ONCE(c) ({ int c_ = !!(c); if (c_) shim_warn(__FILE__, __LINE__, #c); c_; })
 void shim_warn(const char *file, int line, const char *what);
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
@@ -120,7 +126,7 @@ struct dma_fence {
 	pthread_mutex_t lock;
 	pthread_cond_t cond;
 	const struct dma_fence_ops *ops;
-	int refs, done, enabled;
+	int refs, done, enabled, error;
 	u64 context, seqno;
 	/* a container: the tests' stand-in for dma_fence_array and dma_fence_chain */
 	int n;
@@ -136,6 +142,7 @@ void dma_fence_signal(struct dma_fence *f);
 bool dma_fence_check_and_signal(struct dma_fence *f);	/* was it signalled already? */
 bool dma_fence_test_signaled_flag(struct dma_fence *f);
 bool dma_fence_is_signaled(struct dma_fence *f);
+void dma_fence_set_error(struct dma_fence *f, int error);
 long dma_fence_wait_timeout(struct dma_fence *f, bool intr, long timeout);
 long dma_fence_wait(struct dma_fence *f, bool intr);
 

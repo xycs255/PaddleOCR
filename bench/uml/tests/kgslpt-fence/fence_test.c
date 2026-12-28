@@ -622,6 +622,107 @@ static void t_slow(void)
 	hsync_signal(k2);
 }
 
+/* a fence whose host fd has a number of its own, high up, so that nothing else gets it after a close */
+static struct dma_fence *high_new(int fd, int *hi)
+{
+	static int next = 4000;	/* below the limit of main() */
+	struct dma_fence *f;
+
+	*hi = fcntl(fd, F_DUPFD_CLOEXEC, next++);
+	if (*hi < 0 || *hi >= HF) {
+		perror("F_DUPFD_CLOEXEC");
+		exit(2);
+	}
+	pthread_mutex_lock(&hl);
+	isopen[fd] = 0;
+	isopen[*hi] = 1;	/* until the kernel side closes it: it does not know that it is no good */
+	close(fd);
+	pthread_mutex_unlock(&hl);
+	f = kgslpt_fence_create(*hi);
+	T(!IS_ERR(f), "%ld", PTR_ERR(f));
+	return f;
+}
+
+struct asker { struct dma_fence *bad, *good; int early, late; };
+static void *ask(void *arg)
+{
+	struct asker *a = arg;
+	int i;
+
+	for (i = 0; i < 3000; i++) {
+		if (dma_fence_is_signaled(a->bad))
+			__atomic_add_fetch(&a->early, 1, __ATOMIC_SEQ_CST);
+		if (!dma_fence_is_signaled(a->good))
+			__atomic_add_fetch(&a->late, 1, __ATOMIC_SEQ_CST);
+	}
+	return NULL;
+}
+
+/* an fd that is no good is "ready" for poll(): neither done, nor a wait for ever */
+static void t_broken(void)
+{
+	atomic_long_t *n = &kgslpt_fence_stats.broken;
+	const long had = atomic_long_read(n);
+	struct dma_fence *f, *g;
+	struct asker a;
+	pthread_t t[4];
+	int k, kg, hi, p[2], i;
+	u64 t0;
+
+	/* closed before anybody asks: several threads find out at once, and it is one broken fence */
+	f = high_new(host_new(&k), &hi);
+	T(!dma_fence_is_signaled(f) && atomic_long_read(n) == had, "good yet");
+	close(hi);
+	g = ours_new(&kg);
+	hsync_signal(kg);
+	a = (struct asker) { .bad = f, .good = g };
+	t0 = ktime_get_ns();
+	for (i = 0; i < 4; i++)
+		pthread_create(&t[i], NULL, ask, &a);
+	for (i = 0; i < 4; i++)
+		pthread_join(t[i], NULL);
+	if (ms_since(t0) < 990)
+		T(!a.early, "a closed fd is not a fence that is done: %d", a.early);
+	T(!a.late, "and one that is done is no closed fd: %d", a.late);
+	T(atomic_long_read(n) == had + 1, "broken=%ld", atomic_long_read(n) - had);
+	T(dma_fence_wait_timeout(f, true, HZ * 5) > 0, "for ever");
+	T(ms_since(t0) >= 990 && ms_since(t0) < 4000, "%llu ms", ms_since(t0));
+	T(f->error == -EIO && !g->error, "%d %d", f->error, g->error);
+	dma_fence_put(f);
+	dma_fence_put(g);
+	hsync_signal(k);
+
+	/* closed while the epoll fd has it: no event comes for that, the regular look finds it */
+	f = high_new(host_new(&k), &hi);
+	T(dma_fence_wait_timeout(f, true, 1) == 0, "arm");
+	close(hi);
+	t0 = ktime_get_ns();
+	T(dma_fence_wait_timeout(f, true, HZ * 5) > 0, "for ever");
+	T(ms_since(t0) >= 990 && ms_since(t0) < 4000, "%llu ms", ms_since(t0));
+	T(f->error == -EIO && atomic_long_read(n) == had + 2, "%d, %ld", f->error, atomic_long_read(n) - had);
+	dma_fence_put(f);
+	hsync_signal(k);
+
+	/* an error that epoll does tell of (here: a pipe without a writer) comes as an event, which is not "done" either */
+	if (pipe(p))
+		abort();
+	pthread_mutex_lock(&hl);
+	host_open++;
+	isopen[p[0]] = 1;
+	pthread_mutex_unlock(&hl);
+	f = high_new(p[0], &hi);
+	T(dma_fence_wait_timeout(f, true, 1) == 0, "arm");
+	close(p[1]);
+	t0 = ktime_get_ns();
+	T(dma_fence_wait_timeout(f, true, HZ / 2) == 0, "taken for done after %llu ms", ms_since(t0));
+	T(dma_fence_wait_timeout(f, true, HZ * 5) > 0, "for ever");
+	T(ms_since(t0) >= 990 && ms_since(t0) < 4000, "%llu ms", ms_since(t0));
+	T(f->error == -EIO && atomic_long_read(n) == had + 3, "%d, %ld", f->error, atomic_long_read(n) - had);
+	dma_fence_put(f);
+	T(shim_once == 1, "said %d times", shim_once);
+	idle("broken");
+}
+
 static void t_reserve(void)
 {
 	struct hostfd_res res;
@@ -1002,6 +1103,7 @@ int main(int argc, char **argv)
 		t_lost();
 		t_false_none();
 		t_slow();
+		t_broken();
 		t_reserve();
 		t_get();
 		t_wait();

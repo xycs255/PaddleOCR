@@ -1,0 +1,328 @@
+Subject: [PATCH] um: kgslpt: ask the phone how often a context faulted
+
+A command that faults can be over without any error that the guest gets to see: the host's
+kgsl skips it, retires its time stamp and goes on. GPU_RESET_STAT then says 0, no call
+fails, and the picture is one that nobody finished. The host counts such faults of each
+context (GETPROPERTY, KGSL_PROP_CONTEXT_PROPERTY, KGSL_CONTEXT_PROP_FAULTS).
+
+So whenever a GPU_RESET_STAT of a driver goes by, and before a DRAWCTXT_DESTROY, ask for
+that count, not more often than every 20 ms for a context. If it went up:
+
+  kgslpt: hosterr cmd=CTX_FAULTS err=0 ctx=<id> stat=0 n=... pf=0 faults=<n> ts=<last command>
+
+on the console, once for each context, and in /proc/kgslpt, which also has
+
+  hostfaults looks=<asked> faults=<found> no=<0, or why the phone does not answer>
+
+With no=0 and looks > 0, faults=0 means that the phone's dispatcher handled no fault of the
+guest's contexts. It does not have to mean that there was no plain page fault: whether one
+that stalled nothing is counted is up to the phone's kernel.
+
+The guest still cannot ask this itself (0x27 and 0x28 hold a second pointer); the pointers
+here are the kernel's own.
+
+diff --git a/arch/um/drivers/kgslpt_err.c b/arch/um/drivers/kgslpt_err.c
+index 1386f54..c94a2b5 100644
+--- a/arch/um/drivers/kgslpt_err.c
++++ b/arch/um/drivers/kgslpt_err.c
+@@ -17,6 +17,14 @@
+  *
+  * GPU_RESET_STAT is the other way a driver finds out. That call goes well, and
+  * the host forgets the answer with it, so it is looked at as it passes by.
++ *
++ * And a command that faulted can be over without either: the host skips it,
++ * says that its time stamp is reached, and goes on. The guest then has a
++ * picture that nobody finished and not one error. The host counts such faults
++ * of a context, so when a driver asks for the GPU_RESET_STAT, which it does
++ * after its waits, that count is asked for as well ("CTX_FAULTS"). By the
++ * phone's source these are the faults that its dispatcher handled: whether a
++ * plain page fault that stalled nothing is one of them is up to the phone.
+  */
+ #include <linux/atomic.h>
+ #include <linux/ctype.h>
+@@ -37,6 +45,11 @@
+ 
+ #define KGSLPT_ERRS	16
+ #define KGSLPT_PFS	4	/* fault addresses kept of one context */
++#define KGSLPT_SEEN	64	/* contexts whose count of faults is known */
++#define KGSLPT_LOOK_NS	(20 * 1000000ull)	/* not more often, for each */
++
++/* in kgslpt_err.cmd: no call was refused, the host's count of the context's faults went up */
++#define KGSLPT_CTX_FAULTS	0
+ 
+ struct kgslpt_err {
+ 	u32 cmd, ctx, stat, n;
+@@ -46,6 +59,7 @@ struct kgslpt_err {
+ 	u64 first, last;		/* ns, as in the kernel log */
+ 	int npf;			/* page faults the host knows of, -errno: it did not say */
+ 	struct { u64 addr; u32 type; } pf[KGSLPT_PFS];
++	u32 faults, ts;			/* KGSLPT_CTX_FAULTS: the count, and which command was the last */
+ };
+ 
+ /* for the host: kmalloc() memory, which every host process maps */
+@@ -55,15 +69,31 @@ struct kgslpt_err_buf {
+ 	struct kgslpt_pagefault pf[KGSLPT_PFS];
+ };
+ 
++struct kgslpt_faults_buf {		/* as above */
++	struct kgslpt_device_getproperty gp;
++	struct kgslpt_context_property cp;
++	struct kgslpt_context_faults f;
++};
++
+ static struct kgslpt_err kgslpt_errs[KGSLPT_ERRS];
+ static u32 kgslpt_nerr;			/* ever: the next one's place */
+ static DEFINE_SPINLOCK(kgslpt_err_lock);
+ static atomic_long_t kgslpt_err_again;	/* -EINTR and the like, which the caller repeats */
+ 
++static struct {
++	u32 ctx, faults;		/* 0: a free place */
++	pid_t tgid;
++	u64 at;				/* the last look */
++} kgslpt_seen[KGSLPT_SEEN];		/* under kgslpt_err_lock */
++static atomic_long_t kgslpt_looks, kgslpt_faults;
++static int kgslpt_faults_no;		/* why the host does not say, once and for all */
++
+ static const char *err_cmd_name(u32 cmd)
+ {
+ 	u32 i;
+ 
++	if (cmd == KGSLPT_CTX_FAULTS)
++		return "CTX_FAULTS";
+ 	for (i = 0; i < kp_g2_table.n; i++)
+ 		if (kp_g2_table.r[i].cmd == cmd)
+ 			return kp_g2_table.r[i].name;
+@@ -145,11 +175,14 @@ static void err_line(char *buf, size_t size, const struct kgslpt_err *e)
+ 	n = scnprintf(buf, size, "cmd=%s err=%d ctx=%u stat=%u n=%u pid=%d comm=%s tgid=%d proc=%s first_ms=%llu last_ms=%llu pf=%d",
+ 		      err_cmd_name(e->cmd), e->err, e->ctx, e->stat, e->n, e->pid, e->comm,
+ 		      e->tgid, e->proc, e->first / 1000000, e->last / 1000000, e->npf);
++	if (e->cmd == KGSLPT_CTX_FAULTS)
++		n += scnprintf(buf + n, size - n, " faults=%u ts=%u", e->faults, e->ts);
+ 	for (i = 0; i < KGSLPT_PFS && i < e->npf; i++)
+ 		n += scnprintf(buf + n, size - n, " pf%d=%#llx/%#x", i, e->pf[i].addr, e->pf[i].type);
+ }
+ 
+-static void err_note(int host_fd, u32 cmd, u32 ctx, int err, u32 stat)
++static void err_note(int host_fd, u32 cmd, u32 ctx, int err, u32 stat,
++		     const struct kgslpt_context_faults *f)
+ {
+ 	static DEFINE_RATELIMIT_STATE(rs, 10 * HZ, 8);
+ 	const u64 now = local_clock();
+@@ -166,6 +199,10 @@ static void err_note(int host_fd, u32 cmd, u32 ctx, int err, u32 stat)
+ 			continue;
+ 		o->n++;
+ 		o->last = now;
++		if (f) {
++			o->faults = f->faults;
++			o->ts = f->timestamp;
++		}
+ 		spin_unlock_irqrestore(&kgslpt_err_lock, flags);
+ 		return;
+ 	}
+@@ -174,6 +211,7 @@ static void err_note(int host_fd, u32 cmd, u32 ctx, int err, u32 stat)
+ 	e = (struct kgslpt_err) {
+ 		.cmd = cmd, .ctx = ctx, .stat = stat, .err = err, .n = 1,
+ 		.pid = task_pid_nr(current), .tgid = tgid, .first = now, .last = now,
++		.faults = f ? f->faults : 0, .ts = f ? f->timestamp : 0,
+ 	};
+ 	err_comm(e.comm, current->comm);
+ 	err_comm(e.proc, current->group_leader->comm);
+@@ -191,6 +229,97 @@ static void err_note(int host_fd, u32 cmd, u32 ctx, int err, u32 stat)
+ 	}
+ }
+ 
++/* is it time to look at the context again? @end: yes, and it is gone after that */
++static bool faults_due(u32 ctx, bool end)
++{
++	const pid_t tgid = task_tgid_nr(current);
++	const u64 now = local_clock();
++	unsigned long flags;
++	bool due = true;
++	u32 i, k = 0;
++
++	spin_lock_irqsave(&kgslpt_err_lock, flags);
++	for (i = 0; i < KGSLPT_SEEN; i++) {
++		if (kgslpt_seen[i].ctx == ctx && kgslpt_seen[i].tgid == tgid)
++			break;
++		if (kgslpt_seen[i].at < kgslpt_seen[k].at)
++			k = i;		/* free, or the one that was looked at the longest time ago */
++	}
++	if (i < KGSLPT_SEEN) {
++		k = i;
++		due = end || now - kgslpt_seen[k].at >= KGSLPT_LOOK_NS;
++	} else {
++		kgslpt_seen[k].ctx = ctx;
++		kgslpt_seen[k].tgid = tgid;
++		kgslpt_seen[k].faults = 0;
++	}
++	if (due)
++		kgslpt_seen[k].at = now;
++	spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++	return due;
++}
++
++/* how many more there are than at the last look */
++static u32 faults_new(u32 ctx, u32 faults, bool end)
++{
++	const pid_t tgid = task_tgid_nr(current);
++	unsigned long flags;
++	u32 i, more = 0;
++
++	spin_lock_irqsave(&kgslpt_err_lock, flags);
++	for (i = 0; i < KGSLPT_SEEN; i++) {
++		if (kgslpt_seen[i].ctx != ctx || kgslpt_seen[i].tgid != tgid)
++			continue;
++		/* or two threads have asked, and this is the older answer */
++		if (faults > kgslpt_seen[i].faults) {
++			more = faults - kgslpt_seen[i].faults;
++			kgslpt_seen[i].faults = faults;
++		}
++		if (end) {
++			kgslpt_seen[i].ctx = 0;
++			kgslpt_seen[i].at = 0;
++		}
++		break;
++	}
++	spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++	return more;
++}
++
++/* the faults of a context that nobody was told of */
++static void faults_look(int host_fd, u32 ctx, bool end)
++{
++	struct kgslpt_faults_buf *b;
++	u32 more;
++	long ret;
++
++	if (!ctx || READ_ONCE(kgslpt_faults_no) || !faults_due(ctx, end))
++		return;
++	b = kzalloc_obj(*b);
++	if (!b)
++		return;
++	b->gp.type = KGSLPT_PROP_CONTEXT_PROPERTY;
++	b->gp.value = (unsigned long)&b->cp;
++	b->gp.sizebytes = sizeof(b->cp);
++	b->cp.type = KGSLPT_CONTEXT_PROP_FAULTS;
++	b->cp.contextid = ctx;
++	b->cp.data = (unsigned long)&b->f;
++	b->cp.size = sizeof(b->f);
++	atomic_long_inc(&kgslpt_looks);
++	ret = os_ioctl_generic(host_fd, KGSLPT_IOCTL_GETPROPERTY, (unsigned long)&b->gp);
++	if (ret >= 0 || end) {		/* a context that is not the caller's: only forget it */
++		more = faults_new(ctx, ret >= 0 ? b->f.faults : 0, end);
++		if (more) {
++			atomic_long_add(more, &kgslpt_faults);
++			err_note(host_fd, KGSLPT_CTX_FAULTS, ctx, 0, 0, &b->f);
++		}
++	} else if (ret != -EINTR && ret != -EAGAIN && !READ_ONCE(kgslpt_faults_no)) {
++		/* the context is there, or GPU_RESET_STAT had not gone well: so it is the question */
++		WRITE_ONCE(kgslpt_faults_no, ret);
++		pr_info("kgslpt: the phone does not say how often a context faulted (%ld)\n", ret);
++	}
++	kfree(b);
++}
++
+ /*
+  * After every host call, with its struct as the host left it (which is as the
+  * guest's was, if the call failed) and the context a GETPROPERTY was asked
+@@ -207,7 +336,8 @@ void kgslpt_err_check(int host_fd, u32 cmd, const void *top, u32 asked, long ret
+ 			return;
+ 		stat = *(const u32 *)(unsigned long)p->value;
+ 		if (stat)
+-			err_note(host_fd, cmd, asked, 0, stat);
++			err_note(host_fd, cmd, asked, 0, stat, NULL);
++		faults_look(host_fd, asked, false);
+ 		return;
+ 	}
+ 	switch (ret) {
+@@ -218,14 +348,21 @@ void kgslpt_err_check(int host_fd, u32 cmd, const void *top, u32 asked, long ret
+ 		atomic_long_inc(&kgslpt_err_again);
+ 		return;
+ 	}
+-	err_note(host_fd, cmd, err_ctx(cmd, top), ret, 0);
++	err_note(host_fd, cmd, err_ctx(cmd, top), ret, 0, NULL);
+ }
+ 
+-/* the context id in the buffer of a GPU_RESET_STAT, before the host puts the answer there */
+-u32 kgslpt_err_asked(u32 cmd, const void *top)
++/*
++ * The context id in the buffer of a GPU_RESET_STAT, before the host puts the
++ * answer there. And before a context goes: the last chance to ask about it.
++ */
++u32 kgslpt_err_asked(int host_fd, u32 cmd, const void *top)
+ {
+ 	const struct kgslpt_device_getproperty *p = top;
+ 
++	if (unlikely(cmd == KGSLPT_IOCTL_DRAWCTXT_DESTROY)) {
++		faults_look(host_fd, err_ctx(cmd, top), true);
++		return 0;
++	}
+ 	if (likely(cmd != KGSLPT_IOCTL_GETPROPERTY) || p->type != KGSLPT_PROP_GPU_RESET_STAT ||
+ 	    p->sizebytes < sizeof(u32) || !p->value)
+ 		return 0;
+@@ -244,6 +381,9 @@ void kgslpt_err_show(struct seq_file *m)
+ 	n = kgslpt_nerr;
+ 	spin_unlock_irqrestore(&kgslpt_err_lock, flags);
+ 	seq_printf(m, "hosterrs kinds=%u again=%ld\n", n, atomic_long_read(&kgslpt_err_again));
++	/* no: 0, or the error with which the phone does not answer: then faults=0 says nothing */
++	seq_printf(m, "hostfaults looks=%ld faults=%ld no=%d\n", atomic_long_read(&kgslpt_looks),
++		   atomic_long_read(&kgslpt_faults), READ_ONCE(kgslpt_faults_no));
+ 	for (i = 0; i < min_t(u32, n, KGSLPT_ERRS); i++) {
+ 		spin_lock_irqsave(&kgslpt_err_lock, flags);
+ 		e = kgslpt_errs[(n - 1 - i) % KGSLPT_ERRS];
+diff --git a/arch/um/drivers/kgslpt_err.h b/arch/um/drivers/kgslpt_err.h
+index 8828e3a..91d86b0 100644
+--- a/arch/um/drivers/kgslpt_err.h
++++ b/arch/um/drivers/kgslpt_err.h
+@@ -11,7 +11,7 @@
+ struct seq_file;
+ 
+ /* before the host call, and what it says is kgslpt_err_check()'s @asked after it */
+-u32 kgslpt_err_asked(u32 cmd, const void *top);
++u32 kgslpt_err_asked(int host_fd, u32 cmd, const void *top);
+ void kgslpt_err_check(int host_fd, u32 cmd, const void *top, u32 asked, long ret);
+ void kgslpt_err_show(struct seq_file *m);
+ 
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index df42af7..842ba01 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -289,7 +289,7 @@ static void kgslpt_op_fd_out_abort(void *ctx, void *tok)
+ static long kgslpt_op_host_ioctl(void *ctx, kp_u32 cmd, void *kbuf)
+ {
+ 	struct kgslpt_file *kf = ((struct kgslpt_call *)ctx)->kf;
+-	const u32 asked = kgslpt_err_asked(cmd, kbuf);
++	const u32 asked = kgslpt_err_asked(kf->hostfd, cmd, kbuf);
+ 	struct kgslpt_drawctxt_create *cc = kbuf;
+ 	long ret;
+ 
+diff --git a/arch/um/drivers/kgslpt_uapi.h b/arch/um/drivers/kgslpt_uapi.h
+index 5b13d09..d5dca84 100644
+--- a/arch/um/drivers/kgslpt_uapi.h
++++ b/arch/um/drivers/kgslpt_uapi.h
+@@ -108,6 +108,25 @@ struct kgslpt_device_getproperty {
+ 	kgslpt_u64 sizebytes;
+ };
+ 
++/*
++ * What KGSLPT_PROP_SECOND_PTR_B is, "the properties of a context": @value is
++ * this struct, and @data in it is one more pointer. Not for the guest, whose
++ * pointer it would be: kgslpt_err.c asks it, with its own.
++ */
++#define KGSLPT_PROP_CONTEXT_PROPERTY KGSLPT_PROP_SECOND_PTR_B
++#define KGSLPT_CONTEXT_PROP_FAULTS 1u
++struct kgslpt_context_property {
++	kgslpt_u64 data;
++	kgslpt_u32 size;
++	kgslpt_u32 type;
++	kgslpt_u32 contextid;
++	kgslpt_u32 pad_;
++};
++struct kgslpt_context_faults {
++	kgslpt_u32 faults;		/* ever, those that it survived too */
++	kgslpt_u32 timestamp;		/* of the last command that had one */
++};
++
+ struct kgslpt_drawctxt_create {
+ 	kgslpt_u32 flags;
+ 	kgslpt_u32 drawctxt_id;		/* output */

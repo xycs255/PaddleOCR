@@ -156,6 +156,14 @@ bool dma_fence_check_and_signal(struct dma_fence *f)
 }
 
 void dma_fence_signal(struct dma_fence *f) { dma_fence_check_and_signal(f); }
+/* as in the kernel, it must not have signalled yet */
+void dma_fence_set_error(struct dma_fence *f, int error)
+{
+	WARN_ON_ONCE(dma_fence_test_signaled_flag(f));
+	WARN_ON_ONCE(__atomic_exchange_n(&f->error, error, __ATOMIC_SEQ_CST));
+}
+
+int shim_once;
 bool dma_fence_test_signaled_flag(struct dma_fence *f) { return __atomic_load_n(&f->done, __ATOMIC_SEQ_CST); }
 
 bool dma_fence_is_signaled(struct dma_fence *f)

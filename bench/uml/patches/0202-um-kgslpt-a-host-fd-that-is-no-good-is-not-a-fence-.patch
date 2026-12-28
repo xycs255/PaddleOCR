@@ -1,0 +1,267 @@
+Subject: [PATCH] um: kgslpt: a host fd that is no good is not a fence that is done
+
+poll() with POLLIN also comes back for an fd that is not open (POLLNVAL) or that has an
+error (POLLERR, POLLHUP), and kgslpt_fd_ready() took any answer for "done": a waiter would
+have gone on to a buffer that the GPU is still writing, and nothing said so.
+
+Now a second poll() that asks for nothing tells the two apart, by its count alone, so
+several may still ask with one buffer. An event of the epoll fd that has EPOLLERR or
+EPOLLHUP is not "done" either. Such a fence
+
+  - is counted: broken= at the end of the "fence" line in /proc/kgslpt,
+  - is said once on the console,
+  - has the error -EIO, which a sync file shows,
+  - counts as not done for one more second, then ends. Without the fd nobody can say when
+    the GPU is through; and whoever waits has to go on at some point.
+
+Found by reading the code. Nothing that was logged so far says that it ever happened:
+broken= is there to tell.
+
+diff --git a/arch/um/drivers/kgslpt_fence.c b/arch/um/drivers/kgslpt_fence.c
+index bddc5e9..33eb745 100644
+--- a/arch/um/drivers/kgslpt_fence.c
++++ b/arch/um/drivers/kgslpt_fence.c
+@@ -24,6 +24,10 @@
+  * kgslpt_check_work() asks for each now and then, and ends those that are done
+  * and that no interrupt has come for: late= in /proc/kgslpt, which should be 0.
+  *
++ * A host fd that is not open any more, or has an error, is "ready" for poll() as
++ * well. Taken for "done", it would let someone at a buffer that the GPU is still
++ * writing, without a word: kgslpt_fence_broken(), broken= in /proc/kgslpt.
++ *
+  * enable_signaling() is called with the fence's lock held and interrupts off,
+  * release() maybe in an interrupt. What they do on the host, epoll_ctl(),
+  * poll() without a wait and close() of a sync file, waits for nothing: a
+@@ -68,6 +72,12 @@
+ #define KGSLPT_SLOW_POLL	msecs_to_jiffies(8)
+ /* and at those that it has, in case an interrupt was lost */
+ #define KGSLPT_CHECK_POLL	msecs_to_jiffies(100)
++/*
++ * How long a fence whose host fd is no good still counts as not done. Nobody
++ * can say any more when the GPU is through with it, so give it the time in which
++ * it surely is; and those that wait have to go on at some point.
++ */
++#define KGSLPT_BROKEN_WAIT	(1000 * NSEC_PER_MSEC)
+ 
+ struct kgslpt_fence {
+ 	struct dma_fence base;		/* first: dma_fence_free() frees it all */
+@@ -75,6 +85,7 @@ struct kgslpt_fence {
+ 	bool armed;			/* in the epoll fd; base's lock */
+ 	bool overdue;			/* was done at the last look; kgslpt_check_work() only */
+ 	unsigned long id;
++	u64 broken;			/* since when host_fd is no good, 0: it is good */
+ 	u64 pollbuf[KGSLPT_EP_BUF / 8];	/* for host system calls, which may not see a stack */
+ 	u64 epbuf[KGSLPT_EP_BUF / 8];
+ };
+@@ -113,12 +124,37 @@ static const char *kgslpt_fence_timeline(struct dma_fence *f)
+ 	return "host-gpu";
+ }
+ 
++/*
++ * The host fd is not open, or says that it has an error: that is not "done". It
++ * is counted, those that look at the fence will see the error, and it ends after
++ * KGSLPT_BROKEN_WAIT. True: now. The fence's lock may be held or not.
++ */
++static bool kgslpt_fence_broken(struct kgslpt_fence *kf)
++{
++	const u64 now = ktime_get_ns() | 1;
++	u64 since = READ_ONCE(kf->broken);
++
++	if (!since) {
++		since = cmpxchg64(&kf->broken, 0, now);
++		if (!since) {
++			atomic_long_inc(&kgslpt_fence_stats.broken);
++			if (!dma_fence_test_signaled_flag(&kf->base))
++				dma_fence_set_error(&kf->base, -EIO);
++			pr_err_once("kgslpt: fence %lu: the host's fd %d is no good; it ends with an error (said once, /proc/kgslpt counts them)\n",
++				    kf->id, kf->host_fd);
++			return false;
++		}
++	}
++	return (s64)(now - since) >= (s64)KGSLPT_BROKEN_WAIT;
++}
++
+ /* the fence's lock may be held or not */
+ static bool kgslpt_fence_signaled(struct dma_fence *f)
+ {
+ 	struct kgslpt_fence *kf = to_kgslpt(f);
++	const int r = kgslpt_fd_ready(kf->host_fd, kf->pollbuf);
+ 
+-	return kgslpt_fd_ready(kf->host_fd, kf->pollbuf);
++	return r < 0 ? kgslpt_fence_broken(kf) : r;
+ }
+ 
+ static void kgslpt_mark(unsigned long id, xa_mark_t mark, bool on)
+@@ -133,15 +169,22 @@ static void kgslpt_mark(unsigned long id, xa_mark_t mark, bool on)
+ 	xa_unlock_irqrestore(&kgslpt_fences, flags);
+ }
+ 
++/* no event will say when it is over: look now and then */
++static void kgslpt_fence_slow(struct kgslpt_fence *kf)
++{
++	kgslpt_mark(kf->id, KGSLPT_SLOW, true);
++	schedule_delayed_work(&kgslpt_slow, KGSLPT_SLOW_POLL);
++}
++
+ /* the fence's lock is held, interrupts are off. false: it is done */
+ static bool kgslpt_fence_enable(struct dma_fence *f)
+ {
+ 	struct kgslpt_fence *kf = to_kgslpt(f);
+ 
+-	if (kgslpt_fd_ready(kf->host_fd, kf->pollbuf))
++	if (kgslpt_fence_signaled(f))
+ 		return false;
+ 	/* if it is done by now, the event comes at once */
+-	if (kgslpt_ep >= 0 && !kgslpt_ep_add(kgslpt_ep, kf->host_fd, kf->id, kf->epbuf)) {
++	if (kgslpt_ep >= 0 && !READ_ONCE(kf->broken) && !kgslpt_ep_add(kgslpt_ep, kf->host_fd, kf->id, kf->epbuf)) {
+ 		kf->armed = true;
+ 		kgslpt_mark(kf->id, KGSLPT_ARMED, true);
+ 		schedule_delayed_work(&kgslpt_check, KGSLPT_CHECK_POLL);
+@@ -153,8 +196,7 @@ static bool kgslpt_fence_enable(struct dma_fence *f)
+ 	 * is still writing, so look at the fence now and then.
+ 	 */
+ 	atomic_long_inc(&kgslpt_fence_stats.slow);
+-	kgslpt_mark(kf->id, KGSLPT_SLOW, true);
+-	schedule_delayed_work(&kgslpt_slow, KGSLPT_SLOW_POLL);
++	kgslpt_fence_slow(kf);
+ 	return true;
+ }
+ 
+@@ -218,10 +260,13 @@ static irqreturn_t kgslpt_fence_irq(int irq, void *dev)
+ 	do {
+ 		n = kgslpt_ep_take(kgslpt_ep, ids);
+ 		for (i = 0; i < n; i++) {
+-			f = kgslpt_fence_find(ids[i]);
++			f = kgslpt_fence_find(ids[i] & ~KGSLPT_EP_BROKEN);
+ 			if (!f)
+ 				continue;
+-			if (!dma_fence_check_and_signal(f))
++			if (ids[i] & KGSLPT_EP_BROKEN) {
++				kgslpt_fence_broken(to_kgslpt(f));
++				kgslpt_fence_slow(to_kgslpt(f));
++			} else if (!dma_fence_check_and_signal(f))
+ 				atomic_long_inc(&kgslpt_fence_stats.signaled);
+ 			dma_fence_put(f);
+ 		}
+@@ -269,12 +314,18 @@ static void kgslpt_check_work(struct work_struct *work)
+ 	xa_for_each_marked(&kgslpt_fences, id, kf, KGSLPT_ARMED) {
+ 		struct dma_fence *f = dma_fence_get_rcu(&kf->base);
+ 		bool done;
++		int r;
+ 
+ 		if (!f)
+ 			continue;
+ 		rcu_read_unlock();
+ 		done = dma_fence_test_signaled_flag(f);
+-		if (!done && kgslpt_fd_ready(kf->host_fd, kf->pollbuf)) {
++		r = done ? 0 : kgslpt_fd_ready(kf->host_fd, kf->pollbuf);
++		if (r < 0) {	/* from now on it is kgslpt_slow_work()'s */
++			kgslpt_fence_broken(kf);
++			kgslpt_fence_slow(kf);
++			done = true;
++		} else if (r) {
+ 			if (kf->overdue) {
+ 				if (!dma_fence_check_and_signal(f))
+ 					atomic_long_inc(&kgslpt_fence_stats.late);
+diff --git a/arch/um/drivers/kgslpt_fence.h b/arch/um/drivers/kgslpt_fence.h
+index 4926a9f..2802f44 100644
+--- a/arch/um/drivers/kgslpt_fence.h
++++ b/arch/um/drivers/kgslpt_fence.h
+@@ -27,6 +27,7 @@ struct kgslpt_fence_stats {
+ 	atomic_long_t irqs, signaled;	/* interrupts, and fences they ended */
+ 	atomic_long_t slow;		/* fences the host's epoll did not take: polled */
+ 	atomic_long_t late;		/* fences whose interrupt did not come: found by asking */
++	atomic_long_t broken;		/* fences whose host fd is no good: ended with an error */
+ 	atomic_long_t merges;		/* for a sync point with several of our fences */
+ 	atomic_long_t foreign;		/* sync points' fences that are not the GPU's, waited for here */
+ };
+diff --git a/arch/um/drivers/kgslpt_fence_user.c b/arch/um/drivers/kgslpt_fence_user.c
+index f169485..99a09d7 100644
+--- a/arch/um/drivers/kgslpt_fence_user.c
++++ b/arch/um/drivers/kgslpt_fence_user.c
+@@ -9,7 +9,7 @@
+ #include "kgslpt_fence_user.h"
+ 
+ _Static_assert(sizeof(struct epoll_event) <= KGSLPT_EP_BUF, "buf");
+-_Static_assert(sizeof(struct pollfd) <= KGSLPT_EP_BUF, "buf");
++_Static_assert(2 * sizeof(struct pollfd) <= KGSLPT_EP_BUF, "buf");
+ 
+ int kgslpt_ep_create(void)
+ {
+@@ -42,16 +42,17 @@ void kgslpt_ep_del(int ep, int fd)
+ int kgslpt_ep_take(int ep, unsigned long long *data)
+ {
+ 	static struct epoll_event evs[KGSLPT_EP_MAX];
+-	static struct pollfd p;
++	static struct pollfd p[2];
+ 	int i, n, tries = 8;
+ 
+ 	do {
+ 		n = epoll_wait(ep, evs, KGSLPT_EP_MAX, 0);
+-	} while ((n < 0 && errno == EINTR) || (!n && --tries && kgslpt_fd_ready(ep, &p)));
++	} while ((n < 0 && errno == EINTR) || (!n && --tries && kgslpt_fd_ready(ep, p) > 0));
+ 	if (n < 0)
+ 		return -errno;
+ 	for (i = 0; i < n; i++)
+-		data[i] = evs[i].data.u64;
++		data[i] = evs[i].data.u64 |
++			  (evs[i].events & (EPOLLERR | EPOLLHUP) ? KGSLPT_EP_BROKEN : 0);
+ 	return n;
+ }
+ 
+@@ -67,5 +68,18 @@ int kgslpt_fd_ready(int fd, void *buf)
+ 		n = poll(p, 1, 0);
+ 	} while (n < 0 && errno == EINTR);
+ 	/* the count, not p->revents, which someone else's call may have cleared */
+-	return n > 0;
++	if (n <= 0)
++		return 0;
++	/*
++	 * poll() also "finds" an fd that is not open, or that has an error, and
++	 * that is not a fence that is done. With the count alone there is one way
++	 * to tell: ask for nothing, and only such things are left to be found.
++	 */
++	p++;
++	p->fd = fd;
++	p->events = 0;
++	do {
++		n = poll(p, 1, 0);
++	} while (n < 0 && errno == EINTR);
++	return n > 0 ? -1 : 1;
+ }
+diff --git a/arch/um/drivers/kgslpt_fence_user.h b/arch/um/drivers/kgslpt_fence_user.h
+index b75dbdc..da94f72 100644
+--- a/arch/um/drivers/kgslpt_fence_user.h
++++ b/arch/um/drivers/kgslpt_fence_user.h
+@@ -16,8 +16,10 @@ int kgslpt_ep_add(int ep, int fd, unsigned long long data, void *buf);
+ void kgslpt_ep_del(int ep, int fd);
+ /* the data of at most KGSLPT_EP_MAX that are ready: how many, or -errno. One caller at a time. */
+ #define KGSLPT_EP_MAX	64
++/* in the data: what became ready is an error, not a fence that is done */
++#define KGSLPT_EP_BROKEN	(1ULL << 63)
+ int kgslpt_ep_take(int ep, unsigned long long *data);
+-/* is a sync fd ready (or is it no longer one)? */
++/* is a sync fd ready? 1, 0, or -1: it is not open, or has an error, and that is all it says */
+ int kgslpt_fd_ready(int fd, void *buf);
+ 
+ #endif
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 842ba01..91beb02 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -609,13 +609,13 @@ static void kgslpt_show_more(struct seq_file *m, const struct um_hostdev_stats *
+ 
+ 	kgslpt_mem_get_totals(&t);
+ 	gpu_mem_get_stats(&ms);
+-	seq_printf(m, "fence live=%d made=%ld refused=%ld irqs=%ld signaled=%ld slow=%ld merges=%ld foreign_waits=%ld sync_drop=%llu fd_err=%llu late=%ld live_max=%d\n",
++	seq_printf(m, "fence live=%d made=%ld refused=%ld irqs=%ld signaled=%ld slow=%ld merges=%ld foreign_waits=%ld sync_drop=%llu fd_err=%llu late=%ld live_max=%d broken=%ld\n",
+ 		   atomic_read(&f->live), atomic_long_read(&f->made), atomic_long_read(&f->refused),
+ 		   atomic_long_read(&f->irqs), atomic_long_read(&f->signaled),
+ 		   atomic_long_read(&f->slow), atomic_long_read(&f->merges),
+ 		   atomic_long_read(&f->foreign), KGSLPT_ULL(READ_ONCE(s->sync_drop)),
+ 		   KGSLPT_ULL(READ_ONCE(s->fd_err)), atomic_long_read(&f->late),
+-		   READ_ONCE(f->live_max));
++		   READ_ONCE(f->live_max), atomic_long_read(&f->broken));
+ 	seq_printf(m, "wait n=%ld done=%ld spun=%ld slept=%ld polled=%ld timeouts=%ld intr=%ld\n",
+ 		   atomic_long_read(&w->n), atomic_long_read(&w->done), atomic_long_read(&w->spun),
+ 		   atomic_long_read(&w->slept), atomic_long_read(&w->polled),

@@ -141,7 +141,9 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 `tiles.gmem`：最后另起一个进程，用 `TU_DEBUG=gmem` 强制分块渲染再测一遍。驱动平时可以不走分块，所以这行只报情况，不算失败：`PASS info=clean`、`SKIP info=corrupt …`（字段同上）、`SKIP info=failed step=…`、`SKIP info=hang`。
 
-`tiles.texels`（`gpu-hello/texels.h`，v173）：对照表不画字，这一步画字形图和离屏的透明层，见 `gpu/turnip/README.md` 的「字形图和离屏层」。同样只报情况；默认 2 秒（`--glyph-ms`），对照表用剩的不到 2 秒就少画些，两样合起来不超过 4.5 秒。`--glyph-only` 只跑它，App 的「字形图一分钟」用这个，虚拟机里由内核参数 `vm.gpu.glyph=毫秒` 打开。
+`tiles.texels`（`gpu-hello/texels.h`，v173）：对照表不画字，这一步画字形图和离屏的透明层，见 `gpu/turnip/README.md` 的「字形图和离屏层」。同样只报情况；默认 2 秒（`--glyph-ms`），对照表用剩的不到 2 秒就少画些，两样合起来不超过 4.5 秒。`--glyph-only` 只跑它，App 的「字形图五分钟」用这个（两边各 150 秒），虚拟机里由内核参数 `vm.gpu.glyph=毫秒` 打开。坏了当场查的 `tiles.hitN` 三行（v174）也在那一节。
+
+查「GPU 出错被吞」的两处（v174，内核补丁 0201、0202，没在手机上跑过）：`/proc/kgslpt` 的 `kgslpt: hostfaults looks=N faults=N no=N` 是向手机问过几次、一共报了几次错、手机不答时的错误号；`fence` 行末尾的 `broken=N` 是坏掉的手机文件描述符有几个（以前当成已经画完）。这个计数包不包括普通缺页没核对过，**没涨不等于没出错**。
 
 `tiles.matrix`（`gpu-hello/matrix.h`）：`tiles.gmem` 重现不了真界面上的错位，所以再用 `TU_DEBUG=gmem,rplog` 画一张对照表，每格只比 `base`（1080×2376 线性图，清屏、画满、写回）多一样东西。同样只报情况，不算失败。总共不超过 4.5 秒（`--matrix-ms`）；一格卡死或崩溃，杀掉它的进程，从下一格接着来，三次以后不再试。
 

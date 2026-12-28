@@ -43,6 +43,9 @@ for o in "-O1 -fsanitize=address,undefined -fno-sanitize-recover=all" "-O1 -fsan
 	# shellcheck disable=SC2086
 	gcc -std=gnu11 -g -Wall -Wextra -Werror -Wno-sign-compare -pthread $o -I"$HERE" -I"$SH" -I"$S/$D" -include kshim.h \
 		-o "$OUT/err_test$i" "$HERE/err_test.c" "$S/$D/kgslpt_err.c" "$S/$D/kgslpt_rules.c"
-	"$OUT/err_test$i" | sed "s/^/[$o] /"
+	for a in "" --faults --threads; do
+		# shellcheck disable=SC2086
+		"$OUT/err_test$i" $a | sed "s/^/[$o] $a /"
+	done
 done
 echo "all kgslpt err checks passed"

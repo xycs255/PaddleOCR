@@ -160,7 +160,7 @@ class GpuShotTest {
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8-result")
     assertTrue(texts(root), texts(root).contains("先别打开「${GpuPass.TITLE}」；点「复制」把结果发给开发者"))
-    // 字形图一分钟：自己一张卡、自己的结果
+    // 字形图五分钟：自己一张卡、自己的结果
     val g = GpuCheck.Report(System.currentTimeMillis(), r.app, r.vm, true)
     g.end = CohostCheck.Report.DONE
     g.cur = 1
@@ -176,7 +176,7 @@ class GpuShotTest {
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8b-glyph")
     assertTrue("结论和那一步都要说", texts(root).split("画坏了：离屏层（分块）").size >= 3)
-    assertTrue(texts(root), texts(root).contains("测一分钟") && texts(root).contains("「字形图一分钟」的结果") && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
+    assertTrue(texts(root), texts(root).contains("测五分钟") && texts(root).contains("「字形图五分钟」的结果") && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
     val rep = VmEngine.gpuCheckReport(c)
     gpuPassOn(c, rep)
