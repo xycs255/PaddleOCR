@@ -67,7 +67,9 @@ broken '/void restart/,/}/s/mPeriod = mHanded = 0;//'                 # 又连�
 broken 's/void handed(int64_t now) { mHanded = now; }/void handed(int64_t now) { posted(now); }/'  # 没画完就按交出去的时刻算
 broken 's/posted(std::max(at, handed))/posted(at)/'                   # 画完了还没交也算赶上了
 broken 's/handed \&\& std::max(at, handed) > mDeadline - 2000000000/handed/'  # 停了很久以后才知道的也算
-echo "  14 种改坏的都看得出来"
+broken 's/if (mSettled) mPhase = wrap(mPhase + mTarget - mAim, mPeriod);//'  # 现场改了余量，要慢慢挪过去
+broken 's/mPhase + mTarget - mAim/mPhase + mAim - mTarget/'           # 现场改了余量，往反方向跳
+echo "  16 种改坏的都看得出来"
 echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
 sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
 for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done
@@ -92,7 +94,13 @@ sbroken 's/if (mSlide \&\& slide().end > at) slide().end = at;/{}/'         # �
 sbroken 's/draw - buffer - card), part/draw), part/'                        # 等的也算成 CPU 在画
 sbroken 's/mOpen \&\& !last().swap) (card/mOpen) (card/'                    # 交缓冲时等的也算进来
 sbroken 's/std::min(o.f.card, draw - buffer)/o.f.card/'                     # 等的比整段还多就出负数
-echo "  15 种改坏的都看得出来"
+sbroken 's/r.miss2 += std::max(0, spare - hidden)/r.miss2 += spare/'         # 不知道的也算少了
+sbroken 's/r.miss2 += std::max(0, spare - hidden)/r.miss2 += hidden ? 0 : spare/'  # 中间有不知道的就都不算
+sbroken 's/std::max(0, hidden - spare)/hidden/'                             # 不知道的都当盖住了
+sbroken 's/ready(b) - (ta + P - L)/ready(b) - (ta + P)/'                    # 不算手机要提前多久
+sbroken 's/if (mPaceAt \&\& at - mPaceAt < kPaced) paced();//'               # 以前说过的 vsync 不算
+sbroken 's/at - mPaceAt < kPaced/true/'                                     # 早就不说了也算跟着
+echo "  21 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 
@@ -146,7 +154,7 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
     local n=$1 p=$2
     shift 2
     env DISPLAY=:$XN LIBGL_ALWAYS_SOFTWARE=1 vblank_mode=0 LP_NUM_THREADS=1 LD_LIBRARY_PATH="$T/lib" "$@" \
-      timeout 120 "$p" async > "$T/$n.out" 2> "$T/$n.err"
+      timeout ${LIMIT:-120} "$p" "${MODE:-async}" > "$T/$n.out" 2> "$T/$n.err"
   }
   lateOk() {  # 名字 开机日志里要有的话 [环境变量=值 …]
     local n=$1 say=$2 rc=0
@@ -162,13 +170,27 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   cmp "$T/late.shown" "$T/late0.shown"
   echo "== 送显：不等显卡画完，栅栏一直不响"; lateOk stuck "连着三次，以后每一帧都等" STUCK=1
   echo "== 送显：不等显卡画完，栅栏导不出来"; lateOk nodup "送显不等显卡画完：没开（导不出原生栅栏）" FAKE_AHB_FAIL=dup
+  # 用哪一块缓冲：每帧都有手机真的用完了的就不等。带检查工具的两份只看漏不漏、抢不抢，不看等了几次
+  echo "== 送显：挑手机用完了的缓冲，不够再建第四块"; MODE=pick lateOk pick "第四块缓冲建不出来（.*），照三块用"
+  grep -a '^缓冲' "$T/pick.out"
+  [ "$(grep -a -c '第四块缓冲建不出来' "$T/pick.err")" = 1 ] || { echo "失败 第四块建不出来不止说了一次"; exit 1; }
+  ninja -C "$W/build-host" present_gl_test_asan present_gl_test_tsan > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
+  for san in asan tsan; do
+    for m in async pick; do
+      echo "== 送显：$m，$san"
+      rc=0
+      LIMIT=600 MODE=$m late $san-$m "$W/build-host/present_gl_test_$san" QUICK=1 ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS=suppressions="$HERE/present.supp" || rc=$?
+      grep -a -E '^失败|^present_gl_test|ERROR: |runtime error|^WARNING: Thr' "$T/$san-$m.err" || true
+      [ $rc = 0 ] || { echo "退出码 $rc"; tail -40 "$T/$san-$m.err"; exit 1; }
+    done
+  done
   # gfxstream 里的也故意改坏：只重编那一个文件，排在库的前面链上
   worse() {  # 文件 sed [环境变量=值 …]
     local src="$W/gfxstream/host/gl/$1" how=$2 obj cc ld
     shift 2
     sed "$how" "$src" > "$T/worse.cpp"
     ! cmp -s "$T/worse.cpp" "$src" || { echo "失败 没改成：$how"; exit 1; }
-    obj=$(ninja -C "$W/build-host" -t targets all | sed -n "s|^\(.*/$(basename "$src")\.o\): .*|\1|p" | head -1)
+    obj=$(ninja -C "$W/build-host" -t targets all | sed -n "s|^\(.*/$(basename "$src")\.o\): .*|\1|p" | grep -v present_gl_test_ | head -1)
     cc=$(ninja -C "$W/build-host" -t commands "$obj" | tail -1)
     cc=${cc//"$obj"/"$T/worse.o"}
     cc=${cc//"$(readlink -f "$src")"/"$T/worse.cpp"}
@@ -189,7 +211,14 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   worse post_async.cpp 's/if (stop) mOff = "timeout";//' STUCK=1                                                  # 一直等不到也不停用
   worse direct_present.cpp 's/const bool all = .*/const bool all = true;/'                                        # 每帧都说位置、层级
   worse display_gl.cpp 's/noteHandedOver(start, fence >= 0)/noteHandedOver(start)/'                               # 没画完当画完了
-  echo "  8 种改坏的都看得出来"
+  MODE=pick
+  worse direct_present.cpp 's/(ready \&\& !rang(o.fence))/false/'              # 刚放开、还没用完的也挑
+  worse direct_present.cpp 's/if (!old \&\& addFourth())/if (false)/'          # 不建第四块
+  worse direct_present.cpp 's/b.noFourth = true;//'                            # 建不出来每帧都再试
+  worse direct_present.cpp 's/if (old) dropFourth();//'                        # 改回以前的，第四块还占着
+  worse direct_present.cpp 's/close(std::exchange(mStuck, -1));/mStuck = -1;/' # 记账用的栅栏不关
+  unset MODE
+  echo "  13 种改坏的都看得出来"
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
   mkdir "$T/full"
@@ -228,8 +257,8 @@ ln -s "$W/build-host/libfake_egl.so" "$T/egl/libEGL.so"
 for m in off v168 on; do cam ctx_gl_test $m "$T/egl" ""; done
 cam ctx_gl_test_asan on "$T/egl" ""
 cam ctx_gl_test on "$T/egl" 4
-# 着色器记账：数对不对、读不回来时重编的画面对不对；truth = 打开 GlProgramBinaryLinkStatus
-for m in off truth; do cam shader_gl_test $m "" ""; done
+# 着色器记账：数对不对、读不回来时重编的画面对不对；off = 告诉虚拟机没有程序二进制格式，real = 照实说，truth = 打开 GlProgramBinaryLinkStatus
+for m in off real truth; do cam shader_gl_test $m "" ""; done
 cam shader_gl_test_asan off "" ""
 [ "${1:-}" = modes ] && exit 0
 

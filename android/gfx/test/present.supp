@@ -1,0 +1,6 @@
+# present_gl_test_tsan 不看的：送显线程和界面线程之间交话用的 future 在 gfxstream 的库里，库没有带检查工具重编，看不到它的锁；还有 Mesa
+# 自己的。写窄一点：整条送显线程都在一个 packaged_task 里跑，写成 std::__future_base 就什么都查不到了
+race:std::shared_ptr<std::__future_base::_State_baseV2>::~shared_ptr
+race:std::__basic_future<void>::~__basic_future
+race:libgallium
+thread:gfxstream::base::Thread::start

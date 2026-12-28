@@ -68,6 +68,9 @@ final class VmGfx {
 
   private static native String nativeSlides();
 
+  // 现场改渲染器的一个数（v174）。同样可能没有
+  private static native int nativeTune(String key, int value);
+
   // 图形上下文快用完了（v169）。同样可能没有
   private static native String nativeCtxWait(int timeoutMs);
 
@@ -127,12 +130,12 @@ final class VmGfx {
   }
 
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
-      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024;
+      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024, CAP_TUNE = 2048;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard",
-      POST_ASYNC_PREF = "postAsync";
-  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct, oneGo, ctxGuard = true, ctxSave = true, postAsync = true;
+      POST_ASYNC_PREF = "postAsync", PICK_FOUR_PREF = "pickFour", BIN_FMT_PREF = "binFmtZero";
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）、直接送时先挑手机真的用完了的缓冲、不够再多建一块（默认开）、告诉虚拟机没有程序二进制格式（默认开，只有转发的应用用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, binFmtZero = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 
@@ -168,6 +171,8 @@ final class VmGfx {
   /** 单测：slideOn 收到的，和 {@link #slides()} 要答的 */
   static final java.util.List<String> testSlideOn = new java.util.concurrent.CopyOnWriteArrayList<>();
   static volatile String testSlides = "";
+  /** 测试给的可以现场改的数；空的 = 老的渲染器库 */
+  static final Map<String, Integer> testTune = new java.util.concurrent.ConcurrentHashMap<>();
 
   static synchronized void setForTest(Integer listen, String features) {
     fake = listen;
@@ -178,6 +183,7 @@ final class VmGfx {
     testEnv = null;
     testInput = null;
     testSlideOn.clear();
+    testTune.clear();
     testSlides = "";
   }
 
@@ -257,6 +263,8 @@ final class VmGfx {
     m.put("VMGFX_CTX_GUARD", ctxGuard ? "1" : "0");
     m.put("VMGFX_CTX_SAVE", ctxSave ? "1" : "0");
     m.put("VMGFX_POST_ASYNC", postAsync ? "1" : "0");
+    m.put("VMGFX_PICK_OLD", pickFour ? "0" : "1");
+    m.put("VMGFX_BINFMT", binFmtZero ? "0" : "1");
     return m;
   }
 
@@ -381,6 +389,24 @@ final class VmGfx {
       return capsNative();
     } catch (UnsatisfiedLinkError e) {
       return 0;
+    }
+  }
+
+  /**
+   * 现场改渲染器的一个数（vmgfx.h 的 vmgfx_tune：pick_old、vsync_margin_us），不存，换了进程就没了。
+   * 返回改以前的值；value = -1 只看。老的渲染器库、不认的键、不合适的数是 -1
+   */
+  static int tune(String key, int value) {
+    if (fake != null) {
+      Integer was = testTune.get(key);
+      if (was != null && value >= 0) testTune.put(key, value);
+      return was == null ? -1 : was;
+    }
+    if (key == null || (caps() & CAP_TUNE) == 0) return -1;
+    try {
+      return nativeTune(key, value);
+    } catch (UnsatisfiedLinkError e) {
+      return -1;
     }
   }
 
