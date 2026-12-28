@@ -9,12 +9,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
- * 手机还剩多少内存、虚拟机占了多少，一行字：{@link HostWatch} 每分钟和系统提醒收内存时写进日志。
+ * 手机还剩多少内存、虚拟机要走了多少、这一段从手机的存储或压缩交换读回来几次，一行字：{@link HostWatch} 每分钟和系统提醒收内存时写进日志。
  *
  * <p>App 被杀的时候什么都来不及写，只有事先记下的能说明是不是内存不够。
  */
 class PhoneMem {
-  /** 虚拟机的内存是主进程里的一个 memfd（内核补丁 0001），名字是这个。它现在占着多少页就是虚拟机真的要走了多少 */
+  /**
+   * 虚拟机的内存是主进程里的一个 memfd（内核补丁 0001），名字是这个。它的文件块数是虚拟机要走了多少，不是现在占着手机多少：
+   * 手机把其中的页压进交换区时块数不减（mm/shmem.c 只加 swapped）。进程的 VmSwap 也不含共享内存，压走了多少哪里都看不到，
+   * 能看的是它回头读了几次（{@link #majflt}）。
+   */
   private static final String MEMFD = "uml-physmem";
 
   private final File proc;
@@ -31,7 +35,7 @@ class PhoneMem {
     this.vmPid = vmPid;
   }
 
-  /** 这个文件现在占着的字节、一共多大；单元测试会换掉 */
+  /** 这个文件要走了的字节（含被压走的）、一共多大；单元测试会换掉 */
   long[] sizes(String path) throws Exception {
     StructStat s = Os.stat(path);
     return new long[] {s.st_blocks * 512, s.st_size};
@@ -41,7 +45,7 @@ class PhoneMem {
     return Os.readlink(path);
   }
 
-  /** {占着, 一共}，字节；读不到是 null */
+  /** {要走了, 一共}，字节；读不到是 null */
   private long[] vm() {
     if (vmPid <= 0) return null;
     String dir = proc + "/" + vmPid + "/fd";
@@ -65,7 +69,7 @@ class PhoneMem {
     return null;
   }
 
-  /** 虚拟机现在占着多少 MB；读不到是 -1 */
+  /** 虚拟机要走了多少 MB，被手机压走的也算在里面；读不到是 -1 */
   long heldMb() {
     long[] v = vm();
     return v == null ? -1 : v[0] >> 20;
@@ -83,7 +87,20 @@ class PhoneMem {
     }
   }
 
-  private String read(String path) {
+  /**
+   * 这个进程从起来到现在的读盘缺页（要从存储或压缩交换读回来的；/proc/PID/stat 第 12 项）；读不到是 -1。只读一个小文件。
+   * 同址模式下客户机的活在借用进程里，它们自己的缺页不在主进程的数里：主进程的数是下限。
+   */
+  static long majflt(File proc, int pid) {
+    HostProcs.Stat s = stat(proc, pid);
+    return s == null ? -1 : s.majflt;
+  }
+
+  private static HostProcs.Stat stat(File proc, int pid) {
+    return pid <= 0 ? null : HostProcs.parseStat(read(proc + "/" + pid + "/stat"));
+  }
+
+  private static String read(String path) {
     try (FileInputStream in = new FileInputStream(path)) {
       byte[] b = new byte[8192];
       int n = in.read(b);

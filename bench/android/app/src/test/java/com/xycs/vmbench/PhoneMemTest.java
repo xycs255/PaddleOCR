@@ -59,6 +59,20 @@ public class PhoneMemTest {
     for (int l : new int[] {5, 10, 15, 40, 60, 80}) assertFalse(PhoneMem.trim(l).contains(LogDigest.HIDDEN));
   }
 
+  /** /proc/PID/stat 的样子：名字里可以有空格和括号，第 12 项是读盘缺页，第 22 项是什么时候起的 */
+  private static String stat(int pid, long flt, long start) {
+    return pid + " (a) b (c) S 1 2 3 0 -1 4194560 100 0 " + flt + " 0 5 6 0 0 20 0 13 0 " + start + " 999 88\n";
+  }
+
+  @Test public void faultsOfOneProcess() throws Exception {
+    put("77/stat", stat(77, 58969, 400));
+    assertEquals(58969, PhoneMem.majflt(tmp.getRoot(), 77));
+    assertEquals(-1, PhoneMem.majflt(tmp.getRoot(), 78));
+    assertEquals(-1, PhoneMem.majflt(tmp.getRoot(), 0));
+    put("79/stat", "79 (x) S 1\n");
+    assertEquals(-1, PhoneMem.majflt(tmp.getRoot(), 79));
+  }
+
   private static String at(double s, int free, String why) {
     return PhoneMem.log(s, why + "可用 " + free + " MB / 共 15234 MB，交换区剩 1 / 2 MB；虚拟机占 3 MB（给了 4 MB）；App 在前台");
   }
