@@ -104,6 +104,21 @@ public class BootOptionsTest {
     assertEquals("KSU_LOADED=0", probe(false, "not_kernelsu 1 0 - Live 0x0\nkernelsu_x 1 0\n"));
   }
 
+  /** 找管理器另外问，推后了问：找到第一个就停，都没有就什么也不说 */
+  @Test public void theManagerIsAskedSeparately() throws Exception {
+    assertFalse(VmEngine.probeCmd().contains("pm path"));
+    String last = VmEngine.KSU_FAMILIES[1][2].split(" ")[0];
+    for (String have : new String[] {last, "none"}) {
+      Process p = new ProcessBuilder("sh", "-c", "pm() { [ \"$2\" = " + have + " ]; }; " + VmEngine.managerCmd()).redirectErrorStream(true).start();
+      assertEquals(have.equals("none") ? "" : "KSU_MGR=" + last, new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim());
+    }
+    e.ksuManagerLate = true;
+    line("KSU_LOADED=1");
+    assertTrue("还没问到", e.ksuManagerLate && e.ksuManager == null);
+    line("KSU_MGR=" + last);
+    assertTrue(!e.ksuManagerLate && last.equals(e.ksuManager));
+  }
+
   @Test public void verboseLogArgs() throws Exception {
     List<String> cmd = new ArrayList<>(Arrays.asList("k"));
     RunMode.injectKnobs(false, RunMode.VERBOSE_LOG_ARGS, cmd, new ArrayList<>());

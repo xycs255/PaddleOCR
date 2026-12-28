@@ -99,6 +99,24 @@ public class PhoneMemTest {
     }
   }
 
+  /** 手机发给所有应用的那一句不是 80 级，也不说轮到我们；来多少次都不挤掉真说我们的 */
+  @Test public void theWholePhoneIsTight() {
+    assertEquals("系统提醒整体内存很紧（onLowMemory，发给所有应用的，不是单说我们）；", PhoneMem.LOW);
+    assertEquals("系统提醒收内存（80，在后台、内存很紧，排在很前面）；", PhoneMem.trim(80));
+    List<String> l = new ArrayList<>();
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0.2, 9000, ""));
+    l.add(at(30, 3000, PhoneMem.trim(80)));
+    for (int i = 0; i < 6; i++) l.add(at(40 + 20 * i, 2700 + i, PhoneMem.LOW));
+    l.add("[ 200.0] init: hello");
+    for (int reserve : new int[] {0, 14_000}) {
+      String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), reserve);
+      assertTrue(d, d.contains("系统提醒收内存（80，在后台") && d.contains("可用 2705 MB") && d.contains("（一共 6 次，这是最后一次）"));
+      assertEquals(d, 2, d.split("onLowMemory", -1).length);
+    }
+    assertFalse(LogDigest.digest(l.subList(0, 4), "dev", Pattern.compile("ERR")).contains("一共 1 次"));
+  }
+
   /** 摘要：开头、最少、最后三次、系统的提醒；不当成虚拟机的话，也不填平时间空档 */
   @Test public void digestKeepsTheOnesThatMatter() {
     List<String> l = new ArrayList<>();
