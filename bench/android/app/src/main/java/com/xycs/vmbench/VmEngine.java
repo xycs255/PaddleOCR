@@ -98,6 +98,8 @@ public final class VmEngine {
   private volatile int wantMode;  // start() 时选着的运行模式：reboot_exit 循环里不变，自动再开也不变（不然不知道是哪一样起了作用）
   private volatile String bootModeLabel, bootModeVm;
   private volatile boolean expectCohostAll;
+  /** 这次开机真的是同址模式：要的是它，内核也没说别的。expectCohostAll 内核一说话就清掉了，到桌面时要看这个 */
+  private volatile boolean bootCohostAll;
   /** 这次开机实际用的模式（按最终命令行）：seccomp / cohost=<值>；测速记录按它打标签 */
   private volatile String bootTag = "seccomp";
   /** 这次开机 boot_completed 的时刻（elapsedRealtime），0 = 还没开完；测速要等它过了 60 秒 */
@@ -157,6 +159,8 @@ public final class VmEngine {
   public volatile boolean koReplaced;
   /** 虚拟机里装了哪家的管理器（包名），null = 没装或不知道 */
   public volatile String ksuManager;
+  /** 到桌面了，但管理器装没装推后了还没问到：界面别说「没装」 */
+  public volatile boolean ksuManagerLate;
   public volatile String kernelVersion;
   /** 这次开机的日志里见过 kernelsu.ko 自己打的招呼：确实加载了，别的检测再说没有也不算 */
   private volatile boolean ksuGreeted;
@@ -193,6 +197,7 @@ public final class VmEngine {
   public final GapBench gap = new GapBench(this);
   public final SlideTest slideTest = new SlideTest(this);
   final SfTiming.Watch sf = new SfTiming.Watch(this);
+  private final AppOpens.Watch opens = new AppOpens.Watch(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -545,6 +550,8 @@ public final class VmEngine {
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
     VmGfx.postAsync = store.prefs().getBoolean(VmGfx.POST_ASYNC_PREF, true);
+    VmGfx.pickFour = store.prefs().getBoolean(VmGfx.PICK_FOUR_PREF, true);
+    VmGfx.binFmtZero = store.prefs().getBoolean(VmGfx.BIN_FMT_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -1162,7 +1169,7 @@ public final class VmEngine {
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - ds.length() - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     co = ds + co;
-    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + sf.section() + co;
+    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + sf.section() + VmGfx.presentSection() + co;
     co = cs + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
@@ -2222,6 +2229,7 @@ public final class VmEngine {
     rssMb = 0;
     ksuLoaded = null;
     ksuManager = null;
+    ksuManagerLate = false;
     koReplaced = false;
     kernelVersion = null;
     setStatus("启动中：内核", WORK);
@@ -2537,6 +2545,8 @@ public final class VmEngine {
         try {
           end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu, d, r);
         } finally {
+          bootCohostAll = false;
+          opens.boot();
           wifiStop();
         }
         // 自己试的不在这里接着开：回到 start() 末尾，那里会看手机热不热、App 在不在前台，日志也从头收
@@ -2572,6 +2582,7 @@ public final class VmEngine {
         zygoteDeaths = 0;
         sfDeaths = 0;
         ksuLoaded = null;
+        ksuManagerLate = false;
         setStatus("重启中：内核", WORK);
       }
     } finally {
@@ -2925,6 +2936,11 @@ public final class VmEngine {
     return l;
   }
 
+  /** 让正在用的应用先排上核（vinit 写 top-app 的 cpu.shares，原来是 1024）、内核用准的调度时钟（补丁 0200）。都默认关：没有手机上的数 */
+  static final String TOP_SHARE_PREF = "topShare", TOP_SHARE_TITLE = "应用优先用核", TOP_SHARE_ARG = "vm.topshare",
+      SCHED_CLOCK_PREF = "schedClock", SCHED_CLOCK_TITLE = "准的调度时钟", SCHED_CLOCK_ARG = "um_sched_clock";
+  static final int TOP_SHARE = 4096;
+
   /** 「这次带没带」那一行（{@link Carried}）。cmd 是最后的命令行，看它有没有；没有的说为什么 */
   private String carried(VmConfig c, boolean maker, boolean selftest, boolean gfx, int accels, String noBuzz, List<String> cmd) {
     BootDoctor d = doctor;
@@ -2948,6 +2964,9 @@ public final class VmEngine {
     l.add(RunMode.JIT_TITLE, RunMode.hasKey(cmd, RunMode.JIT_ARG), bpfJit() == 0 ? "开关没开" : Carried.first(sw, back));
     l.add(GuestDefaults.BATTERY_TITLE, RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG), !wantsBattery() ? "开关没开" : Carried.first(sw, d.off.contains(BootDoctor.Remedy.BATTERY) ? back : null, leftOut(GuestDefaults.BATTERY_ARG) ? "启动参数太长" : "读不到手机的电量"));
     l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
+    String trying = Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, "启动参数太长");
+    l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, false) ? "开关没开" : trying);
+    l.add(SCHED_CLOCK_TITLE, "1".equals(RunMode.knobValue(cmd, SCHED_CLOCK_ARG)), !p.getBoolean(SCHED_CLOCK_PREF, false) ? "开关没开" : trying);
     l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
     l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
@@ -3082,6 +3101,20 @@ public final class VmEngine {
         && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)), guestApi, SfTiming.top(refresh.view(true)));
     if (depth != null && retry) note(SfTiming.TITLE + "：这次在自动恢复，不带它。这样能开、平常又开不了，就把它关掉");
     else if (depth != null) opt.add(depth);
+    // 「应用优先用核」（vinit 写 top-app 的份额）、「准的调度时钟」（内核补丁 0200）：默认都关，和上面那个一样的规矩
+    if (everyday && (rom == null || extras.allowed()) && "all".equals(RunMode.finalPolicy(cmd, ex))) {
+      List<String> neu = new ArrayList<>(), said = new ArrayList<>();
+      if (store.prefs().getBoolean(TOP_SHARE_PREF, false)) {
+        neu.add(TOP_SHARE_ARG + "=" + TOP_SHARE);
+        said.add(TOP_SHARE_TITLE);
+      }
+      if (store.prefs().getBoolean(SCHED_CLOCK_PREF, false)) {
+        neu.add(SCHED_CLOCK_ARG + "=1");
+        said.add(SCHED_CLOCK_TITLE);
+      }
+      if (!retry) opt.addAll(neu);
+      else if (!neu.isEmpty()) note(String.join("、", said) + "：这次在自动恢复，不带。这样能开、平常又开不了，就关掉");
+    }
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
@@ -3120,7 +3153,9 @@ public final class VmEngine {
       wifiNo = "启动参数太长，放不下";
     }
     if (rom != null) extras.begin(c, !switches ? 0 : (vsyncGiven || !RunMode.hasKey(cmd, VSYNC_KEY) ? 0 : MakerExtras.VSYNC)
-        | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF) | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
+        | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF)
+        | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP) | (RunMode.hasKey(ex, SCHED_CLOCK_ARG) || !RunMode.hasKey(cmd, SCHED_CLOCK_ARG) ? 0 : MakerExtras.CLOCK)
+        | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
     String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
     if (tn != null) note(tn);
@@ -3142,7 +3177,7 @@ public final class VmEngine {
     bootModeLabel = RunMode.label(cmd, ex);
     boolean co = RunMode.policy(cmd) != null && !"off".equals(RunMode.policy(cmd));
     bootModeVm = c.id;
-    expectCohostAll = "all".equals(RunMode.policy(cmd));
+    expectCohostAll = bootCohostAll = "all".equals(RunMode.policy(cmd));
     bootTag = co ? "cohost=" + RunMode.policy(cmd) : "seccomp";
     String note = RunMode.overrideNote(bm, cmd, ex);
     String modeLine = "运行模式：" + bootModeLabel + "，" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)) + " 核" + (note != null ? note : "");
@@ -3174,7 +3209,8 @@ public final class VmEngine {
     }
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
-    bootSlide = SlideTest.bootSet(cmd, rom != null, boost.now(), refresh.view(true).pin, bootLean, bootExtra) + SfTiming.note(cmd);
+    bootSlide = SlideTest.bootSet(cmd, rom != null, boost.now(), refresh.view(true).pin, bootLean, bootExtra) + SfTiming.note(cmd)
+        + (RunMode.hasKey(cmd, TOP_SHARE_ARG) ? "、" + TOP_SHARE_TITLE + " " + RunMode.knobValue(cmd, TOP_SHARE_ARG) : "") + (RunMode.hasKey(cmd, SCHED_CLOCK_ARG) ? "、" + SCHED_CLOCK_TITLE + " " + RunMode.knobValue(cmd, SCHED_CLOCK_ARG) : "");
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);
@@ -5429,6 +5465,7 @@ public final class VmEngine {
     ksuSafe.line(line);
     refreshLine(line);
     sf.line(line);
+    opens.line(line);
     if (line.startsWith(WifiDrops.DOWN)) wifiDropped(c);
     String vs = phoneVsync.line(line);
     if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
@@ -5443,7 +5480,8 @@ public final class VmEngine {
     }
     if (expectCohostAll && line.startsWith("cohost: policy ")) {
       expectCohostAll = false;
-      if (!line.startsWith("cohost: policy all")) post("注意：要的是同址模式，内核报的是「" + line + "」，这次实际按安全模式在跑");
+      bootCohostAll = line.startsWith("cohost: policy all");
+      if (!bootCohostAll) post("注意：要的是同址模式，内核报的是「" + line + "」，这次实际按安全模式在跑");
     }
     if (kernelVersion == null && line.startsWith("Linux version ")) {
       String[] f = line.split(" ");
@@ -5483,6 +5521,9 @@ public final class VmEngine {
       stage = i;
       if (STAGES[i][0].contains("bootanim")) probeDue();
       if (i == DONE) {
+        // 刚到桌面的半分钟最挤，我们自己的事让出来：诊断、网络诊断、两份摘要、核对手机信息、找 KernelSU 管理器一起往后
+        final long late = diagLate();
+        final Process bootedVm = vm;
         bootedAfter = (int) sec;
         bootDoneAt = SystemClock.elapsedRealtime();
         direct.reached();
@@ -5509,6 +5550,15 @@ public final class VmEngine {
         c.save();
         setStatus("运行中", OK);
         send(probeCmd());
+        ksuManagerLate = late > 0;
+        afterDesk(late, bootedVm, () -> {
+          send(managerCmd());
+          ui.postDelayed(() -> {  // 问过了还没有，就是没装
+            if (vm != bootedVm) return;
+            ksuManagerLate = false;
+            changed();
+          }, MANAGER_MS);
+        });
         send(SelinuxMode.PROBE);
         rotation.onBooted(c.id);
         ksuSafe.booted();
@@ -5524,7 +5574,8 @@ public final class VmEngine {
         vib.booted();
         final Process buzzVm = vm;
         if (romLogs && !romOplus && !trialBoot) for (long ms : MakerBuzz.LEARN_MS) ui.postDelayed(() -> whenIdle(() -> learnBuzz(buzzVm)), ms);
-        identBooted(c);
+        identBooted(c, late);
+        if (!trialBoot && !labBoot && !bootMeasured && store.prefs().getBoolean(AppOpens.PREF, true)) opens.booted(late, bootCohostAll);
         wifiBooted(c);
         apps = trialBoot || labBoot ? null : AppCompile.booted(this, c);
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
@@ -5535,7 +5586,6 @@ public final class VmEngine {
         if (!trialBoot) ui.post(() -> {
           for (Listener l : listeners) l.onBooted(c);
         });
-        final Process bootedVm = vm;
         if (romLogs) {
           ui.postDelayed(() -> whenIdle(() -> {
             if (vm == bootedVm && bootedVm != null && !stopping) send(RomLog.command("desk"));
@@ -5548,8 +5598,6 @@ public final class VmEngine {
             if (vm == bootedVm && bootedVm != null && !stopping && k != null) new Thread(() -> known(k), "rom-known").start();
           }, KNOWN_MS);
         }
-        // 厂商系统刚到桌面的半分钟最挤，我们自己的诊断让出来：头一次、第二次、网络诊断和两份摘要一起往后
-        long late = diagLate();
         boolean[] missed = {false};
         if (late > 0) note("自动诊断推后 " + late / 1000 + " 秒：刚到桌面，把处理器让给系统");
         ui.postDelayed(() -> {
@@ -5601,6 +5649,7 @@ public final class VmEngine {
   /** most = 最多让多久（毫秒），设置里写得更短的听设置的 */
   private void whenIdle(Runnable r, long since, long most) {
     long now = SystemClock.elapsedRealtime(), w = Math.min(slideWait(now, since), since + Math.min(most, Integer.MAX_VALUE) - now);
+    if (slideTest.comparingNow()) w = Math.max(w, SlideWatch.QUIET_MS);  // 「比一比」不到两分钟，插在哪一段里都会算到那一边头上：等它做完
     if (w <= 0) r.run();
     else ui.postDelayed(() -> whenIdle(r, since, most), w);
   }
@@ -5619,6 +5668,26 @@ public final class VmEngine {
    */
   static final String LATE_PREF = "diagLate", LATE_TITLE = "自动诊断晚点做";
   private static final long LATE_MS = 35_000;
+  /** 问管理器的那一句发出去以后，最多等多久当没装 */
+  private static final long MANAGER_MS = 15_000;
+
+  /** 不急的事：late 毫秒以后、手也不在滑的时候做，虚拟机那时已经停了、换了就不做。late 是 0 当场做，和以前一样 */
+  private void afterDesk(long late, Process p, Runnable r) {
+    if (late <= 0) r.run();
+    else ui.postDelayed(() -> whenIdle(() -> {
+      if (vm == p && p != null && !stopping && !shuttingDown) r.run();
+    }), late);
+  }
+
+  /** 开着的这一次：在虚拟机里点重启也算新的一次（{@link #startedAt} 那时不变）。没开着是 null */
+  Object thisBoot() {
+    return vm;
+  }
+
+  /** 到桌面多久了（毫秒） */
+  long deskFor() {
+    return SystemClock.elapsedRealtime() - bootDoneAt;
+  }
 
   /** 还开着，也没有别的操作在跑 */
   private boolean diagFree(Process p) {
@@ -5626,7 +5695,7 @@ public final class VmEngine {
   }
 
   private long diagLate() {
-    return (romLogs || expectCohostAll && !bootMeasured) && !trialBoot && !labBoot && store.prefs().getBoolean(LATE_PREF, true) ? LATE_MS : 0;
+    return (romLogs || bootCohostAll && !bootMeasured) && !trialBoot && !labBoot && store.prefs().getBoolean(LATE_PREF, true) ? LATE_MS : 0;
   }
 
   /** 几分钟到不了桌面：看几眼卡在哪，写进共享目录，不打扰控制台 */
@@ -5646,10 +5715,14 @@ public final class VmEngine {
    * kernelsu.ko 加载完会把自己从 /sys/module 里删掉（藏起来，没开 CONFIG_KSU_DEBUG 时都这样），所以还要看 /proc/modules。
    */
   static String probeCmd() {
+    return "if [ -d /sys/module/kernelsu ] || grep -q '^kernelsu ' /proc/modules; then echo KSU_LOADED$(echo =1); else echo KSU_LOADED$(echo =0); fi";
+  }
+
+  /** 装的是哪家的管理器。每个包名要问一次包管理，刚到桌面时它最忙，所以和上面那句分开，推后了问 */
+  static String managerCmd() {
     StringBuilder pk = new StringBuilder();
     for (String[] f : KSU_FAMILIES) pk.append(f[2]).append(' ');
-    return "if [ -d /sys/module/kernelsu ] || grep -q '^kernelsu ' /proc/modules; then echo KSU_LOADED$(echo =1); else echo KSU_LOADED$(echo =0); fi; "
-        + "for p in " + pk.toString().trim() + "; do pm path $p >/dev/null 2>&1 && echo KSU_MGR$(echo =)$p && break; done";
+    return "for p in " + pk.toString().trim() + "; do pm path $p >/dev/null 2>&1 && echo KSU_MGR$(echo =)$p && break; done";
   }
 
   private void checkProbe(String line) {
@@ -5657,8 +5730,10 @@ public final class VmEngine {
     if (l.contains("$(")) return;
     if (l.equals("KSU_LOADED=1")) ksuLoaded = true;
     else if (l.equals("KSU_LOADED=0")) ksuLoaded = ksuGreeted;
-    else if (l.startsWith("KSU_MGR=")) ksuManager = l.substring(8);
-    else return;
+    else if (l.startsWith("KSU_MGR=")) {
+      ksuManager = l.substring(8);
+      ksuManagerLate = false;
+    } else return;
     changed();
   }
 
@@ -7835,8 +7910,8 @@ public final class VmEngine {
     if (line.contains("vinit: id ") && line.contains(" fpr=dropped")) idDropped = true;
   }
 
-  /** 到桌面以后：android_id 换好了就清掉标记，写设备名，再核对一遍都改成了没有 */
-  private void identBooted(VmConfig c) {
+  /** 到桌面以后：android_id 换好了就清掉标记；late 毫秒以后写设备名，再核对一遍都改成了没有（开着虚拟基带的要等它答 IMEI） */
+  private void identBooted(VmConfig c, long late) {
     Identity id = bootId, now = c.ident;
     if (id == null || now == null) return;
     // 开着时又点了「换一套」的，要等下次开机再换一次
@@ -7867,7 +7942,7 @@ public final class VmEngine {
       changed();
     }, "vm-settings");
     t.setDaemon(true);
-    t.start();
+    afterDesk(late, p, t::start);
   }
 
   /** 问虚拟机每一项是不是要的那个；返回一句话（不带值），没有手机信息是 null */

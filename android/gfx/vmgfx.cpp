@@ -67,6 +67,7 @@
 
 #include "camframe.h"
 #include "modem_at.h"
+#include "direct_present.h"
 #include "post_async.h"
 #include "tap_probe.h"
 #include "vmgfx.h"
@@ -571,6 +572,7 @@ const gfxstream::host::VmgfxFrames kSlideHooks = {
     [](uint64_t frame, int64_t gpu, int64_t latch, int64_t present) { gSlides.shown(frame, gpu, latch, present); },
     [](gfxstream::host::VmgfxFrames::Wait what, int64_t ns) { gSlides.waited(what == gfxstream::host::VmgfxFrames::kGpu, ns); },
 };
+int gVsyncTold = 0;  // 这台虚拟机连上以后「跟着手机的 vsync」说过几次。拿着 gPaceLock
 void framePosted(bool late) {
     const int64_t now = (int64_t)nowNs();
     gSlides.handed(now);
@@ -1669,6 +1671,7 @@ void serve(int fd) {
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
         pace().restart();
+        gVsyncTold = 0;
     }
     gSlides.reset();
     gfxstream::host::gl::postAsync().restart();
@@ -1860,6 +1863,11 @@ bool initRenderer(int width, int height) {
         return false;
     }
     g->onLastColorBufferRef = g->lib->getOnLastColorBufferRef();
+    vmshader::gName = [](uint64_t puid) {
+        std::lock_guard<std::mutex> lock(gGuestsLock);
+        auto g = gGuests.find(puid);
+        return g != gGuests.end() && g->second.pid ? std::string(g->second.name) : std::string();
+    };
     vmshader::install(features.GlProgramBinaryLinkStatus.enabled(), [](const std::string& s) { logf("%s", s.c_str()); });
     gAhbFeature = features.AhbColorBuffer.enabled() ? 1 : 0;
     auto hw = g->renderer->getHardwareStrings();
@@ -1972,12 +1980,13 @@ extern "C" int vmgfx_input(const void* events, int count) {
 extern "C" int vmgfx_vsync(long long deadline, long long period) {
     VsyncMsg m{};
     long long phase, margin;
-    static int told = 0;
+    bool say;
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
         m.when = pace().tick(deadline, period);
         phase = pace().phase();
         margin = pace().margin();
+        say = m.when && margin >= 0 && (gVsyncTold++ < 8 || gVsyncTold % 60 == 0);
     }
     if (!m.when) return -1;
     m.period = (uint32_t)period;
@@ -1985,7 +1994,8 @@ extern "C" int vmgfx_vsync(long long deadline, long long period) {
         std::lock_guard<std::mutex> lock(gConnLock);
         if (!gConn || !gConn->send(0, kVsync, &m, sizeof(m))) return -1;
     }
-    if (margin >= 0 && (told++ < 8 || told % 60 == 0))
+    gSlides.pace((int64_t)nowNs(), phase, margin);
+    if (say)
         logf("跟着手机的 vsync：周期 %.2f ms，相位 %+.1f ms，最慢一成的帧离期限 %.1f ms", period / 1e6, phase / 1e6, margin / 1e6);
     return 0;
 }
@@ -2133,7 +2143,26 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz), gSlides.timer(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | VMGFX_CAP_TUNE; }
+
+extern "C" int vmgfx_tune(const char* key, int value) {
+    if (!key || value < -1) return -1;
+    int was;
+    if (!strcmp(key, "pick_old")) {
+        if (value > 1) return -1;
+        auto& old = gfxstream::host::gl::directPickOld();
+        was = value < 0 ? old.load() : old.exchange(value);
+    } else if (!strcmp(key, "vsync_margin_us")) {
+        if (value >= 0 && (value < 500 || value > 8000)) return -1;
+        std::lock_guard<std::mutex> lock(gPaceLock);
+        was = (int)(pace().target() / 1000);
+        if (value >= 0) pace().aim(value * 1000ll);
+    } else {
+        return -1;
+    }
+    if (value >= 0 && value != was) logf("现场改 %s：%d → %d", key, was, value);
+    return was;
+}
 
 extern "C" int vmgfx_set_modem(const char* imei) {
     const bool off = !imei || !*imei, ok = off || ModemAt::imeiOk(imei);

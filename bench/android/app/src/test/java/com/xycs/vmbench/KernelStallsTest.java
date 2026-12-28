@@ -1,6 +1,7 @@
 package com.xycs.vmbench;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -51,6 +52,36 @@ public class KernelStallsTest {
     assertTrue(d, d.contains("；当时有核在补做别的进程撤掉的内核映射 60 毫秒（4000 条，3900 次宿主调用）\n"));
     assertTrue(d, d.contains("；当时有核在改内核映射 62 毫秒（26000 页，6500 次宿主调用）\n"));
     assertTrue(d, d.contains("；当时在改内核映射 61 毫秒（other）\n"));
+  }
+
+  /** App 在后台时整台一起停、时间全被手机拿走的，是手机暂停了我们。v173 的真行；前后台那两行是 HostWatch 写的样子 */
+  @Test public void pausedByThePhoneIsNotAStutter() {
+    String say = "。App 在后台，手机暂停了我们，不是卡顿\n";
+    List<String> l = new ArrayList<>();
+    l.add("[    1.0] Linux version 7.2");
+    l.add("[  136.9] cohost: stall ms=105 cpu=0 at=os_map_memory~ steal=104 irqs_off=1");
+    l.add(LogDigest.frontLog(236.8, false));
+    l.add("[  239.7] cohost: stall ms=1228 cpu=1 at=hand steal=1226 irqs_off=0");
+    l.add("[  240.7] cohost: stall ms=300 cpu=1 at=hand steal=200 irqs_off=0");
+    l.add(LogDigest.frontLog(311.4, true));
+    l.add("[  311.6] cohost: stall ms=400 cpu=2 at=idle steal=400 irqs_off=0");
+    l.add("[  320.0] cohost: stall ms=500 cpu=2 at=idle steal=500 irqs_off=0");
+    String d = digest(l);
+    assertTrue(d, d.contains("239.7 秒：停 1228 毫秒，核 1，在 hand，手机没让它跑的有 1226 毫秒" + say));
+    assertTrue("停着停着回到前台的也算", d.contains("311.6 秒：停 400 毫秒，核 2，在 idle，手机没让它跑的有 400 毫秒" + say));
+    assertTrue("在前台的不算", d.contains("320.0 秒：停 500 毫秒，核 2，在 idle，手机没让它跑的有 500 毫秒\n"));
+    assertTrue("多半不是手机拿走的不算", d.contains("240.7 秒：停 300 毫秒，核 1，在 hand，手机没让它跑的有 200 毫秒\n"));
+    assertTrue(d, d.contains("136.9 秒：停 105 毫秒，核 0，在 os_map_memory~，手机没让它跑的有 104 毫秒，关着中断\n"));
+    assertFalse("别的节里没有", d.contains("App 前后台"));
+    // 又开了一次机：以前的前后台不算。新的一行可能比虚拟机的头一行先到
+    l.add(LogDigest.frontLog(330, false));
+    for (int first = 0; first < 2; first++) {
+      List<String> x = new ArrayList<>(l);
+      if (first == 1) x.add(LogDigest.frontLog(0.5, false));
+      x.add("[    1.0] Linux version 7.2");
+      x.add("[    9.0] cohost: stall ms=1000 cpu=2 at=idle steal=1000 irqs_off=0");
+      assertEquals(first == 1, digest(x).contains("手机没让它跑的有 1000 毫秒" + say));
+    }
   }
 
   @Test public void onlyTheLastBootAndOnlyWhenThereIsOne() {

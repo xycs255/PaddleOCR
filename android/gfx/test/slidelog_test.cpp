@@ -223,6 +223,61 @@ static void phoneSaysNothing() {
     CHECK(r.drop == 1 && r.got == 59 && r.miss == 1 && whyOf(r) == kDrop);
 }
 
+// 两次上屏之间有不知道上没上屏的：老的数法整段扔掉，新的按隔了几个周期算
+static void hidden() {
+    auto none = [](Cost& c) { c.unknown = true; };
+    Sim m = one(20, none);
+    SlideReport r = m.run();
+    CHECK(r.unknown == 1 && r.want == 59 && r.miss == 0);        // 它多半上了屏：不算少，也不算盖住
+    CHECK(r.want2 == 60 && r.miss2 == 0 && r.cover == 0);
+    // 不知道的那一帧和下一帧挤在一次刷新里：盖住了，不算少
+    m.run();
+    for (size_t i = 21; i < m.f.size(); i++) m.f[i].present -= F;
+    r = analyzeSlide(m.s, m.f, m.moves);
+    CHECK(r.unknown == 1 && r.miss == 0 && r.miss2 == 0 && r.cover == 1 && r.want2 == 59);
+    // 不知道的只有一帧，却空了三次刷新：至少少了两次。老的数法看不见
+    m.edit = [](int i, Cost& c) { c.unknown = i == 20, c.lost = i == 21 || i == 22; };
+    r = m.run();
+    CHECK(r.unknown == 1 && r.drop == 2 && r.miss == 0 && r.miss2 == 2 && r.cover == 0 && r.want2 == 60);
+    // 没有不知道的：两种数法一样
+    r = one(20, [](Cost& c) { c.app += 40 * MS; }).run();
+    CHECK(r.miss > 0 && r.miss2 == r.miss && r.want2 == r.want && r.cover == 0);
+    // 手指按着没动的那一段，有没有不知道的都不算
+    Sim k;
+    k.upAt = 55;
+    k.edit = [](int i, Cost& c) { c.unknown = i == 21; };
+    k.run();
+    const int64_t a = k.f[20].arrive, b = a + 300 * MS;
+    std::vector<int64_t> mv;
+    for (int64_t t : k.moves) if (t < a - 5 * MS || t > b - 20 * MS) mv.push_back(t);
+    for (size_t i = 22; i < k.f.size(); i++)
+        for (int64_t* p : {&k.f[i].flush, &k.f[i].arrive, &k.f[i].start, &k.f[i].swap, &k.f[i].handed, &k.f[i].gpu, &k.f[i].present}) *p += 300 * MS;
+    Slide s = k.s;
+    s.up += 300 * MS, s.end += 300 * MS;
+    r = analyzeSlide(s, k.f, mv);
+    CHECK(r.unknown == 1 && r.idle == 0 && r.miss2 == 0 && r.want2 == r.want);
+}
+
+// 画完比期限晚多少：期限 = 上一帧上屏以后的下一次刷新，减去手机最少要提前的
+static void behind() {
+    Sim m;
+    m.edit = [](int i, Cost& c) { c.gpu = (i % 10 < 6 ? 1 : i % 10 < 8 ? 2 : 3) * MS; };  // 十帧里六帧 1、两帧 2、两帧 3 毫秒
+    m.phase = 4 * MS;  // 三种都赶上同一次刷新
+    SlideReport r = m.run();
+    CHECK(r.miss == 0 && r.lates);
+    CHECK(fabs(r.late50 - -2) < 0.1 && fabs(r.late90) < 0.1);   // 最紧的那种是 0，多半的提前 2 毫秒
+    // 五帧里有一帧晚 6 毫秒：赶不上了
+    m.edit = [](int i, Cost& c) { c.gpu = (i % 5 == 4 ? 9 : 3) * MS; };
+    r = m.run();
+    CHECK(r.lates && fabs(r.late50) < 0.1 && fabs(r.late90 - 6) < 0.1);
+    const std::string l = slideLine(1, m.s, r);
+    CHECK(l.find(" late=0.0,6.0 ") != std::string::npos || l.find(" late=-0.0,6.0 ") != std::string::npos);
+    // 手机不说上屏的时刻就没有这一项
+    m.tells = false;
+    r = m.run();
+    CHECK(!r.lates && slideLine(1, m.s, r).find(" late=- pace=free,0,-1 ") != std::string::npos);
+}
+
 static void still() {
     // 手指按着停了 300 毫秒：没有新的一帧是对的
     Sim m;
@@ -319,7 +374,7 @@ static void recorder() {
     CHECK(d.drain().empty());  // 还没完
     d.t += 1300 * MS;
     std::string l = d.drain();
-    CHECK(field(l, "n") == 1 && field(l, "got") == 29 && field(l, "want") == 30 && field(l, "miss") == 1 && field(l, "late") == 1);
+    CHECK(field(l, "n") == 1 && field(l, "got") == 29 && field(l, "want") == 30 && field(l, "miss") == 1 && field(l, "lates") == 1);
     CHECK(field(l, "first") == 15 && field(l, "real") == 1 && l.find("why=app:1") != std::string::npos && l.find("hz=60/120/120/60 ") != std::string::npos);
     CHECK(d.drain().empty());  // 只说一次
     CHECK(d.frame() == 0);     // 松手 1 秒以后又不记了
@@ -345,7 +400,7 @@ static void recorder() {
     d.t += 3000 * MS;
     d.swipe(20, 10), d.t += 1400 * MS;
     l = d.drain();
-    CHECK(field(l, "got") == 30 && field(l, "late") == 0 && l.find("/120 part=") != std::string::npos && l.find(" why=-") != std::string::npos);
+    CHECK(field(l, "got") == 30 && field(l, "lates") == 0 && l.find("/120 part=") != std::string::npos && l.find(" why=-") != std::string::npos);
     // 按着的时候关掉
     d.touch(0, 20000), d.g->set(0, 0, 0), d.touch(1, 9000);
     CHECK(d.frame() == 0);
@@ -354,6 +409,29 @@ static void recorder() {
     CHECK(d.drain().empty());
     // 手机的回话来得太晚、号不对：不能写坏别的
     d.g->shown(1, 1, 1, 1), d.g->shown(1u << 30, 1, 1, 1);
+}
+
+// 跟着手机的 vsync 没有，哪一次滑动的归哪一次
+static void paced() {
+    Drive d;
+    d.g->set(1, 120000, 60), d.g->timer(60);
+    auto go = [&] {
+        d.swipe(20, 10), d.t += 1400 * MS;
+        return d.drain();
+    };
+    CHECK(go().find(" pace=free,0,-1 ") != std::string::npos);
+    d.g->pace(d.t, 1500000, 2800000);
+    CHECK(go().find(" pace=locked,1500,2800 ") != std::string::npos);
+    d.g->pace(d.t, -700000, -1);  // 这一秒没量到：余量还是上次的
+    CHECK(go().find(" pace=locked,-700,2800 ") != std::string::npos);
+    d.t += 6000 * MS;             // 好一会儿没说了：客户机用回自己的定时器
+    CHECK(go().find(" pace=free,0,-1 ") != std::string::npos);
+    d.touch(0, 20000), d.g->pace(d.t, 300000, 3100000);  // 滑着的时候说的
+    for (int i = 1; i < 20; i++) d.t += F, d.touch(1, 20000 - i * 400), d.frame();
+    d.touch(2, 0), d.t += 1400 * MS;
+    CHECK(d.drain().find(" pace=locked,300,3100 ") != std::string::npos);
+    d.g->pace(d.t, 1500000, 2800000), d.g->reset(), d.g->timer(60);  // 又一台虚拟机
+    CHECK(go().find(" pace=free,0,-1 ") != std::string::npos);
 }
 
 // 等的时间记到正在画的那一帧头上；不在画的时候（重画、停着换窗口）不记
@@ -378,9 +456,11 @@ static void line() {
     Sim m = one(20, [](Cost& c) { c.gpu += 30 * MS; });
     const SlideReport r = m.run();
     // App 那边的 SlideLogTest 用的就是这一行
+    m.s.locked = true, m.s.phase = -1500, m.s.margin = 2900;
     const std::string l = slideLine(3, m.s, r);
     const std::string want =
-        "n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 late=1 "
+        "v=2 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
+        "miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 "
         "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
     if (l != want) fprintf(stderr, "%s\n", l.c_str());
     CHECK(l == want);
@@ -405,6 +485,7 @@ static void threads() {  // 给 TSAN：触摸、合成到达、渲染、手机�
         const uint64_t k = g->handing(t);
         g->handed(t), g->shown(k, t, t, t);
     } });
+    th.emplace_back([&] { while (!stop) g->pace(t, 1000, 2000); });
     th.emplace_back([&] { std::string o; while (!stop) o.clear(), g->drain(t, &o); });
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
     stop = true;
@@ -413,7 +494,7 @@ static void threads() {  // 给 TSAN：触摸、合成到达、渲染、手机�
 }
 
 int main() {
-    smooth(), blame(), parts(), app(), beat(), phoneSaysNothing(), still(), percentiles(), recorder(), waits(), line(), threads();
+    smooth(), blame(), parts(), app(), beat(), phoneSaysNothing(), hidden(), behind(), still(), percentiles(), recorder(), paced(), waits(), line(), threads();
     fprintf(stderr, "slidelog_test：%d 项通过，%d 项失败\n", gPass, gFail);
     return gFail ? 1 : 0;
 }

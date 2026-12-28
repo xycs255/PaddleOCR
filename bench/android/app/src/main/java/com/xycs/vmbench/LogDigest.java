@@ -621,7 +621,12 @@ public final class LogDigest {
 
     private final Mem mem = new Mem();
     private final SlideLog slides = new SlideLog();
+    /** 最近一次「比一比」 */
+    private String compared;
     private final KernelStalls stalls = new KernelStalls();
+    private final AppOpens.Digest opens = new AppOpens.Digest();
+    /** init 停着等 ksud 的 post-fs-data，{到第几秒, 等了几秒} */
+    private double[] ksuWait;
     private final WifiDrops drops = new WifiDrops();
     private final NetSteps.Say net = new NetSteps.Say();
 
@@ -657,6 +662,19 @@ public final class LogDigest {
         slides.storm(raw.substring(CrashWatch.STORM.length()), seenTs);
         return;
       }
+      if (raw.startsWith(SlideCompare.PREFIX)) {  // 每换一段也有一行，只留比出来的；没换回去的那句结果里也有，没比成时才单独一行
+        if (SlideCompare.told(raw)) compared = raw;
+        return;
+      }
+      if (raw.startsWith(AppOpens.PREFIX)) {
+        opens.add(raw.substring(AppOpens.PREFIX.length()));
+        return;
+      }
+      if (raw.startsWith(FRONT, body)) {
+        stalls.front(raw.startsWith(TO_FRONT, body + FRONT.length()), ts, seenTs);
+        return;
+      }
+      if (raw.startsWith(AppOpens.KERNEL, body)) opens.kernel(raw.substring(body));
       if (raw.startsWith(KernelStalls.PREFIX, body)) {  // 里面有函数名，别的节会当成出了事
         stalls.add(raw.substring(body), ts);
         return;
@@ -693,6 +711,8 @@ public final class LogDigest {
           loops.newBoot();
           mem.newBoot();
           stalls.newBoot();
+          opens.newBoot();
+          ksuWait = null;
           drops.newBoot();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
@@ -726,6 +746,11 @@ public final class LogDigest {
           msExact[i] = !Double.isNaN(ts);
           msLeft--;
         }
+      }
+
+      if (!echoed && raw.contains(KSU_WAIT)) {
+        Matcher m = TOOK.matcher(raw);
+        if (m.find()) ksuWait = new double[] {at, Double.parseDouble(m.group(1))};
       }
 
       boolean cohostRun = false, map = !echoed && raw.startsWith(MAPS, body);
@@ -900,8 +925,11 @@ public final class LogDigest {
       section(out, "关机", shut.lines(), Shut.MAX);
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       before = out.length();
-      section(out, "滑动", slides.lines(), SlideLog.MAX);
+      List<String> sw = slides.lines();
+      if (compared != null) sw.add(cut(compared, SlideCompare.MAX - 10));
+      section(out, "滑动", sw, SlideLog.MAX + SlideCompare.MAX);
       section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
+      section(out, OPENS, opens.lines(), AppOpens.Digest.MAX);
       section(out, WifiDrops.TITLE, drops.lines(), WifiDrops.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
       if (small) cap += out.length() - before;  // 地方够时由「最后」那一节让，总长不变；不够时那里也没什么可让的了
@@ -948,6 +976,8 @@ public final class LogDigest {
         if (msLine[i] == null) l.add(String.format(Locale.ROOT, "%8s  %s", "没出现", MILESTONES[i]));
         else l.add(String.format(Locale.ROOT, "%8s  %s | %s", Double.isNaN(msAt[i]) ? "?" : (msExact[i] ? "" : "~") + t(msAt[i]), MILESTONES[i], msLine[i]));
       }
+      if (ksuWait != null && ksuWait[1] > 1)
+        l.add(String.format(Locale.ROOT, "%8s  等 KernelSU 模块 %.1f 秒（init 停着等它的 post-fs-data 跑完，什么都不往下走）", t(ksuWait[0]), ksuWait[1]));
       l.add("（左边是第一次出现的时间，秒；~ = 那行自己没有时间，用的是前一行的）");
       return l;
     }
@@ -2016,6 +2046,15 @@ public final class LogDigest {
   static final String LOOK = GIVE + "第一眼，", MISS = GIVE + "该还没还，";
   /** 上面那种行里，系统提醒收内存（onTrimMemory）的以它开头；级别只是「界面看不见了」的带着 {@link #HIDDEN} */
   static final String TRIM = "系统提醒", HIDDEN = "界面看不见了，不是内存不够";
+  /** 手机发给所有应用的「整体内存很紧」（onLowMemory）：来得密，只留最后一次和次数，别挤掉真说我们的 */
+  static final String LOW = TRIM + "整体内存很紧（onLowMemory";
+  /** {@link HostWatch} 记的 App 到前台、退到后台 */
+  private static final String FRONT = "App 前后台：", TO_FRONT = "到前台";
+
+  static String frontLog(double at, boolean yes) {
+    return String.format(Locale.ROOT, "[%6.1f] %s%s", at, FRONT, yes ? TO_FRONT : "退到后台");
+  }
+
   /** 开完机超过这么多秒算慢 */
   static final double SLOW_SEC = 90;
   /**
@@ -2029,9 +2068,9 @@ public final class LogDigest {
   static final class Mem {
     static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2, FLOWS = 9, FLOW_LAST = 3, FLOW_EACH = 260;
     private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB");
-    private String first, low, hidden, look, miss;
+    private String first, low, hidden, look, miss, tight;
     private long lowMb;
-    private int n;
+    private int n, tights;
     private double lastTs;
     /** 新一次开机的头一行已经来了，虚拟机自己的行还没到 */
     private boolean ahead;
@@ -2045,7 +2084,8 @@ public final class LogDigest {
     }
 
     private void clear() {
-      first = low = hidden = look = miss = null;
+      first = low = hidden = look = miss = tight = null;
+      tights = 0;
       lowMb = Long.MAX_VALUE;
       n = 0;
       lastTs = Double.NaN;
@@ -2102,6 +2142,11 @@ public final class LogDigest {
           hidden = l;
           return;
         }
+        if (text.startsWith(LOW)) {
+          tights++;
+          tight = l;
+          return;
+        }
         trims.addLast(l);
         if (trims.size() > TRIMS) trims.removeFirst();
         return;
@@ -2117,6 +2162,10 @@ public final class LogDigest {
       if (last.size() > LAST) last.removeFirst();
     }
 
+    private String tight() {
+      return tights == 1 ? tight : tight + "（一共 " + tights + " 次，这是最后一次）";
+    }
+
     /** lean = 篇幅紧：只要最少的、最后的和真的提醒 */
     List<String> lines(boolean lean) {
       List<String> l = new ArrayList<>();
@@ -2124,6 +2173,7 @@ public final class LogDigest {
         if (low != null && !low.equals(last.peekLast())) l.add(low + "（可用最少的一次）");
         if (n > 0) l.add(last.peekLast());
         l.addAll(trims);
+        if (tight != null) l.add(tight());
         if (!gives.isEmpty()) l.add(gives.peekLast());
         else if (miss != null) l.add(miss);
         else if (look != null) l.add(look);
@@ -2138,6 +2188,7 @@ public final class LogDigest {
         l.addAll(last);
       }
       l.addAll(trims);
+      if (tight != null) l.add(tight());
       if (look != null) l.add(look);
       if (miss != null) l.add(miss);
       l.addAll(gives);
@@ -3831,7 +3882,11 @@ public final class LogDigest {
     return title + cut(cause.replace('\n', ' '), 400) + "\n" + digest.substring(title.length());
   }
 
-  private static final String STALL_NAME = "虚拟机有核停住", NAMES = "手机网络解析不了的域名", PHONE_NET = "手机的网络";
+  /** KernelSU 的 ksud 在 post-fs-data 里挂模块、跑模块的脚本，init 用 exec 等着它 */
+  private static final String KSU_WAIT = "/ksud post-fs-data)' (pid ";
+  private static final Pattern TOOK = Pattern.compile(" exited with status \\d+ waiting took ([0-9]{1,5}\\.[0-9]+) seconds");
+
+  private static final String STALL_NAME = "虚拟机有核停住", OPENS = "点开应用", NAMES = "手机网络解析不了的域名", PHONE_NET = "手机的网络";
 
   /** 看卡顿最先要看的几节，按这个先后放在最前面：摘要从后面截，截不到它们 */
   static final String[] FIRST = {"滑动", STALL_NAME, "手机内存", PERF_NAME, "图形上下文"};

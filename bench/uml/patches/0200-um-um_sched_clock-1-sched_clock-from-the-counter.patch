@@ -1,0 +1,239 @@
+Subject: [PATCH] um: um_sched_clock=1 -- sched_clock() from the counter instead of jiffies
+
+sched_clock() was the weak one of kernel/sched/clock.c: jiffies, in steps of 4 ms. Who
+runs for less than that is charged nothing or 4 ms, as the tick falls, and all times that
+the scheduler reports are multiples of 4 ms: no wait of 50 us to 1 ms was ever seen.
+
+With um_sched_clock=1 it is CNTVCT, less the time that the phone slept, by the check once
+a second that the clocksource has. Unlike the clocksource it never goes back: a sleep that
+is found late costs it up to a second forward instead. It waits for no lock, and any time
+between two reads is fine, so also after a night in which the host had the App frozen.
+
+Off by default, since it does not only make the reports right: a slice (2.8 ms with 8
+CPUs) can end between two ticks and the task that wakes up then takes the CPU, where
+before the running one had it until the tick. And each read is an ISB and an MRS more, a
+few for each switch. Whether scrolling gets better or worse has to be measured.
+
+Without it the only difference is one load. Not in kernels with time travel, whose clock is
+their own. bench/uml/tests/schedclock. No phone has run this yet.
+
+diff --git a/arch/arm64/um/cntvct.c b/arch/arm64/um/cntvct.c
+index 19fa30bb2..b035effca 100644
+--- a/arch/arm64/um/cntvct.c
++++ b/arch/arm64/um/cntvct.c
+@@ -29,14 +29,19 @@
+  * Only used when the stub's cycle counter probe succeeded (CNTVCT readable,
+  * CNTFRQ programmed) and time travel is off: time travel replaces the clock
+  * altogether, and the vDSO then stays disabled so every call reaches it.
++ *
++ * With um_sched_clock=1 sched_clock() reads the counter too, see below.
+  */
+ #include <linux/clocksource.h>
+ #include <linux/gfp.h>
+ #include <linux/init.h>
+ #include <linux/math64.h>
+ #include <linux/mm.h>
++#include <linux/moduleparam.h>
+ #include <linux/notifier.h>
+ #include <linux/pvclock_gtod.h>
++#include <linux/sched/clock.h>
++#include <linux/seqlock.h>
+ #include <linux/spinlock.h>
+ #include <linux/time.h>
+ #include <linux/timekeeper_internal.h>
+@@ -81,12 +86,117 @@ static void publish_check(void)
+ 	smp_store_release(&vv->check_cnt, check_cnt);
+ }
+ 
+-static noinline u64 cntvct_read_slow(void)
++#ifndef CONFIG_UML_TIME_TRAVEL_SUPPORT	/* which has a sched_clock() of its own */
++/*
++ * um_sched_clock=1: the scheduler's clock is the counter instead of jiffies, which
++ * step by 4 ms. Set at boot only; 0, the default, is the clock as it was.
++ *
++ * It must never go back, not even between two CPUs: the run queues' clocks stand
++ * still until it has caught up. The clocksource above may, and its users take care of
++ * it: a sleep of the host shorter than a second goes unnoticed until the next check,
++ * which then takes back what was already counted. So this one has its own sum: "ns"
++ * at the last check, and the cycles since then, no more than check_gap of them. The
++ * next check goes on from there at the latest: a sleep of the host costs it up to a
++ * second forward, and nothing ever goes back. Two copies, for readers while a CPU
++ * writes: it may lose its host CPU in the middle of it, and nobody waits for it.
++ *
++ * Not the generic sched_clock_register(): its product has 64 bits and overflows
++ * unless a timer runs every hour or so, and Android freezes an App for a whole night.
++ */
++#define SC_SHIFT	52		/* at 1 MHz or more mult has 62 bits */
++
++struct sc_map {
++	u64 last;			/* check_cnt */
++	u64 ns;				/* sched_clock() then */
++};
++
++static struct sc {
++	seqcount_latch_t seq;
++	u64 mult;
++	struct sc_map map[2];
++} sc ____cacheline_aligned = {
++	.seq = SEQCNT_LATCH_ZERO(sc.seq),
++};
++static struct sc *sc_on __read_mostly;	/* &sc or NULL. A pointer, so that readers need no barrier */
++
++static int um_sched_clock;
++core_param(um_sched_clock, um_sched_clock, int, 0444);
++
++static __always_inline u64 sc_ns(const struct sc *s, u64 cycles)
+ {
+-	unsigned long flags;
+-	u64 c, h, ret;
++	return mul_u64_u64_shr(cycles, s->mult, SC_SHIFT);
++}
++
++static __always_inline u64 sched_clock_jiffies(void)
++{
++	return (u64)(jiffies - INITIAL_JIFFIES) * (NSEC_PER_SEC / HZ);
++}
++
++/* The clock, and the cycles since the last check: more than check_gap, and it stands still */
++static __always_inline u64 sc_read(const struct sc *s, u64 *cycles)
++{
++	struct sc_map m;
++	unsigned int seq;
++	u64 d;
++
++	do {
++		seq = raw_read_seqcount_latch(&s->seq);
++		m = s->map[seq & 1];
++		d = cntvct() - m.last;
++	} while (raw_read_seqcount_latch_retry(&s->seq, seq));
++	/* The counter may be read before the map is: then the check of another CPU is newer */
++	if ((s64)d < 0)
++		d = 0;
++	*cycles = d;
++	return m.ns + sc_ns(s, min(d, check_gap));
++}
++
++/* The new check is at @last, @cycles of time passed since the one before. check_lock held. */
++static notrace void sc_checked(u64 last, u64 cycles)
++{
++	struct sc_map m;
++
++	if (!sc_on)
++		return;
++	m.last = last;
++	m.ns = sc.map[0].ns + sc_ns(&sc, max(cycles, check_gap));
++	write_seqcount_latch_begin(&sc.seq);
++	sc.map[0] = m;
++	write_seqcount_latch(&sc.seq);
++	sc.map[1] = m;
++	write_seqcount_latch_end(&sc.seq);
++}
++
++static void __init sc_start(void)
++{
++	/*
++	 * Other CPUs read the clock already, and jiffies may be some ticks behind the
++	 * time and catch up before they see "on": start a little ahead of them.
++	 */
++	struct sc_map m = {
++		.last	= check_cnt,	/* nobody else checks before the clocksource is there */
++		.ns	= sched_clock_jiffies() + 10 * TICK_NSEC,
++	};
++
++	if (um_sched_clock != 1)
++		return;
++	sc.mult = mul_u64_u64_div_u64(NSEC_PER_SEC, 1ULL << SC_SHIFT, cntvct_hz * um_time_dilate);
++	sc.map[0] = m;
++	sc.map[1] = m;
++	/* Pairs with the READ_ONCE() and what is read through it in sched_clock(). */
++	smp_store_release(&sc_on, &sc);
++	pr_info("UML: sched_clock() from CNTVCT too\n");
++}
++#else
++static inline void sc_checked(u64 last, u64 cycles) { }
++static inline void sc_start(void) { }
++#endif
++
++/* Compare with the host's clock if the last time was over a second ago. check_lock held. */
++static notrace u64 host_check(void)
++{
++	u64 c, h;
+ 
+-	raw_spin_lock_irqsave(&check_lock, flags);
+ 	c = cntvct();
+ 	h = os_nsecs();
+ 	if (c - check_cnt > check_gap) {
+@@ -97,15 +207,26 @@ static noinline u64 cntvct_read_slow(void)
+ 		 * 2 ms plus 0.4% is a sleep the host's monotonic clock skipped.
+ 		 */
+ 		u64 slack = cntvct_hz / 500 + (moved >> 8);
++		bool slept = moved > host + slack;
+ 
+-		if (moved > host + slack)
++		if (slept)
+ 			WRITE_ONCE(cs_off, cs_off + moved - host);
++		sc_checked(c, slept ? host : moved);
+ 		check_host = h;
+ 		/* Pairs with the acquire in cntvct_read(): new check_cnt, new cs_off. */
+ 		smp_store_release(&check_cnt, c);
+ 		publish_check();
+ 	}
+-	ret = c - cs_off;
++	return c;
++}
++
++static noinline u64 cntvct_read_slow(void)
++{
++	unsigned long flags;
++	u64 ret;
++
++	raw_spin_lock_irqsave(&check_lock, flags);
++	ret = host_check() - cs_off;
+ 	raw_spin_unlock_irqrestore(&check_lock, flags);
+ 	return ret;
+ }
+@@ -120,6 +241,36 @@ static u64 cntvct_read(struct clocksource *cs)
+ 	return c - READ_ONCE(cs_off);
+ }
+ 
++#ifndef CONFIG_UML_TIME_TRAVEL_SUPPORT
++/*
++ * No lock is waited for, with a run queue's held or inside a trace event of the
++ * spinlock's: while another CPU checks, the clock stands at the end of the old second.
++ */
++static noinline notrace u64 sched_clock_slow(u64 now)
++{
++	unsigned long flags;
++	u64 d;
++
++	if (!raw_spin_trylock_irqsave(&check_lock, flags))
++		return now;
++	host_check();
++	now = sc_read(&sc, &d);
++	raw_spin_unlock_irqrestore(&check_lock, flags);
++	return now;
++}
++
++notrace unsigned long long sched_clock(void)
++{
++	const struct sc *s = READ_ONCE(sc_on);
++	u64 now, d;
++
++	if (!s)
++		return sched_clock_jiffies();
++	now = sc_read(s, &d);
++	return unlikely(d > check_gap) ? sched_clock_slow(now) : now;
++}
++#endif
++
+ static struct clocksource cntvct_cs = {
+ 	.name	= "cntvct",
+ 	/* above UML's own "timer" (300) */
+@@ -221,6 +372,7 @@ static int __init um_cntvct_init(void)
+ 	check_host = os_nsecs();
+ 	publish_check();
+ 	raw_spin_unlock_irqrestore(&check_lock, flags);
++	sc_start();
+ 
+ 	/* The notifier first, so the switch-over itself is published. */
+ 	pvclock_gtod_register_notifier(&vvar_nb);

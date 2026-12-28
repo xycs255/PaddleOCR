@@ -54,6 +54,13 @@ final class SlideLog {
     double p50, p90, p99, max, first, come;
     /** 渲染器画一帧的三份：等空缓冲、CPU 发命令、等显卡，各是中位、九成（毫秒）。v169 以前的行里没有，是 null */
     double[] part;
+    /** v174 起（行首 v=2）：另一种数法的「该有、少了、被盖住」，不知道上没上屏的帧不再整段扔掉。老的行里没有，是 -1 */
+    int want2 = -1, miss2 = -1, cover = -1;
+    /** 画完比期限晚多少毫秒，中位、九成，负的是提前。老的行里没有、手机不说上屏的时刻，是 NaN */
+    double lateMid = Double.NaN, lateP90 = Double.NaN;
+    /** 客户机跟着手机的 vsync 没有；挪了多少、余量，微秒，余量 -1 = 没量到 */
+    boolean locked;
+    int phaseUs, marginUs = -1;
     final int[] why = new int[WHY.length];
     final List<Bad> bad = new ArrayList<>();
 
@@ -93,7 +100,23 @@ final class SlideLog {
       s.drop = num(m, "drop");
       s.same = num(m, "same");
       s.crowd = num(m, "crowd");
-      s.late = num(m, "late");
+      if (m.get("v") == null) {
+        s.late = num(m, "late");
+      } else {  // v=2：late 换成了别的意思，迟到几次改叫 lates
+        s.late = num(m, "lates");
+        s.want2 = num(m, "want2");
+        s.miss2 = num(m, "miss2");
+        s.cover = num(m, "cover");
+        if (!"-".equals(m.get("late"))) {
+          String[] v = m.get("late").split(",");
+          s.lateMid = Double.parseDouble(v[0]);
+          s.lateP90 = Double.parseDouble(v[1]);
+        }
+        String[] v = m.get("pace").split(",");
+        s.locked = v[0].equals("locked");
+        s.phaseUs = Integer.parseInt(v[1]);
+        s.marginUs = Integer.parseInt(v[2]);
+      }
       s.unknown = num(m, "unk");
       s.cut = num(m, "cut") == 1;
       String[] p = m.get("pause").split(":");
@@ -195,6 +218,9 @@ final class SlideLog {
   private final int[] why = new int[WHY.length];
   private final List<Double> firsts = new ArrayList<>(), p50 = new ArrayList<>(), p99 = new ArrayList<>();
   private final List<double[]> parts = new ArrayList<>();
+  private int newer, want2, miss2, cover, locked;
+  private Slide lastLocked;
+  private final List<Double> lateMid = new ArrayList<>(), lateP90 = new ArrayList<>();
 
   void add(String line) {
     Slide s = parse(line);
@@ -223,6 +249,16 @@ final class SlideLog {
       unevenGuest = s.guest;
       unevenPhone = s.phone0;
     }
+    if (s.miss2 >= 0) {
+      newer++;
+      want2 += s.want2;
+      miss2 += s.miss2;
+      cover += s.cover;
+    }
+    if (s.locked) {
+      locked++;
+      lastLocked = s;
+    }
     ms += s.ms;
     max = Math.max(max, s.max);
     if (s.pause > 0) noisy++;
@@ -232,6 +268,10 @@ final class SlideLog {
       p50.add(s.p50);
       p99.add(s.p99);
       if (s.part != null) parts.add(s.part);
+      if (!Double.isNaN(s.lateMid)) {
+        lateMid.add(s.lateMid);
+        lateP90.add(s.lateP90);
+      }
     }
     last.addLast(s);
     if (last.size() > KEEP) last.removeFirst();
@@ -341,6 +381,20 @@ final class SlideLog {
     return b.toString();
   }
 
+  /** v174 起的几个数，一行；老的渲染器不说，是空串 */
+  String timing() {
+    if (newer == 0) return "";
+    StringBuilder b = new StringBuilder();
+    if (!lateMid.isEmpty()) b.append("画完比期限晚（中位/九成，负的是提前）").append(one(median(lateMid))).append('/').append(one(median(lateP90))).append(" 毫秒；");
+    b.append("说不清的帧按时刻补上再数：该有 ").append(want2).append("，至少少 ").append(miss2).append("，被盖住 ").append(cover);
+    b.append("；跟着手机的 vsync ").append(locked).append('/').append(newer).append(" 次");
+    if (lastLocked != null) {
+      b.append("（最近挪 ").append(one(lastLocked.phaseUs / 1000.0)).append(" 毫秒").append("，余量")
+          .append(lastLocked.marginUs < 0 ? "没量到" : " " + one(lastLocked.marginUs / 1000.0)).append(lastLocked.marginUs < 0 ? "）" : " 毫秒）");
+    }
+    return b.toString();
+  }
+
   /** 诊断摘要的「滑动」一节；没有滑动过是空的。加起来不超过 {@link #MAX} 个字（一行多算一个换行） */
   List<String> lines() {
     List<String> o = new ArrayList<>();
@@ -353,6 +407,7 @@ final class SlideLog {
         + (crowd > 0 ? "，挤在一起（不到半帧）" + crowd + " 次" : "")
         + "；手指动到画面动 " + (lat < 0 ? "拿不到" : one(lat) + " ms"));
     if (!parts.isEmpty()) o.add(draws());
+    if (newer > 0) o.add(timing());
     if (real < slides) o.add((real == 0 ? "" : (slides - real) + " 次") + "真正上屏的时刻手机没说，按交给手机的时刻算（之后手机丢没丢看不出来）");
     if (faster > 0) o.add(faster + " 次里虚拟机交帧比它说的刷新率快得多：两边的刷新率没对上，画面会一步长一步短");
     if (faster > 0 && wantPhone > want) o.add("刷新率记的不可信：按记下的算，每 100 次刷新少 " + one(lost()) + " 次；都按手机屏幕的算，少 " + atPhone() + " 次。哪几次是哪种，这里分不出来");

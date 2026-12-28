@@ -21,12 +21,14 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
 // 滑动测试（开发与测试 → 测试）：App 自己滑 20 秒，看每一帧卡在哪一段。做事的在 SlideTest，算账、写话的在 SlideLog。
+// 「比一比」：同一次开机里把一个设置来回换着滑，算差别是不是碰巧，在 SlideCompare。
 
 @Composable
 internal fun SlideTestScreen() {
   AppPage(header = { BackHeader(SlideTest.TITLE) }) {
     item("run") { LiveTick { SlideRunCard() } }
     item("result") { LiveTick { SlideResult() } }
+    item("vs") { LiveTick { SlideCompareCard() } }
   }
 }
 
@@ -48,6 +50,42 @@ private fun SlideRunCard() {
     }
   }
   t.why?.let { FootNote("上次没做完：$it") }
+}
+
+/** 比一比：一行一样，点了去画面里开始 */
+@Composable
+private fun SlideCompareCard() {
+  AppState.tick
+  val e = engine
+  val t = e.slideTest
+  val no = t.cannotCompare()
+  val d by produceState<SlideCompare.Shown?>(null, t.seq) { value = withContext(UiIo.dispatcher) { t.compared() } }
+  Column(Modifier.fillMaxWidth()) {
+    SectionLabel(SlideCompare.TITLE)
+    FootNote("不用重开机：App 把一个设置来回换，旧、新、新、旧各滑一段，算出差别是不是碰巧。一轮约 2 分钟，手别碰屏幕。到桌面三分钟以后才能比，再早系统还在忙，比不准。比完、没比完都会换回原来的，默认的设置不改。", Modifier.padding(bottom = 12.dp))
+    ListGroup(Modifier.padding(bottom = 12.dp)) {
+      SlideCompare.ITEMS.forEachIndexed { i, x ->
+        val why = t.cannot(x)
+        ListRow(
+          x.title, why ?: "${x.name[0]} 和 ${x.name[1]}。${x.say}", value = if (why == null && no == null && t.canMore(x)) "再比一轮" else null,
+          chevron = true, enabled = no == null && why == null, divider = i < SlideCompare.ITEMS.lastIndex,
+          onClick = {
+            e.current?.let { c ->
+              t.ready(x)
+              AppState.go(Route.Screen(c.id))
+            }
+          },
+        )
+      }
+    }
+    if (no != null) FootNote("现在比不了：$no", Modifier.padding(bottom = 12.dp))
+    d?.let { r ->
+      SectionLabel("比出来的：${r.title}") { LinkButton("复制", { AppState.host.copy(r.copy(e.deviceLine())) }, pad = 0.dp) }
+      ResultHead(r.verdict, false, "${relTime(r.time)}，${r.set}", false)
+      ListGroup(Modifier.padding(bottom = 4.dp)) { r.rows.forEachIndexed { i, x -> ListRow(x[0], x[1], divider = i < r.rows.lastIndex) } }
+      r.notes.forEach { FootNote(it) }
+    }
+  }
 }
 
 private class SlideData(val now: SlideTest.Result?, val old: SlideTest.Result?, val text: String)
@@ -105,8 +143,12 @@ internal fun SlideTestBar(modifier: Modifier) {
     modifier.padding(Dim.Edge).fillMaxWidth().clip(RoundedCornerShape(Dim.RCard)).background(p.surface.copy(alpha = 0.95f)).padding(16.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    if (s == SlideTest.COUNT) Txt("$left 秒后开始滑，手别碰屏幕，${SlideTest.SECS} 秒就好", Ty.Note, p.ink)
-    else Txt("先翻到一个能上下滑的长列表，比如「设置」，停在最上面，再点开始", Ty.Note, p.ink)
+    val x = t.comparing()
+    if (s == SlideTest.COUNT) Txt(
+      if (x == null) "$left 秒后开始滑，手别碰屏幕，${SlideTest.SECS} 秒就好" else "比一比「${x.title}」：第 ${t.part} 段，共 ${SlideCompare.ORDER.size} 段，$left 秒后开始滑。手一直别碰屏幕",
+      Ty.Note, p.ink,
+    )
+    else Txt((if (x == null) "" else "比一比「${x.title}」，约 2 分钟。") + "先翻到一个能上下滑的长列表，比如「设置」，停在最上面，再点开始", Ty.Note, p.ink)
     if (s == SlideTest.READY) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       PillButton("不测了", { t.cancel("没开始") }, Modifier.weight(1f), PillKind.Secondary)
       PillButton("开始", { t.start(display) }, Modifier.weight(1f))

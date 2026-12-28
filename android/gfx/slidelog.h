@@ -35,6 +35,9 @@ struct Slide {
     int64_t quiet = 0;                             // 按下以前画面静了多久
     int far = 0;                                   // 离按下的地方最远走了多少（0..32767）
     int phone0 = 0, phone1 = 0, guest = 0, timer = 0;  // 手机屏幕开始时、最近一次说的（毫赫），客户机、渲染器定时器（赫）；0 = 不知道
+    // 跟着手机的 vsync 没有；客户机的 vsync 挪了多少、最慢那一成的帧离期限还有多久（vsyncpace.h，微秒）。余量 -1 = 没量到
+    bool locked = false;
+    int phase = 0, margin = -1;
 };
 
 // 迟到的一帧怪哪一段
@@ -49,6 +52,11 @@ struct SlideReport {
     bool real = false;         // 真的按上屏的时刻算的；假 = 手机不说，按交给手机的时刻算
     int want = 0, got = 0, miss = 0, drop = 0, same = 0, crowd = 0, late = 0;
     int idle = 0, pause = 0, unknown = 0, cut = 0;
+    // 另一种数法：两次上屏之间有不知道上没上屏的，不是整段扔掉，而是按隔了几个周期算。不知道的最多顶掉这么多次，还空着的才算少了；
+    // 周期里放不下的，一定是没上屏就被盖住了（cover）
+    int want2 = 0, miss2 = 0, cover = 0;
+    bool lates = false;               // 下面两个有没有：画完比「赶上上一帧以后那一次刷新」的期限晚多少毫秒，负的是提前
+    double late50 = 0, late90 = 0;
     int64_t pauseMax = 0;             // 毫秒
     double p50 = 0, p90 = 0, p99 = 0, max = 0;  // 毫秒
     int why[kWhys] = {};
@@ -171,7 +179,7 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
 
     if (!(s.quiet < 100 * kMs || (beforeMove && s.first - beforeMove < 100 * kMs))) r.firstMs = ms(at(v[on[0]]) - s.first);
 
-    std::vector<int64_t> gaps;
+    std::vector<int64_t> gaps, behind;
     int64_t total = 0;  // 该一直动着的时间，分成 runs 段
     int runs = 1;
     std::vector<SlideReport::Bad> bad;
@@ -180,10 +188,10 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
         const One &a = v[on[k - 1]], &b = v[on[k]];
         const int64_t ta = at(a), tb = at(b), gap = tb - ta;
         const int64_t ca = a.f.arrive ? a.f.arrive : a.f.start, cb = b.f.arrive ? b.f.arrive : b.f.start;
-        if (between(unknownAt, on[k - 1], on[k]) >= 0) {  // 中间有一帧不知道上没上屏
-            runs++;
-            continue;
-        }
+        const int hidden = (int)(std::lower_bound(unknownAt.begin(), unknownAt.end(), on[k]) -
+                                 std::upper_bound(unknownAt.begin(), unknownAt.end(), on[k - 1]));  // 中间有几帧不知道上没上屏
+        if (hidden) runs++;
+        const int64_t turns = (gap + tol) / P + ((gap + tol) % P * 2 >= P);
         const int64_t up = s.up ? s.up : INT64_MAX;
         // 手指按着没动：本来就不该有新的一帧
         if (ca < up && cb - ca > still) {
@@ -192,17 +200,23 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
             for (auto it = std::upper_bound(moves.begin(), moves.end(), ca); it != moves.end() && *it < to; ++it)
                 quiet = std::max(quiet, *it - from), from = *it;
             if (std::max(quiet, to - from) >= still) {
-                r.idle++, runs++;
+                if (!hidden) r.idle++, runs++;
                 continue;
             }
         }
         // 松手以后停了好一会儿又动：多半是滑完了（滚动条淡出之类），也可能是卡住，分不清，单独数
         if (cb > up && gap >= 250 * kMs) {
-            r.pause++, runs++, r.pauseMax = std::max(r.pauseMax, gap / kMs);
+            if (!hidden) r.pause++, runs++, r.pauseMax = std::max(r.pauseMax, gap / kMs);
+            continue;
+        }
+        const int spare = (int)std::max<int64_t>(turns, 1) - 1;  // 中间空着几次刷新
+        r.miss2 += std::max(0, spare - hidden), r.cover += std::max(0, hidden - spare);
+        if (hidden) {
+            r.want2 += spare;
             continue;
         }
         gaps.push_back(gap);
-        const int64_t turns = (gap + tol) / P + ((gap + tol) % P * 2 >= P);
+        if (r.real) behind.push_back(ready(b) - (ta + P - L));
         total += gap;
         if (gap < P / 2 + tol) r.crowd++;
         if (turns < 2) continue;
@@ -242,6 +256,11 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
                        r.real ? ms(b.f.present - ready(b)) : -1, why});
     }
     r.want = runs + (int)((total + P / 2) / P);
+    r.want2 += r.want;
+    if (!behind.empty()) {
+        std::sort(behind.begin(), behind.end());
+        r.lates = true, r.late50 = ms(behind[(behind.size() + 1) / 2 - 1]), r.late90 = ms(behind[(behind.size() * 9 + 9) / 10 - 1]);
+    }
     std::sort(gaps.begin(), gaps.end());
     if (!gaps.empty()) {
         auto pct = [&](int p) { return ms(gaps[std::min(gaps.size() - 1, (gaps.size() * p + 99) / 100 - 1)]); };
@@ -253,14 +272,18 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
     return r;
 }
 
-// 一次滑动一行，App 的 SlideLog.java 认它：改键名两边一起改
+// 一次滑动一行，App 的 SlideLog.java 认它：改键名两边一起改。
+// v=2（v174）：late 从「迟到的几次」改成「画完比期限晚多少毫秒：中位,九成」，原来那个数改叫 lates；多了 miss2、want2、cover、pace。
+// 别的字段算法没动，前后版本能比
 inline std::string slideLine(int n, const Slide& s, const SlideReport& r) {
-    char b[400];
+    char b[600], late[40] = "-";
+    if (r.lates) snprintf(late, sizeof late, "%.1f,%.1f", r.late50, r.late90);
     snprintf(b, sizeof b,
-             "n=%d ms=%lld hold=%lld real=%d want=%d got=%d miss=%d drop=%d same=%d crowd=%d idle=%d pause=%d:%lld unk=%d cut=%d late=%d "
+             "v=2 n=%d ms=%lld hold=%lld real=%d want=%d got=%d miss=%d drop=%d same=%d crowd=%d idle=%d pause=%d:%lld unk=%d cut=%d lates=%d "
+             "miss2=%d want2=%d cover=%d late=%s pace=%s,%d,%d "
              "gap=%.1f/%.1f/%.1f/%.1f first=%.0f come=%.1f see=%d%d hz=%d/%d/%d/%d part=%.1f/%.1f,%.1f/%.1f,%.1f/%.1f why=",
              n, (long long)r.ms, (long long)r.hold, r.real, r.want, r.got, r.miss, r.drop, r.same, r.crowd, r.idle, r.pause,
-             (long long)r.pauseMax, r.unknown, r.cut, r.late, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
+             (long long)r.pauseMax, r.unknown, r.cut, r.late, r.miss2, r.want2, r.cover, late, s.locked ? "locked" : "free", s.phase, s.margin, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
              (s.phone0 + 500) / 1000, (s.phone1 + 500) / 1000, s.timer, r.part[0].p50, r.part[0].p90, r.part[1].p50, r.part[1].p90, r.part[2].p50,
              r.part[2].p90);
     std::string o = b;
@@ -281,6 +304,7 @@ class SlideLog {
   public:
     static constexpr int64_t kAfter = 1000000000;   // 松手后再记多久
     static constexpr int64_t kSettle = 300000000;   // 记完再等这么久才算账：上屏的时刻要过几帧手机才说
+    static constexpr int64_t kPaced = 5000000000;   // 这么久没说手机的 vsync，客户机就用自己的定时器了
     static constexpr int kFar = 650;                // 走了屏幕的 2% 才算滑动，不然是点
     static constexpr uint32_t kFrames = 2048, kMoves = 4096, kSlides = 32, kComes = 8;
 
@@ -294,6 +318,13 @@ class SlideLog {
         else if (mSlide && phoneMilliHz > 0 && slide().phone1 != phoneMilliHz) slide().phone1 = phoneMilliHz;
     }
     void timer(int hz) { mTimer = hz; }
+    // 手机的 vsync 告诉客户机了，大约一秒一次（vsyncpace.h，纳秒）。margin 小于 0 = 这一秒没量到
+    void pace(int64_t now, int64_t phase, int64_t margin) {
+        std::lock_guard<std::mutex> lock(mLock);
+        mPaceAt = now, mPhase = (int)(phase / 1000);
+        if (margin >= 0) mMargin = (int)(margin / 1000);
+        if (mSlide && recording(now)) paced();
+    }
 
     // 新的虚拟机连上了
     void reset() {
@@ -302,6 +333,7 @@ class SlideLog {
         mComeR = mComeW = 0;
         mFlush = mLastCome = 0;
         mSlot = mKey = 0, mTimer = 60;
+        mPaceAt = 0, mPhase = 0, mMargin = -1;
     }
 
     // 送进虚拟机的一个触摸事件（evdev 的三个数）。at = 这一帧手指真正动的时刻
@@ -421,6 +453,7 @@ class SlideLog {
         mSlide = false, mOpen = false;
         mUntil = 0;
     }
+    void paced() { slide().locked = true, slide().phase = mPhase, slide().margin = mMargin; }
     void down(int64_t at) {
         if (mSlide && !slide().up) return;
         if (mSlide && slide().end > at) slide().end = at;  // 上一次还没滑完又按下了
@@ -431,6 +464,7 @@ class SlideLog {
         s.down = at;
         s.quiet = mLastCome ? at - mLastCome : INT64_MAX;
         s.phone0 = s.phone1 = mPhone, s.guest = mGuest, s.timer = mTimer;
+        if (mPaceAt && at - mPaceAt < kPaced) paced();
         mUntil = INT64_MAX;
     }
     // 从最新的往前取，到 stop 说停为止。一次只拿一小会儿锁，渲染线程等不了多久
@@ -458,6 +492,8 @@ class SlideLog {
     int mPos[10][2] = {}, mFrom[10][2] = {};
     bool mFresh[10] = {};
     int64_t mFlush = 0, mLastCome = 0;
+    int64_t mPaceAt = 0;
+    int mPhase = 0, mMargin = -1;
     Come mCome[kComes] = {};
     uint32_t mComeR = 0, mComeW = 0, mFrames = 0, mMoves_ = 0, mSlides = 0, mRead = 0;
     SlideFrame mFrame[kFrames];

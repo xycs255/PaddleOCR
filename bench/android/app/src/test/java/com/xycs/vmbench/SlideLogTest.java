@@ -13,8 +13,12 @@ import org.junit.Test;
 /** 渲染器的一行 → 诊断摘要的「滑动」一节、滑动测试的表 */
 public class SlideLogTest {
   /** 和 android/gfx/test/slidelog_test.cpp 的 line() 是同一行：改格式两边一起改 */
-  static final String LINE = "n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 late=1 "
+  static final String LINE = "v=2 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
+      + "miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 "
       + "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
+
+  /** 同一次滑动，v173 以前的写法 */
+  static final String OLD = LINE.replace("v=2 ", "").replace("lates=1 miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 ", "late=1 ");
 
   static String line(int n, int want, int miss, String why, double max) {
     int late = 0;
@@ -44,6 +48,31 @@ public class SlideLogTest {
     assertTrue(t, t.contains("该有 60 帧，上屏 60，少了 2，手机丢 0；间隔超过 1.5 帧 1 次（显卡 1），挤在一起（不到半帧）3 次；手指动到画面动 25 ms"));
     assertTrue(t, t.contains("3) 1 秒 60/60｜16.7 16.7 41.7 41.7｜显卡 1｜虚拟机 60，手机屏幕 120，渲染器定时 60 Hz"));
     assertTrue(t, t.contains(" 341：41.7｜16.7 0.2 1 0.5 33 3.3｜显卡"));
+  }
+
+  /** v174 起多了几样，late 换了意思；老的行照样认，别的数一个不变 */
+  @Test public void oldAndNewLines() {
+    SlideLog.Slide a = SlideLog.parse(OLD), b = SlideLog.parse(LINE);
+    assertEquals(1, a.late);
+    assertEquals(1, b.late);
+    assertEquals(-1, a.miss2);
+    assertEquals(-1, a.want2);
+    assertTrue(Double.isNaN(a.lateMid) && !a.locked && a.marginUs == -1);
+    assertTrue(b.miss2 == 2 && b.want2 == 60 && b.cover == 0 && b.locked && b.phaseUs == -1500 && b.marginUs == 2900 && b.lateMid == 0 && b.lateP90 == 0);
+    SlideLog x = new SlideLog(), y = new SlideLog();
+    x.add(OLD);
+    y.add(LINE);
+    assertEquals("", x.timing());
+    assertEquals(x.lines(), y.lines().stream().filter(s -> !s.equals(y.timing())).collect(java.util.stream.Collectors.toList()));
+    y.add(LINE.replace("miss2=2", "miss2=0").replace("cover=0 late=0.0,0.0", "cover=3 late=-4.2,1.5").replace("pace=locked,-1500,2900", "pace=free,0,-1"));
+    y.add(LINE.replace("late=0.0,0.0", "late=-6.0,0.4").replace("-1500,2900", "1200,-1"));
+    y.add(OLD);
+    assertTrue(text(y), text(y).contains("\n画完比期限晚（中位/九成，负的是提前）-4.2/0.4 毫秒；说不清的帧按时刻补上再数：该有 180，至少少 4，被盖住 3；跟着手机的 vsync 2/3 次（最近挪 1.2 毫秒，余量没量到）\n"));
+    SlideLog z = new SlideLog();
+    z.add(LINE.replace("late=0.0,0.0", "late=-").replace("pace=locked,-1500,2900", "pace=free,0,-1"));
+    assertTrue(z.timing(), z.timing().equals("说不清的帧按时刻补上再数：该有 60，至少少 2，被盖住 0；跟着手机的 vsync 0/1 次"));
+    for (String bad : new String[] {"late=0.0 ", "late=x,1 ", "late= "}) assertNull(bad, SlideLog.parse(LINE.replace("late=0.0,0.0 ", bad)));
+    assertNull(SlideLog.parse(LINE.replace("pace=locked,-1500,2900 ", "pace=locked ")));
   }
 
   /** 渲染器画一帧的三份：新的行里有，老的没有，两种都认 */
@@ -157,7 +186,8 @@ public class SlideLogTest {
     SlideLog l = new SlideLog();
     for (int i = 1; i <= 500; i++)
       l.add(line(i, 1180, i == 77 ? 1100 : 400, "app:120,comp:101,guest:33,queue:102,draw:103,gpu:104,window:105,phone:106,drop:107,beat:108", 1234.5)
-          .replace("hz=60/120", "hz=" + (60 + i % 2) + "/120"));  // 每一行都要写刷新率
+          .replace("hz=60/120", "hz=" + (60 + i % 2) + "/120")
+          .replace("n=" + i + " ", "v=2 n=" + i + " ").replace("late=", "lates=").replace(" gap=", " miss2=400 want2=1180 cover=300 late=-123.4,-123.4 pace=locked,-12345,12345 gap="));  // 每一行都要写刷新率
     List<String> o = l.lines();
     int n = 0;
     for (String s : o) n += s.length() + 1;

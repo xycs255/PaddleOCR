@@ -3,6 +3,7 @@ package com.xycs.vmbench;
 import android.content.SharedPreferences;
 import android.os.SystemClock;
 import android.view.Display;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -11,6 +12,7 @@ import java.util.Locale;
 /**
  * 开发者选项「滑动测试」（docs/refresh-rate.md §7）：用户在虚拟机里翻到一个长列表，点开始，App 自己照同一套动作上下滑 20 秒，
  * 渲染器逐帧记时刻，出一张表。每次动作一模一样，改一个设置前后各测一次就能比。结果留最近两次。
+ * 「比一比」（{@link SlideCompare}）：同一次开机里把一个设置来回换，滑四段，做完、没做完都换回原来的值，不改默认的。
  */
 public final class SlideTest {
   public static final String TITLE = "滑动测试";
@@ -111,6 +113,85 @@ public final class SlideTest {
   /** 每做完一次加一 */
   public volatile int seq;
 
+  /** 比一比：要比的那一项，null = 平常的滑动测试；第几段，0 = 还没开始 */
+  private volatile SlideCompare.Item item;
+  public volatile int part;
+  /** 上一次比的，接着加轮数用；只在内存里 */
+  private volatile SlideCompare vs;
+  /** 值换过了，还没换回去 */
+  private volatile boolean swapped;
+
+  /** 没换回去的：真正的原值、哪一次开机的。留在那里的是我们换上去的，下次比不能当成原来的 */
+  private static final class Owed {
+    final int orig;
+    final Object boot;
+
+    Owed(int orig, Object boot) {
+      this.orig = orig;
+      this.boot = boot;
+    }
+  }
+
+  private final java.util.Map<SlideCompare.Item, Owed> owed = new java.util.concurrent.ConcurrentHashMap<>();
+  private final Object gate = new Object();
+
+  /** 看、换一个值。测试里换成假的 */
+  interface Knobs {
+    int read(SlideCompare.Item i) throws IOException;
+
+    /** 换掉，再读一次；返回读回来的 */
+    int write(SlideCompare.Item i, int v) throws IOException;
+
+    /** 现在的计数，一段前后各问一次，{@link SlideCompare#unused} 看这一段里真的用上了没有；不用看的是空串 */
+    String counts(SlideCompare.Item i) throws IOException;
+  }
+
+  volatile Knobs knobs = new Knobs() {
+    @Override
+    public int read(SlideCompare.Item i) throws IOException {
+      return i.path == null ? tune(i, -1) : number(i, e.guest.run(i.readScript(), 15_000));
+    }
+
+    @Override
+    public int write(SlideCompare.Item i, int v) throws IOException {
+      if (i.path == null) {
+        tune(i, v);
+        return tune(i, -1);
+      }
+      final GuestShell.Res r = e.guest.run(i.writeScript(v), 15_000);
+      final int now = number(i, r);
+      if (now != v && !r.errText().isEmpty()) throw new IOException("写不了：" + oneLine(r.errText()));
+      return now;
+    }
+
+    @Override
+    public String counts(SlideCompare.Item i) throws IOException {
+      if (i == SlideCompare.PICK) return VmGfx.vmbufStats();
+      return i == SlideCompare.PIN ? e.guest.run(SlideCompare.PIN_COUNTS, 15_000).outText() : "";
+    }
+
+    private int tune(SlideCompare.Item i, int v) throws IOException {
+      int was = VmGfx.tune(i.key, v);
+      if (was < 0) throw new IOException("渲染器不收");
+      return was;
+    }
+  };
+
+  private static String oneLine(String s) {
+    return LogDigest.cut(s.replaceAll("\\s+", " "), 160);
+  }
+
+  /** 虚拟机里读出来的数。没有这个文件和不让读是两回事，后一种照抄它的话 */
+  static int number(SlideCompare.Item i, GuestShell.Res r) throws IOException {
+    String[] l = r.outText().split("\\s+");
+    try {
+      return Integer.parseInt(l[l.length - 1]);
+    } catch (NumberFormatException x) {
+      final String err = r.errText();
+      throw new IOException(err.isEmpty() || err.contains("No such file") ? i.ask : "读不了：" + oneLine(err));
+    }
+  }
+
   SlideTest(VmEngine e) {
     this.e = e;
   }
@@ -123,10 +204,48 @@ public final class SlideTest {
     return state == RUN;
   }
 
+  /** 要比的那一项；null = 平常的滑动测试 */
+  SlideCompare.Item comparing() {
+    return item;
+  }
+
+  /** 这一项现在比不了的原因；null = 可以。内核里有没有要开始了才知道 */
+  String cannot(SlideCompare.Item i) {
+    if (i == SlideCompare.PICK && !VmGfx.direct) return "要先打开开发者选项「直接送手机的合成器」，再重开 App";
+    if (i.path == null && VmGfx.tune(i.key, -1) < 0) return "现在用的渲染器不认这一项";
+    if (i == SlideCompare.PIN && e.bootSlide.startsWith("安全模式")) return "这次是用安全模式开的，它只在快速模式里有用";
+    if (i == SlideCompare.MARGIN && e.bootSlide.contains("跟着手机的屏幕刷新 关")) return "要先打开开发者选项「" + PhoneVsync.TITLE + "」，下次开机才有用";
+    return null;
+  }
+
+  /** 能不能在上次的结果上再加一轮 */
+  boolean canMore(SlideCompare.Item i) {
+    SlideCompare v = vs;
+    return v != null && v.item == i && v.boot != null && v.boot == e.thisBoot() && v.rounds < SlideCompare.ROUNDS;
+  }
+
+  /** 正在比（到换回去为止）：App 自己到点要做的事都等它 */
+  boolean comparingNow() {
+    final int s = state;
+    return swapped || item != null && s != IDLE && s != READY;
+  }
+
+  /** 到桌面这么久以后才能比：那一阵漏帧一直在变少，旧、新、新、旧的次序抵不掉，会偏向说新的更顺 */
+  static final long CALM_MS = 180_000;
+
+  /** 「比一比」现在不能开始的原因；null = 可以。某一项自己的原因看 {@link #cannot(SlideCompare.Item)} */
+  public String cannotCompare() {
+    final String no = cannot();
+    if (no != null) return no;
+    final long left = CALM_MS - e.deskFor();
+    return left <= 0 ? null : "刚到桌面，系统还在忙，越往后越顺，这时比不准。再等 " + (left + 999) / 1000 + " 秒";
+  }
+
   /** 现在不能测的原因；null = 可以 */
   public String cannot() {
     if (!e.booted()) return "先开机，等安卓启动完成";
     if (e.shuttingDown) return "虚拟机正在关机";
+    if (swapped && (state == IDLE || state == READY)) return "正在把上次比的设置换回去，几秒就好";
     if (e.trialOn(e.current)) return "正在自己试，试完才能进画面";
     if (!VmGfx.canSlides()) return "现在用的渲染器太旧，不会逐帧记录：把 App 从后台划掉再打开";
     if (e.smoothBusy) return "正在测流畅度，等它结束";
@@ -136,6 +255,13 @@ public final class SlideTest {
 
   /** 要去画面里了：下面会有一条「开始」 */
   public void ready() {
+    ready(null);
+  }
+
+  /** i = 比一比的那一项；null = 平常的滑动测试 */
+  void ready(SlideCompare.Item i) {
+    item = i;
+    part = 0;
     why = null;
     state = READY;
     e.changed();
@@ -148,12 +274,24 @@ public final class SlideTest {
     collecting = false;
     why = because;
     state = IDLE;
+    synchronized (gate) {  // 正等着的马上醒：比一比要快点把值换回去
+      gate.notifyAll();
+    }
     e.changed();
+  }
+
+  /** 等一会儿；false = 这中间不测了 */
+  private boolean nap(long ms, int me) throws InterruptedException {
+    final long end = System.nanoTime() + ms * 1_000_000;
+    synchronized (gate) {
+      for (long left; run == me && (left = end - System.nanoTime()) > 0;) gate.wait(left / 1_000_000, (int) (left % 1_000_000));
+    }
+    return run == me;
   }
 
   /** 真的手指碰到了画面：和自动滑动混在一起，这次不算 */
   void touched() {
-    if (state == RUN) cancel("手指碰到了屏幕，这次不算。再测一次，滑的时候别碰");
+    if (state == RUN || part > 1 && state != IDLE) cancel("手指碰到了屏幕，这次不算。再测一次，滑的时候别碰");
   }
 
   void got(String line) {
@@ -163,10 +301,12 @@ public final class SlideTest {
   /** 从画面里点的「开始」 */
   public void start(Display d) {
     if (state != READY) return;
-    String no = cannot();
+    final SlideCompare.Item i = item;
+    String no = i == null ? cannot() : cannotCompare();
     if (no == null && e.rotation.landscape()) no = "横屏时测不了：先切回竖屏";
     if (no == null && VmRecorder.active()) no = "正在录屏，会拖慢画面：停了再测";
     if (no == null && !VmGfx.hasSurface()) no = "画面没显示着";
+    if (no == null && i != null) no = cannot(i);
     if (no != null) {
       e.toast(no);
       return;
@@ -174,7 +314,10 @@ public final class SlideTest {
     final int me = ++run;
     left = COUNT_SEC;
     state = COUNT;
-    Thread t = new Thread(() -> work(me, d), "slide-test");
+    Thread t = new Thread(() -> {
+      if (i == null) work(me, d);
+      else compareRun(me, d, i);
+    }, "slide-test");
     t.setDaemon(true);
     t.setPriority(Thread.MAX_PRIORITY);
     t.start();
@@ -182,32 +325,54 @@ public final class SlideTest {
   }
 
   private void work(int me, Display d) {
-    boolean down = false;
     try {
       e.sf.now();  // 漏帧的数：倒数时记一次，做完再记一次，差就是这 20 秒的
-      for (int i = COUNT_SEC; i > 0; i--) {
-        left = i;
-        e.changed();
-        Thread.sleep(pace(1000));
-        if (run != me) return;
-      }
+      if (!count(me)) return;
+      List<String> raw = swipes(me, d);
+      if (raw != null) finish(raw);
+    } catch (InterruptedException ignored) {
+      cancel("被打断了");
+    }
+  }
+
+  private boolean count(int me) throws InterruptedException {
+    for (int i = COUNT_SEC; i > 0; i--) {
+      left = i;
+      e.changed();
+      if (!nap(pace(1000), me)) return false;
+    }
+    return true;
+  }
+
+  /** 和 SystemClock.uptimeMillis() 是同一个钟；单测里那个不走 */
+  private static long now() {
+    return System.nanoTime() / 1_000_000;
+  }
+
+  /** 把那八下滑一遍，返回渲染器给的行；null = 没做完，原因已经写在 {@link #why} 里 */
+  private List<String> swipes(int me, Display d) throws InterruptedException {
+    boolean down = false;
+    try {
       SlideWatch.drain(e);  // 以前滑的不算进来
       lines.clear();
       collecting = true;
       left = SECS;
       state = RUN;
       e.changed();
-      final long t0 = SystemClock.uptimeMillis();
+      final long t0 = now();
       for (Step s : plan()) {
-        final long wait = t0 + pace(s.at) - SystemClock.uptimeMillis();
-        if (wait > 0) Thread.sleep(wait);
-        if (run != me) return;
+        final long wait = t0 + pace(s.at) - now();
+        if (!nap(wait, me)) return null;
         // 晚了的移动不补：真手指也不会把几个点叠在一起
         if (s.phase == 1 && wait < -STEP_MS) continue;
         if (s.phase == 0) {
           if (!VmGfx.hasSurface()) {
             cancel("画面切走了，这次不算");
-            return;
+            return null;
+          }
+          if (!e.booted()) {
+            cancel("虚拟机关了");
+            return null;
           }
           left = SECS - s.at / 1000;
           SlideWatch.down(e, d, true);
@@ -218,16 +383,153 @@ public final class SlideTest {
       }
       state = END;
       e.changed();
-      Thread.sleep(pace(SlideWatch.SETTLE_MS + 200));
-      if (run != me) return;
+      if (!nap(pace(SlideWatch.SETTLE_MS + 200), me)) return null;
       SlideWatch.drain(e);
-      finish(new ArrayList<>(lines));
-    } catch (InterruptedException ignored) {
-      cancel("被打断了");
+      return new ArrayList<>(lines);
     } finally {
       if (down) VmScreen.synthTouch(2, 0.5f, 0.5f);
       if (run == me) collecting = false;
     }
+  }
+
+  // ---- 比一比 ----
+
+  private static final java.util.regex.Pattern STUCK = java.util.regex.Pattern.compile("present_stuck=(\\d+) present_stuck_ms=(\\d+)");
+
+  /** 送显等了几次缓冲、一共几毫秒，从虚拟机连上起；拿不到是 null */
+  static long[] stuck(String stats) {
+    java.util.regex.Matcher m = STUCK.matcher(stats);
+    return VmGfx.direct && m.find() ? new long[] {Long.parseLong(m.group(1)), Long.parseLong(m.group(2))} : null;
+  }
+
+  /** 这一项比不下去了：停下，也写进日志 */
+  private void giveUp(String say) {
+    cancel(say);
+    e.logOnly(SlideCompare.PREFIX + say);
+  }
+
+  /** 旧、新、新、旧各一段。不管怎么结束都换回开始以前的值，换回去了才说做完 */
+  private void compareRun(int me, Display d, SlideCompare.Item i) {
+    final Object boot = e.thisBoot();
+    final Owed was = owed.get(i), debt = was != null && (i.path == null || was.boot == boot) ? was : null;
+    final SlideCompare more = canMore(i) ? vs : null;
+    final List<SlideCompare.Swipe> got = new ArrayList<>();
+    long[] wait = more == null ? new long[4] : more.stuck == null ? null : more.stuck.clone();
+    int orig = -1;
+    boolean done = false;
+    try {
+      try {
+        orig = knobs.read(i);
+      } catch (IOException x) {
+        giveUp("这台换不了「" + i.title + "」：" + x.getMessage());
+        return;
+      }
+      if (debt != null) orig = debt.orig;
+      for (int k = 0; k < SlideCompare.ORDER.length; k++) {
+        final boolean neu = SlideCompare.ORDER[k];
+        final int v = i.value[neu ? 1 : 0];
+        if (run != me) return;
+        part = k + 1;
+        left = COUNT_SEC;
+        state = COUNT;
+        e.changed();
+        swapped = true;
+        final int now;
+        try {
+          now = knobs.write(i, v);
+        } catch (IOException x) {
+          giveUp("这台换不了「" + i.title + "」：" + x.getMessage());
+          return;
+        }
+        if (now != v) {
+          giveUp("这台换不了「" + i.title + "」：写进去 " + v + "，读回来还是 " + now);
+          return;
+        }
+        e.logOnly(SlideCompare.PREFIX + i.title + "，第 " + part + " 段，共 " + SlideCompare.ORDER.length + " 段，换成 " + i.key + "=" + v);
+        if (!count(me)) return;
+        final String c0 = counts(i);
+        final long[] w0 = stuck(VmGfx.vmbufStats());
+        final List<String> raw = swipes(me, d);
+        if (raw == null) return;
+        final long[] w1 = stuck(VmGfx.vmbufStats());
+        final List<SlideCompare.Swipe> x = SlideCompare.segment(raw, neu);
+        if (x == null) {
+          cancel("画面没有跟着滑：先翻到一个能上下滑的长列表再测");
+          return;
+        }
+        final String unused = SlideCompare.unused(i, v, c0, counts(i));
+        if (unused != null) {  // 数写得进、读得回，也可能根本没起作用：那样比出来的「看不出差别」是假的
+          if (run == me) giveUp("「" + i.title + "」这次比不了：" + unused);
+          return;
+        }
+        got.addAll(x);
+        if (w0 == null || w1 == null || w1[0] < w0[0]) wait = null;
+        if (wait != null) for (int j = 0; j < 2; j++) wait[(neu ? 2 : 0) + j] += w1[j] - w0[j];
+      }
+      done = true;
+    } catch (InterruptedException x) {
+      cancel("被打断了");
+    } catch (RuntimeException x) {
+      cancel("出错了：" + x);
+    } finally {
+      final boolean had = swapped;
+      final String bad = had ? back(i, orig, boot) : "";
+      if (!bad.isEmpty()) owed.put(i, new Owed(orig, boot));
+      else if (had) owed.remove(i);
+      if (!bad.isEmpty()) e.note(SlideCompare.PREFIX + bad);
+      if (done && run == me) {
+        final SlideCompare r = more != null ? more : new SlideCompare(i, boot);
+        r.all.addAll(got);
+        r.rounds++;
+        r.stuck = wait;
+        r.orig = orig;
+        r.left = bad;
+        vs = r;
+        e.store.prefs().edit().putString(SAVED_VS, System.currentTimeMillis() + "\n" + r.text("App " + e.version() + "。" + settings())).apply();
+        e.note(r.line());
+        seq++;
+        why = null;
+        state = IDLE;
+      } else if (!bad.isEmpty()) {
+        why = (why == null ? "" : why + "。") + bad;
+      } else if (had && debt != null) {
+        why = (why == null ? "" : why + "。") + "上次没换回去的，这次换回 " + orig + " 了";
+      }
+      swapped = false;
+      e.changed();
+    }
+  }
+
+  /** 换回开始以前的值；空的 = 换好了，或者虚拟机已经关了、不用换。渲染器的改的是这个进程，虚拟机关了也要换 */
+  private String back(SlideCompare.Item i, int orig, Object boot) {
+    String how = "";
+    for (int n = 0; n < 2; n++) {
+      if (i.path != null && (!e.booted() || e.thisBoot() != boot)) return "";
+      try {
+        final int now = knobs.write(i, orig);
+        if (now == orig) return "";
+        how = "现在是 " + now;
+      } catch (IOException | RuntimeException x) {
+        how = "" + x.getMessage();
+      }
+    }
+    if (i.path != null && (!e.booted() || e.thisBoot() != boot || e.shuttingDown)) return "";
+    return "「" + i.title + "」没有换回原来的 " + orig + "（" + how + "），" + (i.path == null ? "重开 App" : "虚拟机关机再开") + "就好";
+  }
+
+  private String counts(SlideCompare.Item i) {
+    try {
+      return knobs.counts(i);
+    } catch (IOException x) {
+      return "";
+    }
+  }
+
+  private static final String SAVED_VS = "slideVs";
+
+  /** 上一次比出来的 */
+  SlideCompare.Shown compared() {
+    return SlideCompare.Shown.load(e.store.prefs().getString(SAVED_VS, null));
   }
 
   /** 单测里不真的等 */

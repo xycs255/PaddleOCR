@@ -83,7 +83,7 @@ private fun RootStatus(c: VmConfig, f: RootFacts) {
     patched != null -> Triple("已安装", true, "开机就加载 ${VmStore.rootName(patched)}")
     else -> Triple("没装", false, "init_boot 是原版，不加载 KernelSU")
   }
-  val manager = if (!booted) "开机后才能查" else if (e.ksuManager != null) "已装" else "没装"
+  val manager = if (!booted) "开机后才能查" else if (e.ksuManager != null) "已装" else if (e.ksuManagerLate) "检测中" else "没装"
   val kernel = kernelShort() ?: "—"
   Column {
     Row(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(Dim.IconGap)) {
@@ -126,7 +126,7 @@ private fun ManagerHint(c: VmConfig, fam: Int) {
     return
   }
   if (!(e.isRunning(c) && e.booted())) return
-  if (e.ksuLoaded == true && e.ksuManager == null)
+  if (e.ksuLoaded == true && e.ksuManager == null && !e.ksuManagerLate)
     Callout(
       "虚拟机里还没装管理器：先在你的手机上下载管理器的 APK，再用「装应用」装进去",
       Tone.Neutral, Ic.Info, CalloutStyle.Box, action = "装应用" to { importApk() }, modifier = Modifier.padding(top = 12.dp),

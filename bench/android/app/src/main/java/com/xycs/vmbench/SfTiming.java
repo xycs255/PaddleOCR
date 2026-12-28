@@ -63,10 +63,10 @@ final class SfTiming {
       if (now.app[1] >= 0) b.append("，早 ").append(now.app[1]).append("/").append(now.sf[1]);
       if (now.app[2] >= 0) b.append("，GL 早 ").append(now.app[2]).append("/").append(now.sf[2]);
     }
-    b.append("；漏帧 总 ").append(n(now.miss[0])).append("、HWC ").append(n(now.miss[1])).append("、GPU ").append(n(now.miss[2]));
+    b.append("；系统记的漏帧 总 ").append(n(now.miss[0])).append("、HWC ").append(n(now.miss[1])).append("、GPU 没赶上 ").append(n(now.miss[2]));
     if (old == null) return b.append("（第一次问，从它启动算起）").toString();
     for (int i = 0; i < 3; i++) if (now.miss[i] >= 0 && now.miss[i] < old.miss[i]) return b.append("（比上次少：它重启过）").toString();
-    b.append("；").append(sec).append(" 秒里滑了 ").append(slides).append(" 下，多了 总 ").append(more(now, old, 0)).append("、HWC ").append(more(now, old, 1)).append("、GPU ").append(more(now, old, 2));
+    b.append("；").append(sec).append(" 秒里滑了 ").append(slides).append(" 下，多了 总 ").append(more(now, old, 0)).append("、HWC ").append(more(now, old, 1)).append("、GPU 没赶上 ").append(more(now, old, 2));
     return b.toString();
   }
 
@@ -78,10 +78,13 @@ final class SfTiming {
     return a.miss[i] < 0 || b.miss[i] < 0 ? "?" : Long.toString(a.miss[i] - b.miss[i]);
   }
 
+  /** Flyme 转发时数到上千，真的漏帧和直通的原版差不多：它说的是到点时上一帧的栅栏响没响，不是显卡快慢 */
+  private static final String MISS_NOTE = "（「GPU 没赶上」是系统自己记的，不等于手机的显卡慢；GPU 直通时一直是 0。卡不卡看「滑动」那一节）";
+
   /** 摘要里的一段：vinit 怎么说、最近一次问到的 */
   static String section(String vinit, String last) {
     if (vinit == null && last == null) return "";
-    return "==合成服务的时长==\n" + (vinit == null ? "没有另外设（用系统自己的）" : GpuPass.clean(vinit)) + "\n" + (last == null ? "还没滑过，没问" : GpuPass.clean(last)) + "\n";
+    return "==合成服务的时长==\n" + (vinit == null ? "没有另外设（用系统自己的）" : GpuPass.clean(vinit)) + "\n" + (last == null ? "还没滑过，没问" : GpuPass.clean(last) + "\n" + MISS_NOTE) + "\n";
   }
 
   /** 滑动测试比设置时用的一句：看最终的命令行，用户自己写的也算 */

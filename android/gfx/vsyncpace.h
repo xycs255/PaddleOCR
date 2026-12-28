@@ -3,6 +3,7 @@
 // App 每秒告诉渲染器一次：手机的一次 vsync、周期、赶上这次 vsync 最晚什么时候要交帧（期限）。客户机的 vsync 只要和手机同一个节奏
 // 就不会慢慢错开，但还差一个相位：客户机从 vsync 到交帧要多久，随手机、随游戏都不一样，猜不准；猜晚了每帧都差一点赶不上，
 // 比不对齐还差。所以量：每交一帧记一次它离下一个期限还有多久（余量），每秒把相位挪一点，让最慢的那一成帧也留 target 这么多。
+// target 可以现场改（aim）：量过以后改的，下一次报时相位就跟着挪那么多，不用一秒 0.2 毫秒地走过去。
 #pragma once
 
 #include <math.h>
@@ -17,7 +18,7 @@ namespace vmgfx {
 
 class VsyncPace {
   public:
-    explicit VsyncPace(int64_t target = 3000000) : mTarget(target) {}
+    explicit VsyncPace(int64_t target = 3000000) : mTarget(target), mAim(target) {}
 
     // 交了一帧，显卡已经画完了
     void posted(int64_t now) {
@@ -56,9 +57,15 @@ class VsyncPace {
         mPeriod = period;
         mDeadline = deadline;
         adjust();
+        if (mSettled) mPhase = wrap(mPhase + mTarget - mAim, mPeriod);
+        mTarget = mAim;
         mPosts.clear();
         return deadline + mPhase;
     }
+
+    // 留多少余量。下一次 tick 才换：那以前交的帧还是照原来的相位来的
+    int64_t target() const { return mAim; }
+    void aim(int64_t target) { mAim = target; }
 
     int64_t phase() const { return mPhase; }
     // 上一次 tick 量到的「最慢那一成帧」的余量；没量到是 -1
@@ -100,7 +107,7 @@ class VsyncPace {
 
     static constexpr int64_t kStep = 200000;  // 每秒最多挪 0.2 毫秒，客户机感觉不到
     static constexpr int64_t kFar = 1500000;
-    const int64_t mTarget;
+    int64_t mTarget, mAim;
     int64_t mPeriod = 0, mDeadline = 0, mPhase = 0, mMargin = -1;
     int64_t mHanded = 0;  // 交出去了、还没画完的那一帧，0 = 没有
     int mSettled = 0, mFar = 0;  // mFar：连着几次差得远，正负是哪一边

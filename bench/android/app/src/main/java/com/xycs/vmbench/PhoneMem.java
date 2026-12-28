@@ -113,10 +113,13 @@ class PhoneMem {
     return b.append("；App ").append(importance == 100 ? "在前台" : importance == 125 ? "在后台，有前台服务" : "重要性 " + importance).toString();
   }
 
+  /** onLowMemory：手机发给所有应用的一句，不是 onTrimMemory 的哪个级别，也没说轮到谁 */
+  static final String LOW = LogDigest.LOW + "，发给所有应用的，不是单说我们）；";
+
   /** onTrimMemory 的级别是什么意思（安卓 14 起只剩 20 和 40） */
   @SuppressWarnings("deprecation")
   static String trim(int level) {
-    String t = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE ? "内存不够，马上轮到杀它"
+    String t = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE ? "在后台、内存很紧，排在很前面"
         : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE ? "内存不够，在后台排到中间了"
         : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ? "已经排进可以清理的后台"
         : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ? LogDigest.HIDDEN

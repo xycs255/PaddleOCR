@@ -1788,6 +1788,59 @@ static void bg_half(void) {
     say("bg cpus=0-%d", n / 2 - 1);
 }
 
+// 一个 init 目录里有没有哪个 rc 碰 top-app 的份额（写它，或者改它的属主、权限，留给开机后的服务写）。注释不算；有就把文件名放进 who
+static int top_share_owned(const char *dir, char *who, size_t sz) {
+    static char rc[256 * 1024];
+    char p[400];
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int hit = 0;
+    for (struct dirent *e; !hit && (e = readdir(d));) {
+        struct stat st;
+        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p || stat(p, &st) < 0 || !S_ISREG(st.st_mode)) continue;
+        if (slurp(p, rc, sizeof rc) <= 0) continue;
+        for (const char *q = rc; !hit && (q = strstr(q, "top-app/cpu.shares")); q++) {
+            const char *l = q;
+            while (l > rc && l[-1] != '\n') l--;
+            hit = l[strspn(l, " \t")] != '#';
+        }
+    }
+    if (hit) snprintf(who, sz, "%s", p + strlen(NEWROOT));
+    closedir(d);
+    return hit;
+}
+
+// 排队等核时，正在用的应用（top-app 组）多分一点：vm.topshare=<份额>，2048–8192，App 的「应用优先用核」带 4096，默认不带。
+// init.rc 建了这些组，都没写份额，全是 1024：正在滑的应用和后台扫描一样排队。只动这一组，别的不碰：Flyme 自己会改 background 的。
+// 原版、厂商系统都走。安卓 10、11 的 init.rc 没有这一组；有哪个 rc 自己管这个文件也不加，免得和它抢。
+// 写在 on boot：组在 on init 里才建。还没在手机上比过，系统服务和画面合成会相对变慢，见 README 的 v174
+static void top_share(void) {
+    static char rc[256 * 1024];
+    char v[16] = "", src[128], who[200], add[100], *end;
+    if (!cmdline_get("vm.topshare", v, sizeof v)) return;
+    long n = strtol(v, &end, 10);
+    if (*end || v[0] < '0' || v[0] > '9' || n < 2048 || n > 8192) { say("top shares skipped（vm.topshare 只收 2048–8192）"); return; }
+    snprintf(src, sizeof src, NEWROOT "%s", init_rc());
+    if (slurp(src, rc, sizeof rc) < 0) { say("top shares skipped（读不了 init.rc）"); return; }
+    if (!rc_has(rc, "on init", "mkdir /dev/cpuctl/top-app")) { say("top shares skipped（init.rc 里没有这一组）"); return; }
+    // 每个分区的 etc/init 和 etc/init/hw，厂商自己的分区（my_product 之类）也在里面
+    DIR *d = opendir(NEWROOT);
+    int hit = 0;
+    for (struct dirent *e; d && !hit && (e = readdir(d));) {
+        char p[300];
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, NEWROOT "/%s/etc/init", e->d_name);
+        hit = top_share_owned(p, who, sizeof who);
+        snprintf(p, sizeof p, NEWROOT "/%s/etc/init/hw", e->d_name);
+        hit = hit || top_share_owned(p, who, sizeof who);
+    }
+    if (d) closedir(d);
+    if (hit) { say("top shares skipped（%s 自己管）", who); return; }
+    int w = snprintf(add, sizeof add, "\non boot\n    write /dev/cpuctl/top-app/cpu.shares %ld\n", n);
+    append_file(init_rc(), "init-top.rc", add, w);
+    say("top shares=%ld", n);
+}
+
 // 分区和 /debug_ramdisk 都挂好以后，把要改的文件换成 tmpfs 里的副本（镜像不改）。离线测试 old-test.sh 直接调它
 static void setup_root(int turnip) {
     static char props[256 * 1024];
@@ -1917,6 +1970,7 @@ static void setup_root(int turnip) {
         swcodec_ui_rc();
     }
     bg_half();
+    top_share();
 }
 
 #include "sel.h"   // SELinux 严格模式 vm.selinux=strict

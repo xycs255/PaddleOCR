@@ -1,5 +1,6 @@
 // 着色器记账（vmshader.h）：真的 vmgfx + gfxstream + Mesa，这里当虚拟机。编、链接、取走二进制、读回来，数要对，画出来的颜色也要对。
-// 由 check-gfx.sh 运行。shader_gl_test [truth]：truth = 打开 GlProgramBinaryLinkStatus（手机上没有开，这里只证明那条路走得通、记账跟着变）。
+// 由 check-gfx.sh 运行。shader_gl_test [off|real|truth]：off = 平时，告诉虚拟机一种程序二进制格式也没有；real = VMGFX_BINFMT=1，照实说；
+// truth = 打开 GlProgramBinaryLinkStatus（手机上没有开，这里只证明那条路走得通、记账跟着变），也照实说。
 // 证明不了的：Adreno 的驱动认不认自己以前的二进制，编一个要多久 —— 只有手机上的那一行能说。
 #include <stdint.h>
 #include <stdio.h>
@@ -115,6 +116,16 @@ struct Gl {  // 客户机里一个画图的线程
         return v;
     }
     uint32_t error() { return call(OP_glGetError, {}); }
+    uint64_t wide(uint32_t what) {
+        tell(OP_glGetInteger64v, {what, 8});
+        uint64_t v;
+        memcpy(&v, vm.wait(gl, 8).data(), 8);
+        return v;
+    }
+    bool flag(uint32_t what) {
+        tell(OP_glGetBooleanv, {what, 1});
+        return vm.wait(gl, 1)[0];
+    }
     uint32_t get(uint32_t program, uint32_t what) { return call(OP_glGetProgramiv, {program, what, 4}); }
     uint32_t shader(uint32_t type, const char* src) {
         const uint32_t s = call(OP_glCreateShader, {type}), n = strlen(src) + 1;  // 连结尾的 0 一起送
@@ -157,7 +168,10 @@ static int num(const std::string& s, const std::string& label) {
 }
 
 int main(int argc, char** argv) {
-    const bool truth = argc > 1 && !strcmp(argv[1], "truth");
+    const std::string mode = argc > 1 ? argv[1] : "off";
+    const bool truth = mode == "truth", hide = mode == "off";
+    unsetenv("VMGFX_BINFMT");
+    if (mode == "real") setenv("VMGFX_BINFMT", "1", 1);
     setenv("VMGFX_FEATURES", truth ? "GlProgramBinaryLinkStatus:enabled" : "", 1);
     char dir[] = "/tmp/vmshaderXXXXXX", tiny[8];
     if (!mkdtemp(dir)) return 1;
@@ -182,6 +196,15 @@ int main(int argc, char** argv) {
         CHECK(a.call(OP_glGetShaderiv, {bad, 0x8B81, 4}) == 0);
         CHECK(num(stats(), "着色器：编") == c0 + 3 && num(stats(), "（没编过") == 1);
 
+        // 有几种程序二进制格式：四种问法都一样，别的数不受影响，不报错。没有的时候问是哪几种，什么也不写
+        const uint32_t n = a.call(OP_glGetIntegerv, {0x87FE, 4});
+        CHECK(hide ? n == 0 : n > 0 && n < 64);
+        CHECK(a.wide(0x87FE) == n && a.call(OP_glGetFloatv, {0x87FE, 4}) == bits((float)n) && a.flag(0x87FE) == (n > 0));
+        CHECK(a.call(OP_glGetIntegerv, {0x0D33, 4}) >= 2048 && a.wide(0x0D33) >= 2048 && a.call(OP_glGetFloatv, {0x0D33, 4}) >= bits(2048.f) && a.flag(0x0D33));
+        CHECK(a.error() == 0);
+        const uint32_t which = a.call(OP_glGetIntegerv, {0x87FF, 4});
+        CHECK(a.error() == 0 && (hide || which));
+
         const uint32_t size = a.get(p, 0x8741);
         CHECK(size > 0 && a.error() == 0);  // 问一次别的：回话用的那块内存里不留着这个长度，下面少写了才看得出来
         a.tell(OP_glGetProgramBinary, {p, size, 4, 4, size});
@@ -189,7 +212,8 @@ int main(int argc, char** argv) {
         uint32_t got, format;
         memcpy(&got, back.data(), 4), memcpy(&format, back.data() + 4, 4);
         const std::string bin = back.substr(8, got);
-        CHECK(got > 0 && got <= size && a.error() == 0);
+        CHECK(got > 0 && got <= size && a.error() == 0);  // 说没有格式，硬要取照样取得到
+        if (!hide) CHECK(which == format);
         fprintf(stderr, "二进制 %u 字节，格式 0x%x\n", got, format);
         CHECK(num(stats(), "取走二进制") == 1);
 
@@ -226,6 +250,7 @@ int main(int argc, char** argv) {
         s = stats();
         CHECK(num(s, "读回") == 3 && num(s, "格式不对") == 1 && num(s, "驱动不认") == 1);
         CHECK(s.find("第 1 个用图形的进程") != std::string::npos && s.find('\n') == std::string::npos);
+        CHECK((s.find("告诉虚拟机没有格式") != std::string::npos) == hide);
         // 长度可以不要（安卓 16 的客户机就不要）
         a.tell(OP_glGetProgramBinary, {p, size, 0, 4, size});
         CHECK(vm->wait(a.gl, 4 + size).substr(4, got) == bin && a.error() == 0);
@@ -254,6 +279,6 @@ int main(int argc, char** argv) {
     CHECK(!last.empty() && all.find("vmgfx: " + last + "\n") != std::string::npos && all.find("vmgfx: " + head + "\n") != std::string::npos);
     vm.reset();
     usleep(200000);
-    fprintf(stderr, "shader_gl_test %s：%d 项通过，%d 项失败\n", truth ? "truth" : "off", gPass, gFail);
+    fprintf(stderr, "shader_gl_test %s：%d 项通过，%d 项失败\n", mode.c_str(), gPass, gFail);
     _exit(gFail ? 1 : 0);
 }

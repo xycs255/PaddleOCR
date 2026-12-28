@@ -403,8 +403,10 @@ public class RomTrialEngineTest {
     assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1"));
     e.shutdown();
     off();
-    e.store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).commit();
+    assertTrue("另外两个渲染器的开关默认开", VmGfx.pickFour && VmGfx.binFmtZero);
+    e.store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).putBoolean("pickFour", false).putBoolean("binFmtZero", false).commit();
     open();
+    assertFalse(VmGfx.pickFour || VmGfx.binFmtZero);
     VmGfx.testEnv = null;
     kernel(UP + "exit 3");
     e.start(c);
@@ -908,7 +910,8 @@ public class RomTrialEngineTest {
   }
 
   private String typed() throws Exception {
-    return new String(Files.readAllBytes(new File(lib, "typed").toPath()), StandardCharsets.UTF_8);
+    File f = new File(lib, "typed");
+    return f.exists() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : "";
   }
 
   private void inUse() throws Exception {
@@ -1011,5 +1014,179 @@ public class RomTrialEngineTest {
       off();
       assertEquals(on, log().contains("自动诊断推后 35 秒"));
     }
+  }
+
+  /**
+   * 原版 + 同址也推：内核早在开机头一秒就说了「cohost: policy all」，v173 以前就是被它清掉的，诊断照样在最忙时跑。
+   * 不急的核对、找 KernelSU 管理器跟着推；内核说的不是 all、关了开关、测试用的开机都不推
+   */
+  @Test public void aStockSystemWaitsToo() throws Exception {
+    c.system = VmConfig.STOCK;
+    c.ident = new Identity();
+    assertNull(c.ident.set(Identity.Field.SERIAL, "ABCDEF123456"));
+    c.save();
+    inUse();
+    String[] how = {"推", "内核说别的", "关了开关", "实验室"};
+    for (String h : how) {
+      boolean on = h.equals(how[0]);
+      e.store.prefs().edit().putInt("runMode", 1).putBoolean(VmEngine.LATE_PREF, !h.equals(how[2])).putBoolean(AppOpens.PREF, false).putInt(SlideWatch.WAIT_PREF, 0).commit();
+      new File(lib, "typed").delete();
+      kernel("echo 'cohost: policy " + (h.equals(how[1]) ? "android" : "all") + ", spawner tid 9'; " + UP + DESK + guest(0));
+      if (h.equals(how[3])) e.startByLab(c);
+      else e.start(c);
+      until(h + "：到桌面", () -> e.booted());
+      if (on) {
+        pass(30_000);
+        until("别的照常", () -> typed().contains("KSU_LOADED"));
+        assertFalse(typed(), typed().contains("==自动诊断==") || typed().contains("KSU_MGR") || typed().contains("/go.sh"));
+        assertTrue("界面不说没装", e.ksuManagerLate);
+        assertFalse(log().contains("手机信息："));
+      } else until(h + "：当场就做", () -> typed().contains("KSU_MGR"));
+      until(h + "：做了", () -> {
+        pass(5000);
+        return typed().contains("==自动诊断==") && typed().contains("KSU_MGR") && !e.ksuManagerLate && log().contains("手机信息：");
+      });
+      e.shutdown();
+      off();
+      assertEquals(h, on, log().contains("自动诊断推后 35 秒"));
+    }
+  }
+
+  /** 点开应用的账：到桌面以后加一批，满了又有人碰才再加，一共四批；事件日志碰过、停下来才读，最多十次 */
+  @Test public void countsTheAppsThatAreOpened() throws Exception {
+    c.system = VmConfig.STOCK;
+    c.save();
+    inUse();
+    e.store.prefs().edit().putInt("runMode", 1).putInt(SlideWatch.WAIT_PREF, 0).commit();
+    String g = guest(0);
+    File bin = new File(lib, "bin"), knob = new File(lib, "knob"), ev = new File(lib, "events");
+    Files.write(knob.toPath(), "0\n".getBytes(StandardCharsets.UTF_8));
+    Files.write(ev.toPath(), ("12-28 03:42:46.633   742   784 I am_proc_start: [0,15425,10208,com.a,next-top-activity,{com.a/com.a.M}]\n"
+        + "12-28 03:42:46.703   742  2510 I am_proc_bound: [0,15425,com.a]\n12-28 03:42:47.235   742   774 I wm_activity_launch_time: [0,7,com.a/.M,657]\n").getBytes(StandardCharsets.UTF_8));
+    File lc = new File(bin, "logcat");
+    Files.write(lc.toPath(), ("#!/bin/sh\ncase \"$*\" in *am_proc_bound*) echo \"$*\" >>" + lib + "/asked; cat " + ev + ";; esac\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(lc.setExecutable(true));
+    AppOpens.Watch.knob = knob.getPath();
+    try {
+      kernel("echo 'cohost: policy all, x'; " + UP + DESK + g);
+      e.start(c);
+      until("到桌面", () -> e.booted());
+      pass(50_000);
+      assertEquals("自己的诊断做完以前不动", "0", text("knob"));
+      until("加了第一批", () -> {
+        pass(5000);
+        return text("knob").equals("40");
+      });
+      for (int i = 0; i < 24; i++) pass(5000);
+      assertFalse("没人碰就不读", new File(lib, "asked").exists());
+      SlideWatch.up(e, null);
+      until("碰过了", () -> {
+        pass(5000);
+        return new File(lib, "asked").exists() && log().contains(AppOpens.PREFIX + "com.a cold=1 ms=657 bind=70 pid=15425 at=03:42:47");
+      });
+      assertFalse(text("asked"), text("asked").contains("-T"));
+      for (int i = 0; i < 24; i++) pass(5000);
+      assertEquals("碰一次读一次", 1, text("asked").split("\n").length);
+      for (int n = 2; n <= 14; n++) {
+        SlideWatch.up(e, null);
+        for (int i = 0; i < 66; i++) pass(5000);
+      }
+      String[] asked = text("asked").split("\n");
+      assertEquals(10, asked.length);
+      assertTrue(asked[1], asked[1].matches(".*-T [0-9-]{5} [0-9:]{8}\\.000 .*"));
+      assertEquals("认过的不再记", 2, log().split(AppOpens.PREFIX, -1).length);
+      assertTrue(e.digestNow(c), e.digestNow(c).contains("com.a：冷 1 次 657，起进程 70"));
+      e.shutdown();
+      off();
+      // 安全模式里内核记不到，不去加；关了开关什么也不做
+      for (int k = 0; k < 2; k++) {
+        Files.write(knob.toPath(), "0\n".getBytes(StandardCharsets.UTF_8));
+        new File(lib, "asked").delete();
+        e.store.prefs().edit().putInt("runMode", k).putBoolean(AppOpens.PREF, k == 0).commit();
+        kernel("echo 'cohost: policy all, x'; " + UP + DESK + guest(0));
+        assertTrue(lc.exists());
+        e.start(c);
+        until("到桌面", () -> e.booted());
+        pass(60_000);
+        SlideWatch.up(e, null);
+        for (int i = 0; i < 6; i++) pass(5000);
+        boolean ask = k == 0;
+        until("安全模式也读事件日志", () -> {
+          pass(5000);
+          return new File(lib, "asked").exists() == ask;
+        });
+        assertEquals("0", text("knob"));
+        e.shutdown();
+        off();
+      }
+    } finally {
+      AppOpens.Watch.knob = AppOpens.Watch.KNOB;
+    }
+  }
+
+  /** 在虚拟机里点了重启：startedAt 不变，但是另一次开机。「比一比」不能把两次的滑动加在一起 */
+  @Test public void aRestartInsideIsAnotherBoot() throws Exception {
+    c.system = VmConfig.STOCK;
+    c.save();
+    inUse();
+    kernel(UP + DESK + "if [ -f " + lib + "/again ]; then " + SIT + "fi; while [ ! -f " + lib + "/again ]; do sleep 0.05; done; "
+        + "echo \"init: Received sys.powerctl='reboot,userrequested' from pid: 900 (system_server)\"; exit 99");
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    Object first = e.thisBoot();
+    long started = e.startedAt;
+    assertTrue(new File(lib, "again").createNewFile());
+    until("又到桌面", () -> e.booted() && e.thisBoot() != first && e.thisBoot() != null);
+    assertEquals("所以不能拿它认", started, e.startedAt);
+    e.shutdown();
+    off();
+  }
+
+  private String text(String name) throws Exception {
+    return new String(Files.readAllBytes(new File(lib, name).toPath()), StandardCharsets.UTF_8).trim();
+  }
+
+  /** 两个还在试的内核参数：默认不带，平常开机按开关带，安全模式、自己试、自动恢复不带；厂商系统头一次没开成就放下，用户再动才重新试 */
+  @Test public void theTwoNewKernelArguments() throws Exception {
+    String two = " vm.topshare=4096 um_sched_clock=1 ";
+    kernel(UP + "exit 3");
+    e.store.prefs().edit().putInt("runMode", 1).commit();
+    inUse();
+    e.start(c);
+    off();
+    assertFalse("默认关", boots()[0].contains("topshare") || boots()[0].contains("um_sched_clock"));
+    assertTrue(carried(), carried().contains(VmEngine.TOP_SHARE_TITLE + "、" + VmEngine.SCHED_CLOCK_TITLE) && carried().contains("（开关没开）"));
+    e.store.prefs().edit().putBoolean("topShare", true).putBoolean("schedClock", true).putInt("runMode", 0).commit();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertFalse("安全模式不带", boots()[0].contains("topshare") || boots()[0].contains("um_sched_clock"));
+    e.store.prefs().edit().putInt("runMode", 1).commit();
+    kernel(UP + "case \"$*\" in *vm.topshare*) exit 3;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("自己再开一次就到了", () -> boots().length == 2 && e.booted());
+    assertTrue(boots()[0], (boots()[0] + " ").contains(two));
+    assertFalse(boots()[1], boots()[1].contains("topshare") || boots()[1].contains("um_sched_clock"));
+    assertTrue(e.extras.note(), e.extras.note().contains("「应用优先用核」、「准的调度时钟」头一次带着就没开好"));
+    assertTrue(carried(), carried().contains("上次带着没开好，厂商系统先不带"));
+    e.shutdown();
+    off();
+    // 原版也带；自动再开的那几次不带，自己写了的听他的
+    c.system = VmConfig.STOCK;
+    c.save();
+    kernel(UP + "case \"$*\" in *vm.topshare*) exit 3;; esac; " + DESK + SIT);
+    e.start(c);
+    until("原版自动再开", () -> boots().length == 2 && e.booted());
+    assertTrue(boots()[0], (boots()[0] + " ").contains(two));
+    assertFalse(boots()[1], boots()[1].contains("topshare") || boots()[1].contains("um_sched_clock"));
+    assertTrue(log(), log().contains("应用优先用核、准的调度时钟：这次在自动恢复，不带"));
+    e.shutdown();
+    off();
+    e.store.prefs().edit().putString("extraArgs", "vm.topshare=2048 um_sched_clock=0").commit();
+    kernel(DESK + SIT);
+    e.start(c);
+    until("到桌面", () -> e.booted());
+    assertTrue(boots()[0], boots()[0].contains("vm.topshare=2048") && boots()[0].contains("um_sched_clock=0") && !boots()[0].contains("topshare=4096") && !boots()[0].contains("um_sched_clock=1"));
+    assertTrue(e.bootSlide, e.bootSlide.endsWith("、应用优先用核 2048、准的调度时钟 0"));
   }
 }

@@ -165,6 +165,8 @@ final class HostWatch {
     Application.ActivityLifecycleCallbacks cb;
     android.content.ComponentCallbacks2 trim;
     PhoneMem mem;
+    /** 不是 onTrimMemory 的哪一级：不能当 80 记，那一级说的是我们自己快轮到了 */
+    static final int LOW_MEMORY = -1;
     int lastTrim;
     long lastTrimAt;
 
@@ -183,6 +185,13 @@ final class HostWatch {
       add("host " + t() + "  " + what);
     }
 
+    /** 前后台换了：last.log 里也记一行，摘要靠它看出停住的那一下是不是手机暂停了我们（{@link KernelStalls}） */
+    void front(boolean yes) {
+      double at = (System.nanoTime() - t0) / 1e9;
+      ev(yes ? "App 回到前台" : "App 退到后台");
+      if (running) log.line(LogDigest.frontLog(at, yes));
+    }
+
     /** 写一行手机内存（{@link PhoneMem}）；几个线程都会来 */
     synchronized void memLine(String why) {
       android.app.ActivityManager.RunningAppProcessInfo me = new android.app.ActivityManager.RunningAppProcessInfo();
@@ -198,7 +207,7 @@ final class HostWatch {
       if (level == lastTrim && now - lastTrimAt < 10_000_000_000L) return;
       lastTrim = level;
       lastTrimAt = now;
-      memLine(PhoneMem.trim(level));
+      memLine(level == LOW_MEMORY ? PhoneMem.LOW : PhoneMem.trim(level));
     }
 
     String state() {
@@ -236,7 +245,7 @@ final class HostWatch {
           public void onActivityStarted(Activity a) {
             if (started++ == 0) {
               fg = true;
-              ev("App 回到前台");
+              front(true);
             }
           }
 
@@ -244,7 +253,7 @@ final class HostWatch {
             if (--started <= 0) {
               started = 0;
               fg = false;
-              ev("App 退到后台");
+              front(false);
             }
           }
 
@@ -288,7 +297,7 @@ final class HostWatch {
 
         @Override
         public void onLowMemory() {
-          onTrim(TRIM_MEMORY_COMPLETE);
+          onTrim(LOW_MEMORY);
         }
 
         @Override

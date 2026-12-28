@@ -109,6 +109,14 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_xycs_vmbench_VmGfx_setRecordSurfaceN
 
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_capsNative(JNIEnv*, jclass) { return vmgfx_caps(); }
 
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeTune(JNIEnv* env, jclass, jstring key, jint value) {
+    const char* k = key ? env->GetStringUTFChars(key, nullptr) : nullptr;
+    if (!k) return -1;
+    const int r = vmgfx_tune(k, value);
+    env->ReleaseStringUTFChars(key, k);
+    return r;
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeSetDisplayModes(JNIEnv* env, jclass, jint width,
                                                                                     jint height, jintArray fps,
                                                                                     jboolean now) {
