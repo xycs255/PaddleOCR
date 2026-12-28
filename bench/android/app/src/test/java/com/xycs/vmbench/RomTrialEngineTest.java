@@ -1094,6 +1094,7 @@ public class RomTrialEngineTest {
       String[] asked = text("asked").split("\n");
       assertEquals(10, asked.length);
       assertTrue(asked[1], asked[1].matches(".*-T [0-9-]{5} [0-9:]{8}\\.000 .*"));
+      assertTrue("让着跑，记了账", log().contains(GuestShell.Bill.PREFIX + AppOpens.BILL + "，到桌面后 ") && typed().contains(GuestShell.GROUP));
       assertEquals("认过的不再记", 2, log().split(AppOpens.PREFIX, -1).length);
       assertTrue(e.digestNow(c), e.digestNow(c).contains("com.a：冷 1 次 657，起进程 70"));
       e.shutdown();

@@ -41,8 +41,13 @@ public class GuestWifiTest {
     final List<String> said = new ArrayList<>(), ran = new ArrayList<>(), typed = new ArrayList<>();
     final TreeMap<Long, Runnable> later = new TreeMap<>();
     WifiSet set = WifiSet.fresh();
-    boolean toggled, vpn;
+    boolean toggled, vpn, noCaps;
+    /** 断了以后，下一次完整看以前自己连回来 */
+    boolean back;
     int kept;
+    /** 「自动脚本让路」；让着跑的是哪几条（{@link #ran} 里的第几个） */
+    boolean easy = true, light = true;
+    final List<Integer> low = new ArrayList<>();
     /** 控制台被自动诊断占着，到这时候才空出来 */
     long busyTill;
 
@@ -64,9 +69,15 @@ public class GuestWifiTest {
       t += 500;
       ran.add(GuestShell.show(s));
       String out = "";
-      if (s.equals(GuestWifi.LOOK)) out = look();
+      if (s.equals(GuestWifi.LOOK)) {
+        if (back && t > 6_000) up = true;
+        out = look();
+      }
       else if (s.equals(GuestWifi.GLANCE)) out = look().replaceAll("(?m)^(?!addr.wlan0=|dev=).*\n", "");
-      else if (s.contains("connect-network")) {
+      else if (s.equals(GuestWifi.STATUS)) {
+        if (!light) throw new IOException("虚拟机里的命令没有开始跑");
+        out = look().replaceAll("(?m)^(?!up=|caps=).*\n", "");
+      } else if (s.contains("connect-network")) {
         if (!booted) out = "Received shell command when boot is not complete";
         else {
           connects++;
@@ -86,6 +97,15 @@ public class GuestWifiTest {
       if (s.contains("; echo 1 >")) eth2 = rescueWorks;
       if (s.contains("set-wifi-enabled enabled")) on();
       return new GuestShell.Res(0, out.getBytes(StandardCharsets.UTF_8), new byte[0]);
+    }
+
+    @Override public GuestShell.Res low(String s, long ms) throws IOException {
+      low.add(ran.size());
+      return run(s, ms);
+    }
+
+    @Override public boolean easy() {
+      return easy;
     }
 
     private void off() {
@@ -111,7 +131,8 @@ public class GuestWifiTest {
       boolean w = wlan && on && !air && up;
       if (w && !noAddress) b.append("addr.wlan0=192.168.127.2\n");
       b.append("dev=").append(vpn ? "tun0" : w && !noAddress ? "wlan0" : eth1 ? "eth1" : eth2 ? "eth2" : "").append('\n');
-      if (w) b.append("up=1\ncaps=").append(metered() ? "" : "NOT_METERED&").append("INTERNET").append(valid ? "&VALIDATED" : "").append('\n');
+      if (w && noCaps) b.append("up=1\ncaps=\n");
+      else if (w) b.append("up=1\ncaps=").append(metered() ? "" : "NOT_METERED&").append("INTERNET").append(valid ? "&VALIDATED" : "").append('\n');
       b.append("net=Network Id      SSID                         Security type\n");
       saved.forEach((k, v) -> b.append(String.format("net=%-12s %-32s %-4s\n", k, v, "wpa2-psk")));
       return b.toString();
@@ -514,6 +535,103 @@ public class GuestWifiTest {
     assertTrue(g.said.toString().contains("已经让它留着"));
   }
 
+  private static List<String> kinds(Guest g) {
+    List<String> l = new ArrayList<>();
+    for (String s : g.ran) l.add(s.equals(GuestWifi.LOOK) ? "看" : s.equals(GuestWifi.STATUS) ? "轻" : s.equals(GuestWifi.GLANCE) ? "瞄" : s.contains("connect-network") ? "连" : "别的");
+    return l;
+  }
+
+  /** 从连上到动手留住它：在 at 毫秒时出一件事，跑到 60 秒那次以前为止 */
+  private static Guest confirming(boolean easy, long at, Consumer<Guest> what) throws Exception {
+    Guest g = new Guest();
+    g.easy = easy;
+    g.valid = false;
+    if (what != null) g.later.put(at, () -> what.accept(g));
+    g.later.put(50_000L, () -> g.alive = false);
+    boot(g);
+    return g;
+  }
+
+  /** 等「能上网」：完整的只看头尾两遍，中间三次只问一句；关掉开关和以前一样看六遍 */
+  @Test public void waitingForTheInternetIsLight() throws Exception {
+    Guest g = confirming(true, 0, null);
+    assertEquals("[看, 连, 看, 看, 轻, 轻, 轻, 看]", kinds(g).toString());
+    assertEquals("连的那几步不让，连上以后的都让", "[3, 4, 5, 6, 7]", g.low.toString());
+    assertEquals(1, g.kept);
+    Guest old = confirming(false, 0, null);
+    assertEquals("[看, 连, 看, 看, 看, 看, 看, 看, 看]", kinds(old).toString());
+    assertEquals(1, old.kept);
+  }
+
+  @Test public void theInternetComesWhileWaiting() throws Exception {
+    for (boolean easy : new boolean[] {true, false}) {
+      Guest g = confirming(easy, 9_000, x -> x.valid = true);
+      assertEquals(0, g.kept);
+      assertFalse(g.said.toString(), g.said.toString().contains("没有互联网"));
+      if (easy) assertEquals("[看, 连, 看, 看, 轻, 轻]", kinds(g).toString());
+    }
+  }
+
+  /** 中途断了：两种都不去留它，也不在这里重连（以后到点看的那几眼管） */
+  @Test public void itDropsWhileWaiting() throws Exception {
+    for (boolean easy : new boolean[] {true, false}) {
+      Guest g = confirming(easy, 9_000, x -> x.up = false);
+      assertEquals(0, g.kept);
+      assertEquals(1, g.connects);
+      if (easy) assertEquals("[看, 连, 看, 看, 轻, 轻, 看]", kinds(g).toString());
+    }
+    // 断了马上又连上：完整看一眼是好的，就接着等，不当场动手
+    Guest g = new Guest();
+    g.valid = false;
+    GuestWifi w = new GuestWifi(g.set.copy(), 34, 167, false, g);
+    g.later.put(6_000L, () -> g.up = false);
+    g.later.put(50_000L, () -> g.alive = false);
+    g.back = true;
+    w.run();
+    assertEquals("[看, 连, 看, 看, 轻, 轻, 看, 轻, 看]", kinds(g).toString());
+    assertEquals(1, g.kept);
+  }
+
+  /** 老系统的那句里没有能力那一行：不能说它没有互联网 */
+  @Test public void noCapsLineIsNotNoInternet() throws Exception {
+    for (boolean easy : new boolean[] {true, false}) {
+      Guest g = new Guest();
+      g.easy = easy;
+      g.noCaps = true;
+      g.later.put(50_000L, () -> g.alive = false);
+      assertEquals(GuestWifi.State.OK, boot(g).state);
+      assertEquals(0, g.kept);
+    }
+  }
+
+  /** 那一句问不成：当场完整看，判断和以前一样 */
+  @Test public void whenTheLightAskFails() throws Exception {
+    Guest g = new Guest();
+    g.valid = g.light = false;
+    g.later.put(50_000L, () -> g.alive = false);
+    boot(g);
+    assertEquals("[看, 连, 看, 看, 轻, 看, 轻, 看, 轻, 看]", kinds(g).toString());
+    assertEquals(1, g.kept);
+  }
+
+  /** 到点看的让，设置页开着、有人在等的不让；关掉开关命令一条不差 */
+  @Test public void whoYields() throws Exception {
+    Guest g = new Guest();
+    GuestWifi w = new GuestWifi(g.set.copy(), 34, 167, false, g);
+    int[] at = {0};
+    g.later.put(700_000L, () -> { at[0] = g.ran.size(); assertTrue(w.peek()); });
+    g.later.put(701_000L, () -> { assertEquals("瞄", kinds(g).get(at[0])); assertFalse(g.low.contains(at[0])); });
+    w.run();
+    assertTrue(at[0] > 0);
+    int last = kinds(g).lastIndexOf("瞄");
+    assertTrue(last > at[0] && g.low.contains(last));
+    Guest a = new Guest(), b = new Guest();
+    b.easy = false;
+    boot(a);
+    boot(b);
+    assertEquals("能上网的，两种看的一样", kinds(a), kinds(b));
+  }
+
   // ---- 按流量计费 ----
 
   @Test public void aMeteredPhoneIsMeteredFromTheStart() throws Exception {
@@ -572,6 +690,8 @@ public class GuestWifiTest {
 
   // ---- 命令 ----
 
+  private String shell = "sh";
+
   private String sh(String script, String... fake) throws Exception {
     File bin = tmp.newFolder();
     for (int i = 0; i < fake.length; i += 2) {
@@ -581,7 +701,7 @@ public class GuestWifiTest {
     }
     File s = tmp.newFile();
     Files.write(s.toPath(), script.getBytes(StandardCharsets.ISO_8859_1));
-    ProcessBuilder pb = new ProcessBuilder("sh", s.getPath()).redirectErrorStream(true);
+    ProcessBuilder pb = new ProcessBuilder(shell, s.getPath()).redirectErrorStream(true);
     pb.environment().put("PATH", bin + ":" + System.getenv("PATH"));
     Process p = pb.start();
     java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
@@ -631,6 +751,18 @@ public class GuestWifiTest {
       assertFalse(d, q.good());
       assertEquals(d, d.equals("eth2"), q.wired());
     }
+    // 只问一句的那条：认出来的和完整的一样，手机上的 sh 是 mksh
+    for (String sh : new String[] {"sh", "mksh"}) {
+      if (sh.equals("mksh") && !new File("/usr/bin/mksh").exists()) continue;
+      shell = sh;
+      GuestWifi.Look s = GuestWifi.Look.of(sh(GuestWifi.STATUS, "cmd", cmd));
+      assertEquals(sh, "{up=1, caps=" + l.get("caps") + "}", s.v.toString());
+      assertTrue(s.valid());
+      assertEquals("一行里两个 Capabilities 都不认错", "{up=1}", GuestWifi.Look.of(sh(GuestWifi.STATUS, "cmd", "echo 'Wifi is connected to x'; echo 'NetworkCapabilities: [ x ]'")).v.toString());
+      assertEquals("{}", GuestWifi.Look.of(sh(GuestWifi.STATUS, "cmd", "echo 'Wifi is enabled'; echo 'Wifi is not connected'")).v.toString());
+      assertEquals("{}", GuestWifi.Look.of(sh(GuestWifi.STATUS, "cmd", "exit 1")).v.toString());
+    }
+    shell = "sh";
     // 路由表看不了：改问 dumpsys
     String ds = "echo 'Active default network: 101'; echo '  NetworkAgentInfo{network{100}  lp{{InterfaceName: eth1 x}}'; echo '  NetworkAgentInfo{network{101}  lp{{InterfaceName: wlan0 LinkAddresses: []}}'";
     l = GuestWifi.Look.of(sh(GuestWifi.LOOK, "ip", "exit 1", "cmd", "exit 1", "settings", "echo 0", "dumpsys", ds));
