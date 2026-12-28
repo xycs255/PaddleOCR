@@ -90,9 +90,33 @@ gcc "${HC[@]}" -o "$OUT/gpu-hello" "$HELLO/gpu-hello.c" -ldl -lpthread
 gcc "${HC[@]}" -fPIC -shared -I"$M/include/android_stub" -o "$OUT/fake.so" "$HELLO/test/fake-hal.c" -ldl
 # 「字形图三分钟」的结论（texels.h 的 plant_of、other_of）：不画画，直接填好看到的，看它怎么说
 gcc "${HC[@]}" "${SAN[@]}" -Wno-unused-function -o "$OUT/texels-test" "$HELLO/test/texels-test.c" -ldl -lpthread && "$OUT/texels-test" && ok texels-test || fail texels-test
+# 「分块快不快」（speed.h）怎么算、怎么下结论；再把三样各画一帧，看有没有真画上东西
+gcc "${HC[@]}" "${SAN[@]}" -Wno-unused-function -o "$OUT/speed-test" "$HELLO/test/speed-test.c" -ldl -lpthread && ASAN_OPTIONS=detect_leaks=0 "$OUT/speed-test" "$LAVAPIPE" "$OUT" && ok speed-test || fail speed-test
+# 这几处改坏了，它必须报得出来
+badspeed() { # <哪儿改坏了> <原来的> <改成>
+  local d="$OUT/badspeed"
+  rm -rf "$d"; mkdir -p "$d"; cp -r "$HELLO" "$HELLO/../include" "$d/"
+  python3 -I - "$d/gpu-hello/speed.h" "$2" "$3" <<'PY' || { fail "speed-test：找不到要改坏的地方（$1）"; return; }
+import sys
+f, a, b = sys.argv[1:]
+s = open(f, encoding="utf-8").read()
+if a not in s: sys.exit(1)
+open(f, "w", encoding="utf-8").write(s.replace(a, b))
+PY
+  gcc -std=gnu11 -O1 -w -I"$OUT/inc" -o "$OUT/speed-test-bad" "$d/gpu-hello/test/speed-test.c" -ldl -lpthread || { fail "speed-test：改坏了编不过（$1）"; return; }
+  ! "$OUT/speed-test-bad" >"$OUT/badspeed.txt" 2>&1 && grep -q '^FAIL ' "$OUT/badspeed.txt" && ok "speed-test：$1，报得出来" || fail "speed-test：$1，没报出来"
+}
+badspeed "不看各轮差多少" 's->noise >= size || ' ''
+badspeed "快慢说反" 's->gain > 0 ? SAY_FAST' 's->gain < 0 ? SAY_FAST'
+badspeed "没画够的也算" 'n[0][k] < SP_KEEP || n[1][k] < SP_KEEP' 'n[0][k] < 1 || n[1][k] < 1'
+badspeed "90 分位差一位" '(n * pct + 99) / 100 - 1' 'n * pct / 100'
+badspeed "各轮不配对" '(1 - s->by[SP_GMEM][k] / s->by[SP_SYSMEM][k])' '(1 - s->by[SP_GMEM][k] / s->by[SP_SYSMEM][0])'
+badspeed "三轮就下结论" 'SP_FEWEST = 5' 'SP_FEWEST = 3'
+badspeed "晃得厉害也说差不多" 'size + s->noise < SP_EVEN' 'size < SP_EVEN'
+rm -rf "$OUT/badspeed"
 echo 'int x;' | gcc -shared -fPIC -xc - -o "$OUT/empty.so"
 
-LINE='^GPU (load|instance|device|info|clear|triangle|compute|fence|syncmerge|stress|tiles|cb\.import|cb\.render|cb\.check|tiles\.[a-z0-9.]+) (PASS|FAIL|SKIP)( [a-z_0-9.]+=[A-Za-z0-9_.:/+,>-]*)+$'
+LINE='^GPU (load|instance|device|info|clear|triangle|compute|fence|syncmerge|stress|tiles|cb\.import|cb\.render|cb\.check|tiles\.[a-z0-9.]+|speed(\.[a-z0-9.]+)?) (PASS|FAIL|SKIP)( [a-z_0-9.]+=[A-Za-z0-9_.:/+,>-]*)+$'
 # 每行格式、长度，末行 done 且计数对得上
 check_format() { # <输出> <标签> <步骤数>
   local bad p f s c m
@@ -101,8 +125,8 @@ check_format() { # <输出> <标签> <步骤数>
   awk 'length($0) > 199 { exit 1 }' "$1" || fail "$2：有超长行"
   p=$(grep -cE '^GPU [a-z0-9.]+ PASS' "$1" || true); f=$(grep -cE '^GPU [a-z0-9.]+ FAIL' "$1" || true); s=$(grep -cE '^GPU [a-z0-9.]+ SKIP' "$1" || true)
   [ "$(tail -1 "$1")" = "GPU done pass=$p fail=$f skip=$s" ] || fail "$2：done 行不对：$(tail -1 "$1")"
-  # tiles.<格> 有几行看情况，只数固定的步骤
-  c=$(grep -cE '^GPU tiles\.' "$1" || true); m=$(grep -cE '^GPU tiles\.(gmem|matrix|texels) ' "$1" || true)
+  # tiles.<格>、speed.<哪样> 有几行看情况，只数固定的步骤
+  c=$(grep -cE '^GPU (tiles|speed)\.' "$1" || true); m=$(grep -cE '^GPU tiles\.(gmem|matrix|texels) ' "$1" || true)
   [ $((p + f + s - c + m)) = "$3" ] || fail "$2：步骤数 $((p + f + s - c + m))，应为 $3"
 }
 # run <标签> <期望退出码> <期望出现的行（正则，空 = 不该有 FAIL）> <步骤数> <命令…>
@@ -336,16 +360,25 @@ CURED='cause=cntl4 fix=cntl4 proof=planted'
 regs cured 16000 "PASS info=clean ok=3/3 ms=[0-9]+ busy=[1-9][0-9]* $CURED other=none\$"
 hast cured '^GPU tiles.plant PASS info=proven raw=([0-9]+)/\1 fix=0/[1-9][0-9]+ lost=0/0 odd=0/0 runs=3/3 read=ok/ok$'
 hast cured '^GPU tiles.plant.raw SKIP info=corrupt .* held=([0-9]+) skip=\1 lost=0 c4=1:\1/\1 note='
-hast cured '^GPU tiles.long.busy PASS info=clean .* c4=1:0/[0-9]+ '
+hast cured '^GPU tiles.long.busy PASS info=clean .* mid=0/[1-9][0-9]* c4=1:0/[0-9]+ '
 hast cured '^GPU tiles.back PASS info=ok read=ok poke=88f0:0$'
 # 一块画到一半时被别的程序改成 1：写回之前又写了一次，顶得住
 regs midbin 16000 "PASS info=clean ok=3/3 .* $CURED other=none\$" GH_FAKE=midbin
+hast midbin '^GPU tiles.long.busy PASS info=clean .* mid=[1-9][0-9]*/[1-9][0-9]* '
+hast midbin '^GPU tiles.regs SKIP .* mid=[1-9][0-9]*/[1-9][0-9]* late=0/[1-9][0-9]* '
 # 改坏了要看得出来：补丁没写；只在每块开头写，写回之前没写
 regs nopatch 16000 'SKIP info=corrupt .* say=skip:[0-9]+ where=screen cause=cntl4 fix=none other=[a-z]+ bad=plant.fix' GH_FAKE=nopatch
 hast nopatch '^GPU tiles.plant SKIP info=useless raw=([0-9]+)/\1 fix=([0-9]+)/\2 '
 hast nopatch '^GPU tiles.hit1.reg SKIP hole=([0-9]+)/\1 spill=0 store=(([0-9]+)/\3|none) read=ok c4=1'
 regs headonly 16000 'SKIP info=corrupt .* say=skip:[0-9]+ where=screen cause=cntl4 fix=(none|partly) other=[a-z]+ bad=plant.fix' GH_FAKE=headonly,midbin
 hast headonly '^GPU tiles.plant SKIP info=(useless|partly) raw=([0-9]+)/\2 fix=[1-9][0-9]*/[0-9]+ '
+# 显卡空下来一会就断电，留的 1 没了（手机上多半是这样）：旁边那个不停地画，照样要分出胜负
+regs idle 16000 "PASS info=clean ok=3/3 .* $CURED other=none\$" GH_IDLE=300
+hast idle '^GPU tiles.plant PASS info=proven raw=([1-9][0-9]+)/\1 fix=0/[1-9][0-9]+ '
+regs idlebad 16000 'SKIP info=corrupt .* cause=cntl4 fix=none ' GH_IDLE=300 GH_FAKE=nopatch
+# 最后一次写 0 以后、写回以前又被高优先级的改成 1：改过的顶住了开头的 1，可是没有全好。要说得出是这一点空当
+regs late 16000 "SKIP info=corrupt ok=2/3 .* $CURED other=gap bad=long.busy\$" GH_FAKE=late
+hast late '^GPU tiles.long.busy SKIP info=corrupt .* mid=0/[1-9][0-9]* '
 # 留的 1 自己变回去了：没改过的、改过的都没坏，不能当成改好了
 regs heals 16000 'SKIP info=partial ok=3/3 .* cause=healed fix=untested other=none$' GH_FAKE=heals
 hast heals '^GPU tiles.plant SKIP info=healed raw=0/0 fix=0/0 lost=[1-9][0-9]*/[1-9][0-9]* '
@@ -407,7 +440,8 @@ big bigbare '[a-z]+' "first=$B $R .*tails=none" 'fence=ready wait=[0-9]+ head=no
 # 第一个坏点在底色上，图也坏了：不能说图是好的
 run texels-bigpics 0 '^GPU tiles.(plant.fix|long|long.busy) SKIP info=corrupt .* where=screen .* pics=[1-9][0-9]*' 5 env GH_FAKE=bigpics "${LONG[@]}" 20000
 # 查到一半卡死：前面看到的照样要报，还要说停在哪一步
-run texels-bighang 0 '^GPU tiles.texels SKIP info=corrupt ' 5 env GH_FAKE=bighang "${LONG[@]}" 20000
+# 时间给长些：到第 7 帧才坏，机器忙的时候 20 秒里每轮只够画 6 帧
+run texels-bighang 0 '^GPU tiles.texels SKIP info=corrupt ' 5 env GH_FAKE=bighang "${LONG[@]}" 32000
 hast bighang '^GPU tiles.hit1 SKIP info=corrupt cell=plant.fix .* say=unsure .* tail=ok cut_at=idle$'
 hast bighang "^GPU tiles.hit1.pix SKIP bad=$B "
 hast bighang "^GPU tiles.hit1.look SKIP first=$B $R now=$B soon=$B later=$B inval=$B idle=none gpu=none cpu2=none ref=none redraw=none tails=ok/ok/ok/none$"
@@ -423,8 +457,38 @@ hast nomarker '^GPU tiles.hit1 SKIP .* head=none tail=none$'
 # 平时那一遍：和对照表合起来不超过它那 4.5 秒
 run texels-default 0 '^GPU tiles.texels (PASS info=clean ok=4/4|SKIP info=partial|SKIP reason=time)' 14 env GH_FAKE=none "${HAL[@]}" --frames 5 --other "$LAVAPIPE"
 awk '/^GPU tiles.(matrix|texels) /{ for (i = 4; i <= NF; i++) if ($i ~ /^ms=/) t += substr($i, 4) } END { exit t > 5200 }' "$OUT/texels-default.txt" || fail "texels-default：对照表加字形图超时"
+# 分块快不快（speed.h，--speed-only）：时间戳由假驱动说了算（GH_SPEED，微秒），看它报的对不对。真快真慢这里量不出来
+SPEED=("${HAL[@]}" --timeout 5 --speed-only --size 180x396 --speed-ms)
+hasp() { grep -qE "$2" "$OUT/speed-$1.txt" || { fail "speed-$1：没有 /$2/"; cat "$OUT/speed-$1.txt" >&2; }; }
+# 机器忙的时候画不满六轮，五轮以上就够。两边每轮都更慢（越测越热）：每轮自己比，还是看得出来
+run speed-heat 0 '^GPU speed PASS info=ok list=fast:(29|30|31) shade=same blur=slow:(19|20|21) size=180x396 target=linear bins=1x1 pass=54/0 rounds=[56] ' 1 \
+  env GH_SPEED=7000:10000,6000:6100,1200:1000 GH_HEAT=5 GH_MHZ=700:900 "${SPEED[@]}" 6000
+hasp heat '^GPU speed.list.busy PASS say=fast gain=(29|30|31) noise=[0-3] gm=7\.[0-9]+/[78]\.[0-9]+ sys=1[01]\.[0-9]+/1[12]\.[0-9]+ frames=[0-9]+/[0-9]+ over=[0-9]+/[1-9][0-9]* rounds=[56] mhz=700/900$'
+hasp heat '^GPU speed.list.busy.by PASS gm=7\.0[0-9],[0-9.,]+ sys=10\.[0-9]+,[0-9.,]+$'
+hasp heat '^GPU speed.blur.paced PASS say=slow gain=-(19|20|21) '
+# 分块的一轮快一轮慢，晃得比差别大：不许说谁快。差别够大的照样说
+run speed-swing 0 '^GPU speed PASS info=ok list=unsure shade=fast:[0-9]+ blur=' 1 env GH_SPEED=10000:10000,6000:10000,1200:1000 GH_SWING=12 "${SPEED[@]}" 6000
+! grep -q mhz= "$OUT/speed-swing.txt" || fail "speed-swing：读不到频率还写了 mhz"
+# 用户填的调试词一个也不带。时间戳是软件渲染真跑的：只看走得完，不看谁快。带 ASan，调试词填得特别长
+run speed-real 0 '^GPU speed PASS info=(ok|partial) ' 1 env TU_DEBUG="$(printf 'nobin,%.0s' {1..60})" LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" GH_REAL="$LAVAPIPE" ASAN_OPTIONS=detect_leaks=0 \
+  "$OUT/gpu-hello.asan" "$OUT/fake.so" --speed-only --size 180x396 --speed-ms 6000
+# 用户填着的词不许带进去：填了 sysmem、flushall 这些也和没填一样（speedenv = 谁带了就崩）
+run speed-user 0 '^GPU speed PASS info=ok list=fast:(29|30|31) .* pass=54/0 ' 1 env TU_DEBUG=sysmem,flushall,syncdraw,noubwc,nocntl4 TU_RB_POKE=88f0:1 GH_FAKE=speedenv GH_SPEED=7000:10000,6000:6100,1200:1000 "${SPEED[@]}" 6000
+# 比不了的：说清为什么，不算 FAIL
+run speed-mixed 0 '^GPU speed SKIP reason=mixed pass=[1-9][0-9]*/[1-9][0-9]*,0/54 rounds=[56] ms=[0-9]+$' 1 env GH_FAKE=speedmixed GH_SPEED=7000:10000,6000:6100,1200:1000 "${SPEED[@]}" 6000
+hasp mixed '^GPU speed.list.busy PASS say=fast '
+run speed-nots 0 '^GPU speed SKIP reason=no_timestamp mode=gmem$' 1 env GH_FAKE=speednots "${SPEED[@]}" 2000
+run speed-nogmem 0 '^GPU speed SKIP reason=not_gmem mode=gmem$' 1 env GH_FAKE=nogmem "${SPEED[@]}" 2000
+run speed-other 0 '^GPU speed SKIP reason=not_turnip mode=gmem$' 1 "$OUT/gpu-hello" "$LAVAPIPE" --speed-only --speed-ms 2000
+run speed-nodevice 1 '^GPU speed FAIL .*err=init_failed mode=gmem$' 1 env GH_FAKE=nodevice "${SPEED[@]}" 2000
+run speed-nofile 1 '^GPU speed FAIL err=[^ ]+ mode=gmem$' 1 "$OUT/gpu-hello" "$OUT/nothere.so" --speed-only
+# 画到一半出事：说清是哪种画法、画到哪，已经量到的照样写
+run speed-hang 1 '^GPU speed FAIL err=hang mode=gmem when=[a-z]+\.(busy|paced)( list=[a-z:0-9]+ shade=[a-z:0-9]+ blur=[a-z:0-9]+)?$' 1 env GH_FAKE=speedhang "${SPEED[@]}" 4000
+run speed-crash 1 '^GPU speed FAIL err=crash signal=11 mode=gmem when=[a-z]+\.(busy|paced)( list=[a-z:0-9]+ shade=[a-z:0-9]+ blur=[a-z:0-9]+)?$' 1 env GH_FAKE=speedcrash "${SPEED[@]}" 4000
+run speed-lost 1 '^GPU speed FAIL .*err=device_lost mode=gmem when=[a-z]+\.(busy|paced)( list=[a-z:0-9]+ shade=[a-z:0-9]+ blur=[a-z:0-9]+)?$' 1 env GH_FAKE=speedlost "${SPEED[@]}" 4000
+hasp hang '^GPU speed.list.busy (SKIP say=few|PASS say=[a-z]+) '
 unset GH_TURNIP
-for a in "" "--frames 0 x.so" "x.so --frames" "x.so y.so" "x.so --what" "x.so --size 10x10"; do
+for a in "" "--frames 0 x.so" "x.so --frames" "x.so y.so" "x.so --what" "x.so --size 10x10" "x.so --speed-ms 5"; do
   rc=0
   # shellcheck disable=SC2086
   "$OUT/gpu-hello" $a >"$OUT/usage.txt" 2>/dev/null || rc=$?

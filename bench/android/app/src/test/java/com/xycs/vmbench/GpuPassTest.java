@@ -402,6 +402,9 @@ public class GpuPassTest {
             "还有别的原因。手机上还有别的原因：" + HOW + "；改过的照平时的样子画，还是坏了，坏的时候寄存器 0x8815 和平时不同。画坏的是：照平时画。当场查的：没画到字的地方漏了没写，留着上一帧的画面"},
         {PROOF, "SKIP info=corrupt ok=2/3 ms=9 again=corrupt say=wrote:3" + CURED + "odd bad=long.busy cured=noubwc",
             "还有别的原因。手机上还有别的原因：" + HOW + "；改过的照平时的样子画，还是坏了，坏的样子也不一样。画坏的是：照平时画，旁边不停地留坏值。当场查的：写进内存的就是错的，重画就好，换成 noubwc 重跑没坏"},
+        // 还是那个寄存器，只剩写回之前那一点空当：不能说成别的原因
+        {PROOF, "SKIP info=corrupt ok=2/3 ms=9 say=skip:3" + CURED + "gap bad=long.busy",
+            "没改好。手机上没改好：" + HOW + "；可是旁边的程序一直在改那个寄存器的时候，改过的也还会坏，多半是写回之前那一点空当没挡住。画坏的是：照平时画，旁边不停地留坏值。当场查的：没画到字的地方漏了没写，留着上一帧的画面"},
         {PROOF, "SKIP info=failed ok=2/3 ms=9" + CURED + "none err=long", "还有别的原因。手机上还有别的原因：" + HOW + "；改过的照平时的样子画，没画坏。画到一半卡死：照平时画"},
         {PROOF, "SKIP info=partial ok=1/1 ms=9" + CURED + "untested left=long.busy/long", "这次说不准。手机上这次说不准：" + HOW + "；照平时的样子画的那一段没做成"},
         {"SKIP info=healed raw=0/0 fix=0/0 lost=300/300", "SKIP info=partial ok=3/3 ms=9 cause=healed fix=untested other=none", "这次说不准。手机上这次说不准：故意留下的坏值自己变回去了，没画错也不能算改好；改过的照平时的样子画，没画坏"},
@@ -562,6 +565,76 @@ public class GpuPassTest {
     assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=60000"));
     assertFalse(GpuCheck.vmArgs("/s", "/v", null, "").toString().contains("vm.gpu.glyph"));
     assertTrue("手机上那步放得下", GpuCheck.GLYPH_MS[GpuCheck.PHONE] + 30_000 < GpuCheck.PHONE_MS && GpuCheck.GLYPH_MS[GpuCheck.VM] + 120_000 < GpuCheck.VM_MS);
+  }
+
+  // ---- 分块快不快（gpu-hello 的 speed.h）----
+
+  private static final String[] SPEED_OK = {"GPU speed.list.busy PASS say=fast gain=31 noise=4 gm=4.12/4.60 sys=5.99/6.40 frames=900/700 over=0/0 rounds=6 mhz=700/820",
+      "GPU speed.list.busy.by PASS gm=4.12,4.10,4.15,4.12,4.11,4.14 sys=5.99,5.98,6.02,5.97,5.99,6.01", "GPU speed.list.paced PASS say=unsure gain=5 noise=9 gm=6.02/8.10 sys=6.34/8.60 frames=400/400 over=3/52 rounds=6",
+      "GPU speed.shade.busy PASS say=same gain=1 noise=2 gm=7.00/7.20 sys=7.07/7.30 frames=500/500 over=0/0 rounds=6", "GPU speed.shade.paced SKIP say=few gain=0 noise=0 gm=0.00/0.00 sys=0.00/0.00 frames=0/0 over=0/0 rounds=0",
+      "GPU speed.blur.busy PASS say=slow gain=-12 noise=3 gm=2.24/2.40 sys=2.00/2.10 frames=990/990 over=0/0 rounds=6",
+      "GPU speed PASS info=ok list=fast:31 shade=same blur=slow:12 size=1440x3168 target=linear bins=3x5 pass=54/0 rounds=6 ms=61000", "GPU done pass=6 fail=0 skip=1"};
+
+  private static GpuCheck.Report speed(int code, String... lines) {
+    GpuCheck.Report r = new GpuCheck.Report(1_700_000_000_000L, "176", "没开虚拟机", GpuCheck.SPEED);
+    GpuCheck.Judge j = new GpuCheck.Judge(GpuCheck.PHONE, GpuCheck.SPEED);
+    for (String l : lines) j.line(l);
+    r.parts[0] = j.result(CohostCheck.ENDED, code, 62_000);
+    r.end = CohostCheck.Report.DONE;
+    return GpuCheck.Report.parse(r.toText());
+  }
+
+  @Test public void speedSaysItInOneSentence() {
+    GpuCheck.Report r = speed(0, SPEED_OK);
+    assertTrue(r.full(), r.kind == GpuCheck.SPEED && !r.glyph && r.passed() && !r.bad() && r.steps() == 1);
+    assertEquals("分块画：列表快 31%，半透明叠层差不多，模糊慢 12%", r.summary());
+    assertNull(r.advice());
+    List<String> l = GpuSpeed.rows(r.parts[0]);
+    assertEquals(l.toString(), 4, l.size());
+    assertEquals("列表，不停地画：分块 4.12 毫秒，不分块 5.99 毫秒，快 31%（各轮相差 4 个百分点）；九成的帧在 4.60 / 6.40 毫秒以内；显卡 700 / 820 兆赫", l.get(0));
+    assertEquals("列表，一秒 120 帧：分块 6.02 毫秒，不分块 6.34 毫秒，说不准（各轮相差 9 个百分点）；九成的帧在 8.10 / 8.60 毫秒以内，超过 8.3 毫秒的 3/400 帧、52/400 帧", l.get(1));
+    assertTrue(l.get(3), l.get(3).contains("慢 12%") && !r.full().contains("只量够"));
+    // 没画满六轮的说一声
+    assertTrue(speed(0, "GPU speed.blur.busy PASS say=slow gain=-12 noise=3 gm=2.24/2.40 sys=2.00/2.10 frames=990/990 over=0/0 rounds=5", "GPU done pass=1 fail=0 skip=0").full().contains("慢 12%（只量够 5 轮，各轮相差 3 个百分点）"));
+    // 哪几行作准、模糊那格最吃亏、花不花看另一项，都写在下面；不下「没修好」这种会和那一项打架的结论
+    for (String w : new String[] {"以「不停地画」那几行为准", "最吃亏的情形", "看「字形图三分钟」，它没说改好就别打开分块", "填的词不算在内"}) assertTrue(w, GpuSpeed.NOTE.contains(w));
+    assertFalse(GpuSpeed.NOTE.contains("还没证明"));
+    // 复制出去的：一句话、几行数、哪些没量，都要有；虚拟机没测就不提那一步
+    String s = r.full();
+    assertTrue(s, s.contains("\n分块快不快 ") && s.contains(l.get(0)) && s.contains("不看画得对不对") && s.contains("费不费电") && s.contains("手机 " + SPEED_OK[1]) && !s.contains("虚拟机里："));
+    s = r.speedSection();
+    assertTrue(s, s.length() <= GpuCheck.MIN_BUDGET && s.contains(l.get(3)) && s.contains(GpuSpeed.NOTE));
+  }
+
+  @Test public void speedDoesNotGuess() {
+    String[][] t = {{"info=partial list=unsure shade=few blur=split", "分块画：列表说不准，半透明叠层没量够，模糊说不准（两种节奏正好相反）"}, {"info=ok list=fast:5 shade=slow:140 blur=same", "分块画：列表快 5%，半透明叠层慢 140%，模糊差不多"},
+        {"info=ok list=odd shade=same blur=same", "分块画：列表说不准，半透明叠层差不多，模糊差不多"}};
+    for (String[] x : t) assertEquals(x[1], speed(0, "GPU speed PASS " + x[0], "GPU done pass=1 fail=0 skip=0").summary());
+    String[][] bad = {{"SKIP reason=not_turnip mode=gmem", "没量完：驱动不是直通用的那个，没有分块不分块可以选"}, {"SKIP reason=no_timestamp mode=gmem", "没量完：显卡不给计时，量不了"}, {"SKIP reason=not_gmem mode=gmem", "没量完：驱动没有照着分块画，比不了"},
+        {"SKIP reason=mixed pass=50/4,0/54 rounds=6 ms=61000", "没量完：驱动只有一部分照着做，快慢说不准"},
+        {"SKIP info=few list=few shade=few blur=few", "没量完：画得太慢，一样也没量够"}, {"FAIL err=hang mode=gmem when=blur.busy", "没量完：分块画模糊的时候卡死了"}, {"FAIL err=crash signal=11 mode=sysmem", "没量完：不分块的那边还没开始画就崩溃了"},
+        {"FAIL at=sp_took:443 err=device_lost mode=sysmem when=list.paced list=fast:31 shade=few blur=few", "没量完：不分块画列表的时候出错了（device_lost）。停之前量到的，分块画：列表快 31%，半透明叠层没量够，模糊没量够"}};
+    for (String[] x : bad) {
+      boolean f = x[0].startsWith("FAIL");
+      GpuCheck.Report r = speed(f ? 1 : 0, "GPU speed " + x[0], "GPU done pass=0 fail=" + (f ? 1 : 0) + " skip=" + (f ? 0 : 1));
+      assertEquals(x[1], r.summary());
+      assertTrue(r.full(), !r.passed() && r.bad() && r.parts[0].state == GpuCheck.FAIL && r.advice().contains("发给开发者"));
+    }
+    // 一句话也没说就死了
+    GpuCheck.Report r = speed(139);
+    assertTrue(r.summary(), r.summary().startsWith("没量完：") && r.summary().contains("信号 11") && !r.passed());
+  }
+
+  @Test public void speedOnlyRunsOnThePhone() {
+    Fake h = new Fake(echo(SPEED_OK) + "exit 0", "echo 不该开虚拟机; exit 1");
+    GpuCheck k = new GpuCheck(h);
+    k.tick = 20;
+    GpuCheck.Report r = k.run(new GpuCheck.Report(1, "176", "", GpuCheck.SPEED));
+    assertTrue(r.full(), r.passed() && r.cur == GpuCheck.PHONE && r.parts[1].lines.isEmpty() && r.parts[1].state == GpuCheck.SKIP);
+    assertEquals("中途 App 没了，没做完", new GpuCheck.Report(1, "176", "", GpuCheck.SPEED).settled(false).summary());
+    assertEquals(Arrays.asList("--speed-only", "--size", "1440x3168", "--speed-ms", "60000"), GpuSpeed.args(new int[] {1440, 3168, 560}));
+    for (int[] odd : new int[][] {null, {0, 0, 0}, {1440, 5000, 1}}) assertEquals(Arrays.asList("--speed-only", "--speed-ms", "60000"), GpuSpeed.args(odd));
+    assertTrue(GpuSpeed.MS + 60_000 < GpuCheck.PHONE_MS);
   }
 
   /** 要让用户填的几种写法都放得下（最多 80 个字，vinit.c 里还要加上 TU_DEBUG=） */

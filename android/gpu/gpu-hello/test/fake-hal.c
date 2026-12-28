@@ -81,6 +81,9 @@ static VkResult VKAPI_CALL f_CreateDevice(VkPhysicalDevice p, const VkDeviceCrea
 	const char *on[16];
 	VkDeviceCreateInfo c = *ci;
 	VkResult r;
+	const char *e = getenv("TU_DEBUG");
+	if (fault("speedenv") && (getenv("TU_RB_POKE") || !e || (strcmp(e, "gmem,rplog") && strcmp(e, "sysmem,rplog"))))
+		abort();
 	c.enabledExtensionCount = 0;
 	for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
 		unsigned k = 0;
@@ -293,10 +296,13 @@ void *calloc(size_t n, size_t m)
        又写一遍；rbnote 抄寄存器，写回前那份在第二遍以前。
    GH_FAKE 里：nonote = 驱动不认得抄寄存器的编号；badnote = 抄来的全是 0；skipodd = 漏的时候还弄坏一块画过的；
      nopatch = 驱动里没有补丁 0017；headonly = 只在每块开头写，写回之前没写；midbin = 每五次提交有一次，块画到一半时有「别人」把 88f0 改成 1；
+     late = 每五次提交有一次，最后一次写 0 以后、写回以前又被改成 1，只在旁边有高优先级的（hiprio）在画的时候；
+     GH_IDLE = 微秒：显卡空下来超过这么久就断电，寄存器全清零（公开的内核里约 300）；
      heals = 留下的 1 等不到下一次提交就变回 0；heals3 = 只留得住三分之一；
      notemask = 分块里抄寄存器就不漏（多等的那一下把毛病盖住了）；
      planthang = 往 88f0 写 1 的那个程序自己卡死；rawhang = nocntl4 的程序画到第四次卡死；pokestuck = 写回 0 的那个卡死 */
-struct regs { uint32_t v[512], n; int64_t planted; /* 上次有人故意往 88f0 写 1 是什么时候（毫秒） */ int busy; /* 一次只做一个提交，像真的 GPU */ };
+struct regs { uint32_t v[512], n; int64_t planted; /* 上次有人故意往 88f0 写 1 是什么时候（毫秒） */ int busy; /* 一次只做一个提交，像真的 GPU */
+	int64_t hi, end; int fly; /* 上次有高优先级的在画（毫秒）；上次画完一次（纳秒）；交了还没等到的有几次 */ };
 static struct regs *regs(void)
 {
 	static struct regs *m;
@@ -385,11 +391,19 @@ static void poke_regs(struct regs *m)
 			break;
 	}
 }
-static int64_t ms_now(void)
+static int64_t ns_now(void)
 {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+	return t.tv_sec * 1000000000ll + t.tv_nsec;
+}
+static int64_t ms_now(void) { return ns_now() / 1000000; }
+static VkFence flying[8]; /* 这个进程交了、还没等到的 */
+static void landed(VkFence f)
+{
+	for (unsigned k = 0; k < 8; k++)
+		if (flying[k] == f && regs())
+			flying[k] = VK_NULL_HANDLE, regs()->end = ns_now(), __atomic_fetch_sub(&regs()->fly, 1, __ATOMIC_RELEASE);
 }
 /* 交出去的时候按次序把这一次过一遍：开头的寄存器、每块写了什么、写回时该不该漏 */
 static void rec_submit(VkCommandBuffer c, VkFence f)
@@ -400,7 +414,7 @@ static void rec_submit(VkCommandBuffer c, VkFence f)
 	const int ours = !tu("nocntl4") && !fault("nopatch"), alone = m && ms_now() - m->planted > 300;
 	unsigned reg = 0, val = 0, reg3 = 0, val3 = 0, a, v;
 	uint32_t n = 0;
-	int mid;
+	int mid, after;
 	if (!r)
 		return;
 	if (bad)
@@ -410,6 +424,13 @@ static void rec_submit(VkCommandBuffer c, VkFence f)
 	r->f = f;
 	for (int k = 0; __atomic_exchange_n(&m->busy, 1, __ATOMIC_ACQUIRE) && k < 20000; k++) /* 拿着它的进程被杀了：等两秒就不等了 */
 		usleep(100);
+	if (getenv("GH_IDLE") && !m->fly && ns_now() - m->end > atoi(getenv("GH_IDLE")) * 1000ll)
+		memset(m->v, 0, sizeof(m->v));
+	for (unsigned k = 0; k < 8 && f; k++)
+		if (!flying[k]) {
+			flying[k] = f, __atomic_fetch_add(&m->fly, 1, __ATOMIC_RELAXED);
+			break;
+		}
 	if (r->l) {
 		const long k = r->l - lins;
 		const unsigned every = leak ? (unsigned)atoi(leak) : any ? (unsigned)atoi(any) : 0;
@@ -425,6 +446,7 @@ static void rec_submit(VkCommandBuffer c, VkFence f)
 		m->n++;
 	}
 	mid = r->l && fault("midbin") && m->n % 5 == 4;
+	after = r->l && fault("late") && m->n % 5 == 4 && ms_now() - m->hi < 100;
 	put_note(r, m, &n, 1 << 16);
 	for (int i = 0; i < r->nb && gmem(); i++)
 		for (int b = 0; b < r->bins[i]; b++) {
@@ -440,12 +462,14 @@ static void rec_submit(VkCommandBuffer c, VkFence f)
 			if (ours && !fault("headonly"))
 				m->v[0xf0] = 0;
 			poke_regs(m);
+			if (after)
+				m->v[0xf0] = 1;
 			for (const char *p = bad; p && !r->skip; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL)
 				r->skip = sscanf(p, "%x:%x", &a, &v) == 2 && m->v[a - 0x8800] == v;
 			put_note(r, m, &n, 3 << 16 | (uint32_t)b);
 		}
 	if (poke && !strcmp(poke, "88f0:1"))
-		m->planted = ms_now();
+		m->planted = ms_now(), m->hi = tu("hiprio") ? m->planted : m->hi;
 	__atomic_store_n(&m->busy, 0, __ATOMIC_RELEASE);
 	r->skip &= gmem() && r->l && r->clear.x1;
 	if (r->note && fault("notemask") && r->cap > 1)
@@ -608,7 +632,7 @@ static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPas
 	now->part = a.extent.width == w && a.extent.height == h ? (VkRect2D){ 0 } : a;
 	if (tu("rplog"))
 		fprintf(stderr, "MESA: warning: rp mode=%s bins=1x%u tile=%ux%u layout=full fb=%ux%u area=%d:%d+%ux%u hwbin=0 sub=1 att=37x1%ccs\n",
-			gmem() ? "gmem" : "sysmem", n, (w + 95) / 96 * 96, now->th, w, h, a.offset.x, a.offset.y, a.extent.width, a.extent.height,
+			gmem() && !(fault("speedmixed") && w < 100) ? "gmem" : "sysmem", n, (w + 95) / 96 * 96, now->th, w, h, a.offset.x, a.offset.y, a.extent.width, a.extent.height,
 			linear ? 'l' : fault("noubwc") ? 't' : 'u');
 	in_layer = !linear && h < 256 && !now->part.extent.width ? bi->renderArea : (VkRect2D){ 0 };
 	rp_now = linear && tu("rplog") && now->load == VK_ATTACHMENT_LOAD_OP_LOAD ? *bi : (VkRenderPassBeginInfo){ 0 };
@@ -902,9 +926,12 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 			for (;;)
 				pause();
 	}
-	if (n == 1 && regs() && tu("rplog")) {
+	if (n == 1 && regs()) {
 		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
-		rec_done(*f);
+		if (r == VK_SUCCESS)
+			landed(*f);
+		if (tu("rplog"))
+			rec_done(*f);
 		return r;
 	}
 	if (n == 1 && (any_big() || big("bigref") || big("bigtail"))) {
@@ -955,6 +982,44 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 			pause();
 	return NEXT(WaitForFences)(d, n, f, all, t);
 }
+/* ---- 分块快不快（speed.h）----
+   GH_SPEED = 三样各要几微秒，「分块:不分块,…」，照 speed.h 的次序：时间戳里读出来的就是这么多（每帧再晃百分之二）；没写就是真的软件渲染那么久。
+   GH_SWING = 百分之几：分块的那个进程一轮慢这么多、一轮快这么多；GH_HEAT = 百分之几：两边每轮都比上一轮多慢这么多。
+   GH_FAKE 里：speednots = 没有时间戳；speedmixed = 小的图不照着分块；speedenv = 带了两种画法以外的词就崩；speedhang、speedcrash = 分块的画到第 200 帧卡死、崩溃；speedlost = 同上，丢了设备 */
+static void VKAPI_CALL f_GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties *q)
+{
+	NEXT_I(GetPhysicalDeviceQueueFamilyProperties)(p, n, q);
+	for (uint32_t i = 0; q && i < *n && fault("speednots"); i++)
+		q[i].timestampValidBits = 0;
+}
+static VkResult VKAPI_CALL f_GetQueryPoolResults(VkDevice d, VkQueryPool q, uint32_t first, uint32_t n, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags f)
+{
+	static int last = -1, visit[3];
+	static unsigned count;
+	const VkResult r = NEXT(GetQueryPoolResults)(d, q, first, n, size, data, stride, f);
+	const char *e = getenv("GH_SPEED"), *swing = getenv("GH_SWING"), *heat = getenv("GH_HEAT");
+	const int scene = (int)(first / 12);
+	uint64_t *t = data;
+	double us[2] = { 0, 0 };
+	if (++count == 200 && tu("gmem")) {
+		if (fault("speedhang"))
+			for (;;)
+				pause();
+		if (fault("speedcrash"))
+			*(volatile int *)(uintptr_t)16 = 1;
+		if (fault("speedlost"))
+			return VK_ERROR_DEVICE_LOST;
+	}
+	for (int k = 0; e && k < scene; k++)
+		e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL;
+	if (!e || n != 2 || sscanf(e, "%lf:%lf", &us[0], &us[1]) != 2)
+		return r;
+	if (scene != last)
+		visit[last = scene]++;
+	us[0] *= 1 + (swing ? atoi(swing) : 0) * (visit[scene] % 2 ? 0.01 : -0.01);
+	t[1] = t[0] + (uint64_t)(us[!gmem()] * (1 + (heat ? atoi(heat) : 0) * 0.01 * (visit[scene] - 1)) * (1 + (double)(count % 5) * 0.005) * 1000);
+	return r;
+}
 static void VKAPI_CALL f_CmdClearColorImage(VkCommandBuffer c, VkImage i, VkImageLayout l, const VkClearColorValue *v, uint32_t n, const VkImageSubresourceRange *r)
 {
 	VkClearColorValue x = *v;
@@ -998,6 +1063,7 @@ static PFN_vkVoidFunction hook(const char *n)
 	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
 	H(CreateImageView) H(CreateFramebuffer) H(CreateRenderPass) H(CmdBeginRenderPass) H(CmdClearAttachments) H(BindBufferMemory) H(CmdCopyImageToBuffer)
 	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass) H(CmdWriteBufferMarkerAMD) H(DeviceWaitIdle) H(InvalidateMappedMemoryRanges) H(BeginCommandBuffer)
+	H(GetPhysicalDeviceQueueFamilyProperties) H(GetQueryPoolResults)
 #undef H
 	return NULL;
 }
@@ -1053,6 +1119,16 @@ int open(const char *path, int flags, ...)
 		if (fault("novmbuf"))
 			return errno = ENOENT, -1;
 		return vm_fd = memfd_create("vmbuf", MFD_CLOEXEC);
+	}
+	/* 显卡频率：GH_MHZ=分块:不分块。没写就跟手机上的 App 一样，不给读 */
+	if (!strncmp(path, "/sys/class/kgsl/", 16)) {
+		const char *e = getenv("GH_MHZ");
+		char b[32];
+		int fd, hz[2];
+		if (!e || strcmp(path + 16, "kgsl-3d0/clock_mhz") || sscanf(e, "%d:%d", &hz[0], &hz[1]) != 2)
+			return errno = EACCES, -1;
+		fd = memfd_create("mhz", MFD_CLOEXEC);
+		return write(fd, b, (size_t)snprintf(b, sizeof(b), "%d\n", hz[!gmem()])) > 0 ? fd : -1;
 	}
 	return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
 }

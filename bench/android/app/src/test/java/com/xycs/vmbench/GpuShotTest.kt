@@ -190,6 +190,24 @@ class GpuShotTest {
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8c-glyph-ok")
     assertTrue(texts(root), texts(root).contains("改好了。手机上和虚拟机里都先故意留下了会画坏的值") && texts(root).contains("里填 gmem"))
+    // 分块快不快：只有手机上那一步
+    val s = GpuCheck.Report(System.currentTimeMillis(), r.app, "没开虚拟机", GpuCheck.SPEED)
+    s.end = CohostCheck.Report.DONE
+    val sj = GpuCheck.Judge(GpuCheck.PHONE, GpuCheck.SPEED)
+    for (l in listOf("GPU speed.list.busy PASS say=fast gain=31 noise=4 gm=4.12/4.60 sys=5.99/6.40 frames=900/700 over=0/0 rounds=6", "GPU speed.shade.busy PASS say=same gain=1 noise=2 gm=7.00/7.20 sys=7.07/7.30 frames=500/500 over=0/0 rounds=6",
+      "GPU speed.blur.busy PASS say=slow gain=-12 noise=3 gm=2.24/2.40 sys=2.00/2.10 frames=990/990 over=0/0 rounds=6",
+      "GPU speed PASS info=ok list=fast:31 shade=same blur=slow:12 size=1440x3168 target=linear bins=3x5 pass=54/0 rounds=6 ms=61000", "GPU done pass=4 fail=0 skip=0")) sj.line(l)
+    s.parts[0] = sj.result(CohostCheck.ENDED, 0, 62_000)
+    s.save(File(c.logs(), GpuSpeed.FILE))
+    File(c.logs(), GpuCheck.FILE).renameTo(File(c.logs(), "keep1"))
+    File(c.logs(), GpuCheck.GLYPH_FILE).renameTo(File(c.logs(), "keep2"))
+    AppState.reset(Route.Developer)
+    shot(root, "0")
+    AppState.reset(Route.Developer, Route.GpuCheck(c.id))
+    shot(root, "8d-speed")
+    assertTrue(texts(root), texts(root).contains("测一分钟") && texts(root).contains("「分块快不快」的结果") && texts(root).contains("分块画：列表快 31%，半透明叠层差不多，模糊慢 12%") && texts(root).contains("不看画得对不对"))
+    File(c.logs(), "keep1").renameTo(File(c.logs(), GpuCheck.FILE))
+    File(c.logs(), "keep2").renameTo(File(c.logs(), GpuCheck.GLYPH_FILE))
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
     val rep = VmEngine.gpuCheckReport(c)
     gpuPassOn(c, rep)

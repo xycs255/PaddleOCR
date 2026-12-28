@@ -108,7 +108,19 @@ int main(void)
 		add_val(&r->good[note_word(0x8815)], (uint32_t)k + 10);
 	want("好帧里的值多得记不下", PROVEN, "unknown");
 	LONG(0), cell("long.busy", 100, 2);
-	want("只有旁边在画的时候坏", PROVEN, "unknown");
+	want("只有旁边在画的时候坏", PROVEN, "gap");
+	LONG(0), r = cell("long.busy", 100, 2), add_val(&r->good[note_word(0x8815)], 0), add_diff(r, 0x8815, 5, 0, 2);
+	want("只有旁边在画的时候坏，可是看得出是另一个寄存器", PROVEN, "reg:8815");
+	LONG(0), r = cell("long.busy", 100, 2), r->skips = 0;
+	want("只有旁边在画的时候坏，坏的样子不是这一种", PROVEN, "odd");
+	LONG(3), cell("long.busy", 100, 2);
+	want("自己画也坏：不能赖那一点空当", PROVEN, "unknown");
+	LONG(3), r->late = r->late_bad = 1;
+	want("坏的那帧，写回后那份读到了 1", PROVEN, "gap");
+	LONG(3), r->late = 1;
+	want("读到了 1 的那帧没坏", PROVEN, "unknown");
+	raw = NULL, cell("long", 3000, 0), cell("long.busy", 100, 2);
+	want("改没改好都没比出来，不说空当", SKIPPED, "unknown");
 
 	printf("%s\n", bad_n ? "有失败" : "ok");
 	return bad_n != 0;

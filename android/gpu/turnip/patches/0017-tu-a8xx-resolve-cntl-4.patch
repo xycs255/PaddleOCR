@@ -1,7 +1,10 @@
 tu: a8xx with sliced GMEM: RB_RESOLVE_CNTL_4 = 0 before every bin and its stores
 
 No default changes: the sliced a8xx parts still render straight to memory
-(patch 0004) and those passes get the same commands as before.
+(patch 0004) and there none of these writes is executed. A render pass with more
+than one subpass does record one write more, because the stores between its
+subpasses are recorded either way, inside the condition that makes the GPU skip
+them when it renders straight to memory.
 
 Seen on an Adreno 830 (chip_id 0x44050001), with the registers copied to memory
 (rbnote, patch 0016) and passes told to use GMEM: whenever a frame lost the

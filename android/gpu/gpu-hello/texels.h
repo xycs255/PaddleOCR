@@ -37,8 +37,9 @@ struct txrun {
 	int kind, gm;   /* gm：强制分块，否则强制不分块 */
 	int frames;     /* 画了几帧；坏了就停在那一帧 */
 	int64_t until;
-	/* 怎么跑：旁边原厂的驱动也在画；旁边那个「留 1 的」（plant_main）不停地画；每帧以前先请它留一次 1；几批停一下；抄寄存器；坏了只数、不查；每帧都整张重画 */
+	/* 怎么跑：旁边原厂的驱动也在画；旁边那个「留 1 的」（plant_main）不停地画；每帧以前等它又画完一次（一定要 busy）；几批停一下；抄寄存器；坏了只数、不查；每帧都整张重画 */
 	bool beside, busy, plant, rest, note, quiet, whole;
+	bool cutin;          /* 旁边那个改用高优先级，随时插进来（hiprio，补丁 0015），见 plant_main */
 	bool back;           /* 把寄存器写回去的那一次：前面卡死过几回也要跑 */
 	char poke[POKE_LEN]; /* TU_RB_POKE：每一块之前故意写的寄存器 */
 	/* 好几个进程合起来算（many）；坏了就停，不接着画（retry，换选项重跑的） */
@@ -48,6 +49,9 @@ struct txrun {
 	int hits, bad_frames, runs, need;
 	/* 先留过 1 的那些帧：开头真的读到 1 的有几帧，其中正好漏了没画到的小块的、坏成别的样子的；开头已经不是 1 的；没读到的 */
 	int held, held_skip, held_odd, lost, blind;
+	/* 改过的、每块都抄的帧：一共几帧；块画到一半 0x88f0 被别人改成 1 的（写回前那份读到 1，驱动这时还没写第二遍）；
+	   最后一次写 0 以后又被改成 1 的（写回后那份读到 1），其中画坏的 */
+	int watched, mid, late, late_bad;
 	int looks, slots;    /* 完整查过几次；占了几份现场 */
 	int since;           /* 上次坏了以后又画对了几张 */
 	int bad_kind;        /* 头一次坏的是哪种图 */
@@ -73,8 +77,8 @@ struct txhit { atomic_int st, step; char line[4][200]; };
 enum { AT_PIX, AT_WAIT, AT_INVAL, AT_IDLE, AT_GPU, AT_CPU2, AT_WHERE, AT_REDRAW };
 static struct tx {
 	atomic_int n, done, nhit, full; /* full：完整查过几次 */
-	/* 旁边那个「留 1 的」：请它画第几次、它画完第几次、一共画了几帧；不用请、自己不停地画；停 */
-	atomic_int ask, did, busy, busy_free, busy_stop;
+	/* 旁边那个「留 1 的」：请它画第几次、它画完第几次、一共画了几帧（它一直在画，不用请）；高优先级；停 */
+	atomic_int ask, did, busy, busy_cut, busy_stop;
 	int mains, beside; /* 一共几格；旁边的驱动一共画了几帧（不算正在画的那个） */
 	struct txhit hit[6];
 	int64_t t0;
@@ -1516,6 +1520,14 @@ static bool tx_count(struct txrun *r, int i, bool bad, struct shape s, int rest)
 	if (!T.cnt[i])
 		return fresh;
 	notes_check(r, i, bad);
+	if (T.note == NOTE_ALL && !r->poke[0] && !strstr(r->m.tu, "nocntl4")) {
+		bool mid = false, late = false;
+		for (int k = 0; k < T.cnt[i]; k++) {
+			const uint32_t *e = T.notes[i][k];
+			mid |= e[0] >> 16 == 2 && e[W_88F0] == 1, late |= e[0] >> 16 == 3 && e[W_88F0] == 1;
+		}
+		r->watched++, r->mid += mid, r->late += late, r->late_bad += late && bad;
+	}
 	/* 只重画一条的整张都读回来过，漏了也看不出来：不算。都抄了的好帧也不算，见 notes_good */
 	if (frame_kind(r, i) != 1 && (bad || r->quiet || T.note == NOTE_HEAD))
 		tally(r->c4, ARRAY(r->c4), T.notes[i][0][W_88F0], bad, 1);
@@ -1542,7 +1554,7 @@ static int rest_of(unsigned k)
 	return i;
 }
 
-/* 请旁边那个再留一次 1，等它画完 */
+/* 等旁边那个再留一次 1：看它还在不在。它在这以后也不停：从这里到真的交出去，处理器还要录十来毫秒，那时显卡不能空着，见 plant_main */
 static bool plant(void)
 {
 	const int64_t t0 = now_ns();
@@ -1726,30 +1738,53 @@ static void leave(pid_t *p, atomic_int *stop)
 static void plant_main(const char *path) __attribute__((noreturn));
 static void plant_main(const char *path)
 {
+	/* 一直画，手里总有四次没画完的：显卡不能空下来。公开的内核里它空闲约 300 微秒就断电，恢复表里没有这几个寄存器，留的 1 多半就没了。
+	   v175 在手机上抄到的（0x8816，和 0x88f0 在一组）：自己每块都写 1，下一帧开头读到 1 的只有一成多；旁边不停地画着时有四成。
+	   和我们优先级一样，内核一次次排着做：它只能插在两帧之间，所以每帧开头是 1，画到一半的它碰不着。
+	   高优先级的（cutin）能抢到一帧的中间。它要画一次歇一下，不然我们的永远轮不到 */
+	enum { FLY = 4 };
+	const bool cut = atomic_load(&tx->busy_cut);
 	struct img im;
-	VkCommandBuffer cb;
+	VkCommandBuffer cb[FLY];
+	VkFence f[FLY];
+	int asked[FLY];
+	uint32_t sent = 0, seen = 0;
 	quiet();
-	set_tu("gmem", " gmem sysmem rplog a2djunk nocrcntl nocntl4 rbnote ");
+	set_tu(cut ? "gmem,hiprio" : "gmem", " gmem sysmem rplog a2djunk nocrcntl nocntl4 rbnote hiprio ");
 	setenv("TU_RB_POKE", "88f0:1", 1);
-	if (open_driver(path) || new_img(&im, 256, 256) || new_cmds(&cb, 1))
+	if (open_driver(path) || new_img(&im, 256, 256) || new_cmds(cb, FLY))
 		_exit(0);
-	for (uint32_t n = 0; !atomic_load(&tx->busy_stop);) {
+	for (int i = 0; i < FLY; i++)
+		if (new_fence(&f[i]))
+			_exit(0);
+	for (;;) {
+		const bool stop = atomic_load(&tx->busy_stop);
 		const int want = atomic_load(&tx->ask);
-		if (!atomic_load(&tx->busy_free) && atomic_load(&tx->did) == want) {
-			usleep(50);
-			continue;
+		if (seen < sent && (stop || cut || sent - seen == FLY)) {
+			const uint32_t i = seen++ % FLY;
+			TRY(vkWaitForFences(g.dev, 1, &f[i], VK_TRUE, UINT64_MAX));
+			TRY(vkResetFences(g.dev, 1, &f[i]));
+			atomic_fetch_add(&tx->busy, 1);
+			atomic_store(&tx->did, asked[i]);
+			if (cut)
+				usleep(700);
+		} else if (stop) {
+			break; /* 交出去的都画完了才走 */
+		} else {
+			const uint32_t i = sent++ % FLY;
+			asked[i] = want;
+			if (begin(cb[i]))
+				break;
+			draw(cb[i], &im, 0, sent, VK_NULL_HANDLE);
+			TRY(vkEndCommandBuffer(cb[i]));
+			if (submit(cb[i], 0, NULL, 0, NULL, f[i]))
+				break;
 		}
-		if (begin(cb))
-			break;
-		draw(cb, &im, 0, n++, VK_NULL_HANDLE);
-		if (run(cb, NULL))
-			break;
-		atomic_fetch_add(&tx->busy, 1);
-		atomic_store(&tx->did, want);
 	}
+out:
 	_exit(0);
 }
-static void beside(const char *path, bool other, bool busy)
+static void beside(const char *path, bool other, bool busy, bool cut)
 {
 	if (other && pid_other < 0) {
 		atomic_store(&mx->other, 0), atomic_store(&mx->stop, 0);
@@ -1760,12 +1795,13 @@ static void beside(const char *path, bool other, bool busy)
 		leave(&pid_other, &mx->stop);
 		tx->beside += atomic_exchange(&mx->other, 0);
 	}
+	/* 优先级是建上下文时定的，要换就重起 */
+	if (pid_busy > 0 && (!busy || cut != atomic_load(&tx->busy_cut)))
+		leave(&pid_busy, &tx->busy_stop);
 	if (busy && pid_busy < 0) {
-		atomic_store(&tx->busy_stop, 0);
+		atomic_store(&tx->busy_stop, 0), atomic_store(&tx->busy_cut, cut);
 		if (!(pid_busy = fork()))
 			plant_main(path);
-	} else if (!busy && pid_busy > 0) {
-		leave(&pid_busy, &tx->busy_stop);
 	}
 }
 
@@ -1808,8 +1844,7 @@ static void tx_one(const char *path, struct txrun *r, int64_t until)
 		give_up(&r->m, V_SKIP, stuck >= 2 ? "reason=too_many_hangs" : "reason=time", 0);
 		return;
 	}
-	atomic_store(&tx->busy_free, r->busy);
-	beside(path, r->beside, r->busy || r->plant);
+	beside(path, r->beside, r->busy, r->cutin);
 	atomic_store(&r->m.t0, mark);
 	atomic_store(&r->m.st, 1);
 	if (!(w = fork()))
@@ -1876,6 +1911,7 @@ static void tx_merge(struct txrun *x, const struct txrun *t)
 {
 	const int v = atomic_load(&t->m.verdict);
 	x->runs += t->runs, x->early += t->early, x->look_ms += t->look_ms;
+	x->watched += t->watched, x->mid += t->mid, x->late += t->late, x->late_bad += t->late_bad;
 	x->held += t->held, x->held_skip += t->held_skip, x->held_odd += t->held_odd, x->lost += t->lost, x->blind += t->blind;
 	atomic_fetch_add(&x->m.ms, atomic_load(&t->m.ms));
 	if (t->m.bw)
@@ -1923,7 +1959,7 @@ static bool tx_more(const char *path, struct txrun *x, int64_t until)
 	memcpy(t->m.tu, x->m.tu, sizeof(t->m.tu));
 	memcpy(t->poke, x->poke, sizeof(t->poke));
 	t->kind = x->kind, t->gm = x->gm, t->retry = x->retry, t->many = true;
-	t->beside = x->beside, t->busy = x->busy, t->plant = x->plant, t->rest = x->rest, t->note = x->note, t->quiet = x->quiet, t->whole = x->whole, t->back = x->back;
+	t->beside = x->beside, t->busy = x->busy, t->cutin = x->cutin, t->plant = x->plant, t->rest = x->rest, t->note = x->note, t->quiet = x->quiet, t->whole = x->whole, t->back = x->back;
 	tx_one(path, t, until);
 	v = atomic_load(&t->m.verdict);
 	if (v == V_SKIP) {
@@ -1931,7 +1967,7 @@ static bool tx_more(const char *path, struct txrun *x, int64_t until)
 			memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt)), atomic_store(&x->m.verdict, v);
 		return false;
 	}
-	if (x->busy && atomic_load(&tx->busy) == busy) {
+	if (x->busy && !x->cutin && atomic_load(&tx->busy) == busy) { /* 建不了高优先级的不算：等于没有别人在画，mid= 会是 0 */
 		snprintf(x->m.txt, sizeof(x->m.txt), "reason=no_busy_driver");
 		atomic_store(&x->m.verdict, V_SKIP);
 		return false;
@@ -2039,10 +2075,11 @@ static void tx_retry(const char *path, const struct txrun *bad, int64_t end)
 }
 
 /* ---- 只测它的时候：改法有没有用，还有没有别的原因（v176）----
-   一、故意留 1。旁边一个进程每画一帧就往 0x88f0 写一次 1；每帧以前请它画一次，再画要测的。没改过的（nocntl4，等于 v175 的驱动）和改过的
+   一、故意留 1。旁边一个进程不停地往 0x88f0 写 1（为什么不能停，见 plant_main），我们一帧帧地画。没改过的（nocntl4，等于 v175 的驱动）和改过的
        轮着来三轮，每轮各起一个新进程。只有命令开头真的读到 1 的帧才算数：没改过的几乎帧帧都坏、坏法就是那一种，改过的一帧不坏，才算改好了。
        平时坏一次要画几百帧，「跑久了没坏」说明不了什么；这样每一帧都是一次对照，几十帧就够。
-   二、改过的照平时的样子画，旁边那个不停地画、随时插进来：两边的命令怎么交错都有可能，比「画完一帧再画一帧」接近真的情形。
+   二、改过的照平时的样子画，旁边那个照样不停。头一次（字形图）它和我们优先级一样，只能插在两帧之间：看的是每帧开头是 1、又停停画画，顶不顶得住。
+       第二次（离屏层）它换成高优先级，能抢到一帧的中间：看画到一半被改。真抢到了没有，写在 mid= 里，0 就是没碰到，那种情形不能算测过。
    三、改过的自己画，占大半时间：看有没有别的原因。v175 上没改对的那份在这里约 16 秒坏一次（手机，48 秒 3 次），
        所以手机一共 90 秒、虚拟机 60 秒：同样快慢的毛病多半会碰上好几次。更少见的等不到，写「这次没碰到」。
    四、写回 0，读一遍确认。1 会留给别的程序、留给后面虚拟机那一步，所以前面不管怎么停下的都要做。 */
@@ -2116,17 +2153,23 @@ static const struct diff *only_diff(const struct txrun *all)
 	return d;
 }
 /* 改过的照平时的样子画，还坏不坏。none 没坏；untested 没画成；odd 坏的样子和「漏了没画到的小块」不是一回事；reg:… 坏的那几帧都是这个寄存器不一样；
-   unknown 同一种坏法，看不出是哪个 */
+   unknown 同一种坏法，看不出是哪个；
+   gap 改过的顶住了开头的 1，可是最后一次写 0 到真的写回之间那一点空当里又被改成了 1：坏的帧写回后那份读到 1；或者没抄到，但只有旁边不停地留 1 时才坏 */
 static const char *other_of(char *b, size_t cap)
 {
 	struct txrun all;
 	const struct diff *d;
+	const struct txrun *busy = cell_of("long.busy"), *alone = cell_of("long");
+	const bool cured = plant_of(NULL) == PL_PROVEN;
 	natural(&all);
 	if (!all.bad_frames)
 		return all.frames ? "none" : "untested";
 	if (all.skips * 2 < all.bad_frames)
 		return "odd";
-	if (!(d = only_diff(&all)))
+	d = only_diff(&all);
+	if (cured && (all.late_bad || (!d && busy && busy->bad_frames && alone && alone->frames && !alone->bad_frames)))
+		return "gap";
+	if (!d)
 		return "unknown";
 	snprintf(b, cap, "reg:%x", d->reg);
 	return b;
@@ -2144,7 +2187,7 @@ static void tx_plan(const char *path)
 	tx->mains = 3;
 	for (int i = 0; i < 2; i++) {
 		x[i] = tx_add(i ? "plant.fix" : "plant.raw", K_GLYPH, 1, i ? "rbnote" : "nocntl4,rbnote");
-		x[i]->many = x[i]->plant = x[i]->note = x[i]->whole = true, x[i]->quiet = !i;
+		x[i]->many = x[i]->plant = x[i]->busy = x[i]->note = x[i]->whole = true, x[i]->quiet = !i;
 	}
 	atomic_store(&tx->back, BK_LEFT);
 	/* 先后每轮换一次：不能总是一边在前 */
@@ -2162,6 +2205,7 @@ static void tx_plan(const char *path)
 		if (k > 5 && left < one)
 			break;
 		r->kind = k & 1 ? K_LAYER : K_GLYPH;
+		r->cutin = k == 1;
 		if (!tx_more(path, r, UNTIL(t)) && r == quiet)
 			break;
 		if (STRANGE(r))
@@ -2198,7 +2242,7 @@ static void tx_main(const char *path, int go)
 	tx->t0 = now_ns();
 	if (opt_glyph_only) {
 		tx_plan(path);
-		beside(path, false, false);
+		beside(path, false, false, false);
 		atomic_store(&tx->done, 1);
 		_exit(0);
 	}
@@ -2218,7 +2262,7 @@ static void tx_main(const char *path, int go)
 		const int64_t t = now_ns() + (int64_t)opt_glyph_ms * 10000 * 6;
 		tx_one(path, tx_add("junk", K_GLYPH, 1, "a2djunk"), t < tx_at(98) ? t : tx_at(98));
 	}
-	beside(path, false, false);
+	beside(path, false, false, false);
 	atomic_store(&tx->done, 1);
 	_exit(0);
 }
@@ -2277,6 +2321,8 @@ static void say_regs(void)
 	put_tally(b, sizeof(b), "note", all.lv, ARRAY(all.lv), false);
 	put_tally(b, sizeof(b), "c4", all.c4, ARRAY(all.c4), true);
 	n = strlen(b);
+	/* 每块都抄的帧里，画到一半、最后一次写 0 以后，0x88f0 被别人改成 1 的有几帧 */
+	n += (size_t)snprintf(b + n, sizeof(b) - n, "mid=%d/%d late=%d/%d ", all.mid, all.watched, all.late, all.watched);
 	n += (size_t)snprintf(b + n, sizeof(b) - n, "cmp=%d", all.cmp);
 	/* 寄存器:坏帧的值>好帧的值:几张坏帧是这样 */
 	for (size_t k = 0; k < ARRAY(all.diff) && all.diff[k].n && n < 140; k++)
@@ -2375,6 +2421,8 @@ static int st_texels(void)
 					snprintf(more + strlen(more), sizeof(more) - strlen(more), "need=%d ", r->need);
 				if (r->plant)
 					snprintf(more + strlen(more), sizeof(more) - strlen(more), "held=%d skip=%d lost=%d ", r->held, r->held_skip, r->lost);
+				if (r->busy && !r->plant)
+					snprintf(more + strlen(more), sizeof(more) - strlen(more), "mid=%d/%d ", r->mid, r->watched);
 			}
 			if (r->say[0])
 				snprintf(more + strlen(more), sizeof(more) - strlen(more), "say=%s:%d ", r->say, r->same);

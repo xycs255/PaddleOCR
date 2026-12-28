@@ -25,7 +25,7 @@ import androidx.compose.ui.unit.dp
 // 几个「测一下」的页（自检、内核能力、同址逐项测试、GPU 直通测试、机制测试）共用的块：要做什么的卡、一项一行的结果、等宽字的输出。
 
 /** 正在测：标题、进度（null = 不知道还有多少）、下面一句话 */
-internal class Running(val title: String, val frac: Float?, val text: String, val cancelable: Boolean)
+internal class Running(val title: String, val frac: Float?, val text: String, val cancelable: Boolean, val still: Boolean = false)
 
 /** 引擎后台活的进度（jobDone / jobAll）；不知道一共多少时是 null */
 internal fun jobFrac(): Float? = if (engine.jobAll > 0) (engine.jobDone.toFloat() / engine.jobAll).coerceIn(0f, 1f) else null
@@ -37,7 +37,7 @@ internal fun RunCard(title: String, text: String, button: String, why: String?, 
   AppCard(Modifier.padding(top = 4.dp), padding = androidx.compose.foundation.layout.PaddingValues(20.dp)) {
     if (running != null) {
       Txt(running.title, Ty.Section, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-      ProgressBar(running.frac, modifier = Modifier.padding(top = 12.dp), desc = "进度")
+      if (!running.still) ProgressBar(running.frac, modifier = Modifier.padding(top = 12.dp), desc = "进度")
       Txt(running.text, Ty.Body, p.grey, Modifier.padding(top = 12.dp))
       PillButton("取消", onCancel, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary, enabled = running.cancelable)
       return@AppCard
