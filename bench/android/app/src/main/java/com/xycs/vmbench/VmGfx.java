@@ -384,6 +384,11 @@ final class VmGfx {
     }
   }
 
+  /** 现场改渲染器的一个数（vmgfx.h 的 vmgfx_tune），返回改以前的值；value = -1 只看。老的渲染器库、不认的键、不合适的数是 -1。（渲染器那一半在 pa174） */
+  static int tune(String key, int value) {
+    return -1;
+  }
+
   /** 渲染器会在横的窗口里把画面转正（老的库不会：那时不能让虚拟机转，画面会是歪的） */
   static boolean canRotate() {
     return (caps() & CAP_ROTATE) != 0;
