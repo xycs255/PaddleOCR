@@ -387,6 +387,68 @@ public class VibHubTest {
     assertTrue(s, s.startsWith("==震动==\n收到 4 次（厂商 6、普通 1），转给手机 4 次（没转：不认识的厂商编号 3），不认识的厂商编号：-1 1 次、500 2 次，最近一次 "));
   }
 
+  /** 厂商自己读波形文件的：打开一次振一下，名字、次数都记着 */
+  @Test public void filesTheMakerOpens() {
+    v.vinit("[    0.5] vinit: vmvib files ok 12 /vendor/etc/awa");
+    v.vinit("[    0.5] vinit: vmvib ok 1,27");
+    assertTrue(v.filesOn());
+    assertTrue(v.section(), v.section().endsWith("\n厂商自己读波形文件的触感：放了 12 个名字；振动服务没说在看着；系统打开了 0 次，当成振动的 0 次\n"));
+    say("own:;0;on");
+    say("own:10_back;1;fx:0:20");
+    assertEquals("开机时系统自己先读一遍，不算", "", f.take());
+    v.booted();
+    say("own:10_back;1;fx:0:20");
+    assertEquals("fx 0", f.take());
+    f.run(100);
+    say("own:A_simple_password;3;mix:0,1,60;");
+    f.run(100);
+    say("own:LongPress;1;on:35:255");
+    assertEquals("mix [0][1][0.6] on 35/255 触感", f.take());
+    f.run(100);
+    say("on:35:255");
+    say("own:D_click;1;no:busy");
+    say("own:x1;40;no:scan");
+    assertEquals("on 35/255 触感", f.take());
+    assertEquals(47, v.opened());
+    assertEquals(3, v.heardOf(VibHub.FILES));
+    String s = v.section();
+    assertTrue(s, s.startsWith("==震动==\n收到 4 次（厂商波形文件 3、普通 1），转给手机 4 次，最近一次 "));
+    assertTrue(s, s.contains("；系统打开了 47 次，当成振动的 3 次（没算：一下打开一串 1、正在振别的 1、还没到桌面 1）；名字：10_back 2、A_simple_password 1、D_click 1、LongPress 1、x1 1\n"));
+    // 平常的那些照旧，不会算到它头上
+    f.run(100);
+    say("fx:2:20");
+    assertEquals("fx 2", f.take());
+    assertTrue(v.section(), v.section().contains(" 效果 2；"));
+    // 这台的开关关着、画面没开着：一样不振
+    f.run(100);
+    v.allow(false);
+    say("own:10_back;1;fx:0:20");
+    assertEquals("", f.take());
+    assertEquals(VibHub.OFF, v.lastDrop());
+    v.allow(true);
+    f.shown = false;
+    say("own:10_back;1;fx:0:20");
+    assertEquals("", f.take());
+    assertEquals(VibHub.AWAY, v.lastDrop());
+  }
+
+  @Test public void filesNonsense() {
+    v.booted();
+    for (String s : new String[] {"own:", "own:a", "own:a;1", "own:a;x;fx:0:20", "own:a;0;fx:0:20", "own:a b;1;fx:0:20", "own:a;1;rom:3;on:20:255", "own:a;1;own:a;1;fx:0:20", "own:a;1;off:0", "own:;0;fx:0:20", "own:a;1;fx:3:20"}) say(s);
+    assertEquals("", f.take());
+    for (int i = 0; i < 200; i++) say("own:n" + i + ";1;no:busy");
+    assertTrue("名字再多，摘要也不会没完没了", v.section().length() < 1500);
+    assertEquals("别的系统没有这回事：一个字都不提", -1, v.section().indexOf("读波形文件"));
+    v.vinit("[    0.5] vinit: vmvib files skipped（底座里本来就有）：厂商自己的触感不会振");
+    assertFalse(v.filesOn());
+    assertTrue(v.section(), v.section().contains("\n厂商自己读波形文件的触感：没接（底座里本来就有）\n"));
+    v.start(c, null);
+    assertTrue(v.on(3, DevHub.OPEN, "vmvib"));
+    v.vinit("[    0.5] vinit: vmvib files ok 3 /vendor/etc/awa");
+    say("own:;0;no:Permission denied");
+    assertTrue(v.section(), v.section().contains("放了 3 个名字；振动服务看不了那个目录（Permission denied）；系统打开了 0 次"));
+  }
+
   /** 铃声分成一段一段：算一次；渐强对正在振的那一段有用；停了就停 */
   @Test public void aRingtoneInPieces() {
     say("rom:124;on:500:128");

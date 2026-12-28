@@ -294,6 +294,7 @@ static size_t old_codec(char *out, size_t sz, size_t used) {
 static void rom_props(const char *extra, size_t used);   // 见 rom.h
 static void rom_waves(char *out, size_t sz);
 static void rom_waves_on(void);
+static const char *hapf_lay(void);                      // 见 hapfile.h
 static void id_props(const char *extra, size_t used);    // 见 id.h
 static size_t sf_timing(char *out, size_t sz, size_t used);   // 见 sftiming.h
 
@@ -922,7 +923,8 @@ static void sensors_shim(void) {
 // 16 起的 vendor 放在 APEX 里。.rc 里要写明 seclabel：init 按程序文件的标签定域，绑上来的文件没有标签，它就不肯起。
 // 我们的退出过一次（起不来、崩了）就把盖的程序揭掉，init 过几秒重开的就是原来的样品：系统服务要等到这个服务才接着开机。
 // 揭两遍：严格模式下 sel.h 又叠了一层。
-// 厂商系统还多给一份它自己的波形表，换上以后再登记它的触感功能，见 rom.h 的 rom_waves()。
+// 厂商系统还多给一份它自己的波形表，换上以后再登记它的触感功能，见 rom.h 的 rom_waves()。标准布局里自己读波形文件的，
+// 多给一个目录让它看着，见 hapfile.h。
 #ifndef VIB_PROG
 #define VIB_PROG "/vmvib"
 #endif
@@ -939,8 +941,10 @@ static void vibrator(void) {
     const char *why = caps[strspn(caps, "0123456789abcdef,.:")] ? "参数不对" : access(VIB_PROG, R_OK) < 0 ? "没带 vmvib"
         : n <= 0 || !exists(VIB_HAL) || strcmp(buf, OLD) ? "没有认识的振动服务" : NULL;
     if (!why) rom_waves(waves, sizeof waves);
-    snprintf(rc, sizeof rc, "service vendor.vibrator-default " VIB_HAL " %s%s%s\n    class hal\n    user nobody\n    group nobody\n"
-             "    priority -8\n    seclabel u:r:hal_vibrator_default:s0\n", caps, *waves ? " " : "", waves);
+    const char *files = NULL;
+    if (!why) files = hapf_lay();
+    snprintf(rc, sizeof rc, "service vendor.vibrator-default " VIB_HAL " %s%s%s%s%s\n    class hal\n    user nobody\n    group nobody\n"
+             "    priority -8\n    seclabel u:r:hal_vibrator_default:s0\n", caps, *waves ? " " : files ? " -" : "", waves, files ? " " : "", files ? files : "");
     chmod(VIB_PROG, 0755);
     if (!why && mount(VIB_PROG, NEWROOT VIB_HAL, NULL, MS_BIND, NULL) < 0) why = strerror(errno);
     else if (!why && cover_file_try(VIB_RC, "vibrator.rc", rc) != 1) {
@@ -1003,6 +1007,7 @@ static const char *detect_fs(const char *dev) {
 }
 
 #include "rom.h"   // 厂商整套系统的挂载计划 /rom/plan
+#include "hapfile.h"   // 厂商自己读波形文件的触感
 
 // ---- GPU 直通（docs/gpu-turnip.md） ----
 // 驱动文件怎么进来：App 只在直通开机和 GPU 自检时，把 libvulkan_vm.so（自检再加 gpu-hello）做成一段 cpio 拼进 initrd，

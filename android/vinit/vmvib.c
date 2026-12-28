@@ -5,7 +5,7 @@
 //   on:<毫秒>:<强弱 1-255>   off:<已经振了多少毫秒>   amp:<强弱>   fx:<效果编号>:<毫秒>   mix:<先等毫秒>,<触感编号>,<强弱百分比>;…
 // 编号就是 AIDL 的 Effect、CompositePrimitive，和安卓公开接口（VibrationEffect）的数一样。
 // 厂商系统（见下面「厂商的波形」）还有两句：rom:<波形编号>;<上面的一句> 是厂商的一下换成了什么，编号前有 + 是同一下还没完；
-// odd:<波形编号> 是要了一个表里没有的，没有振。
+// odd:<波形编号> 是要了一个表里没有的，没有振。另有厂商不走这个接口、自己去读波形文件的，那是 own: 开头的，见 vmvib-hapfile.h。
 //
 // 手机的马达会什么由启动参数告诉它（vinit 从 vm.vib= 抄进 .rc，格式见 parse()），照实报给系统：不会的系统自己换成一段段的 on。
 // 「振完了」的回调在这里按时间给，不等手机答；服务先注册、再连通道，连不上只是不振，不拖慢开机。
@@ -109,6 +109,8 @@ static int wave = -1;                       // 正在振的是厂商的哪个波
 static int64_t pulse;                       // 长的：下一段什么时候振；0 = 没有
 static int strength;                        // 厂商刚说的强度 1–2400，等着 perform 来用
 static int64_t armed;
+static int64_t tapped = -1000;              // 上一次走这个接口振是什么时候
+static int mute;                            // 正在「振」的这一下没有说给手机：厂商读波形文件的那条路刚振过
 
 static int64_t now_ms(void) {
     struct timespec t;
@@ -159,6 +161,8 @@ static void play_wave(int id, int more) {
     }
     if (ms > 0) put(1, "rom:%s%d;on:%d:%d", more ? "+" : "", id, ms, a);
 }
+
+#include "vmvib-hapfile.h"
 
 static int chan = -1;
 static int64_t tried = -RETRY_MS;
@@ -253,6 +257,8 @@ static void swap(int ms, AIBinder *cb) {
     wave = -1;
     pulse = 0;
     armed = 0;
+    mute = 0;
+    if (ms > 0) tapped = began;
     pthread_cond_signal(&due_cond);
     if (old) AIBinder_decStrong(old);
 }
@@ -260,7 +266,7 @@ static void swap(int ms, AIBinder *cb) {
 // 拿着锁调。自己振完了的不用说：晚到的「停」会把手机上的尾巴切掉
 static void halt(void) {
     int64_t t = now_ms();
-    if (t < until) put(0, "off:%d", (int)(t - began));
+    if (t < until && !mute) put(0, "off:%d", (int)(t - began));
 }
 
 // 拿着锁调。厂商的 perform。返回多少毫秒，-1 = 表里没有
@@ -349,8 +355,10 @@ static binder_status_t mix(const AParcel *in, AParcel *out) {
         return answer(out, bad);
     }
     pthread_mutex_lock(&lock);
-    put(1, "%s", s);
+    int same = hap_same(total);
+    if (!same) put(1, "%s", s);
     swap(total, cb);
+    mute = same;
     pthread_mutex_unlock(&lock);
     return answer(out, EX_NONE);
 }
@@ -358,6 +366,7 @@ static binder_status_t mix(const AParcel *in, AParcel *out) {
 static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const AParcel *in, AParcel *out) {
     (void)me;
     int32_t a, list[32], n = 0;
+    int same;
     int8_t level;
     float f;
     AIBinder *cb = NULL;
@@ -371,9 +380,11 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
         TRY(AParcel_readInt32(in, &a));
         TRY(AParcel_readStrongBinder(in, &cb));
         pthread_mutex_lock(&lock);
-        if (a > 0) start_on(a);
-        else halt();
+        same = hap_same(a);
+        if (a > 0 && !same) start_on(a);
+        else if (a <= 0) halt();
         swap(a, cb);
+        mute = same;
         pthread_mutex_unlock(&lock);
         return answer(out, EX_NONE);
     case 4:   // perform。level 用不上：安卓没有给应用按档次振的接口
@@ -394,8 +405,10 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
             return answer(out, EX_UNSUPPORTED_OPERATION);
         }
         pthread_mutex_lock(&lock);
-        put(1, "fx:%d:%d", a, effect_ms(a));
+        same = hap_same(effect_ms(a));
+        if (!same) put(1, "fx:%d:%d", a, effect_ms(a));
         swap(effect_ms(a), cb);
+        mute = same;
         pthread_mutex_unlock(&lock);
         return answer_int(out, effect_ms(a));
     case 5:   // getSupportedEffects
@@ -428,7 +441,7 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
             snprintf(m->s, sizeof m->s, "on:%d:%d", m->on, a);
             m->on = 0;
             pthread_cond_signal(&more);
-        } else if (a != amp && now_ms() < until) put(0, "amp:%d", a);
+        } else if (a != amp && now_ms() < until && !mute) put(0, "amp:%d", a);
         amp = a;
         pthread_mutex_unlock(&lock);
         return answer(out, EX_NONE);
@@ -506,6 +519,7 @@ int main(int argc, char **argv) {
     }
     pthread_t t;
     if (pthread_create(&t, NULL, sender, NULL) || pthread_create(&t, NULL, timer, NULL)) return 1;
+    if (argc > 3) pthread_create(&t, NULL, hap_watch, argv[3]);   // 起不来只是少这一样
     LOG("起来了：%s%s", argc > 1 ? argv[1] : "-", maker ? "，认厂商的波形" : "");
     join();
     return 1;

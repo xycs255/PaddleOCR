@@ -103,6 +103,11 @@ final class RomLog {
     return l;
   }
 
+  /** 这台以前开机留下的（{@link #settle} 搬走以后），早的在前 */
+  static List<File> old(VmConfig c) {
+    return files(kept(c.dir));
+  }
+
   /** 诊断摘要里的一段（{@link RomWhy}，加上 romlog.sh 量的界面线程排队）；没有这份日志是空串 */
   String why(VmConfig c) {
     try {

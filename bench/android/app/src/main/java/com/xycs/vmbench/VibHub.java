@@ -119,16 +119,26 @@ final class VibHub {
   private volatile long lastAt, tookSum, tookMax;
   private final Map<String, Integer> drops = Collections.synchronizedMap(new TreeMap<>());
   /** 每一类收到几次；厂商要了、表里没有的编号各几次 */
-  static final String PLAIN = "普通", EFFECT = "效果", PRIM = "触感", MAKER = "厂商";
+  static final String PLAIN = "普通", EFFECT = "效果", PRIM = "触感", MAKER = "厂商", FILES = "厂商波形文件";
   private static final int ODD_MAX = 20;
   private final Map<String, Integer> kinds = Collections.synchronizedMap(new TreeMap<>());
   private final Map<Integer, Integer> odd = Collections.synchronizedMap(new TreeMap<>());
+  /** 厂商自己读波形文件的（vmvib-hapfile.h）：打开了几次，各是哪些名字；没当成一下振动的，为什么 */
+  private volatile int opened;
+  private static final int NAMES_MAX = 60;
+  private final Map<String, Integer> names = Collections.synchronizedMap(new TreeMap<>());
+  private final Map<String, Integer> skipped = Collections.synchronizedMap(new TreeMap<>());
+  private volatile boolean booted;
+  private String file;           // 正在听的这一句是打开了哪个名字，null = 不是
   /** 这次开机为什么没带那个参数；null = 带上了 */
   private volatile String notGiven = "还没开过机";
   private volatile boolean over;
   /** vinit 说的：换没换上我们的振动服务、登记没登记厂商的触感。空的 = 还没说，或者不归它管 */
   private volatile String swapped = "", maker = "";
   private volatile int waves;
+  /** 厂商读波形文件的：空的 = 这套系统没有这回事；ok = 目录放上了；别的是为什么没有。watch 是振动服务看没看上那个目录 */
+  private volatile String files = "", watch = "";
+  private volatile int filed;
 
   VibHub(Motor motor) {
     this.motor = motor;
@@ -151,18 +161,26 @@ final class VibHub {
     on = c.vibrate;
     notGiven = no;
     over = false;
-    swapped = maker = "";
-    waves = 0;
+    swapped = maker = files = watch = "";
+    waves = filed = 0;
+    booted = false;
     conns.clear();
     motor.post(() -> {
       stop();
-      heard = sent = 0;
+      heard = sent = opened = 0;
       last = lastDrop = "";
       lastAt = tookSum = tookMax = 0;
       drops.clear();
       kinds.clear();
       odd.clear();
+      names.clear();
+      skipped.clear();
     }, 0);
+  }
+
+  /** 到桌面了。厂商读波形文件的从这时才算：开机时系统可能先把它们都读一遍 */
+  void booted() {
+    booted = true;
   }
 
   /** 虚拟机开机时的一行日志，不是说振动的不管。话是 vinit.c 的 vibrator()、rom.h 的 rom_waves() 写的 */
@@ -174,7 +192,11 @@ final class VibHub {
     else if (s.startsWith("skipped")) swapped = inside(s);
     else if (s.equals("rom ok")) maker = "ok";
     else if (s.startsWith("rom skipped")) maker = inside(s);
-    else if (s.matches("rom waves=\\d{1,5}")) waves = Integer.parseInt(s.substring(10));
+    else if (s.startsWith("files skipped")) files = inside(s);
+    else if (s.matches("files ok \\d{1,4} /.*")) {
+      filed = Integer.parseInt(s.split(" ")[2]);
+      files = "ok";
+    } else if (s.matches("rom waves=\\d{1,5}")) waves = Integer.parseInt(s.substring(10));
   }
 
   /** 「skipped（原因）：…」里的原因 */
@@ -186,6 +208,16 @@ final class VibHub {
   /** 这次开机，虚拟机里登记了厂商自己的触感 */
   boolean makerOn() {
     return maker.equals("ok");
+  }
+
+  /** 这次开机，放上了厂商找波形文件的那个目录 */
+  boolean filesOn() {
+    return files.equals("ok");
+  }
+
+  /** 厂商读波形文件的，收到几次 */
+  int opened() {
+    return opened;
   }
 
   /** 振动还没到 App 就断了的原因；null = 没看出来 */
@@ -274,6 +306,11 @@ final class VibHub {
       // 厂商的一下，vmvib.c 已经换成下面这些里的一句；前面带着厂商的编号，+ 是同一下的后面几段
       wave = -1;
       more = false;
+      file = null;
+      if (text.startsWith("own:")) {
+        text = file(text);
+        if (text == null) return;
+      }
       if (text.startsWith("rom:")) {
         int cut = text.indexOf(';');
         more = text.charAt(4) == '+';
@@ -318,6 +355,27 @@ final class VibHub {
       }
     } catch (RuntimeException e) {  // 说错了的不理
     }
+  }
+
+  /** own:<名字>;<打开了几次>;<振什么>。返回后面那一句，null = 不用振 */
+  private String file(String text) {
+    String[] p = text.substring(4).split(";", 3);
+    String say = p[2];
+    if (p[0].isEmpty()) {
+      watch = say.equals("on") ? "ok" : say.startsWith("no:") ? say.substring(3) : "";
+      return null;
+    }
+    if (!p[0].matches("[A-Za-z0-9_.-]{1,60}")) return null;
+    int n = number(p[1], 1, 1_000_000);
+    opened += n;
+    if (names.containsKey(p[0]) || names.size() < NAMES_MAX) count(names, p[0]);
+    if (say.startsWith("no:")) count(skipped, say.equals("no:scan") ? "一下打开一串" : "正在振别的");
+    else if (!booted) count(skipped, "还没到桌面");
+    else if (say.matches("(on|fx|mix):.*")) {
+      file = p[0];
+      return say;
+    }
+    return null;
   }
 
   private static int number(String s, int min, int max) {
@@ -365,8 +423,9 @@ final class VibHub {
   private void begin(int id, int ms, boolean t, int a, String kind, String what, long at, Go go) {
     if (!more) {
       heard++;
-      count(kinds, wave < 0 ? kind : MAKER);
+      count(kinds, file != null ? FILES : wave < 0 ? kind : MAKER);
     }
+    if (file != null) what = file + "，" + what;
     if (wave >= 0) what = "厂商 " + wave + " 号，" + what;
     long now = motor.now();
     refill(now);
@@ -498,6 +557,19 @@ final class VibHub {
     }, 0);
   }
 
+  /** 厂商读波形文件的那一段；这套系统没有这回事是空的 */
+  private String files() {
+    if (files.isEmpty()) return "";
+    StringBuilder b = new StringBuilder("\n厂商自己读波形文件的触感：");
+    if (!files.equals("ok")) return b.append("没接（").append(files).append("）").toString();
+    b.append("放了 ").append(filed).append(" 个名字");
+    if (!watch.equals("ok")) b.append(watch.isEmpty() ? "；振动服务没说在看着" : "；振动服务看不了那个目录（" + watch + "）");
+    b.append("；系统打开了 ").append(opened).append(" 次，当成振动的 ").append(heardOf(FILES)).append(" 次");
+    if (!skipped.isEmpty()) b.append("（没算：").append(list(skipped, "")).append('）');
+    if (!names.isEmpty()) b.append("；名字：").append(list(names, ""));
+    return b.toString();
+  }
+
   /** 诊断摘要里的。一段一段说：参数带没带、虚拟机里换没换上、收到什么、转没转、手机这边关没关 */
   String section() {
     StringBuilder b = new StringBuilder();
@@ -517,6 +589,7 @@ final class VibHub {
       b.append("\n虚拟机里：").append(swapped.isEmpty() ? "没看到换振动服务的那一行日志" : swapped.equals("ok") ? "换上了我们的振动服务" : "没换上（" + swapped + "）");
       if (!maker.isEmpty()) b.append("；厂商自己的触感：").append(maker.equals("ok") ? "登记了，波形表 " + waves + " 个" : "没登记（" + maker + "）");
     }
+    if (can != null && notGiven == null) b.append(files());
     String m = can == null ? "" : motor.muted();
     if (!m.isEmpty()) b.append("\n手机这边：").append(m);
     return "==震动==\n" + b + "\n";

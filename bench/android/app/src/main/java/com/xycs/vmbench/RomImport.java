@@ -117,6 +117,7 @@ public final class RomImport {
           engine.changed();
           VmService.progress(engine.store.ctx);
         });
+        MakerBuzz.imported(s, slot);
         double sec = (System.nanoTime() - t) / 1e9;
         engine.post("导入厂商系统完成：" + line + String.format(java.util.Locale.ROOT, "，%d 个线程，%.0f 秒", n, sec));
         for (String x : un.notes) engine.post("  " + x);

@@ -29,10 +29,10 @@ if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok 
 named="$(grep -nE 'mount\("overlay' "$HERE"/*.c "$HERE"/*.h || true)"
 if [ -z "$named" ] && grep -q 'mount("vm", rom_fd' "$HERE/rom.h"; then ok "叠加的来源名"; else no "叠加的来源名：$named"; fi
 
-# ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram、sel 的那几行的（对照：没有计划时要一模一样） ----
+# ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram、sel、hapfile 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
-grep -vE '\b(rom|id|zram|sel|sf)_|\b(rom|id|zram|sel|sftiming)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+grep -vE '\b(rom|id|zram|sel|sf|hapf)_|\b(rom|id|zram|sel|sftiming|hapfile)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
 gcc "${CF[@]}" -iquote "$HERE" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
 wait $P
 
@@ -516,6 +516,26 @@ rom ok group /vendor/etc/group 1 行
 rom done ok=3 warn=3 fail=0
 rom fingerprint 标准布局：功能声明留着（没有录入）
 L
+# 厂商自己读波形文件的触感：放一个目录，里面每个名字都是空目录
+cp "$T/plan" "$T/plan.std"
+sed -i '$i hapfiles /vendor/etc/awa .he 10_back,A_simple_password,D_click,D_click' "$T/plan"
+hap() {  # 哪一种 启动参数 vendor 日志里说的 参数（空 = 没换）
+    local ARGS="$2" prog=SAMPLE
+    [ -z "$5" ] || prog=OURS
+    expect "$1" 0 "system=sysq vendor=$3 system_ext=extq product=prodstd"
+    if [ "$(sed -n 's/^vinit: vmvib //p' "$T/log" | paste -sd'|')" = "$4" ]; then ok "[$1] $4"; else no "[$1] 日志：$(grep 'vmvib' "$T/log")"; fi
+    if [ "$(sed -n 's/^VIB //p' "$T/log")" = "$prog" ] && grep -qxF "service vendor.vibrator-default /vendor/bin/hw/android.hardware.vibrator-service.example${5:+ $5}" "$T/log" &&
+       grep -q '^vinit: rom done ok=6 warn=0 fail=0$' "$T/log"; then ok "[$1] 程序、参数，别的照旧"; else no "[$1] 程序、参数"; grep -A6 '^VIB\|rom done' "$T/log" || true; fi
+}
+HQ="：厂商自己的触感不会振"
+hap hap "vm.vib=$VC" vibvendor "files ok 3 /vendor/etc/awa|ok $VC" "$VC - /vendor/etc/awa"
+hap hap-off "vm.vib=$VC vm.vib_files=0" vibvendor "files skipped（启动参数说不要）$HQ|ok $VC" "$VC"
+hap hap-noarg "" vibvendor "" ""
+cp -a "$I/vibvendor" "$I/hapvendor"; put "$I/hapvendor/etc/awa/10_back.he" 'maker\n'; img hapvendor ext4
+hap hap-there "vm.vib=$VC" hapvendor "files skipped（底座里本来就有）$HQ|ok $VC" "$VC"
+rm -rf "$I/hapvendor"; losetup -d "${LOOP[hapvendor]}"; unset 'LOOP[hapvendor]'
+mv "$T/plan.std" "$T/plan"
+hap hap-plain "vm.vib=$VC" vibvendor "ok $VC" "$VC"   # 没有这一行：和平常一样
 ARGS=vm.rom.fp=0 expect std-nofp 0 "system=sysq vendor=vendor system_ext=extq product=prodstd"   # 退回 v171：照旧换掉
 if grep -q '^vinit: rom fingerprint' "$T/log"; then no "[std-nofp] 日志"; else ok "[std-nofp] 日志"; fi
 

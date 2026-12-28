@@ -58,6 +58,8 @@ ALLOW = [
     ("hal_vibrator_default", "hal_vibrator_default_exec", "file", "entrypoint execute open read map", "换过的振动服务"),
     ("hal_vibrator_default", "qemu_device", "chr_file", "open read write", "振动服务连 App"),
     ("hal_vibrator_default", "system_server", "binder", "call", "振完了告诉系统"),
+    ("hal_vibrator_default", "vendor_configs_file", "dir", "search getattr watch", "看着厂商放波形文件的目录（hapfile.h）"),
+    ("system_server platform_app system_app priv_app untrusted_app", "vendor_configs_file", "dir", "search open read getattr", "打开那个目录里的名字：不许的话内核就不会告诉振动服务"),
     ("system_server", "vm_vendor_service", "service_manager", "add find", "厂商框架自己注册的服务"),
     # 标准布局留着指纹功能：连不上 App 那头它就又空转了
     ("hal_fingerprint_default", "qemu_device", "chr_file", "open read write", "指纹 HAL 连 App"),
@@ -86,6 +88,7 @@ DENY = [
     (UNTRUSTED, "userdata_block_device boot_block_device block_device", "blk_file", "open read write", "磁盘"),
     (UNTRUSTED, "loop_control_device", "chr_file", "open read write", "loop 设备"),
     (UNTRUSTED, "vendor_configs_file", "file", "write", "改 vendor 的配置"),
+    (UNTRUSTED + ["shell", "system_server", "system_app", "platform_app", "priv_app", "hal_vibrator_default", "vm_ctl"], "vendor_configs_file", "dir", "write add_name create", "往放波形文件的目录里添东西（那一处没有挂成只读；控制台也不行，所以严格时学到的名字下次开机才有）"),
     (UNTRUSTED + ["shell", "system_app", "platform_app", "priv_app", "system_server"], "system_file", "file", "write append unlink", "改换过的 product/etc/build.prop、组件名单"),
     (UNTRUSTED, "selinuxfs", "file", "write", "改 SELinux 的状态"),
     (UNTRUSTED, "vm_vendor_service", "service_manager", "add find", "厂商框架的服务"),

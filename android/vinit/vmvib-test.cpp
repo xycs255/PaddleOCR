@@ -3,12 +3,14 @@
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <atomic>
 #include <functional>
@@ -233,7 +235,7 @@ static void generated() {
 }
 #endif
 
-static void *service(void *a) { char **v = (char **)a; vmvib_main(v[2] ? 3 : 2, v); return nullptr; }
+static void *service(void *a) { char **v = (char **)a; vmvib_main(!v[2] ? 2 : !v[3] ? 3 : 4, v); return nullptr; }
 
 /** 厂商系统说一下的样子（PerformOplusPrebakedStep）：强度 0–2400，紧接着编号；返回什么它不看 */
 static int wave(int id, int strength, bool tell = false) { amp(strength / 2400.f + 1); return fx(id, tell); }
@@ -307,8 +309,103 @@ static int maker(const char *kind) {
     return bad != 0;
 }
 
+/** 厂商自己读波形文件：真的目录、真的 inotify。kind = 这台手机会什么，dir = 一个空目录 */
+static int files(const std::string &kind, const char *dir) {
+    static char name[] = "vmvib", all[] = "1,27,1:12.7:5", few[] = "1,27", none[] = "1,0", none0[] = "0,0", dash[] = "-";
+    static char *argv[] = {name, kind == "all" ? all : kind == "few" ? few : kind == "none" ? none : none0, dash, strdup(dir), nullptr};
+    printf("厂商读波形文件，手机的马达 %s：\n", argv[1]);
+    bool gone = kind == "gone";
+    auto at = [&](const std::string &n) { return std::string(dir) + "/" + n + ".he"; };
+    // 和系统里 Java 打开的一样：打开是成的，读不了
+    auto open1 = [&](const std::string &n) { int f = open(at(n).c_str(), O_RDONLY | O_CLOEXEC); char c; bool dir = f >= 0 && read(f, &c, 1) < 0; close(f); return dir; };
+    if (!gone) for (const char *n : {"10_back", "A_simple_password", "D_click", "LongPress", "2_long", "belonging", "E_scroll", "x1", "x2", "x3", "x4", "x5"}) mkdir(at(n).c_str(), 0755);
+    pthread_t t;
+    pthread_create(&t, nullptr, service, argv);
+    while (!up) usleep(1000);
+    vib = services["android.hardware.vibrator.IVibrator/default"];
+    cbClass = AIBinder_Class_define("android.hardware.vibrator.IVibratorCallback", [](void *a) { return a; }, [](void *) {}, onDone);
+    usleep(20000);
+    std::string s = heard();
+    if (gone) {
+        CHECK(s == "[连上] own:;0;no:No such file or directory ", s.c_str());
+        CHECK(fx(0) == EX_UNSUPPORTED_OPERATION && !on(20) && heard() == "on:20:255 ", "没有这个目录：平常那条路照旧");
+        return bad != 0;
+    }
+    CHECK(s == "[连上] own:;0;on ", s.c_str());
+    CHECK(call(vib, 1) == 0 && (kind == "bare" || (got[0] & 4)), "能力照旧");
+    auto one = [&](const char *n, const char *want) { usleep(70000); bool opened = open1(n); s = heard(); CHECK(opened && s == want, s.c_str()); };
+    if (kind == "few") {
+        one("10_back", "own:10_back;1;fx:0:20 ");
+        one("LongPress", "own:LongPress;1;fx:5:30 ");
+        one("2_long", "own:2_long;1;fx:5:30 ");
+        one("belonging", "own:belonging;1;fx:0:20 ");
+        one("E_scroll", "own:E_scroll;1;fx:2:20 ");
+        return bad != 0;
+    }
+    if (kind != "all") {
+        one("D_click", kind == "none" ? "own:D_click;1;on:20:160 " : "own:D_click;1;on:20:255 ");
+        one("2_long", "own:2_long;1;on:35:255 ");
+        return bad != 0;
+    }
+    one("10_back", "own:10_back;1;mix:0,1,60; ");
+    one("A_simple_password", "own:A_simple_password;1;mix:0,1,60; ");
+    one("LongPress", "own:LongPress;1;mix:0,1,100; ");
+    one("E_scroll", "own:E_scroll;1;mix:0,7,60; ");
+    usleep(70000);
+    struct stat st;
+    CHECK(!stat(at("10_back").c_str(), &st) && !access(at("10_back").c_str(), R_OK) && open(dir, O_RDONLY) >= 0 && heard() == "", "只是看看有没有、列目录：不算");
+    CHECK(!open1("nothere") && heard() == "", "没有的名字：不知道，也不振");
+    mkdir(at("late").c_str(), 0755);
+    CHECK(open1("late") && heard() == "own:late;1;mix:0,1,60; ", "开着机添进来的也认");
+    mkdir((std::string(dir) + "/坏 名;字.he").c_str(), 0755);
+    usleep(70000);
+    CHECK(open1("坏 名;字") && heard() == "", "名字里有别的字：不理");
+
+    usleep(70000);
+    for (int i = 0; i < 6; i++) { open1("D_click"); usleep(12000); }
+    s = heard();
+    int n = 0, m = 0, k = 0;
+    for (size_t p = 0; (p = s.find("own:D_click;", p)) != std::string::npos; p++, m++) n += atoi(s.c_str() + p + 12);
+    CHECK(m >= 2 && m <= 3 && n <= 6, "连着来：隔开了才振");
+    usleep(70000); open1("D_click"); s = heard();
+    CHECK(sscanf(s.c_str(), "own:D_click;%d;mix:0,1,60;", &k) == 1 && n + k == 7, "没振的次数记在后一句里，一次也不少");
+
+    puts("  和平常那条路撞在一起：");
+    usleep(150000);
+    on(200, true); usleep(20000); open1("10_back");
+    CHECK(heard() == "on:200:255 own:10_back;1;no:busy ", "正在振别的：不打断");
+    usleep(250000);
+    fx(0); usleep(30000); open1("10_back");
+    CHECK(heard() == "fx:0:20 own:10_back;1;no:busy ", "同一下系统已经振过：不再来一下");
+    usleep(150000);
+    done = 0;
+    open1("10_back"); usleep(15000); fx(0, true);
+    CHECK(waitDone(1, 300) && heard() == "own:10_back;1;mix:0,1,60; ", "倒过来：不多振一下，回话照给");
+    usleep(100000);
+    open1("10_back"); usleep(15000); amp(1); on(20, true); amp(0.3f); off();
+    CHECK(heard() == "own:10_back;1;mix:0,1,60; ", "on、强弱、off 也一样，不会切掉刚才那一下");
+    usleep(100000);
+    open1("10_back"); usleep(15000); on(400); amp(1);
+    CHECK(heard() == "own:10_back;1;mix:0,1,60; on:400:255 ", "长的是别的事：照振");
+    off(); heard(); usleep(100000);
+    fx(0);
+    CHECK(heard() == "fx:0:20 ", "没有撞上的照旧");
+
+    puts("  翻目录：");
+    usleep(250000);
+    for (const char *x : {"x1", "x2", "x3", "x4", "x5", "10_back", "D_click"}) open1(x);
+    CHECK(heard() == "own:x1;1;mix:0,1,60; own:x4;3;no:scan ", "一下打开一串的：头一下以后都不振");
+    usleep(400000); open1("10_back");
+    CHECK(heard() == "", "安静一会儿");
+    usleep(1100000);
+    open1("10_back");
+    CHECK(heard() == "own:10_back;5;mix:0,1,60; ", "过了又认，次数一起说");
+    return bad != 0;
+}
+
 int main(int argc, char **argv_) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (argc > 2) return files(argv_[1], argv_[2]);
     if (argc > 1) return maker(argv_[1]);
     char caps[] = "1,27,1:12.4:150.7:5.9:5.3:x", name[] = "vmvib";
     static char *argv[] = {name, caps, nullptr};
