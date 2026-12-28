@@ -170,7 +170,7 @@ final class VmGfx {
   static volatile java.util.List<int[]> testInput;
   /** 单测：slideOn 收到的，和 {@link #slides()} 要答的 */
   static final java.util.List<String> testSlideOn = new java.util.concurrent.CopyOnWriteArrayList<>();
-  static volatile String testSlides = "";
+  static volatile String testSlides = "", testSlideStats = "";
   /** 测试给的可以现场改的数；空的 = 老的渲染器库 */
   static final Map<String, Integer> testTune = new java.util.concurrent.ConcurrentHashMap<>();
   /** 单测：{@link #vmbufStats} 要答的；null = 问真的 */
@@ -186,7 +186,7 @@ final class VmGfx {
     testInput = null;
     testSlideOn.clear();
     testTune.clear();
-    testSlides = "";
+    testSlides = testSlideStats = "";
     testStats = null;
   }
 
@@ -592,7 +592,20 @@ final class VmGfx {
 
   /** 渲染器统计（opengles 收发量、往返时间），取一次清零一次。 */
   static String stats() {
+    SlideWatch.statsTaken();
     return loaded ? statsNative() : "（渲染器没加载）";
+  }
+
+  /** 滑完顺便取的（{@link SlideWatch}）：不记线程表，不然渲染器的日志全是它。没有是空串 */
+  static String slideStats() {
+    if (fake != null) return testSlideStats;
+    if (!loaded) return "";
+    int was = tune("thread_table", 0);
+    try {
+      return statsNative();
+    } finally {
+      if (was > 0) tune("thread_table", was);
+    }
   }
 
   static String error() {

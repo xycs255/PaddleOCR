@@ -13,12 +13,15 @@ import org.junit.Test;
 /** 渲染器的一行 → 诊断摘要的「滑动」一节、滑动测试的表 */
 public class SlideLogTest {
   /** 和 android/gfx/test/slidelog_test.cpp 的 line() 是同一行：改格式两边一起改 */
-  static final String LINE = "v=2 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
-      + "miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 "
-      + "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
+  static final String LINE = "v=3 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
+      + "miss2=2 want2=60 cover=0 rest=0:0 miss3=2 want3=60 skip=0 late=0.0,0.0 pace=locked,-1500,2900 "
+      + "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3:8.0:8.0:1";
+
+  /** 同一次滑动，v174 的写法 */
+  static final String V2 = LINE.replace("v=3 ", "v=2 ").replace("rest=0:0 miss3=2 want3=60 skip=0 ", "").replace(":8.0:8.0:1", "");
 
   /** 同一次滑动，v173 以前的写法 */
-  static final String OLD = LINE.replace("v=2 ", "").replace("lates=1 miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 ", "late=1 ");
+  static final String OLD = V2.replace("v=2 ", "").replace("lates=1 miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 ", "late=1 ");
 
   static String line(int n, int want, int miss, String why, double max) {
     int late = 0;
@@ -47,12 +50,12 @@ public class SlideLogTest {
     assertTrue(t, t.contains("手机的显卡没画完（1 次里 1 次）"));
     assertTrue(t, t.contains("该有 60 帧，上屏 60，少了 2，手机丢 0；间隔超过 1.5 帧 1 次（显卡 1），挤在一起（不到半帧）3 次；手指动到画面动 25 ms"));
     assertTrue(t, t.contains("3) 1 秒 60/60｜16.7 16.7 41.7 41.7｜显卡 1｜虚拟机 60，手机屏幕 120，渲染器定时 60 Hz"));
-    assertTrue(t, t.contains(" 341：41.7｜16.7 0.2 1 0.5 33 3.3｜显卡"));
+    assertTrue(t, t.contains("、等上屏、应用交了几帧）\n 341：41.7｜16.7 0.2 1 0.5 33 3.3 1｜显卡"));
   }
 
   /** v174 起多了几样，late 换了意思；老的行照样认，别的数一个不变 */
   @Test public void oldAndNewLines() {
-    SlideLog.Slide a = SlideLog.parse(OLD), b = SlideLog.parse(LINE);
+    SlideLog.Slide a = SlideLog.parse(OLD), b = SlideLog.parse(V2);
     assertEquals(1, a.late);
     assertEquals(1, b.late);
     assertEquals(-1, a.miss2);
@@ -61,11 +64,11 @@ public class SlideLogTest {
     assertTrue(b.miss2 == 2 && b.want2 == 60 && b.cover == 0 && b.locked && b.phaseUs == -1500 && b.marginUs == 2900 && b.lateMid == 0 && b.lateP90 == 0);
     SlideLog x = new SlideLog(), y = new SlideLog();
     x.add(OLD);
-    y.add(LINE);
+    y.add(V2);
     assertEquals("", x.timing());
     assertEquals(x.lines(), y.lines().stream().filter(s -> !s.equals(y.timing())).collect(java.util.stream.Collectors.toList()));
-    y.add(LINE.replace("miss2=2", "miss2=0").replace("cover=0 late=0.0,0.0", "cover=3 late=-4.2,1.5").replace("pace=locked,-1500,2900", "pace=free,0,-1"));
-    y.add(LINE.replace("late=0.0,0.0", "late=-6.0,0.4").replace("-1500,2900", "1200,-1"));
+    y.add(V2.replace("miss2=2", "miss2=0").replace("cover=0 late=0.0,0.0", "cover=3 late=-4.2,1.5").replace("pace=locked,-1500,2900", "pace=free,0,-1"));
+    y.add(V2.replace("late=0.0,0.0", "late=-6.0,0.4").replace("-1500,2900", "1200,-1"));
     y.add(OLD);
     assertTrue(text(y), text(y).contains("\n画完比期限晚（中位/九成，负的是提前）-4.2/0.4 毫秒；说不清的帧按时刻补上再数：该有 180，至少少 4，被盖住 3；跟着手机的 vsync 2/3 次（最近挪 1.2 毫秒，余量没量到）\n"));
     SlideLog z = new SlideLog();
@@ -73,6 +76,66 @@ public class SlideLogTest {
     assertTrue(z.timing(), z.timing().equals("说不清的帧按时刻补上再数：该有 60，至少少 2，被盖住 0；跟着手机的 vsync 0/1 次"));
     for (String bad : new String[] {"late=0.0 ", "late=x,1 ", "late= "}) assertNull(bad, SlideLog.parse(LINE.replace("late=0.0,0.0 ", bad)));
     assertNull(SlideLog.parse(LINE.replace("pace=locked,-1500,2900 ", "pace=locked ")));
+  }
+
+  /** v174 魅族 22 的五下，原文（l174） */
+  private static final String[] V174 = {
+      "v=2 n=25 ms=739 hold=289 real=1 want=84 got=68 miss=16 drop=0 same=0 crowd=0 idle=0 pause=0:0 unk=1 cut=0 lates=3 miss2=16 want2=84 cover=1 late=-2.5,0.2 pace=locked,3552,6552 gap=8.3/8.3/124.3/124.3 first=-1 come=8.4 see=11 hz=120/120/120/120 part=0.0/0.0,0.5/1.0,0.0/0.0 why=app:1,comp:2 bad=275:124.3:comp:126.8:0.0:0.4:0.5:0.9:11.5,125:16.6:comp:11.3:0.0:0.5:0.3:0.9:14.7,76:16.6:app:9.3:0.1:0.3:0.5:1.8:15.8",
+      "v=2 n=30 ms=1325 hold=314 real=1 want=122 got=77 miss=46 drop=0 same=0 crowd=0 idle=0 pause=0:0 unk=1 cut=0 lates=2 miss2=46 want2=122 cover=0 late=-1.4,-0.0 pace=locked,2538,3641 gap=8.3/8.3/248.6/248.6 first=-1 come=8.3 see=11 hz=120/120/120/120 part=0.0/0.0,0.5/1.2,0.0/0.0 why=comp:2 bad=339:248.6:comp:251.0:0.0:0.4:0.3:1.0:13.9,588:149.2:comp:150.5:0.0:1.0:0.5:0.9:11.9",
+      "v=2 n=48 ms=620 hold=289 real=1 want=68 got=53 miss=15 drop=0 same=0 crowd=0 idle=0 pause=0:0 unk=0 cut=0 lates=1 miss2=15 want2=68 cover=0 late=-1.3,0.4 pace=locked,3217,3274 gap=8.3/8.3/132.7/132.7 first=65 come=8.4 see=11 hz=120/120/120/120 part=0.0/0.0,0.5/1.0,0.0/0.0 why=comp:1 bad=446:132.7:comp:131.1:0.0:0.6:0.3:1.1:12.7",
+  };
+  /** v170 一加的一下，原文：GPU 直通，看不到应用交帧 */
+  private static final String V170 =
+      "n=62 ms=296 hold=48 real=1 want=28 got=26 miss=2 drop=0 same=0 crowd=0 idle=0 pause=0:0 unk=1 cut=0 late=2 gap=8.3/8.3/16.6/16.6 first=-1 come=8.6 see=00 hz=120/120/120/120 part=0.0/0.0,0.3/0.5,0.0/2.9 why=guest:1,draw:1 bad=271:16.6:draw:6.3:0.0:9.5:0.4:0.8:15.9,72:16.6:guest:19.2:0.0:0.4:0.3:0.9:12.1";
+
+  /** 要是 V174 那两下的大空档里应用一帧没交，v175 会这样写 */
+  private static String resting(String v2, int places, int times, int miss, int want) {
+    return v2.replace("v=2 ", "v=3 ").replace(" late=", " rest=" + places + ":" + times + " miss3=" + (miss - times) + " want3=" + (want - times) + " skip=1 late=")
+        .replaceAll("(\\d+:[\\d.]+:comp(?::[\\d.]+){6})", "$1:-1.0:7.9:0");
+  }
+
+  /** 老行照读，一个字不变；新的行里「说不清」的只在括号里说，头一个数和顺不顺还是老算法 */
+  @Test public void restingIsSaidBesideTheOldNumber() {
+    SlideLog old = new SlideLog(), neu = new SlideLog();
+    for (String s : V174) old.add(s);
+    old.add(V170);
+    assertEquals(4, old.count());
+    assertEquals("", old.clues());
+    assertTrue(old.verdict(), old.verdict().startsWith("卡：每 100 次刷新少 26.2 次新画面，主要是应用画好了"));
+    assertFalse(text(old), text(old).contains("应用交了几帧"));
+    neu.add(resting(V174[0], 1, 14, 16, 84));
+    neu.add(resting(V174[1], 2, 46, 46, 122));
+    neu.add(V174[2]);
+    neu.add(V170);
+    assertEquals(old.lost(), neu.lost(), 0);
+    assertTrue(neu.verdict(), neu.verdict().startsWith("卡：每 100 次刷新少 26.2 次新画面（其中 3 处空了一大段、应用一帧没交，不算它们是 7.9），主要是应用画好了"));
+    assertTrue(text(neu), text(neu).contains("\n应用交了、合成却隔了一拍以上 2 次\n"));
+    SlideLog.Slide s = SlideLog.parse(resting(V174[0], 1, 14, 16, 84));
+    assertTrue(s.rests == 1 && s.rested == 14 && s.miss3 == 2 && s.want3 == 70 && s.skip == 1 && s.miss == 16);
+    assertTrue(s.bad.get(0).fresh == -1 && s.bad.get(0).before == 7.9 && s.bad.get(0).flushes == 0);
+    assertEquals("老样子的明细也认", -1, s.bad.get(2).flushes);
+    assertTrue(SlideLog.parse(V170).rests == -1 && SlideLog.parse(V170).skip == -1 && SlideLog.parse(V174[0]).bad.get(0).flushes == -1);
+    // 看不到应用交帧：skip 是 -1，不许加进去，说清楚
+    SlideLog blind = new SlideLog();
+    blind.add(LINE.replace("skip=0", "skip=-1").replace("see=11", "see=01"));
+    assertTrue(text(blind), text(blind).contains("\n1 次看不到应用交帧，松手后停下的也算成少了\n"));
+    for (String bad : new String[] {"rest=1 ", "rest=x:1 "}) assertNull(bad, SlideLog.parse(LINE.replace("rest=0:0 ", bad)));
+    assertNull(SlideLog.parse(LINE.replace("miss3=2 ", "")));
+  }
+
+  /** App 接在后面的两个数：读盘缺页多的那一半漏得多不多 */
+  @Test public void faultsBesideLostFrames() {
+    SlideLog l = new SlideLog();
+    l.add(LINE + " flt=12 avail=2345");
+    assertEquals("应用交了、合成却隔了一拍以上 0 次；手机读盘缺页每下中位 12、最多 12；手机可用最少 2345 MB", l.clues());
+    assertTrue(SlideLog.parse(LINE).faults == -1 && SlideLog.parse(LINE).avail == -1 && SlideLog.parse(LINE + " avail=9").faults == -1);
+    assertEquals(3.3, SlideLog.parse(LINE + " flt=12 avail=2345").bad.get(0).phone, 0);
+    for (int i = 0; i < 9; i++) l.add(LINE.replace("miss=2", "miss=" + (i < 4 ? 0 : 6)) + " flt=" + (i < 4 ? i : 900 + i) + " avail=" + (3000 - i));
+    assertTrue(l.clues(), l.clues().contains("手机读盘缺页每下中位 904、最多 908，少的一半每 100 次少 0.7、多的一半少 10；手机可用最少 2345 MB"));
+    // 都一样多：没有两半可比
+    l = new SlideLog();
+    for (int i = 0; i < 9; i++) l.add(LINE + " flt=0");
+    assertTrue(l.clues(), l.clues().endsWith("手机读盘缺页每下中位 0、最多 0"));
   }
 
   /** 渲染器画一帧的三份：新的行里有，老的没有，两种都认 */
@@ -171,12 +234,12 @@ public class SlideLogTest {
 
   @Test public void unknownIsSaidNotMadeUp() {
     SlideLog l = new SlideLog();
-    l.add(LINE.replace("real=1", "real=0").replace("first=25", "first=-1").replace(":33.0:3.3", ":-1.0:-1.0"));
+    l.add(LINE.replace("real=1", "real=0").replace("first=25", "first=-1").replace(":33.0:3.3:", ":-1.0:-1.0:"));
     String t = text(l);
     assertTrue(t, t.contains("手机丢 拿不到"));
     assertTrue(t, t.contains("手指动到画面动 拿不到"));
     assertTrue(t, t.contains("真正上屏的时刻手机没说"));
-    assertTrue(t, t.contains("0.5 拿不到 拿不到｜显卡"));
+    assertTrue(t, t.contains("0.5 拿不到 拿不到 1｜显卡"));
     assertEquals("手机没说，按交给手机的时刻算", l.table()[6][1]);
     assertTrue(l.table()[1][1].contains("拿不到"));
   }
@@ -187,7 +250,9 @@ public class SlideLogTest {
     for (int i = 1; i <= 500; i++)
       l.add(line(i, 1180, i == 77 ? 1100 : 400, "app:120,comp:101,guest:33,queue:102,draw:103,gpu:104,window:105,phone:106,drop:107,beat:108", 1234.5)
           .replace("hz=60/120", "hz=" + (60 + i % 2) + "/120")
-          .replace("n=" + i + " ", "v=2 n=" + i + " ").replace("late=", "lates=").replace(" gap=", " miss2=400 want2=1180 cover=300 late=-123.4,-123.4 pace=locked,-12345,12345 gap="));  // 每一行都要写刷新率
+          .replace("n=" + i + " ", "v=3 n=" + i + " ").replace("late=", "lates=")
+          .replace(" gap=", " miss2=400 want2=1180 cover=300 rest=9:300 miss3=100 want3=880 skip=" + (i % 9 == 0 ? -1 : 99) + " late=-123.4,-123.4 pace=locked,-12345,12345 gap=")
+          .replaceAll("(app:33.0:0.2:1.0:0.5:-1.0:3.3)", "$1:123.4:123.4:99") + ",2:9.9:app:9.9:9.9:9.9:9.9:9.9:9.9:9.9:9.9:9".repeat(3) + " flt=" + i * 1000 + " avail=12345");  // 每一行都要写刷新率
     List<String> o = l.lines();
     int n = 0;
     for (String s : o) n += s.length() + 1;

@@ -273,6 +273,7 @@ int main() {
         CHECK(g.vsync.size() == 16 && sizeof(vs) == 16);
         if (g.vsync.size() == 16) memcpy(&vs, g.vsync.data(), 16);
         CHECK(vs.when == 77000000000 && vs.period == 8333333 && vs.pad == 0);
+        for (long long p : {16666667, 8333333}) CHECK(vmgfx_vsync(78000000000, p) == 0);  // 换刷新率：各写一行日志
         // goldfish pipe 那条路（安卓 11）
         g.msg(7, kOpen);
         g.msg(7, kData, "pipe:qemud:sensors" + std::string(1, '\0'));

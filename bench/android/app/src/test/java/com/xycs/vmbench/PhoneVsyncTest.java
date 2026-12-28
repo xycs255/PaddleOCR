@@ -39,6 +39,7 @@ public class PhoneVsyncTest {
 
   @After public void tearDown() {
     v.stop();
+    w.stop();
   }
 
   /** 真的线程、假的时钟：Robolectric 里后台线程的延时要靠推时钟才到 */
@@ -80,6 +81,133 @@ public class PhoneVsyncTest {
     assertTrue("连着叫几次也只留一个在排队：" + (asked.get() - n), asked.get() - n <= 3);
   }
 
+  /** 每次问到的周期按顺序给，用完了一直给最后一个；屏幕自己说的另给 */
+  private static final class Phone implements PhoneVsync.Screen, PhoneVsync.Out {
+    final java.util.Deque<Long> next = new java.util.concurrent.ConcurrentLinkedDeque<>();
+    final List<Long> heard = new CopyOnWriteArrayList<>(), at = new CopyOnWriteArrayList<>();
+    volatile long always = FAST, says = FAST;
+    volatile boolean shown = true;
+
+    @Override public void ask(PhoneVsync.Got g) {
+      Long p = next.poll();
+      at.add(android.os.SystemClock.uptimeMillis());
+      g.vsync(1, p == null ? always : p);
+    }
+
+    @Override public long says() {
+      return says;
+    }
+
+    @Override public boolean shown() {
+      return shown;
+    }
+
+    @Override public void vsync(long deadline, long period) {
+      heard.add(period);
+    }
+  }
+
+  private static final long FAST = 8_290_000, SLOW = 16_570_000;
+  private final Phone p = new Phone();
+  private final PhoneVsync w = new PhoneVsync(p, p);
+
+  /** 开始报，停在刚问过一次、离下一次还有 600 毫秒 */
+  private void settled() throws Exception {
+    w.line("vinit: vsync patch ok");
+    pass(400);
+    assertEquals(1, p.heard.size());
+  }
+
+  /** 手指按下马上问一次；都对得上就不多问，每秒一次照旧 */
+  @Test public void aTouchAsksRightAway() throws Exception {
+    settled();
+    w.touch();
+    pass(50);
+    assertEquals(2, p.heard.size());
+    pass(800);
+    assertEquals("对得上，不再问", 2, p.heard.size());
+    pass(1000);
+    assertEquals(3, p.heard.size());
+    w.stop();
+  }
+
+  /** 刚问过不到 200 毫秒：等满了再问，连着按也一样 */
+  @Test public void notTooOften() throws Exception {
+    settled();
+    for (int i = 0; i < 20; i++) {
+      w.touch();
+      pass(50);
+    }
+    assertTrue("一秒里 " + p.heard.size(), p.heard.size() >= 4 && p.heard.size() <= 7);
+    for (int i = 1; i < p.at.size(); i++) assertTrue("" + p.at, p.at.get(i) - p.at.get(i - 1) >= PhoneVsync.TOUCH_MS);
+    w.stop();
+  }
+
+  /** 按下那一刻手机还没升上去：头一次问到的和上次一样是老周期，也要接着问 */
+  @Test public void theFirstAnswerIsStillTheOldRate() throws Exception {
+    p.always = SLOW;
+    settled();
+    p.next.add(SLOW);
+    p.next.add(SLOW);
+    p.always = FAST;
+    w.touch();
+    pass(50);
+    assertEquals("" + p.heard, SLOW, (long) p.heard.get(p.heard.size() - 1));
+    pass(350);
+    assertEquals("0.4 秒以内就知道了：" + p.heard, FAST, (long) p.heard.get(p.heard.size() - 1));
+    int n = p.heard.size();
+    assertTrue("" + p.heard, n >= 4 && n <= 5);  // 换了的那次以后再核对一次
+    pass(500);
+    assertEquals("对上了就停", n, p.heard.size());
+    w.stop();
+  }
+
+  /** 一直对不上（屏幕说 120，时间线一直是 60）：多问五次为止，不许一直问下去 */
+  @Test public void givesUpAskingAgain() throws Exception {
+    p.always = SLOW;
+    settled();
+    w.touch();
+    pass(900);
+    assertEquals("" + p.at, 2 + PhoneVsync.AGAIN, p.heard.size());
+    int n = p.heard.size();
+    pass(3000);
+    assertTrue("回到一秒一次：" + (p.heard.size() - n), p.heard.size() - n >= 2 && p.heard.size() - n <= 4);
+    w.stop();
+  }
+
+  /** 屏幕说不出来：只看和上次一不一样 */
+  @Test public void whenTheScreenDoesNotSay() throws Exception {
+    p.says = 0;
+    p.always = SLOW;
+    settled();
+    p.always = FAST;
+    w.touch();
+    pass(400);
+    assertEquals("" + p.heard, java.util.Arrays.asList(SLOW, FAST, FAST), p.heard);
+    w.stop();
+  }
+
+  @Test public void aTouchWhenNothingIsShownOrOn() throws Exception {
+    w.touch();  // 没打补丁、开关关着：什么也不做
+    pass(300);
+    assertTrue(p.at.isEmpty() && !w.on());
+    settled();
+    p.shown = false;
+    pass(1500);
+    int n = p.at.size();
+    w.touch();
+    pass(300);
+    assertEquals(n, p.at.size());
+    p.shown = true;
+    w.touch();
+    pass(50);
+    assertEquals("又看得见了，按下还是会问", n + 1, p.at.size());
+    w.stop();
+    w.touch();
+    pass(300);
+    assertEquals(n + 1, p.at.size());
+  }
+
   @Test public void stopIsFinal() throws Exception {
     v.line("vinit: vsync patch ok");
     pass(100);
@@ -95,7 +223,7 @@ public class PhoneVsyncTest {
   @Test public void aBlockedSurfaceLockDoesNotDeadlock() throws Exception {
     Object gfx = new Object();
     java.util.concurrent.CountDownLatch in = new java.util.concurrent.CountDownLatch(1);
-    PhoneVsync w = new PhoneVsync(g -> {}, new PhoneVsync.Out() {
+    PhoneVsync x = new PhoneVsync(g -> {}, new PhoneVsync.Out() {
       @Override public boolean shown() {
         in.countDown();
         synchronized (gfx) {
@@ -107,19 +235,19 @@ public class PhoneVsyncTest {
     });
     Thread t = new Thread(() -> {
       synchronized (gfx) {  // VmGfx.setSurface：拿着自己的锁叫 kick
-        w.line("vinit: vsync patch ok");
+        x.line("vinit: vsync patch ok");
         try {
           in.await();
         } catch (InterruptedException ignored) {
         }
-        w.kick();
+        x.kick();
       }
     });
     t.setDaemon(true);
     t.start();
     t.join(3000);
     assertFalse("两把锁互相等", t.isAlive());
-    w.stop();
+    x.stop();
   }
 
   @Test public void thePeriodComesFromTheTimelines() {

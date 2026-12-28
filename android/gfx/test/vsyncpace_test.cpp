@@ -18,6 +18,8 @@ static int gFail = 0, gPass = 0;
         else { gFail++; fprintf(stderr, "失败 %s:%d  %s\n", __FILE__, __LINE__, #c); } \
     } while (0)
 
+using Pace = vmgfx::VsyncPace;
+
 struct Sim {
     vmgfx::VsyncPace pace;
     int64_t deadline = 5000000000000, period;
@@ -100,29 +102,140 @@ int main() {
         for (int i = 0; i < 4; i++) s.second(6000000, 300000, 1);
         CHECK(s.slowTenth() > 2300000 && s.slowTenth() < 3700000);
     }
-    {  // 换刷新率：马上重新量，几秒就停稳
+    {  // 换刷新率：没量过的马上重新量，几秒就停稳
         Sim s(8333333);
+        CHECK(s.pace.turned() == Pace::kSame && s.pace.period() == 0);
         for (int i = 0; i < 8; i++) s.second(6000000, 300000, 1);
+        CHECK(s.pace.phase() != 0 && s.pace.turned() == Pace::kSame && s.pace.period() == 8333333);
         s.period = 16666667;
         s.pace.tick(s.deadline, s.period);
-        CHECK(s.pace.phase() == 0);
+        CHECK(s.pace.phase() == 0 && s.pace.turned() == Pace::kFresh);
         for (int i = 0; i < 4; i++) s.second(6000000, 300000, 1);
         CHECK(s.slowTenth() > 2300000 && s.slowTenth() < 3700000);
+    }
+    // 120 → 60 → 120：回来第一次就是原来的相位，不再一步大跳。8.29 和 8.33 毫秒算同一个
+    for (int64_t back : {8333333, 8290000}) {
+        Sim s(8333333);
+        for (int i = 0; i < 8; i++) s.second(6000000, 300000, 1);
+        const int64_t at = s.pace.phase();
+        CHECK(at != 0);
+        s.period = 16666667;
+        for (int i = 0; i < 6; i++) s.second(2000000, 300000, 1);
+        const int64_t slow = s.pace.phase();
+        CHECK(slow != 0 && slow != at);
+        s.period = back;
+        CHECK(s.pace.tick(s.deadline, back) == s.deadline + at && s.pace.phase() == at && s.pace.turned() == Pace::kKnown);
+        for (int i = 0; i < 4; i++) {  // 调稳的次数也带回来了：只许小步
+            s.second(6000000, 300000, 1);
+            CHECK(s.jumped <= 200000 && s.slowTenth() > 2300000 && s.slowTenth() < 3700000);
+        }
+        s.period = 16666667;  // 60 的那一份也还在
+        s.pace.tick(s.deadline, s.period);
+        CHECK(s.pace.phase() == slow && s.pace.turned() == Pace::kKnown);
+    }
+    {  // 只量过一次就换走的：回来还是一步到位地接着调；一次也没量过的不存
+        Sim s(8333333);
+        s.second(6000000, 300000, 1), s.second(6000000, 300000, 1);
+        const int64_t at = s.pace.phase();
+        CHECK(at != 0);
+        s.pace.tick(s.deadline, 16666667), s.pace.tick(s.deadline, 11111111);
+        CHECK(s.pace.turned() == Pace::kFresh);
+        s.pace.tick(s.deadline, 16666667);
+        CHECK(s.pace.turned() == Pace::kFresh && s.pace.phase() == 0);
+        s.pace.tick(s.deadline, 8333333);
+        CHECK(s.pace.turned() == Pace::kKnown && s.pace.phase() == at);
+        s.second(1000000, 300000, 1), s.second(1000000, 300000, 1);
+        CHECK(s.jumped > 200000);
+    }
+    {  // 除了正用着的只留四种，再来一种就挤掉最久没用的
+        Sim s(0);
+        auto stay = [&](int64_t period, int64_t cost) {
+            s.period = period;
+            for (int i = 0; i < 5; i++) s.second(cost, 100000, 1);
+            return s.pace.phase();
+        };
+        auto go = [&](int64_t period) { return s.pace.tick(s.deadline, period), s.pace.turned(); };
+        const int64_t a = stay(16666667, 6000000), b = stay(11111111, 6000000);
+        stay(8333333, 6000000), stay(6944444, 6000000), stay(20000000, 6000000);
+        CHECK(go(16666667) == Pace::kKnown && s.pace.phase() == a);  // 四种都在，60 又成了最近用过的
+        stay(33333333, 6000000);                                       // 60 存回去：最久没用的是 90
+        CHECK(go(11111111) == Pace::kFresh && s.pace.phase() == 0 && b != 0);
+        CHECK(go(16666667) == Pace::kKnown && s.pace.phase() == a);
+    }
+    {  // 又连上一台：别的刷新率量过的也不许记得
+        Sim s(8333333);
+        for (int i = 0; i < 6; i++) s.second(6000000, 300000, 1);
+        s.period = 16666667;
+        for (int i = 0; i < 6; i++) s.second(6000000, 300000, 1);
+        s.pace.restart();
+        for (int64_t p : {8333333, 16666667, 8333333}) {
+            s.pace.tick(s.deadline, p);
+            CHECK(s.pace.phase() == 0 && s.pace.turned() == Pace::kFresh);
+        }
+    }
+    {  // 回来以后客户机要的时间变了一大截：连着三次以后还是一步到位
+        Sim s(8333333);
+        for (int i = 0; i < 6; i++) s.second(3500000, 300000, 1);
+        s.pace.tick(s.deadline, 16666667);
+        s.second(6500000, 300000, 1);
+        CHECK(s.pace.turned() == Pace::kKnown);
+        int big = 0;
+        for (int i = 0; i < 4; i++) s.second(6500000, 300000, 1), big += s.jumped > 200000;
+        CHECK(big == 1 && s.slowTenth() > 2300000 && s.slowTenth() < 3700000);
+    }
+    for (int64_t aim : {5000000, 1500000}) {  // 量好以后换走，中间改了留多少：回来要补上差
+        Sim s(8333333);
+        for (int i = 0; i < 8; i++) s.second(3000000, 300000, 1);
+        s.pace.tick(s.deadline, 16666667);
+        s.pace.aim(aim);
+        for (int i = 0; i < 3; i++) s.pace.tick(s.deadline += 1000000000, 16666667);
+        s.second(3000000, 300000, 1);
+        CHECK(s.pace.turned() == Pace::kKnown && llabs(s.slowTenth() - aim) < 400000);
+        s.second(3000000, 300000, 1);
+        CHECK(s.jumped <= 200000 && llabs(s.slowTenth() - aim) < 400000);  // 只补一次
+    }
+    {  // 报了一次说不通的：不发，回头还接得上
+        Sim s(8333333);
+        for (int i = 0; i < 6; i++) s.second(6000000, 300000, 1);
+        const int64_t at = s.pace.phase();
+        CHECK(at != 0 && s.pace.tick(s.deadline, 0) == 0 && s.pace.tick(0, 8333333) == 0);
+        CHECK(s.pace.tick(s.deadline, 8333333) == s.deadline + at);
+    }
+    {  // 一秒里问了好几次（手指按下）：多问的只对时刻，不多挪，攒的帧也不丢
+        Sim s(8333333);
+        for (int i = 0; i < 6; i++) s.second(3500000, 300000, 1);
+        const int64_t P = s.period;
+        int moved = 0, told = 0;
+        for (int i = 0; i < 100; i++) {  // 每 0.1 秒问一次，十秒；客户机慢了 2 毫秒
+            const int64_t old = s.pace.phase(), when = s.pace.tick(s.deadline, P);
+            CHECK(when == s.deadline + s.pace.phase());
+            moved += s.pace.phase() != old, told += s.pace.margin() >= 0;
+            for (int k = 0; k < 12; k++) s.pace.posted(when + k * P + 5500000);
+            s.deadline += 12 * P;
+        }
+        CHECK(told >= 9 && told <= 12);
+        CHECK(moved >= 3 && moved <= 12);  // 一秒最多挪一次
+        s.pace.tick(s.deadline += 1000000000, P);
+        const int64_t before = s.pace.phase();
+        s.pace.aim(4000000), s.pace.tick(s.deadline += 30 * P, P);  // 现场改的不用等
+        CHECK(llabs(s.pace.phase() - before) == 1000000);
     }
     {  // 画面不动、或者交帧的时刻毫无规律：不乱挪
         Sim s(8333333);
         for (int i = 0; i < 6; i++) s.second(3000000, 300000, 1);
         const int64_t at = s.pace.phase();
-        for (int i = 0; i < 30; i++) s.pace.posted(s.deadline + i % 10), s.deadline += s.period;
+        for (int i = 0; i < 120; i++) s.pace.posted(s.deadline + i % 10), s.deadline += s.period;
         s.pace.tick(s.deadline, s.period);
         const int64_t after = s.pace.phase();
         for (int k = 0; k < 20; k++) {
+            s.deadline += 120 * s.period;
             for (int i = 0; i < 10; i++) s.pace.posted(s.deadline + i * 77777);  // 不到 20 帧
             CHECK(s.pace.tick(s.deadline, s.period) == s.deadline + s.pace.phase() && s.pace.margin() == -1);
             CHECK(s.pace.phase() == after);
         }
         CHECK(llabs(after - at) <= 200000);
         for (int i = 0; i < 400; i++) s.pace.posted(s.deadline + s.rng() % s.period);
+        s.deadline += 120 * s.period;
         s.pace.tick(s.deadline, s.period);
         CHECK(s.pace.phase() == after && s.pace.margin() == -1);
     }

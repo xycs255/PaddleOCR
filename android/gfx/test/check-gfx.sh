@@ -59,7 +59,7 @@ broken 's/wrap(late - mTarget, mPeriod)/wrap(mean, mPeriod)/'         # 贴着�
 broken 's/kStep = 200000/kStep = 2000000/'                            # 挪得太猛
 broken 's/< 0.3 \* mPosts.size()/< 0/'                                # 没有规律也挪
 broken 's/mPosts.size() < 20/mPosts.empty()/'                         # 几帧也算
-broken 's/            mPhase = 0;/            ;/'                     # 换了刷新率不重来
+broken 's/mPhase = found.phase, //'                                  # 换了刷新率不重来
 broken 's/abs(mFar) >= 3/false/'                                      # 差得远也慢慢挪
 broken 's/std::max(mFar, 0) + 1/abs(mFar) + 1/; s/std::min(mFar, 0) - 1/abs(mFar) + 1/'  # 忽左忽右也跳
 broken 's/<= kFar ? 0/<= kFar ? mFar/'                                # 不连着也跳
@@ -69,7 +69,17 @@ broken 's/posted(std::max(at, handed))/posted(at)/'                   # 画完�
 broken 's/handed \&\& std::max(at, handed) > mDeadline - 2000000000/handed/'  # 停了很久以后才知道的也算
 broken 's/if (mSettled) mPhase = wrap(mPhase + mTarget - mAim, mPeriod);//'  # 现场改了余量，要慢慢挪过去
 broken 's/mPhase + mTarget - mAim/mPhase + mAim - mTarget/'           # 现场改了余量，往反方向跳
-echo "  16 种改坏的都看得出来"
+broken 's/mKept.insert(.*//'                                           # 换走的相位不存
+broken 's/if (near(period, it->period))/if (near(-period, it->period))/'             # 存了不取
+broken 's/mSettled = found.settled/mSettled = 0/'                     # 取了相位，调稳的次数没带回来
+broken 's/if (!mPeriod || !mSettled) return;/if (!mPeriod) return;/; s/found.settled ? kKnown/found.period ? kKnown/'  # 没量过的也存
+broken 's/kKept = 4/kKept = 3/'                                       # 少留一种
+broken 's/mKept.pop_back()/mKept.erase(mKept.begin())/'               # 满了去掉的是最新的
+broken '/void restart/,/}/s/mKept.clear();//'                         # 又连上一台不清表
+broken 's/, mTarget = found.target;/;/'                               # 走开时改过余量，回来不补上差
+broken 's/< kEvery/< 0/'                                              # 按下时多问的那几次也各挪一步
+broken 's/if (!early || mTarget != mAim) mPosts/mPosts/'              # 多问一次就把攒的帧扔了
+echo "  26 种改坏的都看得出来"
 echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
 sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
 for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done
@@ -100,7 +110,18 @@ sbroken 's/std::max(0, hidden - spare)/hidden/'                             # �
 sbroken 's/ready(b) - (ta + P - L)/ready(b) - (ta + P)/'                    # 不算手机要提前多久
 sbroken 's/if (mPaceAt \&\& at - mPaceAt < kPaced) paced();//'               # 以前说过的 vsync 不算
 sbroken 's/at - mPaceAt < kPaced/true/'                                     # 早就不说了也算跟着
-echo "  21 种改坏的都看得出来"
+sbroken 's/cb - first <= kUsual/cb - first <= kUsual * 1000/'               # 空档里交过帧的真卡也当停下了
+sbroken 's/a.at + 1; i <= b.at/b.at; i <= b.at/'                            # 只看最后一次合成，中间的不看
+sbroken 's/if (r.flushes \&\& cb > up/if (cb > up/'                          # 看不到应用交帧也敢说停下了
+sbroken 's/ \&\& up - ca < still//'                                         # 手指还在动就没画面了，也当停下
+sbroken 's/gap >= kRest \&\& //'                                            # 短的空档也算
+sbroken 's/(cb > up \&\& gap >= 250/(cb > up \&\& gap >= 80/'              # 干脆不算漏：大数变小了
+sbroken 's/mFlush.last = now, mFlush.n++;//'                                # 只记头一次交帧：给下一帧的那次被吃掉
+sbroken 's/a.flushLast \&\& a.arrive - a.flushLast <= P)/false)/'           # 被吃掉的不算「有东西」
+sbroken 's/a.arrive - a.flushLast <= P)/true)/'                             # 早过一拍的也算
+sbroken 's/>= mlag + P \* 3 \/ 4/>= 0/'                                     # 应用自己晚了也赖合成
+sbroken 's/if (!r.flushes) r.skip = -1;//'                                  # 看不到的写成 0 次
+echo "  32 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 
@@ -118,6 +139,7 @@ echo "== 传感器、定位、相机、虚拟基带"
 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 timeout 120 "$W/build-host/dev_test" > "$T/dev.out" 2> "$T/dev.err" \
   || { grep '^失败' "$T/dev.err" || tail -30 "$T/dev.err"; exit 1; }
 tail -1 "$T/dev.err"
+grep -q '手机的刷新周期换了：8.33 → 16.67 ms，相位 +0.0 → +0.0 ms（从头量）$' "$T/dev.err" || { echo "失败 手机换了刷新率没写进日志"; exit 1; }
 # 同一个假库顶替四个名字，其余函数落到它依赖的真 Mesa 上
 mkdir "$T/lib"
 for n in libEGL.so libGLESv2.so libnativewindow.so libandroid.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/lib/$n"; done

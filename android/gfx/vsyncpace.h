@@ -4,6 +4,8 @@
 // 就不会慢慢错开，但还差一个相位：客户机从 vsync 到交帧要多久，随手机、随游戏都不一样，猜不准；猜晚了每帧都差一点赶不上，
 // 比不对齐还差。所以量：每交一帧记一次它离下一个期限还有多久（余量），每秒把相位挪一点，让最慢的那一成帧也留 target 这么多。
 // target 可以现场改（aim）：量过以后改的，下一次报时相位就跟着挪那么多，不用一秒 0.2 毫秒地走过去。
+// 手机停着时会自己降刷新率，一碰又升回去（v174 的真机日志：94 下滑动里 8 下正赶上相位被清零，漏得多得多）。所以每种刷新率量好的相位
+// 都留着，回来时接着用；只在换虚拟机时忘掉。
 #pragma once
 
 #include <math.h>
@@ -36,32 +38,43 @@ class VsyncPace {
 
     // 又有虚拟机连上了：上一台量到的相位和它没关系，从头量
     void restart() {
+        mKept.clear();
         mPeriod = mHanded = 0;
         mPosts.clear();
     }
 
     // 手机报了一次。返回该告诉客户机的 vsync 时刻；周期不合理返回 0（不要发）
     int64_t tick(int64_t deadline, int64_t period) {
+        mTurn = kSame;
         if (period < 2000000 || period > 50000000 || deadline <= 0) {
+            keep();
             mPeriod = mHanded = 0;
             mPosts.clear();
             return 0;
         }
-        // 换了刷新率：原来的相位没有意义，从头来
-        if (llabs(period - mPeriod) > mPeriod / 50) {
-            mPhase = 0;
-            mSettled = mFar = 0;
+        // 换了刷新率：原来的相位对它没有意义。以前量过这一种就接着用，没有就从头来
+        const bool turned = !near(period, mPeriod);
+        if (turned) {
+            turn(period);
             mHanded = 0;
             mPosts.clear();
         }
         mPeriod = period;
         mDeadline = deadline;
-        adjust();
+        // 手指按下时会多问几次：没攒够一秒的帧先不算，免得一秒里挪好几步
+        const bool early = !turned && deadline >= mMeasured && deadline - mMeasured < kEvery;
+        mMargin = -1;
+        if (!early) adjust(), mMeasured = deadline;
+        if (!early || mTarget != mAim) mPosts.clear();
         if (mSettled) mPhase = wrap(mPhase + mTarget - mAim, mPeriod);
         mTarget = mAim;
-        mPosts.clear();
         return deadline + mPhase;
     }
+
+    // 上一次 tick 换了刷新率没有：没换；换了，这一种没量过，从头量；换了，接着用以前量好的
+    enum Turn { kSame, kFresh, kKnown };
+    Turn turned() const { return mTurn; }
+    int64_t period() const { return mPeriod; }  // 0 = 还没报过
 
     // 留多少余量。下一次 tick 才换：那以前交的帧还是照原来的相位来的
     int64_t target() const { return mAim; }
@@ -78,8 +91,34 @@ class VsyncPace {
         return v >= p / 2 ? v - p : v;
     }
 
+    // 量好的一种刷新率。target = 当时的余量目标：相位是照着它摆的，取出来时目标改过就要补上差
+    struct Kept {
+        int64_t period, phase, target;
+        int settled;
+    };
+    static bool near(int64_t a, int64_t b) { return llabs(a - b) <= b / 50; }
+    // 换到另一种刷新率：先找它以前量好的，再把现在这种存起来（没量过的不存）。新的放最前面，放不下就去掉最久没用的
+    void turn(int64_t period) {
+        Kept found{0, 0, mTarget, 0};
+        for (auto it = mKept.begin(); it != mKept.end(); ++it)
+            if (near(period, it->period)) {
+                found = *it;
+                mKept.erase(it);
+                break;
+            }
+        keep();
+        mTurn = found.settled ? kKnown : kFresh;
+        mPhase = found.phase, mSettled = found.settled, mTarget = found.target;  // tick() 接着把目标的差补上
+        mFar = 0;
+    }
+    void keep() {
+        if (!mPeriod || !mSettled) return;
+        mKept.insert(mKept.begin(), {mPeriod, mPhase, mTarget, mSettled});
+        if (mKept.size() > kKept) mKept.pop_back();
+        mSettled = 0;
+    }
+
     void adjust() {
-        mMargin = -1;
         if (mPosts.size() < 20) return;  // 画面基本没动：没得量，也不用管
         const double turn = 2 * M_PI / mPeriod;
         double c = 0, s = 0;
@@ -107,11 +146,16 @@ class VsyncPace {
 
     static constexpr int64_t kStep = 200000;  // 每秒最多挪 0.2 毫秒，客户机感觉不到
     static constexpr int64_t kFar = 1500000;
+    static constexpr int64_t kEvery = 900000000;  // 至少隔这么久才量一次；App 平时每秒报一次
+    static constexpr size_t kKept = 4;
     int64_t mTarget, mAim;
     int64_t mPeriod = 0, mDeadline = 0, mPhase = 0, mMargin = -1;
     int64_t mHanded = 0;  // 交出去了、还没画完的那一帧，0 = 没有
     int mSettled = 0, mFar = 0;  // mFar：连着几次差得远，正负是哪一边
+    int64_t mMeasured = 0;       // 上一次量是哪个期限
+    Turn mTurn = kSame;
     std::vector<int64_t> mPosts;
+    std::vector<Kept> mKept;
 };
 
 }  // namespace vmgfx

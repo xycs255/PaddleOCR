@@ -311,6 +311,8 @@ static void slide(bool direct, bool on) {
     if (egl) CHECK(drop >= 4 && drop <= 6 && unk == 0);
     if (!direct && !egl) CHECK(drop == 0 && got == 39);
     CHECK(field(l, "lates") >= 1);  // 第 30 帧以后停了 90 毫秒
+    // 那时手已经松开，应用一帧没交（快要合成了才交）：单独数。没有手机的合成器时应用交帧也看得到
+    CHECK(field(l, "v") == 3 && field(l, "rest") >= 1 && field(l, "miss3") < field(l, "miss") && field(l, "skip") >= 0);
     for (int i = 0; i < 20; i++) frame(i), usleep(5000);
     usleep(300000);
     CHECK(openFds() <= fds + 4);  // 栅栏都关了
@@ -688,6 +690,8 @@ static void pickTune() {
     for (int bad : {-2, 0, 499, 8001, 1 << 30}) CHECK(vmgfx_tune("vsync_margin_us", bad) == -1);
     CHECK(vmgfx_tune("vsync_margin_us", 500) == 3000 && vmgfx_tune("vsync_margin_us", 8000) == 500);
     CHECK(vmgfx_tune("vsync_margin_us", was) == 8000 && vmgfx_tune("vsync_margin_us", -1) == was);
+    CHECK(vmgfx_tune("thread_table", -1) == 1 && vmgfx_tune("thread_table", 2) == -1 && vmgfx_tune("thread_table", 0) == 1);
+    CHECK(vmgfx_tune("thread_table", 1) == 0 && vmgfx_tune("thread_table", -1) == 1);
 }
 static void pick() {
     const bool quick = getenv("QUICK");  // 带检查工具的慢，不看等了几次

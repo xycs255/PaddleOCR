@@ -377,7 +377,7 @@ class HostProcs {
   // ---------------------------------------------------------------- 读
 
   private final File proc, cpu;
-  private final int vmPid;
+  final int vmPid;
   private final Clock clock;
   private final byte[] buf = new byte[8192];
   private Sample last;

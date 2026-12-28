@@ -572,7 +572,10 @@ const gfxstream::host::VmgfxFrames kSlideHooks = {
     [](uint64_t frame, int64_t gpu, int64_t latch, int64_t present) { gSlides.shown(frame, gpu, latch, present); },
     [](gfxstream::host::VmgfxFrames::Wait what, int64_t ns) { gSlides.waited(what == gfxstream::host::VmgfxFrames::kGpu, ns); },
 };
+std::atomic<int> gThreadTable{1};  // 取统计时要不要顺便记一张线程表（vmgfx_tune 的 thread_table）
 int gVsyncTold = 0;  // 这台虚拟机连上以后「跟着手机的 vsync」说过几次。拿着 gPaceLock
+int gVsyncTurns = 0;  // 手机的刷新率换过几次，头 kVsyncTurns 次各写一行。拿着 gPaceLock
+constexpr int kVsyncTurns = 20;
 void framePosted(bool late) {
     const int64_t now = (int64_t)nowNs();
     gSlides.handed(now);
@@ -1671,7 +1674,7 @@ void serve(int fd) {
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
         pace().restart();
-        gVsyncTold = 0;
+        gVsyncTold = gVsyncTurns = 0;
     }
     gSlides.reset();
     gfxstream::host::gl::postAsync().restart();
@@ -1979,12 +1982,16 @@ extern "C" int vmgfx_input(const void* events, int count) {
 
 extern "C" int vmgfx_vsync(long long deadline, long long period) {
     VsyncMsg m{};
-    long long phase, margin;
-    bool say;
+    long long phase, margin, was, from;
+    bool say, known;
+    int turns = 0;  // 不是 0：手机换了刷新率，是第几次
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
+        was = pace().period(), from = pace().phase();
         m.when = pace().tick(deadline, period);
         phase = pace().phase();
+        known = pace().turned() == vmgfx::VsyncPace::kKnown;
+        if (m.when && was && pace().turned() != vmgfx::VsyncPace::kSame && gVsyncTurns < kVsyncTurns) turns = ++gVsyncTurns;
         margin = pace().margin();
         say = m.when && margin >= 0 && (gVsyncTold++ < 8 || gVsyncTold % 60 == 0);
     }
@@ -1995,6 +2002,9 @@ extern "C" int vmgfx_vsync(long long deadline, long long period) {
         if (!gConn || !gConn->send(0, kVsync, &m, sizeof(m))) return -1;
     }
     gSlides.pace((int64_t)nowNs(), phase, margin);
+    if (turns)
+        logf("手机的刷新周期换了：%.2f → %.2f ms，相位 %+.1f → %+.1f ms（%s）%s", was / 1e6, period / 1e6, from / 1e6, phase / 1e6,
+             known ? "接着用上次量好的" : "从头量", turns == kVsyncTurns ? "；换得太勤，以后不再写" : "");
     if (say)
         logf("跟着手机的 vsync：周期 %.2f ms，相位 %+.1f ms，最慢一成的帧离期限 %.1f ms", period / 1e6, phase / 1e6, margin / 1e6);
     return 0;
@@ -2157,6 +2167,9 @@ extern "C" int vmgfx_tune(const char* key, int value) {
         std::lock_guard<std::mutex> lock(gPaceLock);
         was = (int)(pace().target() / 1000);
         if (value >= 0) pace().aim(value * 1000ll);
+    } else if (!strcmp(key, "thread_table")) {
+        if (value > 1) return -1;
+        return value < 0 ? gThreadTable.load() : gThreadTable.exchange(value);  // 每次滑完都会拨一下，不写日志
     } else {
         return -1;
     }
@@ -2369,7 +2382,7 @@ extern "C" int vmgfx_stats(char* out, int size) {
                       (unsigned long long)hT, (unsigned long long)compN, (double)hT / compN);
     // 线程表：每次取统计各记一张（App 在测试开头和结尾各取一次，两张相减 = 这 10 秒各线程的 CPU 耗时）；
     // 线程在分离线程里读 /proc，这里不阻塞
-    spawnDumpThreads("取统计时", 0);
+    if (gThreadTable) spawnDumpThreads("取统计时", 0);
     uint64_t bad = gOpBadStreams.exchange(0);
     if (bad && n < size) n += snprintf(out + n, size - n, "（%llu 条 pipe 指令流解析不了没算）", (unsigned long long)bad);
     return n;
