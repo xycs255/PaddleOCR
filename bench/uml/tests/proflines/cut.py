@@ -18,6 +18,11 @@ MUT = {
  'gfas_order':     ('prof', 'v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]', 'v[PROF_GFAS + GF_MAP_DIRTY], v[PROF_GFAS + GF_MAP_PAGES]', 'lines'),
  'gfas_always':    ('prof', '	if (v[PROF_GFAS + GF_MAPS])\n', '	if (1)\n', 'lines'),
  'delta':          ('prof', 'i < PROF_CNTS; i++)\n		v[i] -=', 'i < UM_PROF_CNTS; i++)\n		v[i] -=', 'lines'),
+ 'pool_silent':    ('prof', '	v[PROF_POOL_SHORT] = atomic_long_read(&cohost_pool_short);\n', '	v[PROF_POOL_SHORT] = 0;\n', 'lines'),
+ 'pool_order':     ('prof', 'entries, tlses, want,', 'tlses, entries, want,', 'lines'),
+ 'stalls_order':   ('prof', 'v[PROF_UM_STALLS + UM_STALL_RUN],', 'v[PROF_UM_STALLS + UM_STALL_POOL],', 'lines'),
+ 'compact_silent': ('prof', '	v[PROF_COMPACT_STALLS] = prof_vm_event(COMPACTSTALL);\n', '', 'lines'),
+ 'stalls_first':   ('prof', 'prof_item(t, "; pools entry', 'prof_item(t, " stalls 0; pools entry', 'lines'),
  'mem2_stacks':    ('prof', 'stacks = kstack + held;', 'stacks = kstack;', 'lines'),
  'mem2_pcp':       ('prof', 'cpu)->count), 0);', 'cpu)->count), 0) * 0;', 'lines'),
  'mem2_minus':     ('prof', 'totalram_pages() - min(known, totalram_pages())', 'totalram_pages() - known', 'lines'),
@@ -49,11 +54,12 @@ W('sum.inc', '#define SECTIONS (%s)' % ' + '.join(top if x == 'lines' else x for
 # um_direct= has a line of its own and one for the mappings, if this tree has it
 D = K + '/arch/um/include/asm/um_direct.h'
 F['dh'] = open(D).read() if os.path.exists(D) else ''
+F['us'] = open(K + '/include/linux/um_stalls.h').read()
 F['gf'] = open(K + '/arch/um/include/asm/um_gfas.h').read()
 W('direct.inc', '#define HAS_DIRECT %d' % bool(F['dh']), *(['#define CONFIG_UML_DIRECT 1', cut('dh', 'enum um_direct_why {', '#ifdef CONFIG_UML_DIRECT')] if F['dh'] else ['enum { UMD_CNTS = 1 };']))
 W('hdr.inc', cut('h', 'enum um_prof_counter {', 'struct um_prof_cnt {'), cut('tl', 'struct um_lazy_stats {', 'extern struct um_lazy_stats'),
   cut('tl', 'struct um_sync_stats {', 'extern struct um_sync_stats'), cut('tl', 'struct um_flush_stats {', 'extern struct um_flush_stats'),
-  cut('flt', 'enum um_fault_kind {', '/* in thread_struct'), cut('kv', 'enum {\n	KVS_REPLAYS', 'extern struct cohost_kvm_stat'), cut('gf', 'enum um_gfas_cnt', '\n'))
+  cut('flt', 'enum um_fault_kind {', '/* in thread_struct'), cut('kv', 'enum {\n	KVS_REPLAYS', 'extern struct cohost_kvm_stat'), cut('gf', 'enum um_gfas_cnt', '\n'), cut('us', 'enum um_stall {', 'extern atomic_long_t'))
 W('prof.inc', cut('prof', '#define PROF_ROOMS', '/*\n * ---- the report'), cut('prof', '#define PROF_LINES', '/* one of the samples'),
   cut('prof', 'static void prof_begin(', 'static int prof_rank_key('), cut('prof', 'enum {\n	PROF_FLT', 'static void prof_cnt_read(long *v)'),
   cut('prof', 'static unsigned long prof_ms(', '/*\n * cohost_pin, also -1:'),

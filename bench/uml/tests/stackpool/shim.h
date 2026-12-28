@@ -84,7 +84,11 @@ static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->n
 
 /* the page allocator, stackpool_test.c */
 typedef unsigned int gfp_t;
-#define GFP_KERNEL 1u
+#define __GFP_DIRECT_RECLAIM 32u
+#define __GFP_KSWAPD_RECLAIM 64u
+#define __GFP_NOMEMALLOC 128u
+#define GFP_KERNEL (1u | __GFP_DIRECT_RECLAIM | __GFP_KSWAPD_RECLAIM)
+#define gfpflags_allow_blocking(gfp) (!!((gfp) & __GFP_DIRECT_RECLAIM))
 #define __GFP_ZERO 2u
 #define __GFP_NOWARN 4u
 #define __GFP_NORETRY 8u
@@ -121,6 +125,7 @@ struct delayed_work { void (*fn)(struct work_struct *); struct work_struct work;
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .fn = f }
 #define system_dfl_wq NULL
 bool queue_delayed_work(void *wq, struct delayed_work *w, unsigned long delay);
+bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long delay);
 
 /* tasks */
 struct os_cohost_home { int pid; int x; };
