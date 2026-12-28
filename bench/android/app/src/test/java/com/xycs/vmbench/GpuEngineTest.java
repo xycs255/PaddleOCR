@@ -547,9 +547,9 @@ public class GpuEngineTest {
     assertNull("平常那份没有", VmEngine.gpuCheckReport(c));
     GpuCheck.Report r = VmEngine.gpuCheckReport(c, true);
     assertTrue(r.full(), r.glyph && r.corrupt() && r.summary().contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"));
-    assertTrue(boots()[0], Arrays.asList(boots()[0].split(" ")).containsAll(Arrays.asList("vm.gpu.selftest=only", "vm.gpu.glyph=150000")));
+    assertTrue(boots()[0], Arrays.asList(boots()[0].split(" ")).containsAll(Arrays.asList("vm.gpu.selftest=only", "vm.gpu.glyph=100000")));
     String phone = new String(Files.readAllBytes(VmEngine.gpuCheckLog(c, GpuCheck.PHONE, true).toPath()), StandardCharsets.UTF_8);
-    assertTrue(phone, phone.contains("libvulkan_vm.so --glyph-only --glyph-ms 150000"));
+    assertTrue(phone, phone.contains("libvulkan_vm.so --glyph-only --glyph-ms 200000"));
     assertFalse(VmEngine.gpuCheckLog(c, GpuCheck.PHONE).exists());
     String d = e.digestNow(c);
     assertTrue(d, d.contains("==GPU 直通==") && d.contains("\n字形图五分钟 ") && d.contains("虚拟机 GPU tiles.texels SKIP info=corrupt"));

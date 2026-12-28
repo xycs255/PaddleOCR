@@ -5401,7 +5401,7 @@ public final class VmEngine {
           out.write(line);
           out.write('\n');
           out.flush();
-          if (glyph && line.contains("GPU tiles.")) file.getFD().sync();  // 两分半才几十行；手机要是重启了，就靠它知道画坏过
+          if (glyph && line.contains("GPU tiles.")) file.getFD().sync();  // 几分钟才几十行；手机要是重启了，就靠它知道画坏过
         } catch (IOException ignored) {
         }
       }

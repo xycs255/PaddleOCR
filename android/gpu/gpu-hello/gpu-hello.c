@@ -13,7 +13,7 @@
 // 驱动自己的日志走 stderr。每一步都核对真实的像素 / 内存内容，不只看返回值。
 // 卡死或崩溃：看门狗线程 / 信号处理器替当前步骤打 FAIL（hang=1 或 signal=N）和 done 行再退出。
 // 分块渲染（GMEM）另外强制打开测一遍，见 st_gmem：只报情况（tiles.gmem 和 matrix.h、texels.h 的 tiles.* 恒为 PASS 或 SKIP），--no-gmem 不测。
-// 图里的内容会不会坏（字形图、离屏层，见 texels.h）：--glyph-ms 是它的总时间，0 = 不测；--glyph-only 只测它，用来长时间跑。
+// 图里的内容会不会坏（字形图、离屏层，见 texels.h）：--glyph-ms 是它的总时间，0 = 不测；--glyph-only 只测它，用来长时间跑。--matrix-ms 0 = 不跑对照表。
 // 退出码：没有 FAIL → 0；有 → 1；卡死或崩溃 → 2；参数不对 → 64。
 //
 // 构建见 ../turnip/build.sh，云端测试（lavapipe）见 ../turnip/check.sh
@@ -375,7 +375,7 @@ static void free_buf(struct buf *b)
 }
 
 /* 给 CPU 读的缓冲：优先带缓存的内存，不一致就读前作废 */
-/* CPU 要读的内存：带缓存的快。plain_mem：偏要 CPU 不缓存、自己就一致的（texels.h 的标记和对照），没有再退回来 */
+/* CPU 要读的内存：带缓存的快。plain_mem：偏要 CPU 不缓存、自己就一致的（texels.h 的标记），没有再退回来 */
 static bool plain_mem;
 static int host_type(uint32_t bits)
 {
@@ -1997,7 +1997,7 @@ int main(int argc, char **argv)
 				return usage();
 		} else if (!strcmp(a, "--matrix-ms") && val) {
 			opt_matrix_ms = (int)strtol(val, &e, 10), i++;
-			if (*e || e == val || opt_matrix_ms < 100 || opt_matrix_ms > 600000)
+			if (*e || e == val || (opt_matrix_ms && opt_matrix_ms < 100) || opt_matrix_ms > 600000)
 				return usage();
 		} else if (!strcmp(a, "--glyph-ms") && val) {
 			opt_glyph_ms = (int)strtol(val, &e, 10), i++;
@@ -2025,7 +2025,9 @@ int main(int argc, char **argv)
 	setenv("MESA_LOG", "file", 0); /* 驱动报错写到 stderr，跟结果一起收走；安卓上默认只进 logcat */
 	v.i.fd = -1;
 	if (opt_gmem && !opt_glyph_only)
-		kid_fork(path), mx_fork(path);
+		kid_fork(path);
+	if (opt_gmem && !opt_glyph_only && opt_matrix_ms)
+		mx_fork(path);
 	if (opt_gmem && opt_glyph_ms)
 		tx_fork(path);
 	guard();

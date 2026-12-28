@@ -240,7 +240,7 @@ public class GpuPassTest {
   @Test public void glyphMinuteOnlyClaimsWhatItSaw() {
     GpuCheck.Report r = glyphs(TEX_OK, inVm(TEX_OK));
     assertTrue(r.glyph && r.passed() && !r.corrupt() && !r.bad());
-    assertEquals("各画了两分半，字和透明层都没画错。只能说这次没碰到，不等于不会花", r.summary());
+    assertEquals("手机上画了三分多钟，虚拟机里画了一分多钟，字和透明层都没画错。只能说这次没碰到，不等于不会花", r.summary());
     assertNull(r.advice());
     assertTrue(r.full(), r.full().contains("\n字形图五分钟 ") && !r.full().contains("GPU 直通测试 "));
     // 格子不算项数
@@ -301,6 +301,37 @@ public class GpuPassTest {
     }
   }
 
+  /** v175：没改过的画坏、改过的不坏，故意写坏的值每帧都坏。手机自己坏的要说是驱动 */
+  @Test public void glyphSaysWhoDidIt() {
+    String[] rows = {"GPU load PASS", "GPU tiles.layer.raw PASS info=clean bins=1x2 frames=1200 ms=30000 cr=1:0/900", "GPU tiles.hit1 SKIP info=corrupt cell=glyph.raw gmem=1 frame=321 slot=0 say=skip",
+        "GPU tiles.hit1.reg SKIP hole=2064192/2064192 spill=0 store=4/4 read=ok cr=0/0 at=head diff=8816:0>1", "GPU tiles.glyph.raw SKIP info=corrupt bins=1x2 frames=1300 ms=30000 hits=2 bad_frames=5",
+        "GPU tiles.flip SKIP info=zero zero=90/90 one=0/90 odd=0/0 read=ok ms=8000", "GPU tiles.leave SKIP info=skip reason=x", "GPU tiles.mix.fix PASS info=clean bins=1x2 frames=6000 ms=70000 runs=6 need=3000",
+        "GPU tiles.probe.88e8 PASS info=clean frames=90 poke=88e8:1 skip=0/90", "GPU tiles.regs SKIP read=ok cr=1:0/2000,0:5/5 cmp=4 diff=8816:0>1:4", null, "GPU done pass=1 fail=0 skip=1"};
+    String[][] want = {
+        {"SKIP info=corrupt say=skip:3 cause=cr_cntl bad=glyph.raw/mix.raw fix=crcntl proof=flip", "画坏了：字形图（没改过的）、轮着画（没改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面。原因查出来了：驱动有个寄存器（0x8816）一直没写，里面留着别的程序的值，GPU 就会漏掉一些地方不写。这一版的驱动已经改了，改过的没画坏"},
+        {"SKIP info=corrupt say=skip:3 cause=unread bad=glyph.raw/mix.fix fix=none", "画坏了：字形图（没改过的）、轮着画（改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面。坏的和好的读到的寄存器都一样，不是这些寄存器引起的，原因还没查清。这一版驱动的改法没用，改过的还是坏"},
+        {"SKIP info=corrupt cause=reg:88f0 bad=mix.busy fix=untested", "画坏了：轮着画（没改过的，旁边也在画）。多半是因为：驱动有个寄存器（0x88f0）没写，里面留着别的程序的值。这一版驱动的改法画得还不够多，说不准有没有用"},
+        {"SKIP info=corrupt cause=mixed bad=mix.raw fix=crcntl proof=frames", "画坏了：轮着画（没改过的）。几样证据对不上，原因还没查清。这一版的驱动已经改了，改过的没画坏，画的也够多了"},
+        {"SKIP info=corrupt cause=other bad=mix.raw again=corrupt fix=crcntl/sync", "画坏了：轮着画（没改过的），换成 改过的写法、flushall,syncdraw 重跑没坏。坏的样子和「没画到的地方漏了没写」不是一回事，原因还没查清"}};
+    for (String[] w : want) {
+      rows[10] = "GPU tiles.texels " + w[0];
+      GpuCheck.Report r = glyphs(rows, inVm(TEX_OK));
+      assertEquals("手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。手机上" + w[1] + "；虚拟机里没画错", r.summary());
+      assertTrue(r.advice(), r.bad() && r.advice().contains("驱动调试选项"));
+      // 查寄存器的那几行、改过的那格，字数不够也要在
+      String s = r.section(GpuCheck.MIN_BUDGET);
+      for (String k : new String[] {"flip", "regs", "leave", "mix.fix"}) assertTrue(k + "\n" + s, s.contains("tiles." + k + " "));
+    }
+    // 只有虚拟机里坏：不许说是驱动
+    assertTrue(glyphs(TEX_OK, inVm(rows)).summary().startsWith("手机上没画错；虚拟机里画坏了"));
+    // 一次也没自己坏，可是故意写就坏：算过，原因照说
+    rows[10] = "GPU tiles.texels PASS info=clean ok=6/6 ms=1 cause=cr_cntl fix=crcntl proof=flip";
+    GpuCheck.Report r = glyphs(rows, inVm(TEX_OK));
+    assertTrue(r.summary(), r.passed() && r.summary().contains("都没画错") && r.summary().contains("。原因查出来了：") && r.summary().endsWith("改过的没画坏"));
+    rows[10] = "GPU tiles.texels PASS info=clean ok=6/6 ms=1 cause=none";
+    assertTrue(glyphs(rows, inVm(TEX_OK)).summary().endsWith("不等于不会花"));
+  }
+
   /** 手机的 GPU 出错计数：前后各读一遍；读不到就写原因 */
   @Test public void gpuCounters() throws Exception {
     File d = Files.createTempDirectory("kgsl").toFile(), dev = new File(d, "device");
@@ -353,7 +384,7 @@ public class GpuPassTest {
   @Test public void theUsualCheckMentionsGlyphs() {
     GpuCheck.Report r = report(judge(0, CohostCheck.ENDED, 0, TEX_BAD), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
     assertTrue(r.passed() && r.troubled() && !r.bad());
-    assertEquals("两步都通过，但画字或透明层时不对：手机上画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
+    assertEquals("两步都通过，但画字或透明层时不对。手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。手机上画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
     assertTrue(r.advice(), r.advice().contains("复制") && r.advice().contains("字形图五分钟"));
     r = report(judge(0, CohostCheck.ENDED, 0, TEX_OK), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
     assertTrue(r.summary(), r.summary().startsWith("两步都通过，可以到") && r.advice() == null);
@@ -414,10 +445,10 @@ public class GpuPassTest {
 
   @Test public void glyphMinuteArguments() {
     assertEquals(Arrays.asList("/h.so", "/d.so"), GpuCheck.phoneArgs("/h.so", "/d.so", false));
-    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "150000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
-    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=150000"));
+    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "200000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
+    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=100000"));
     assertFalse(GpuCheck.vmArgs("/s", "/v", null, "").toString().contains("vm.gpu.glyph"));
-    assertTrue("手机上那步放得下", GpuCheck.GLYPH_MS + 30_000 < GpuCheck.PHONE_MS);
+    assertTrue("手机上那步放得下", GpuCheck.GLYPH_MS[GpuCheck.PHONE] + 30_000 < GpuCheck.PHONE_MS && GpuCheck.GLYPH_MS[GpuCheck.VM] + 120_000 < GpuCheck.VM_MS);
   }
 
   /** 要让用户填的几种写法都放得下（最多 80 个字，vinit.c 里还要加上 TU_DEBUG=） */
@@ -569,7 +600,7 @@ public class GpuPassTest {
     assertTrue(p.lines.toString(), p.lines.get(0).startsWith("CANNOT LINK"));
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 0), GpuCheck.FAIL, "没有结果");
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, "GPU load SKIP", "GPU done pass=0 fail=0 skip=1"), GpuCheck.FAIL, "全都跳过了");
-    bad(judge(GpuCheck.PHONE, CohostCheck.LATE, -1, "GPU load PASS"), GpuCheck.TIMEOUT, "200 秒没测完", "没跑完");
+    bad(judge(GpuCheck.PHONE, CohostCheck.LATE, -1, "GPU load PASS"), GpuCheck.TIMEOUT, "260 秒没测完", "没跑完");
     // 丢了一行失败：以程序自己的总数为准
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 1, "GPU load PASS", "GPU done pass=1 fail=2 skip=0"), GpuCheck.FAIL, "2 项没过");
     // 都过了但退出时崩：也要说

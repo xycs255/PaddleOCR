@@ -114,7 +114,7 @@ internal fun askGpuDebug() {
   AppState.ask(
     "GPU 直通驱动的调试选项", engine.gpuDebug(), "比如 sysmem",
     "画面花、卡死时按别人的要求填，平时留空。几个词用逗号隔开，写进 TU_DEBUG。对所有开了 GPU 直通的虚拟手机和「${GpuCheck.TITLE}」生效，下次开机起。\n\n" +
-      "Adreno 830（骁龙 8 至尊版）留空时不分块，直接画到内存。填 gmem,resolvecntl 是强制分块，v170 上有人这样用时看到个别字偶尔花掉，是不是它引起的还没查清。看到花字、错位就换成 sysmem，用同样的应用比一比，也可以做一遍「${GpuCheck.TITLE}」里的「${GpuCheck.GLYPH_TITLE}」。",
+      "Adreno 830（骁龙 8 至尊版）留空时不分块，直接画到内存。填 gmem 是强制分块，偶尔会花掉几个字：v174 在手机上不开虚拟机也坏过，是驱动的毛病，不是虚拟机的。这一版的驱动改了一处，有没有用还要在手机上看，做一遍「${GpuCheck.TITLE}」里的「${GpuCheck.GLYPH_TITLE}」就知道。平时用请清空。",
   ) {
     val v = GpuPass.debug(it)
     if (v == null) AppState.host.toast("只能写小写字母、数字、下划线，用逗号隔开") else engine.setGpuDebug(v)
@@ -144,7 +144,7 @@ private fun GpuRunCard(c: VmConfig) {
     "先在手机上用直通的驱动画几个小图，再开一次很短的虚拟机，在里面画同样的图，画完就关。两边一对，就知道问题在驱动还是在虚拟机。" +
       "不进安卓，不碰「${c.name}」的数据，也不会替你打开直通。",
     "开始测试", why,
-    if (e.gpuCheckBusy && !e.gpuCheckGlyph) Running("第 ${e.gpuCheckPart + 1} 步，共 2 步：${GpuCheck.NAME[e.gpuCheckPart]}", null, "屏幕可能会卡一下。第一步最多 3 分钟，第二步最多 6 分钟。", e.jobCancelable) else null,
+    if (e.gpuCheckBusy && !e.gpuCheckGlyph) Running("第 ${e.gpuCheckPart + 1} 步，共 2 步：${GpuCheck.NAME[e.gpuCheckPart]}", null, "屏幕可能会卡一下。第一步最多 4 分钟，第二步最多 6 分钟。", e.jobCancelable) else null,
   ) {
     AppState.confirm("开始 GPU 直通测试？", "会让手机的 GPU 真的干活。驱动和这台手机合不来时，屏幕可能卡住，手机也可能自己重启。先把别的 App 里没保存的东西存好。", "开始") { e.gpuCheckRun(c) }
   }
@@ -158,10 +158,10 @@ private fun GlyphRunCard(c: VmConfig) {
   val why = rememberOff<String?>(null, c.id, AppState.tick) { e.cannotGpuCheck(c) }
   RunCard(
     GpuCheck.GLYPH_TITLE,
-    "用着直通偶尔有字花掉、有色块时做这个。只反复画字和透明的层，手机上两分半，虚拟机里两分半。坏了当场查是哪一步出的错，再换几种办法重画。" +
+    "用着直通偶尔有字花掉、有色块时做这个。只反复画字和透明的层，手机上三分多钟，虚拟机里一分多钟。坏了当场查是哪一步出的错，还会故意把驱动改坏再改好，看是不是它引起的。" +
       "没画错只能说这次没碰到。「驱动调试选项」里填的词照用。",
     "测五分钟", why,
-    if (e.gpuCheckBusy && e.gpuCheckGlyph) Running("第 ${e.gpuCheckPart + 1} 步，共 2 步：${GpuCheck.NAME[e.gpuCheckPart]}", null, "两步各要三分钟左右。手机可能会热、会卡。", e.jobCancelable) else null,
+    if (e.gpuCheckBusy && e.gpuCheckGlyph) Running("第 ${e.gpuCheckPart + 1} 步，共 2 步：${GpuCheck.NAME[e.gpuCheckPart]}", null, "第一步三分多钟，第二步两分钟左右。手机可能会热、会卡。", e.jobCancelable) else null,
   ) {
     AppState.confirm("开始「${GpuCheck.GLYPH_TITLE}」？", "会让手机的 GPU 满负荷跑五分钟。驱动和这台手机合不来时，屏幕可能卡住，手机也可能自己重启。先把别的 App 里没保存的东西存好。", "开始") { e.gpuCheckRun(c, true) }
   }

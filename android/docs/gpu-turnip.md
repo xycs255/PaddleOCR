@@ -128,6 +128,7 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 - 源码：Mesa 26.2.8 上游原始包，从 `archive.ubuntu.com/ubuntu/pool/main/m/mesa/mesa_26.2.8.orig.tar.xz` 下载，SHA-256 `58878dbad3a4bf7ec29639f5db8e2905631a52169729282a2f2614adf3cecbcf`。源码不进仓库，只存补丁和 `build.sh`。
 - 补丁：`u_gralloc_vm`（认 ranchu 的 `cb_handle_30`，经 `/dev/vmbuf` 换成 dma-buf）；kgsl 同步对象合并和等待的错误修正。v136 加了 0004–0007，v140 加了 0008，v171 加了 0009，见 `gpu/turnip/README.md`。
 - **多写一个寄存器（v171，补丁 0009）**：强制分块（`gmem`）时，多片的 A8xx 每一块之前往 `RB_RESOLVE_GMEM_BUFFER_CNTL` 写 0。默认画法没变，A830 仍直接画到内存：v170 填 `gmem,resolvecntl` 有人看到花字，原因没查到；而且只看过「界面用 Vulkan 画」的。证据、要看过什么才放开，都在 `gpu/turnip/README.md`。
+- **再多写一个寄存器（v175，补丁 0016，没在手机上跑过）**：强制分块时每一块之前往 `RB_RESOLVE_CR_CNTL`（0x8816）写 1，上游从来不写它。治的是 v174 在手机 App 里（不开虚拟机）也看到的「写回时偶尔漏掉清屏以后没画到过的 32x8 小块，留着上一帧」；是不是它、写 1 对不对都是猜的，`nocrcntl` 退回。直接画到内存时不写，默认不变。
 - **A830 默认不走分块渲染（v136，补丁 0004）**：主力机上带直通开机，画面在 OpenGL 和 Vulkan 两种界面下都错位，`TU_DEBUG=sysmem` 后都正常。从截图量出来：分块是 1152×1216，竖着两块，下面一块（从第 1216 行起）贴到了第 0 行，盖住上面一块；同时 32 像素的竖条三条一组转了一格：第 k 条显示的是第 `3*(k/3) + {1,2,0}[k%3]` 条。这正好是「第二块写回内存时不知道自己的偏移，按第 0 行的分片次序取」的样子；只分一块的窗口（状态栏、导航栏）没事。写回时为什么没有偏移，没查到；填 `gmem,resolvecntl` 时没再看到这种错位，是不是那个写的功劳没有对照过。条件是 A8xx 而且 `tile_align_w > 32`（多片）；`TU_DEBUG=gmem` 优先于它，留给测试用。
 - **按需显存（补丁 0006）**：kgsl 转发层不提供稀疏的虚拟缓冲，`GPUOBJ_ALLOC` 带这个标志会回 `EINVAL`。每个用 GPU 的进程启动时探测一次，被拒绝一次是正常的；0006 之前，MSRTSS 的每个颜色临时缓冲都会再被拒绝一次。
 - 产物 `libvulkan_vm.so`，随 APK 的 jniLibs 走；同时放进客户机。
@@ -141,7 +142,7 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 `tiles.gmem`：最后另起一个进程，用 `TU_DEBUG=gmem` 强制分块渲染再测一遍。驱动平时可以不走分块，所以这行只报情况，不算失败：`PASS info=clean`、`SKIP info=corrupt …`（字段同上）、`SKIP info=failed step=…`、`SKIP info=hang`。
 
-`tiles.texels`（`gpu-hello/texels.h`，v173）：对照表不画字，这一步画字形图和离屏的透明层，见 `gpu/turnip/README.md` 的「字形图和离屏层」。同样只报情况；默认 2 秒（`--glyph-ms`），对照表用剩的不到 2 秒就少画些，两样合起来不超过 4.5 秒。`--glyph-only` 只跑它，App 的「字形图五分钟」用这个（两边各 150 秒），虚拟机里由内核参数 `vm.gpu.glyph=毫秒` 打开。坏了当场查的 `tiles.hitN` 三行（v174）也在那一节。
+`tiles.texels`（`gpu-hello/texels.h`，v173）：对照表不画字，这一步画字形图和离屏的透明层，见 `gpu/turnip/README.md` 的「字形图和离屏层」。同样只报情况；默认 2 秒（`--glyph-ms`），对照表用剩的不到 2 秒就少画些，两样合起来不超过 4.5 秒。`--glyph-only` 只跑它，App 的「字形图五分钟」用这个（手机 200 秒，虚拟机 100 秒），虚拟机里由内核参数 `vm.gpu.glyph=毫秒` 打开。这样跑时（v175）查的是分块写回为什么漏掉没画到的小块：抄寄存器比对、故意写坏再写好、写完退出看下一个进程（补丁 0016 的 `nocrcntl`、`rbnote`、`TU_RB_POKE`），没在手机上跑过。坏了当场查的 `tiles.hitN` 几行也在那一节。
 
 查「GPU 出错被吞」的两处（v174，内核补丁 0201、0202，没在手机上跑过）：`/proc/kgslpt` 的 `kgslpt: hostfaults looks=N faults=N no=N` 是向手机问过几次、一共报了几次错、手机不答时的错误号；`fence` 行末尾的 `broken=N` 是坏掉的手机文件描述符有几个（以前当成已经画完）。这个计数包不包括普通缺页没核对过，**没涨不等于没出错**。
 

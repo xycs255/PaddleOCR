@@ -107,7 +107,7 @@ static struct { pid_t pid; int go; } mxp = { -1, -1 };
 static int opt_matrix_ms = 4500, matrix_used_ms;
 static const char *opt_other = "libvulkan.so";
 /* 一次提交最多等多久；两倍这么久一帧都没画完算卡死。整个对照表很慢的时候（云端软件渲染）跟着放宽 */
-static int64_t wait_ns(void) { return (int64_t)opt_matrix_ms * 1000000 / 6; }
+static int64_t wait_ns(void) { return (int64_t)(opt_matrix_ms ? opt_matrix_ms : 4500) * 1000000 / 6; } /* 0：不跑对照表，字形图旁边那个驱动还要用 */
 
 /* ---- 一格要用的东西 ---- */
 enum { MAXI = 3 };
@@ -1068,7 +1068,7 @@ static int st_matrix(void)
 	const char *alt[LISTS];
 	size_t n;
 	if (!opt_gmem || mxp.pid < 0) {
-		report(S_MATRIX, "SKIP", "reason=%s", opt_gmem ? "no_fork" : "not_asked");
+		report(S_MATRIX, "SKIP", "reason=%s", opt_gmem && opt_matrix_ms ? "no_fork" : "not_asked");
 		return 0;
 	}
 	if (g.drv.driverID != VK_DRIVER_ID_MESA_TURNIP) {

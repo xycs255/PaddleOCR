@@ -1,4 +1,5 @@
-// 补丁 0004、0008、0009 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL。
+// 补丁 0004、0008、0009、0016 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）和
+// RB_RESOLVE_CR_CNTL（0x8816），TU_RB_POKE 认哪些写法。
 // 被测的几个函数由 ../check.sh 从打好补丁的 tu_cmd_buffer.cc 里原样剪出来（gmem-default.inc），这里只补它们用到的类型。
 // 只看驱动写出的命令对不对；画面对不对只有手机知道。
 
@@ -46,6 +47,9 @@ static const struct tu_vsc_config *tu_vsc_config(struct tu_cmd_buffer *, const s
 struct tu_cs { struct tu_device *device; std::vector<uint32_t> regs, vals; };
 static void tu_cs_emit_pkt4(struct tu_cs *cs, uint32_t reg, uint32_t n) { for (uint32_t i = 0; i < n; i++) cs->regs.push_back(reg + i); }
 static void tu_cs_emit(struct tu_cs *cs, uint32_t v) { cs->vals.push_back(v); }
+static void tu_cs_emit_write_reg(struct tu_cs *cs, uint16_t reg, uint32_t v) { tu_cs_emit_pkt4(cs, reg, 1), tu_cs_emit(cs, v); }
+
+#include "rb-poke.inc" /* TU_RB_POKE：结构从 tu_util.h、解析从 tu_util.cc 剪出来 */
 
 #include "gmem-default.inc"
 
@@ -59,8 +63,8 @@ static const struct { const char *name; uint64_t id; struct fd_dev_info info; } 
 };
 
 enum { SYS, GM, TUNE };
-struct result { int mode; std::vector<uint32_t> bin, direct; };
-/* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么 */
+struct result { int mode; std::vector<uint32_t> bin, direct, cr; };
+/* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么；cr：一块之前往 0x8816 写了什么 */
 static struct result ask(unsigned g, uint64_t flags)
 {
 	struct tu_physical_device p = { { 0, gpus[g].id }, &gpus[g].info };
@@ -83,11 +87,15 @@ static struct result ask(unsigned g, uint64_t flags)
 	for (size_t i = 0; i < a.regs.size(); i++)
 		if (a.regs[i] == 0x88e6)
 			r.bin.push_back(a.vals[i]);
+		else if (a.regs[i] == 0x8816)
+			r.cr.push_back(a.vals[i]);
 		else
 			CHECK(flags & (TU_DEBUG_RESOLVE_DIM | TU_DEBUG_FOVEAT0), "%s：没要求就写了 %x", gpus[g].name, a.regs[i]);
-	for (size_t i = 0; i < b.regs.size(); i++)
+	for (size_t i = 0; i < b.regs.size(); i++) {
 		if (b.regs[i] == 0x88e6)
 			r.direct.push_back(b.vals[i]);
+		CHECK(b.regs[i] != 0x8816, "%s：直接画到内存的通道里写了 8816", gpus[g].name);
+	}
 	return r;
 }
 
@@ -121,6 +129,26 @@ int main(void)
 		CHECK(r.bin == one && r.direct == zero, "%s：resolvefull", n);
 		r = ask(g, TU_DEBUG_RESOLVE_FULL | TU_DEBUG_RESOLVE_CNTL);
 		CHECK(r.bin == zero && r.direct == zero, "%s：resolvefull,resolvecntl", n);
+		/* 0016：分块时每一块之前写 0x8816 = 1，只管多片的 A8xx；nocrcntl 不写，和以前一样 */
+		CHECK(ask(g, TU_DEBUG_GMEM).cr == (sliced ? one : none), "%s：8816", n);
+		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CR_CNTL).cr == none, "%s：nocrcntl", n);
+		/* 抄寄存器的那个词自己不多写 */
+		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_RBNOTE).cr == (sliced ? one : none), "%s：rbnote", n);
+		/* 故意写的排在最后，压得过驱动自己写的；直接画到内存的通道里不写（ask 里查了） */
+		tu_rb_poke_count = 0, tu_rb_poke_init("8816:0");
+		CHECK(ask(g, TU_DEBUG_GMEM).cr == (sliced ? V{ 1, 0 } : zero), "%s：TU_RB_POKE", n);
+		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CR_CNTL).cr == zero, "%s：nocrcntl 加 TU_RB_POKE", n);
+		tu_rb_poke_count = 0;
+	}
+	/* 只认名单里的寄存器，最多 6 个；写坏了就停在那里 */
+	static const struct { const char *in; unsigned n; uint32_t reg, value; } pokes[] = {
+		{ NULL, 0, 0, 0 }, { "", 0, 0, 0 }, { "8816:1", 1, 0x8816, 1 }, { "88f0:1,8816:ff", 2, 0x8816, 0xff }, { "8811:1,8815:2", 1, 0x8815, 2 }, { "18816:1", 0, 0, 0 },
+		{ "8816", 0, 0, 0 }, { "8816:1;8815:2", 1, 0x8816, 1 }, { "8816:1,", 1, 0x8816, 1 }, { "8816:1,8816:2,8816:3,8816:4,8816:5,8816:6,8816:7", 6, 0x8816, 6 } };
+	for (unsigned i = 0; i < ARRAY_SIZE(pokes); i++) {
+		tu_rb_poke_count = 0, tu_rb_poke_init(pokes[i].in);
+		CHECK(tu_rb_poke_count == pokes[i].n, "TU_RB_POKE「%s」：认出 %u 个", pokes[i].in ? pokes[i].in : "没有", tu_rb_poke_count);
+		if (tu_rb_poke_count && tu_rb_poke_count == pokes[i].n)
+			CHECK(tu_rb_poke[pokes[i].n - 1].reg == pokes[i].reg && tu_rb_poke[pokes[i].n - 1].value == pokes[i].value, "TU_RB_POKE「%s」", pokes[i].in);
 	}
 	printf("gmem-default-test: %d 项检查，%d 项不对\n", checks, bad);
 	return bad != 0;

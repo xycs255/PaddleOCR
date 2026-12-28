@@ -6,26 +6,43 @@
    两种都在分块和不分块下各跑一遍，和 CPU 自己合成的底稿逐像素比。坏了就地弄清是图写坏了（where=atlas / layer）还是读的时候出的错
    （where=sample）、还是没让画的地方被盖了（where=outside），再原样重跑、逐个开调试选项重跑。只报情况，没有 FAIL。
    坏了不停下：先照固定的次序把这一帧查一遍（tx_look：是等早了、数据来晚了、CPU 看到旧的、还是真的画错了），修好了接着画。
-   只测它的时候（--glyph-only）后一半不一样：旁边没有别的驱动在画，每隔几帧停 1、5、100 毫秒再交，看是不是和抢占、掉电有关。
+   只测它的时候（--glyph-only）走另一套安排（tx_plan）：查分块写回为什么漏掉「清屏以后没画到过的 32x8 小块」，是不是 RB_RESOLVE_CR_CNTL
+   （0x8816，Turnip 从来不写）里留着别人的值。旁边没有别的驱动在画，每隔几批停 0、5、20、80 毫秒。坏得稀，不靠「跑久了没坏」，靠三样：
+   坏帧和好帧读到的寄存器哪个不一样；故意写 0、写 1 哪个每帧都坏；写了就退出，下一个什么都不写的进程跟不跟着坏。
    只由 gpu-hello.c 包含，在 matrix.h 后面。
 
    这是偶尔才出的毛病：全对只能说「这样用、这么久没坏」。哪个选项有用也一样要小心，见 tx_need。
 
    进程和对照表一样：管事的加载驱动之前就 fork 好，每一项另 fork 一个干活的。 */
 
-enum { TX_W = 1296, TX_H = 2852, ATLAS = 1024, SMALL = 256, TX_RUNS = 16 };
+enum { TX_W = 1296, TX_H = 2852, ATLAS = 1024, SMALL = 256, TX_RUNS = 24 };
 enum { K_GLYPH, K_LAYER };
+/* 补丁 0016 的 rbnote：一份 64 个数，第一个是「哪种 << 16 | 第几块」（1 = 命令开头、2 = 写回前、3 = 写回后），后面依次是 note_reg 里的寄存器 */
+enum { NOTES = 48, NOTE_DW = 64, NOTE_REGS = 37, NOTE_ASK = 0x524e4f00, W_8816 = 7, W_88F1 = 35 };
+/* 每种停顿（毫秒）连着几批 */
+static const struct { int ms, n; } rests[] = { { 0, 4 }, { 5, 4 }, { 20, 2 }, { 80, 1 } };
+/* 读到 val（或者停了 val 毫秒）的一共几帧，坏了几帧 */
+struct tally { uint32_t val; int bad, all; };
+/* 坏帧和好帧不一样的寄存器：坏帧的值、好帧的值，几帧是这样 */
+struct diff { uint16_t reg; uint32_t bad, good; int n; };
+enum { RD_NONE, RD_OK, RD_BAD }; /* 抄来的寄存器可不可信 */
+static const char *const reads[] = { "none", "ok", "bad" };
 
 struct txrun {
 	struct mxrun m;
 	int kind, gm;   /* gm：强制分块，否则强制不分块 */
 	int frames;     /* 画了几帧；坏了就停在那一帧 */
 	int64_t until;
-	/* 怎么跑：旁边原厂的驱动也在画；几帧停一下；画完多睡 5 毫秒再看；屏幕那张图用不带缓存的内存；另有一个进程用高优先级的队列插队 */
-	bool beside, pause, sleep, plain, high;
-	/* 重跑的：好几次合起来算。坏了几次（连着交的几帧算一次）、跑了几次、要画够几帧不坏才算有用 */
-	bool retry;
-	int hits, runs, need;
+	/* 怎么跑：旁边原厂的驱动也在画；旁边我们自己的驱动也在画（只直接画到内存）；几批停一下；抄寄存器；坏了只数、不查；每帧都整张重画 */
+	bool beside, busy, rest, note, quiet, whole;
+	char poke[72];       /* TU_RB_POKE：每一块之前故意写的寄存器 */
+	/* 好几个进程合起来算（many）；坏了就停，不接着画（retry，换选项重跑的） */
+	bool many, retry;
+	/* 坏了几次（连着坏的算一次：中间隔不到 20 张好的）、一共坏了几帧、跑了几个进程、其中几个坏过、要画够几帧、多久不坏才算有用 */
+	int hits, bad_frames, runs, bad_runs, need, need_ms;
+	int looks, slots;    /* 完整查过几次；占了几份现场 */
+	int since;           /* 上次坏了以后又画对了几张 */
+	int bad_kind;        /* 头一次坏的是哪种图 */
 	uint32_t worst;      /* 一帧最多坏了多少像素 */
 	char say[8];         /* 最近一次坏了查出来像什么，连着几次都是它 */
 	int same;
@@ -33,16 +50,29 @@ struct txrun {
 	int bare, bare_hits; /* 每四次提交有一次不写标记：写标记本身多等一下，怕它把毛病盖住 */
 	int first_at;        /* 头一次坏的时候画了几帧（算上那一批） */
 	int look_ms;         /* 当场查花了多久，不算画画的时间 */
+	/* 坏法：有没画到的小块、看得出写没写回的有几帧；其中正好坏在那些小块上的；坏了但不是那种坏法的 */
+	int due, skips, odd;
+	int read;            /* RD_*；rd_*：核对了几次、对上几次 */
+	int rd_try, rd_ok, rd_miss;
+	struct tally cr[6], rests[ARRAY(rests)]; /* 0x8816 是什么（cr_seen，只算漏了看得出来的帧）；停了多久 */
+	struct diff diff[6];
+	int cmp;             /* 有几张坏帧和好帧比过 */
+	int lead, lead_ms;   /* 一上来连着坏了几帧，过了多久才有一张好的（-1：一直没好） */
 };
 /* 坏了一次，当场看到的。查一步写一步：查到一半干活的卡死、崩了，前面看到的还在。step：正在做哪一步；写完了 st 才变 1（2 = 正在收尾） */
-struct txhit { atomic_int st, step; char line[3][200]; };
+struct txhit { atomic_int st, step; char line[4][200]; };
 enum { AT_PIX, AT_WAIT, AT_INVAL, AT_IDLE, AT_GPU, AT_CPU2, AT_WHERE, AT_REDRAW };
 static struct tx {
-	atomic_int n, done, nhit, high, high_stop;
+	atomic_int n, done, nhit, busy, busy_stop, full; /* busy：旁边我们自己那个一共画了几帧；full：完整查过几次 */
 	int mains, beside; /* 一共几格；旁边的驱动一共画了几帧（不算正在画的那个） */
 	struct txhit hit[6];
 	int64_t t0;
 	struct txrun r[TX_RUNS], tmp; /* tmp：重跑的一次，跑完并进 r 里那一项 */
+	/* 故意写 0、写 1；写完退出以后、什么都不写的进程。st 变 1 就能报了 */
+	struct txrun flip[2], leave[2], aux;
+	atomic_int flip_st, leave_st;
+	uint32_t orig[NOTE_REGS + 1]; /* 好帧的命令开头是什么：试完别的寄存器照它写回去 */
+	bool has_orig;
 } *tx;
 static struct { pid_t pid; int go; } txp = { -1, -1 };
 
@@ -85,8 +115,11 @@ static struct txw {
 	VkFence fence[MAXI];
 	/* 每次提交一头一尾让 GPU 往一小块内存里写这次的编号。这块内存 CPU 不缓存。编号 0 = 这次没写 */
 	struct buf mk;
-	bool mark;
+	bool mark, note;                  /* note：还让驱动把写回用的寄存器抄到这块内存的后面 */
 	uint32_t tag[MAXI], tags;
+	uint32_t notes[MAXI][NOTES][NOTE_DW], good[MAXI][NOTES][NOTE_DW]; /* 抄过来的；每种帧最近一张好帧的 */
+	int cnt[MAXI], good_n[MAXI];
+	int small[MAXI], big[MAXI];       /* 这一帧有几个只有一块的通道、几个画屏幕的通道 */
 	struct { int ms, fence; bool head, tail; } seen[MAXI]; /* 等到以后、看画面以前记下的 */
 	bool unready;                     /* 有栅栏还没真完，不能重置 */
 	struct buf out;                   /* 让 GPU 把屏幕那张图抄过来、抄回去 */
@@ -99,7 +132,7 @@ static struct txw {
 	VkRect2D clip;
 	/* 这一帧画了哪些方块，坏了要查是哪个 */
 	struct quad q[MAXI][600];
-	int nq[MAXI], nu, slot;
+	int nq[MAXI], nq1[MAXI], nu, slot; /* nq1：读回来再接着画以前有几个 */
 	VkRect2D area[MAXI]; /* 这一帧让画的范围，外面的不该动 */
 } T;
 
@@ -158,6 +191,7 @@ static void pass_begin(VkRenderPass rp, struct img *im, uint32_t *px, VkRect2D a
 	T.px = px, T.pw = im->w, T.ph = im->h, T.clip = a;
 	if (rp == g.rp || rp == T.rp_keep)
 		paint(im->w, im->h, a, clear);
+	++*(im->h == TX_H ? &T.big[T.slot] : &T.small[T.slot]);
 	vkCmdBeginRenderPass(T.c, &bi, VK_SUBPASS_CONTENTS_INLINE);
 	vkCmdSetViewport(T.c, 0, 1, &vp);
 	vkCmdSetScissor(T.c, 0, 1, &a);
@@ -195,6 +229,9 @@ out:
 	return -1;
 }
 
+/* 标记那块内存：头 256 字节是头尾标记，后面每张图留 NOTES 份寄存器 */
+#define NOTE_AT(i) (256 + (VkDeviceSize)(i) * NOTES * NOTE_DW * 4)
+
 static int tx_up(int n)
 {
 	VkShaderModule vs = shader(spv_glyph_vert, sizeof(spv_glyph_vert)), fs = shader(spv_glyph_frag, sizeof(spv_glyph_frag));
@@ -221,23 +258,20 @@ static int tx_up(int n)
 	for (int i = 0; i < n; i++) {
 		if (new_linear(&T.im[i], &T.b[i], &T.sl[i], TX_W, TX_H, VK_IMAGE_LAYOUT_UNDEFINED) || new_fence(&T.fence[i]))
 			goto out;
-		if (plain_mem == 1 && T.b[i].cached)
-			FAILF("reason=no_plain_memory");
 		if (!(T.scr[i] = calloc(TX_W * 4, TX_H)) || !(T.prev[i] = calloc(TX_W * 4, TX_H)))
 			FAILF("err=host_oom");
 	}
-	plain_mem = 0;
 	if (!(T.keep = malloc(SCR_SIZE)) || !(T.shot = malloc(T.sl[0].offset + T.sl[0].rowPitch * TX_H)))
 		FAILF("err=host_oom");
 	if (new_buf(&T.out, SCR_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
 		goto out;
 	if (g.marker) {
-		plain_mem = 1;
-		if (new_buf(&T.mk, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+		plain_mem = true;
+		if (new_buf(&T.mk, NOTE_AT(MAXI), VK_BUFFER_USAGE_TRANSFER_DST_BIT))
 			goto out;
-		plain_mem = 0;
+		plain_mem = false;
 		g.marker = T.mk.coherent;
-		memset(T.mk.p, 0, 64);
+		memset(T.mk.p, 0, NOTE_AT(MAXI));
 	}
 	if (new_img(&T.blank, 1, 1) || new_set(&T.blank_ds, g.dsl_tex, T.blank.v, VK_NULL_HANDLE) || begin(T.look))
 		goto out;
@@ -260,10 +294,16 @@ static bool marked(int i, int tail) { return T.tag[i] && atomic_load((_Atomic ui
 /* 开始录第 i 张图的一帧 */
 static int tx_begin(int i)
 {
-	T.c = T.cb[i], T.slot = i, T.nq[i] = 0;
+	T.c = T.cb[i], T.slot = i, T.nq[i] = 0, T.nq1[i] = (int)ARRAY(T.q[0]), T.small[i] = T.big[i] = 0;
 	T.tag[i] = T.mark ? ++T.tags : 0;
 	if (begin(T.c))
 		return -1;
+	/* 第一件事就抄：上一次提交（不管是谁的）留下的是什么。驱动不认得这个编号的话，只会把编号写在第一个数里 */
+	if (T.tag[i] && T.note) {
+		for (int k = 0; k < NOTES; k++)
+			atomic_store((_Atomic uint32_t *)((uint8_t *)T.mk.p + NOTE_AT(i)) + k * NOTE_DW, 0);
+		vkCmdWriteBufferMarkerAMD(T.c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, T.mk.b, NOTE_AT(i), NOTE_ASK | NOTES);
+	}
 	if (T.tag[i])
 		vkCmdWriteBufferMarkerAMD(T.c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, T.mk.b, (VkDeviceSize)i * 8, T.tag[i]);
 	return 0;
@@ -570,6 +610,7 @@ static int glyph_frame(int slot, uint32_t frame, bool again)
 	sheets();
 	vkCmdEndRenderPass(T.c);
 	if (mode == 2) {
+		T.nq1[slot] = T.nq[slot];
 		n = G.nu[slot];
 		uploads(slot, frame, 2, false);
 		T.nu = G.nu[slot];
@@ -890,6 +931,7 @@ static int layer_frame(uint32_t frame, bool again)
 			img_barrier(T.c, junk[i].im.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
 				    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 			draw(T.c, &junk[i].im, 0, frame * 8 + (uint32_t)i, VK_NULL_HANDLE);
+			T.small[0]++;
 		}
 	} else {
 		fill(T.c, L.ds, (struct cpush){ 0, ((uint32_t)NLAYER * SLOT_MB << 18) - 64, frame * 7919 + 13, 1 }); /* 减 64：一次最多 65535 组 */
@@ -992,6 +1034,186 @@ static struct pix pix_of(int i)
 	return p;
 }
 
+/* 坏的是不是正好是「清屏以后没有任何东西画到的 32x8 小块」（RGBA8 一块 1 KB）。
+   due：该坏的像素：没画到、而且画之前内存里是别的内容；hole：其中真坏了、留着的就是以前的内容；spill：别的坏像素。
+   读回来接着画的帧只看读回以前画的（读回来的都算写过），后一遍画过的像素不算。离屏层贴的地方不看：层里的旧内容说不准 */
+struct shape { uint32_t hole, due, spill; bool skip; };
+static bool in_quad(const struct quad *q, int x, int y) { return x >= q->x0 && y >= q->y0 && x < q->x1 && y < q->y1; }
+static struct shape shape_of(const struct txrun *r, int i)
+{
+	enum { BW = 32, BH = 8, HIT = 1, LATER = 2, SKIN = 4 };
+	static uint8_t blk[(TX_H + BH - 1) / BH][(TX_W + BW - 1) / BW];
+	struct shape s = { 0 };
+	const bool all = T.mode[i] == 1 && r->kind == K_GLYPH; /* 只重画一条的：整张都读回来过 */
+	memset(blk, all ? HIT : 0, sizeof(blk));
+	for (int k = 0; k < T.nq[i]; k++) {
+		const struct quad *q = &T.q[i][k];
+		const int f = (k < T.nq1[i] ? HIT : LATER) | (r->kind == K_LAYER && q->t ? SKIN : 0);
+		for (int y = q->y0 / BH; y <= (q->y1 - 1) / BH; y++)
+			for (int x = q->x0 / BW; x <= (q->x1 - 1) / BW; x++)
+				blk[y][x] |= (uint8_t)f;
+	}
+	for (int y = 0; y < TX_H; y++) {
+		const uint32_t *d = (const uint32_t *)(const void *)screen_row(i, y), *k = T.scr[i] + (size_t)y * TX_W, *o = T.prev[i] + (size_t)y * TX_W;
+		for (int b = 0; b < (int)ARRAY(blk[0]); b++) {
+			const int f = blk[y / BH][b], x0 = b * BW, x1 = x0 + BW < TX_W ? x0 + BW : TX_W;
+			const bool same = !memcmp(d + x0, k + x0, (size_t)(x1 - x0) * 4);
+			if (f & HIT && same)
+				continue;
+			for (int x = x0; x < x1; x++) {
+				bool drawn = f & HIT, skin = false;
+				for (int j = 0; j < T.nq[i] && (f & (LATER | SKIN)) && !skin; j++)
+					if (in_quad(&T.q[i][j], x, y))
+						drawn |= j >= T.nq1[i], skin = f & SKIN && T.q[i][j].t;
+				if (skin)
+					continue;
+				if (!drawn && o[x] != k[x])
+					s.due++, s.hole += d[x] != k[x] && d[x] == o[x], s.spill += d[x] != k[x] && d[x] != o[x];
+				else
+					s.spill += d[x] != k[x];
+			}
+		}
+	}
+	s.skip = s.due && s.hole >= s.due - s.due / 200 && s.spill <= s.due / 200;
+	return s;
+}
+
+static uint16_t note_reg(int w)
+{
+	static const struct { uint16_t reg, count; } regs[] = { { 0x8810, 7 }, { 0x88d0, 23 }, { 0x88e8, 3 }, { 0x88f0, 2 }, { 0x8927, 2 } };
+	for (size_t i = 0; w > 0 && i < ARRAY(regs); w -= regs[i++].count)
+		if (w <= regs[i].count)
+			return (uint16_t)(regs[i].reg + w - 1);
+	return 0;
+}
+static int note_word(unsigned reg)
+{
+	for (int w = 1; w <= NOTE_REGS; w++)
+		if (note_reg(w) == reg)
+			return w;
+	return 0;
+}
+/* 把第 i 张图这一帧抄出来的几份拿过来。返回几份；驱动不认得那个编号：0 */
+static int notes_take(int i)
+{
+	const uint32_t *p = (const uint32_t *)(const void *)((uint8_t *)T.mk.p + NOTE_AT(i));
+	int n = 0;
+	if (!T.tag[i] || !T.note)
+		return 0;
+	for (; n < NOTES; n++) {
+		const uint32_t w = atomic_load((const _Atomic uint32_t *)p + n * NOTE_DW);
+		if (w >> 16 != 1 && (!n || (w >> 16 != 2 && w >> 16 != 3)))
+			break;
+		memcpy(T.notes[i][n], p + n * NOTE_DW, NOTE_DW * 4);
+	}
+	return n;
+}
+static void tally(struct tally *t, int n, uint32_t val, bool bad, int by)
+{
+	int k = 0;
+	while (k < n - 1 && t[k].all && t[k].val != val)
+		k++;
+	if (t[k].all && t[k].val != val)
+		return; /* 值太多，放不下了 */
+	t[k].val = val, t[k].all += by, t[k].bad += bad ? by : 0;
+}
+static int note_kinds(uint32_t (*e)[NOTE_DW], int n, uint32_t kind)
+{
+	int c = 0;
+	for (int k = 0; k < n; k++)
+		c += e[k][0] >> 16 == kind;
+	return c;
+}
+/* 从后往前数第 back 份「写回前」的 */
+static const uint32_t *store_note(uint32_t (*e)[NOTE_DW], int n, int back)
+{
+	while (n-- > 0)
+		if (e[n][0] >> 16 == 2 && !back--)
+			return e[n];
+	return NULL;
+}
+static int frame_kind(const struct txrun *r, int i) { return r->kind == K_GLYPH ? T.mode[i] : 0; }
+/* 抄来的可不可信：故意写了什么，写回前就得读到什么；没故意写的，好帧里 0x88f1 该是 1（Turnip 每个上下文都写） */
+static void notes_check(struct txrun *r, int i, bool bad)
+{
+	for (int k = 0; k < T.cnt[i]; k++) {
+		const uint32_t *e = T.notes[i][k];
+		unsigned reg, val;
+		int used;
+		if (e[0] >> 16 != 2)
+			continue;
+		if (!r->poke[0]) {
+			if (!bad)
+				r->rd_try++, r->rd_ok += e[W_88F1] == 1;
+			continue;
+		}
+		for (const char *p = r->poke; sscanf(p, "%x:%x%n", &reg, &val, &used) == 2; p++) {
+			r->rd_try++, *(e[note_word(reg)] == val ? &r->rd_ok : &r->rd_miss) += 1;
+			if (*(p += used) != ',')
+				break;
+		}
+	}
+	r->read = !r->rd_try ? RD_NONE : r->rd_miss || (!r->rd_ok && r->rd_try >= 3) ? RD_BAD : r->rd_ok ? RD_OK : RD_NONE;
+}
+static void add_diff(struct txrun *r, uint16_t reg, uint32_t bad, uint32_t good, int n)
+{
+	for (size_t k = 0; k < ARRAY(r->diff); k++)
+		if (!r->diff[k].n || (r->diff[k].reg == reg && r->diff[k].bad == bad)) {
+			r->diff[k] = (struct diff){ reg, bad, good, r->diff[k].n + n };
+			return;
+		}
+}
+/* 坏帧和最近一张同样的好帧比，写进 b。命令开头只看 Turnip 自己不写、或者不是每次都写的那几个（别的本来就随上一帧变）；
+   写回前看画屏幕的那几块，除了地址和清屏色（0x88d8–0x88e2，每帧不同）全看。同一个寄存器只写一次 */
+static void notes_diff(struct txrun *r, int i, char *b, size_t cap)
+{
+	static const uint16_t quiet_regs[] = { 0x8813, 0x8814, 0x8815, 0x8816, 0x88e6, 0x88e8, 0x88e9, 0x88ea, 0x88f0 };
+	const int m = frame_kind(r, i), bins = r->m.bw > 0 ? r->m.bw * r->m.bh : 1;
+	bool seen[NOTE_REGS + 1] = { false };
+	const char *at = "none";
+	size_t n = 0;
+	char l[200] = "";
+	if (!T.cnt[i] || r->read == RD_BAD) {
+		snprintf(b, cap, "read=%s", T.cnt[i] ? "bad" : "none");
+		return;
+	}
+	if (!T.good_n[m]) {
+		snprintf(b, cap, "read=ok cr=%x at=none diff=no_good_frame", T.notes[i][0][W_8816]);
+		return;
+	}
+	r->cmp++;
+	for (int back = -1; back < bins; back++) {
+		const uint32_t *x = back < 0 ? T.notes[i][0] : store_note(T.notes[i], T.cnt[i], back), *y = back < 0 ? T.good[m][0] : store_note(T.good[m], T.good_n[m], back);
+		for (int w = 1; x && y && w <= NOTE_REGS; w++) {
+			const uint16_t reg = note_reg(w);
+			bool look = back >= 0 && (reg < 0x88d8 || reg > 0x88e2);
+			for (size_t k = 0; k < ARRAY(quiet_regs) && back < 0; k++)
+				look |= quiet_regs[k] == reg;
+			if (!look || x[w] == y[w] || seen[w])
+				continue;
+			seen[w] = true;
+			add_diff(r, reg, x[w], y[w], 1);
+			if (!l[0])
+				at = back < 0 ? "head" : "store";
+			if (n < sizeof(l))
+				n += (size_t)snprintf(l + n, sizeof(l) - n, "%s%x:%x>%x", n ? "/" : "", reg, x[w], y[w]);
+		}
+	}
+	{
+		const uint32_t *last = store_note(T.notes[i], T.cnt[i], 0);
+		char last_s[12] = "none";
+		if (last)
+			snprintf(last_s, sizeof(last_s), "%x", last[W_8816]);
+		snprintf(b, cap, "read=ok cr=%x/%s at=%s diff=%.150s", T.notes[i][0][W_8816], last_s, at, l[0] ? l : "none");
+	}
+}
+/* 坏了的那一帧在内存里真正是什么样，就当它是「画之前」的样子：没重画过的话，下一帧没写到的小块里留着的是它，不是底稿 */
+static void adopt(int i)
+{
+	for (int y = 0; y < TX_H; y++)
+		memcpy(T.scr[i] + (size_t)y * TX_W, screen_row(i, y), TX_W * 4);
+}
+
 /* GPU 自己把屏幕那张图抄到另一块内存里，再看坏了几个。-1：没抄成 */
 static int64_t gpu_sees(int i)
 {
@@ -1067,17 +1289,34 @@ static void look_step(struct txhit *o, const struct look *k, int next)
 	atomic_store(&o->step, next);
 }
 
+static void reg_line(struct txhit *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void reg_line(struct txhit *o, const char *fmt, ...)
+{
+	enum { ROOM = 199 - 24 }; /* 一行 199 个字符，前头占 24 个。放不下就截到最后一个 / */
+	char b[400];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	if (strlen(b) > ROOM) {
+		b[ROOM] = 0;
+		*strrchr(b, '/') = 0;
+	}
+	memcpy(o->line[3], b, strlen(b) + 1);
+}
+
 /* 第 i 张图的这一帧坏了 bad 个像素，第一个在 (x,y)。交上去的都等到了，这里不再交新的，先看：
      1. 等到它的时候栅栏、头尾标记是什么（tx_wait 里、看画面以前记的）；头一个坏的那一行马上重读、刷了 CPU 缓存再读（snap 里做完了）；
      2. 坏的像素；3. 过 5、50 毫秒再读；4. 刷掉 CPU 的缓存再读；5. 真的等到设备空了再读；
      6. 让 GPU 抄一份出来看，抄完 CPU 再看一次原来那张：抄之前 GPU 要把自己缓存里的写回内存，这一写可能就把它治好了；
    再画：7. 查坏在哪张图里（glyph_autopsy、layer_autopsy，写进 why）；8. 底稿重算一遍、同一帧重画一遍。
    前几步有先后：后一步变好，也可能只是时间更久了，所以要几次都一样才算数。
-   say = 像什么：ref 底稿自己变了；early 尾标记没到（或者栅栏自己又说没完）、过一会好了；cache 不刷还坏、一刷 CPU 缓存就好；
+   先算坏法对不对得上（shape_of）、抄来的寄存器和好帧比（notes_diff），写进 .reg 那一行。full = false：只做到这里，几毫秒，图也不修。
+   say = 像什么：skip 过多久都不会好，坏的正好是清屏以后没画到过的 32x8 小块；ref 底稿自己变了；early 尾标记没到（或者栅栏自己又说没完）、过一会好了；cache 不刷还坏、一刷 CPU 缓存就好；
    late 尾标记到了、刷了也还坏、过一会才好；healed 没有标记可看、过一会好了；idle 等到设备空了才好；flush GPU 又动了一次那张图，CPU 才看到对的；
    map GPU 抄出来的是好的，抄完 CPU 看着还是坏的；cut 尾标记始终没到，画面也没好；wrote GPU 抄出来的也坏、重画就好；
    draw 重画还坏；unsure 查到一半出错了。false：后面没法接着画了 */
-static bool tx_look(struct txrun *r, int i, uint32_t frame, int n, int also, uint32_t bad, int x, int y)
+static bool tx_look(struct txrun *r, int i, uint32_t frame, int n, int also, uint32_t bad, int x, int y, struct shape s, bool full)
 {
 	static const char *const cells[] = { "glyph", "layer" };
 	const int64_t t0 = now_ns();
@@ -1092,11 +1331,12 @@ static bool tx_look(struct txrun *r, int i, uint32_t frame, int n, int also, uin
 	struct pix p;
 	int ax, ay;
 #define GONE(v) ((v) >= 0 && (v) <= bad / 50) /* 好了：剩下的不到五十分之一 */
-	/* 每格最多占三个位置，别让一格把六个都用光 */
-	if (r->hits <= 3) {
-		const int at = atomic_fetch_add(&tx->nhit, 1);
-		if (at < (int)ARRAY(tx->hit))
-			o = &tx->hit[at], look_head(o, &k), look_step(o, &k, AT_PIX);
+	/* 每个进程最多占两个位置（平时那一遍三个），原样的合起来最多四个：带着修法还坏的那一次最要紧，得留着位置 */
+	if (r->slots < (opt_glyph_only ? 2 : 3) && atomic_load(&tx->nhit) < (int)ARRAY(tx->hit) - (opt_glyph_only && strstr(r->m.tu, "nocrcntl") && !r->retry ? 2 : 0)) {
+		o = &tx->hit[atomic_fetch_add(&tx->nhit, 1)], r->slots++;
+		look_head(o, &k);
+		if (full)
+			look_step(o, &k, AT_PIX);
 	}
 	memcpy(T.keep, T.scr[i], SCR_SIZE);
 	k.now = differ(i, all, &ax, &ay);
@@ -1104,6 +1344,21 @@ static bool tx_look(struct txrun *r, int i, uint32_t frame, int n, int also, uin
 	if (o)
 		snprintf(o->line[1], sizeof(o->line[1]), "bad=%u up=%u low=%u rows=%d-%d map=%08x prev=%u zero=%u clear=%u bin=%u other=%u at=%d:%d got=%08x want=%08x", p.bad, p.up, p.low, p.y, p.last, p.map,
 			 p.prev, p.zero, p.clear, p.bin, p.other, p.x, p.y, p.got, p.want);
+	{
+		const int want = r->m.bw > 0 ? T.small[i] + T.big[i] * r->m.bw * r->m.bh : 0;
+		char d[200], st[32] = "none";
+		if (T.note)
+			notes_diff(r, i, d, sizeof(d));
+		if (T.note && T.cnt[i] && want)
+			snprintf(st, sizeof(st), "%d/%d", note_kinds(T.notes[i], T.cnt[i], 2) + note_kinds(T.notes[i], T.cnt[i], 3), want * 2);
+		if (o)
+			reg_line(o, "hole=%u/%u spill=%u%s%s%s%s", s.hole, s.due, s.spill, T.note ? " store=" : "", T.note ? st : "", T.note ? " " : "", T.note ? d : "");
+	}
+	if (!full) {
+		k.say = "skip", ok = true;
+		goto told;
+	}
+	r->looks++, atomic_fetch_add(&tx->full, 1);
 	look_step(o, &k, AT_WAIT);
 	if (now_ns() - t0 < 5000000)
 		usleep((useconds_t)((5000000 - (now_ns() - t0)) / 1000));
@@ -1161,16 +1416,21 @@ static bool tx_look(struct txrun *r, int i, uint32_t frame, int n, int also, uin
 		k.say = "flush";
 	else if (GONE(k.gpu))
 		k.say = "map";
+	else if (s.skip)
+		k.say = "skip";
 	else if (ok)
 		k.say = GONE(k.again) ? "wrote" : "draw";
 #undef GONE
+told:
 	/* 没写标记的那次说不出是早还是晚，和前面的不一样也不算推翻 */
 	if (has || !r->say[0] || !strcmp(r->say, k.say)) {
 		r->same = strcmp(r->say, k.say) ? 1 : r->same + 1;
 		snprintf(r->say, sizeof(r->say), "%s", k.say);
 	}
 	if (o) {
-		look_head(o, &k), look_step(o, &k, AT_REDRAW);
+		look_head(o, &k);
+		if (full)
+			look_step(o, &k, AT_REDRAW);
 		atomic_store(&o->st, 1);
 	}
 	r->look_ms += (int)ms_since(t0);
@@ -1178,11 +1438,66 @@ static bool tx_look(struct txrun *r, int i, uint32_t frame, int n, int also, uin
 }
 
 /* ---- 干活的 ---- */
+/* 这一帧里 0x8816 是什么：命令开头的。没人写它的那几格，哪一块写回前变了（画到一半别的程序插进来）就算变了的那个 */
+static uint32_t cr_seen(const struct txrun *r, int i)
+{
+	const uint32_t head = T.notes[i][0][W_8816];
+	for (int k = 1; k < T.cnt[i] && strstr(r->m.tu, "nocrcntl") && !r->poke[0]; k++)
+		if (T.notes[i][k][0] >> 16 == 2 && T.notes[i][k][W_8816] != head)
+			return T.notes[i][k][W_8816];
+	return head;
+}
+/* 等到了的一帧：坏法、寄存器、连着坏的算一次，都记下来。返回是不是新的一次 */
+static bool tx_count(struct txrun *r, int i, bool bad, struct shape s, int rest, int64_t t0)
+{
+	bool fresh = false;
+	r->due += s.due > 0, r->skips += bad && s.skip, r->odd += bad && !s.skip;
+	if (bad) {
+		fresh = !r->hits || r->since >= 20;
+		r->hits += fresh, r->bad_frames++, r->since = 0;
+	} else {
+		r->since++;
+	}
+	if (r->lead_ms < 0 && s.due) {
+		if (bad)
+			r->lead++;
+		else
+			r->lead_ms = (int)ms_since(t0);
+	}
+	if (rest >= 0)
+		tally(&r->rests[rest], 1, (uint32_t)rests[rest].ms, bad, 1);
+	if (!T.cnt[i])
+		return fresh;
+	notes_check(r, i, bad);
+	/* 只重画一条的整张都读回来过，漏了也看不出来：不算 */
+	if (frame_kind(r, i) != 1)
+		tally(r->cr, ARRAY(r->cr), cr_seen(r, i), bad, 1);
+	if (!bad) {
+		const int m = frame_kind(r, i);
+		memcpy(T.good[m], T.notes[i], sizeof(T.good[m]));
+		T.good_n[m] = T.cnt[i];
+		/* 排在第一格的原样最先跑到，那时寄存器还没被我们动过：头一张好帧就是原来的样子 */
+		if (!tx->has_orig && r->read == RD_OK && !r->poke[0])
+			memcpy(tx->orig, T.notes[i][0], sizeof(tx->orig)), tx->has_orig = true;
+	}
+	return fresh;
+}
+/* 第 k 批以前停第几种 */
+static int rest_of(unsigned k)
+{
+	int all = 0, i = 0;
+	for (size_t j = 0; j < ARRAY(rests); j++)
+		all += rests[j].n;
+	for (int at = (int)(k % (unsigned)all); at >= rests[i].n; i++)
+		at -= rests[i].n;
+	return i;
+}
+
 static void tx_run(struct txrun *r)
 {
-	static const int rest[] = { 0, 1, 5, 100 };
 	int n = r->kind == K_GLYPH ? MAXI : 1; /* 字形图：三帧连着交、中间不等，和只交一帧（坏了能马上看图里是不是坏的）轮着来 */
 	const int64_t t0 = now_ns();
+	int64_t from;
 	int ver = V_FAILED, h = 0, f = 0;
 	bool more = true;
 	why[0] = 0;
@@ -1191,24 +1506,29 @@ static void tx_run(struct txrun *r)
 			ver = V_SKIP;
 		goto out;
 	}
-	/* 至少每种帧、每种写法各一次。坏了接着画；连着三次查出来都一样，就不再跑这一格，省下的时间拿去换选项 */
+	T.note = r->note;
+	r->lead_ms = -1, from = now_ns();
+	/* 至少每种帧、每种写法各一次。坏了接着画 */
 	for (unsigned k = 0; more && (f < (r->kind == K_GLYPH ? MAXI * 2 : 2) || now_ns() < r->until); k++) {
 		uint32_t bad[MAXI] = { 0 };
+		struct shape s[MAXI] = { { 0 } };
+		const int rest = r->rest ? rest_of(k) : -1;
 		int x[MAXI] = { 0 }, y[MAXI] = { 0 }, first = -1, also = 0;
-		if (r->pause && rest[k / 4 % 4])
-			usleep((useconds_t)rest[k / 4 % 4] * 1000);
+		bool fresh = false;
+		if (rest >= 0 && rests[rest].ms)
+			usleep((useconds_t)rests[rest].ms * 1000);
 		atomic_store(&r->m.t0, now_ns());
 		/* 不写标记的那四分之一：连着的两批（字形图是交三帧、交一帧各一批），位置每轮挪一挪，和停多久、画哪种都错开。
 		   不然比的就不只是「写没写标记」了。头几批都写：v173 在虚拟机里第一批就坏过 */
 		T.mark = g.marker && k / 2 % 4 != (k / 8 + 2) % 4;
+		for (int i = 0; i < MAXI && r->whole; i++)
+			T.fresh[i] = true;
 		for (int i = 0; i < n; i++)
 			if (r->kind == K_GLYPH ? glyph_frame(i, (uint32_t)(f + i), false) : layer_frame((uint32_t)f, false))
 				goto out;
 		for (int i = 0; i < n; i++)
 			if ((h = tx_wait(r, i)))
 				goto stuck;
-		if (r->sleep)
-			usleep(5000);
 		log_lay = 0;
 		if (r->kind == K_LAYER)
 			log_w = L.t[0].im.w, log_h = L.t[0].im.h;
@@ -1222,19 +1542,34 @@ static void tx_run(struct txrun *r)
 			} else if (T.seen[i].fence != VK_SUCCESS || (T.tag[i] && !T.seen[i].tail)) {
 				r->early++;
 			}
+			T.cnt[i] = notes_take(i);
+		}
+		for (int i = 0; i < n; i++) {
+			T.shot_on = i == first;
+			if (bad[i] || r->quiet)
+				s[i] = shape_of(r, i);
+			T.shot_on = false;
+			fresh |= tx_count(r, i, bad[i], s[i], rest, from) && i == first;
 		}
 		r->bare += T.mark ? 0 : n, r->bare_hits += !T.mark && first >= 0;
 		r->frames = f + n;
 		if (first >= 0) {
-			if (!r->hits++)
+			const bool skip = s[first].skip, full = !r->quiet && (skip ? fresh && atomic_load(&tx->full) < 2 : r->looks < 6);
+			if (!r->first_at)
 				r->first_at = r->frames;
-			more = r->hits <= 6 ? tx_look(r, first, (uint32_t)(f + first), n, also, bad[first], x[first], y[first]) && r->same < 3 : true;
-			if (r->retry && !r->high)
+			/* 坏法认得的（漏了没画到的小块）：头两次完整地查，以后只在新的一次开头抄寄存器。别的坏法照旧每次都查，
+			   连着三次查出来都一样就不再跑这一格，省下的时间拿去换选项 */
+			if (!r->quiet && (fresh || full))
+				more = tx_look(r, first, (uint32_t)(f + first), n, also, bad[first], x[first], y[first], s[first], full) && (r->same < 3 || (skip && opt_glyph_only));
+			if (r->retry)
 				more = false;
-			/* 下一帧起从头来：图全都整张重画，字形图整张重传 */
-			for (int i = 0; i < MAXI; i++)
+			for (int i = 0; i < n && more; i++)
+				if (bad[i])
+					adopt(i);
+			/* 查过、重画过的，下一帧起从头来：图全都整张重画，字形图整张重传 */
+			for (int i = 0; i < MAXI && (full || !skip); i++)
 				T.fresh[i] = true;
-			G.reload = true;
+			G.reload |= full || !skip;
 		}
 		if (T.unready && tx_idle())
 			goto out;
@@ -1248,7 +1583,7 @@ static void tx_run(struct txrun *r)
 	ver = V_CLEAN;
 	if (r->gm && r->m.bw < 0)
 		ver = V_SYSMEM; /* 要它分块，它没分 */
-	else if (!r->retry && r->kind == K_LAYER && r->m.lay && r->m.lay != 'u' && !strstr(r->m.tu, "noubwc"))
+	else if (!r->many && r->kind == K_LAYER && r->m.lay && r->m.lay != 'u' && !strstr(r->m.tu, "noubwc"))
 		ver = V_SKIP, h = snprintf(why, sizeof(why), "reason=not_ubwc");
 	if (r->kind == K_GLYPH)
 		snprintf(why + h, sizeof(why) - (size_t)h, "%suploads=%ld", h ? " " : "", G.ups);
@@ -1273,12 +1608,15 @@ static void tx_worker(const char *path, struct txrun *r)
 	char tu[400];
 	quiet();
 	/* 用户填的词留着：要测的就是他现在这样用 */
-	set_tu(r->gm ? "gmem" : "sysmem", " gmem sysmem a2djunk ");
+	set_tu(r->gm ? "gmem" : "sysmem", " gmem sysmem a2djunk nocrcntl rbnote ");
 	snprintf(tu, sizeof(tu), "%s,rplog%s%s", getenv("TU_DEBUG"), r->m.tu[0] ? "," : "", r->m.tu);
 	setenv("TU_DEBUG", tu, 1);
 	log_pipe();
+	if (r->poke[0])
+		setenv("TU_RB_POKE", r->poke, 1);
+	else
+		unsetenv("TU_RB_POKE");
 	why[0] = 0;
-	plain_mem = r->plain;
 	if (open_driver(path)) {
 		snprintf(r->m.txt, sizeof(r->m.txt), "at=device %.100s", why);
 		atomic_store(&r->m.verdict, V_FAILED);
@@ -1302,8 +1640,9 @@ static struct txrun *tx_add(const char *name, int kind, int gm, const char *tu)
 }
 static int64_t tx_at(int pct) { return tx->t0 + (int64_t)opt_glyph_ms * 10000 * pct; }
 
-/* 旁边画着的两种：原厂的驱动；自己的驱动、高优先级的队列，每毫秒插一次队。要它在就起，不要就停 */
-static pid_t pid_other = -1, pid_high = -1;
+/* 旁边画着的两种：原厂的驱动；我们自己的驱动，另一个进程，只直接画到内存，不停地画一张小图：让 GPU 空不下来、不停换上下文，
+   又不碰写回用的那几个寄存器。要它在就起，不要就停 */
+static pid_t pid_other = -1, pid_busy = -1;
 static void leave(pid_t *p, atomic_int *stop)
 {
 	atomic_store(stop, 1);
@@ -1314,27 +1653,27 @@ static void leave(pid_t *p, atomic_int *stop)
 	}
 	*p = -1;
 }
-static void high_main(const char *path) __attribute__((noreturn));
-static void high_main(const char *path)
+static void busy_main(const char *path) __attribute__((noreturn));
+static void busy_main(const char *path)
 {
 	struct img im;
 	VkCommandBuffer cb;
 	quiet();
-	set_tu("hiprio", " gmem sysmem rplog a2djunk "); /* 补丁 0015：kgsl 上这个词才真的有高优先级 */
+	set_tu("sysmem", " gmem sysmem rplog a2djunk nocrcntl rbnote ");
+	unsetenv("TU_RB_POKE");
 	if (open_driver(path) || new_img(&im, 256, 256) || new_cmds(&cb, 1))
 		_exit(0);
-	for (uint32_t n = 0; !atomic_load(&tx->high_stop); n++) {
+	for (uint32_t n = 0; !atomic_load(&tx->busy_stop); n++) {
 		if (begin(cb))
 			break;
 		draw(cb, &im, 0, n, VK_NULL_HANDLE);
 		if (run(cb, NULL))
 			break;
-		atomic_fetch_add(&tx->high, 1);
-		usleep(1000);
+		atomic_fetch_add(&tx->busy, 1);
 	}
 	_exit(0);
 }
-static void beside(const char *path, bool other, bool high)
+static void beside(const char *path, bool other, bool busy)
 {
 	if (other && pid_other < 0) {
 		atomic_store(&mx->other, 0), atomic_store(&mx->stop, 0);
@@ -1345,12 +1684,12 @@ static void beside(const char *path, bool other, bool high)
 		leave(&pid_other, &mx->stop);
 		tx->beside += atomic_exchange(&mx->other, 0);
 	}
-	if (high && pid_high < 0) {
-		atomic_store(&tx->high_stop, 0);
-		if (!(pid_high = fork()))
-			high_main(path);
-	} else if (!high && pid_high > 0) {
-		leave(&pid_high, &tx->high_stop);
+	if (busy && pid_busy < 0) {
+		atomic_store(&tx->busy_stop, 0);
+		if (!(pid_busy = fork()))
+			busy_main(path);
+	} else if (!busy && pid_busy > 0) {
+		leave(&pid_busy, &tx->busy_stop);
 	}
 }
 
@@ -1393,7 +1732,7 @@ static void tx_one(const char *path, struct txrun *r, int64_t until)
 		give_up(&r->m, V_SKIP, stuck >= 2 ? "reason=too_many_hangs" : "reason=time", 0);
 		return;
 	}
-	beside(path, r->beside, r->high);
+	beside(path, r->beside, r->busy);
 	atomic_store(&r->m.t0, mark);
 	atomic_store(&r->m.st, 1);
 	if (!(w = fork()))
@@ -1432,15 +1771,12 @@ static void tx_one(const char *path, struct txrun *r, int64_t until)
 }
 
 /* ---- 坏了以后重跑 ---- */
-/* 换的开关。mode = 换成另一种（分块 / 不分块）。坏得多（一帧二十分之一以上）的和坏几个小块的，要问的不一样：
-   前一种问的是写回内存、等待、CPU 缓存、被插队；后一种问的是压缩格式和上传 */
-enum { BIG = 1, SMALL_ONLY = 2, SYSMEM = 4, MODE = 8, SLEEP = 16, PLAIN = 32, HIGH = 64 };
+/* 换的开关：问的是压缩格式、上传、清除。mode = 换成另一种（分块 / 不分块），坏得多（一帧二十分之一以上）时只试它：
+   坏大半屏的另有一套查法，见 tx_plan。crcntl = 写补丁 0016 的那个寄存器（原样的那几格是不写的） */
+enum { SMALL_ONLY = 2, SYSMEM = 4, MODE = 8, CR = 16 };
 static const struct { const char *name, *tu; int f; } tries[] = {
 	{ "mode", "", MODE },
-	{ "storesync", "storesync", BIG },
-	{ "sleep", "", BIG | SLEEP },
-	{ "uncached", "", BIG | PLAIN },
-	{ "hiprio", "", BIG | HIGH }, /* 不是修法，是故意让它被插队：比原样坏得勤才说明问题 */
+	{ "crcntl", "", SMALL_ONLY | CR },
 	{ "noubwc", "noubwc", SMALL_ONLY },
 	{ "a2dregs", "a2dregs", SMALL_ONLY },
 	{ "sync", "flushall,syncdraw", SMALL_ONLY },
@@ -1460,45 +1796,77 @@ static int tx_need(int frames, int hits)
 	return n < 9 ? 9 : n > 1000000000 ? 1000000000 : (int)n;
 }
 
+static void tx_merge(struct txrun *x, const struct txrun *t)
+{
+	const int v = atomic_load(&t->m.verdict);
+	x->runs++, x->early += t->early, x->look_ms += t->look_ms;
+	atomic_fetch_add(&x->m.ms, atomic_load(&t->m.ms));
+	if (t->m.bw)
+		x->m.bw = t->m.bw, x->m.bh = t->m.bh;
+	if (t->hits && !x->hits)
+		memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt)), x->first_at = x->frames + t->first_at, x->bad_kind = t->kind;
+	x->frames += t->frames, x->bare += t->bare, x->bare_hits += t->bare_hits;
+	if (t->say[0])
+		x->same = t->same + (strcmp(x->say, t->say) ? 0 : x->same), memcpy(x->say, t->say, sizeof(x->say));
+	x->hits += t->hits, x->bad_frames += t->bad_frames, x->bad_runs += t->hits > 0;
+	x->worst = t->worst > x->worst ? t->worst : x->worst;
+	x->due += t->due, x->skips += t->skips, x->odd += t->odd, x->cmp += t->cmp;
+	x->read = t->read > x->read ? t->read : x->read;
+	for (size_t k = 0; k < ARRAY(t->cr); k++) {
+		const struct tally c = t->cr[k];
+		if (c.all)
+			tally(x->cr, ARRAY(x->cr), c.val, true, c.bad), tally(x->cr, ARRAY(x->cr), c.val, false, c.all - c.bad);
+	}
+	for (size_t k = 0; k < ARRAY(t->rests); k++)
+		x->rests[k].val = (uint32_t)rests[k].ms, x->rests[k].bad += t->rests[k].bad, x->rests[k].all += t->rests[k].all;
+	for (size_t k = 0; k < ARRAY(t->diff) && t->diff[k].n; k++)
+		add_diff(x, t->diff[k].reg, t->diff[k].bad, t->diff[k].good, t->diff[k].n);
+	if (x->runs == 1)
+		x->lead = t->lead, x->lead_ms = t->lead_ms;
+	if (v != V_CLEAN && v != V_CORRUPT && !x->hits) {
+		memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt));
+		atomic_store(&x->m.verdict, v);
+	}
+}
+
 /* 再跑一次，并进 x。false：没跑成（没时间，或者卡死、崩溃：结果已经写进 x） */
 static bool tx_more(const char *path, struct txrun *x, int64_t until)
 {
 	struct txrun *t = &tx->tmp;
-	const int high = atomic_load(&tx->high);
+	const int busy = atomic_load(&tx->busy);
 	int v;
 	memset(t, 0, sizeof(*t));
 	memcpy(t->m.name, x->m.name, sizeof(t->m.name));
 	memcpy(t->m.tu, x->m.tu, sizeof(t->m.tu));
-	t->kind = x->kind, t->gm = x->gm, t->retry = true;
-	t->beside = x->beside, t->pause = x->pause, t->sleep = x->sleep, t->plain = x->plain, t->high = x->high;
+	memcpy(t->poke, x->poke, sizeof(t->poke));
+	t->kind = x->kind, t->gm = x->gm, t->retry = x->retry, t->many = true;
+	t->beside = x->beside, t->busy = x->busy, t->rest = x->rest, t->note = x->note, t->quiet = x->quiet, t->whole = x->whole;
 	tx_one(path, t, until);
 	v = atomic_load(&t->m.verdict);
 	if (v == V_SKIP) {
-		if (strcmp(t->m.txt, "reason=time")) /* 不是没时间，是这个开关在这里没法试 */
+		if (!x->runs && strcmp(t->m.txt, "reason=time")) /* 不是没时间，是这样在这里没法试 */
 			memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt)), atomic_store(&x->m.verdict, v);
 		return false;
 	}
-	if (x->high && atomic_load(&tx->high) == high) {
-		snprintf(x->m.txt, sizeof(x->m.txt), "reason=no_high_context");
+	if (x->busy && atomic_load(&tx->busy) == busy) {
+		snprintf(x->m.txt, sizeof(x->m.txt), "reason=no_busy_driver");
 		atomic_store(&x->m.verdict, V_SKIP);
 		return false;
 	}
-	x->runs++, x->frames += t->frames, x->early += t->early, x->look_ms += t->look_ms;
-	atomic_fetch_add(&x->m.ms, atomic_load(&t->m.ms));
-	if (t->m.bw)
-		x->m.bw = t->m.bw, x->m.bh = t->m.bh;
-	if (v == V_CORRUPT && !x->hits)
-		memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt));
-	if (t->say[0])
-		x->same = t->same + (strcmp(x->say, t->say) ? 0 : x->same), memcpy(x->say, t->say, sizeof(x->say));
-	x->hits += t->hits;
-	if (v == V_CLEAN || v == V_CORRUPT)
-		return true;
-	if (!x->hits) {
-		memcpy(x->m.txt, t->m.txt, sizeof(x->m.txt));
-		atomic_store(&x->m.verdict, v);
-	}
-	return false;
+	tx_merge(x, t);
+	return v == V_CLEAN || v == V_CORRUPT;
+}
+/* 好几次合起来的一项，不再跑了：写结论 */
+static void tx_finish(struct txrun *x)
+{
+	const int v = atomic_load(&x->m.verdict);
+	if (x->hits)
+		atomic_store(&x->m.verdict, V_CORRUPT);
+	else if (!v && !x->runs)
+		snprintf(x->m.txt, sizeof(x->m.txt), "reason=time"), atomic_store(&x->m.verdict, V_SKIP);
+	else if (!v)
+		atomic_store(&x->m.verdict, V_CLEAN);
+	atomic_store(&x->m.st, 2);
 }
 
 /* 一轮轮换着开关跑，每轮前后都再原样跑：原样的加起来最多用三分之一的时间（v173 那次原样的把时间全用完了，开关一个也没轮到）。
@@ -1509,20 +1877,22 @@ static void tx_retry(const char *path, const struct txrun *bad, int64_t end)
 {
 	const int64_t t0 = now_ns(), cap = (end - t0) / 3;
 	const bool big = bad->worst >= TX_W * TX_H / 20;
-	struct txrun *again = tx_add("retry.again", bad->kind, bad->gm, ""), *x[ARRAY(tries)];
+	struct txrun *again = tx_add("retry.again", bad->many ? bad->bad_kind : bad->kind, bad->gm, bad->m.tu), *x[ARRAY(tries)];
 	int64_t spent;
 	int n = 0, live, rounds, need;
 	bool ok = true, moved = true;
-	again->beside = bad->beside, again->pause = bad->pause;
+	again->beside = bad->beside, again->retry = true;
 	while (ok && again->hits + 1 < 6 && now_ns() < t0 + cap / 2)
 		ok = tx_more(path, again, t0 + cap / 2);
 	for (size_t i = 0; i < ARRAY(tries); i++) {
-		char nm[24];
-		if (((tries[i].f & SYSMEM) && bad->gm) || ((tries[i].f & BIG) && !big) || ((tries[i].f & SMALL_ONLY) && big))
+		const bool cr = tries[i].f & CR, raw = strstr(bad->m.tu, "nocrcntl");
+		char nm[24], tu[80];
+		if (((tries[i].f & SYSMEM) && bad->gm) || ((tries[i].f & SMALL_ONLY) && big) || (cr && (!raw || !bad->gm)))
 			continue;
+		snprintf(tu, sizeof(tu), "%.40s%s%s", cr ? "" : bad->m.tu, !cr && bad->m.tu[0] && tries[i].tu[0] ? "," : "", tries[i].tu);
 		snprintf(nm, sizeof(nm), "retry.%s", tries[i].f & MODE ? bad->gm ? "sysmem" : "gmem" : tries[i].name);
-		x[n] = tx_add(nm, bad->kind, tries[i].f & MODE ? !bad->gm : bad->gm, tries[i].tu);
-		x[n]->beside = bad->beside, x[n]->pause = bad->pause, x[n]->sleep = tries[i].f & SLEEP, x[n]->plain = tries[i].f & PLAIN, x[n]->high = tries[i].f & HIGH;
+		x[n] = tx_add(nm, again->kind, tries[i].f & MODE ? !bad->gm : bad->gm, tu);
+		x[n]->beside = bad->beside, x[n]->retry = true;
 		n++;
 	}
 	{
@@ -1541,7 +1911,7 @@ static void tx_retry(const char *path, const struct txrun *bad, int64_t end)
 	rounds = rounds < 1 ? 1 : rounds > 3 ? 3 : rounds;
 	moved = live;
 	spent = now_ns() - t0;
-#define OVER(x) (atomic_load(&(x)->m.verdict) || ((x)->hits && !(x)->high))
+#define OVER(x) (atomic_load(&(x)->m.verdict) || (x)->hits)
 	for (int k = 0; live && moved; k++) {
 		const int more = k + 1 < rounds ? rounds - 1 - k : 0; /* 后面还打算跑几轮 */
 		int todo = live; /* 这一轮还有几个开关没跑 */
@@ -1585,16 +1955,258 @@ static void tx_retry(const char *path, const struct txrun *bad, int64_t end)
 		atomic_store(&x[i]->m.st, 2);
 }
 
+/* ---- 只测它的时候：分块写回为什么漏掉没画到的小块（v175）---- */
+/* 各占总时间的千分之几。手机一共 200 秒，虚拟机 100 秒：
+     raw 原样（nocrcntl，和 v174 的驱动一样），离屏层、字形图各一次。放最前，寄存器还没被我们动过；
+     flip 故意写 0、1、0、1；poke / watch 写一下就退出，再看下一个什么都不写的进程；
+     round 轮着跑：原样、修法（驱动默认，写 1）、旁边有我们自己的驱动在画（只有手机）、不分块；
+     probe 前面没弄坏时，逐个写别的寄存器（只有手机） */
+struct shares { int raw, flip, poke, watch, rounds, r_raw, r_fix, r_busy, r_sys, probe; };
+static const struct shares phone_plan = { 75, 10, 5, 25, 4, 50, 60, 25, 20, 8 }, vm_plan = { 150, 20, 10, 30, 3, 55, 85, 0, 28, 0 };
+enum { F_SKIP, F_ZERO, F_ONE, F_NONE, F_ODD };
+static const char *const flips[] = { "skip", "zero", "one", "none", "odd" };
+/* 每帧都坏、而且就是那种坏法 / 没怎么坏：毛病要是和写的没关系，写着它也照样偶尔碰上，而且一碰上常是连着三帧，
+   所以不到四分之一都算没怎么坏。看得出来的至少 6 帧才算 */
+static bool all_bad(const struct txrun *r) { return r->due >= 6 && r->skips * 10 >= r->due * 9 && r->odd * 10 <= r->due; }
+static bool few_bad(const struct txrun *r) { return r->due >= 6 && r->bad_frames * 4 <= r->due; }
+/* 故意写 0、写 1 差多少。这里不管坏法对不对得上：一样的帧，只差写的是几 */
+static bool most_bad(const struct txrun *r) { return r->due >= 6 && r->bad_frames * 10 >= r->due * 9; }
+static int flip_of(void)
+{
+	const struct txrun *a = &tx->flip[0], *b = &tx->flip[1];
+	return a->due < 6 || b->due < 6 || a->m.bw < 0 || b->m.bw < 0 ? F_SKIP : most_bad(a) && few_bad(b) ? F_ZERO : few_bad(a) && most_bad(b) ? F_ONE : few_bad(a) && few_bad(b) ? F_NONE : F_ODD;
+}
+/* 什么都不写的那几格（名字以 raw、busy 结尾）合起来 */
+static void natural(struct txrun *all, bool busy)
+{
+	memset(all, 0, sizeof(*all));
+	for (int i = 0; i < atomic_load(&tx->n); i++) {
+		const struct txrun *r = &tx->r[i];
+		if (strstr(r->m.name, ".raw") || (busy && strstr(r->m.name, ".busy"))) {
+			const int runs = all->runs + r->runs, bad = all->bad_runs + (r->many ? r->bad_runs : r->hits > 0);
+			tx_merge(all, r);
+			all->runs = runs, all->bad_runs = bad;
+		}
+	}
+}
+/* 修法那格画够没有。按「连着坏的算一次」算的次数，帧数和时间都要够，而且原样的至少在两个进程里坏过：
+   只有一个进程坏，也许是那个进程自己的运气 */
+static bool enough(struct txrun *fix)
+{
+	struct txrun all;
+	natural(&all, false);
+	fix->need = all.hits ? tx_need(all.frames, all.hits) : 0;
+	fix->need_ms = all.hits ? tx_need(atomic_load(&all.m.ms) - all.look_ms, all.hits) : 0;
+	return all.hits && all.bad_runs >= 2 && !fix->hits && fix->frames >= fix->need && atomic_load(&fix->m.ms) >= fix->need_ms;
+}
+/* 坏帧里读到的 0x8816，好帧里一次也没读到过；val 是坏帧的 */
+static bool told_apart(const struct txrun *all, uint32_t *val)
+{
+	int bad = 0, good = 0;
+	for (size_t k = 0; k < ARRAY(all->cr); k++) {
+		const struct tally c = all->cr[k];
+		if (c.bad && c.bad != c.all)
+			return false;
+		bad += c.bad > 0, good += c.all && !c.bad;
+		*val = c.bad ? c.val : *val;
+	}
+	return bad == 1 && good && all->read == RD_OK;
+}
+/* 每张坏帧都和好帧不一样的寄存器，而且只有它一个：返回它的值写在哪；没有：NULL */
+static const struct diff *only_diff(const struct txrun *all)
+{
+	const struct diff *d = NULL;
+	if (all->read != RD_OK || !all->cmp)
+		return NULL;
+	for (size_t k = 0; k < ARRAY(all->diff); k++)
+		if (all->diff[k].n && all->diff[k].n == all->cmp) {
+			if (d)
+				return NULL;
+			d = &all->diff[k];
+		}
+	return d;
+}
+static const char *cause_of(char *b, size_t cap)
+{
+	struct txrun all;
+	const int f = flip_of();
+	uint32_t val = 0;
+	const struct diff *d;
+	bool apart;
+	natural(&all, true);
+	apart = told_apart(&all, &val), d = only_diff(&all);
+	for (int i = 0; i < atomic_load(&tx->n); i++) {
+		const struct txrun *r = &tx->r[i];
+		if (!strncmp(r->m.name, "probe.", 6) && all_bad(r)) {
+			if (!strcmp(r->m.name + 6, "8816"))
+				return "cr_cntl";
+			snprintf(b, cap, "reg:%s", r->m.name + 6);
+			return b;
+		}
+	}
+	if (f == F_ZERO || f == F_ONE) {
+		const uint32_t want = f == F_ONE;
+		for (size_t k = 0; k < ARRAY(all.cr) && all.read == RD_OK; k++) {
+			const struct tally c = all.cr[k];
+			/* 会坏的那个值下面有好帧，或者不会坏的那个值下面有坏帧：对不上 */
+			if (c.all && ((c.val == want && c.bad != c.all) || (c.val == !want && c.bad)))
+				return "mixed";
+		}
+		return "cr_cntl";
+	}
+	if (!all.bad_frames)
+		return all.frames ? "none" : "unknown"; /* 一张也没画成：不能说没坏 */
+	if (d && d->reg != 0x8816 && !apart) {
+		snprintf(b, cap, "reg:%x", d->reg);
+		return b;
+	}
+	if (!apart && all.skips * 2 < all.bad_frames)
+		return "other"; /* 坏法和这里查的不是一回事，寄存器说明不了什么 */
+	if (f == F_ODD)
+		return "mixed";
+	if (apart)
+		return f == F_NONE && val < 2 ? "mixed" : "cr_cntl";
+	if (all.read != RD_OK || !all.cmp)
+		return "unknown"; /* 寄存器读不到或者不可信，没法说 */
+	return all.diff[0].n ? "mixed" : "unread";
+}
+
+/* 逐个写别的寄存器：坏帧里读到的、和好帧不一样的排在前面，再是快照表里挨着的那几个。没人知道这些值的意思，可能卡死，所以放最后。
+   前面写过的顺手写回原来的值，不然说不清是谁弄坏的。有一个能弄坏就停。完了再写回去一次 */
+static void tx_probe(const char *path, int64_t share, int64_t end)
+{
+	static const uint16_t allowed[] = { 0x8815, 0x8816, 0x88e6, 0x88e8, 0x88e9, 0x88ea, 0x88f0 }; /* 补丁 0016 只认这几个 */
+	struct { uint16_t reg; uint32_t val; } c[6] = { { 0 } };
+	struct txrun all;
+	int n = 0, did = 0;
+	char back[72] = "";
+	natural(&all, true);
+	for (size_t k = 0; k < ARRAY(all.diff) && n < 3; k++)
+		for (size_t j = 0; j < ARRAY(allowed) && all.diff[k].n; j++)
+			if (allowed[j] == all.diff[k].reg && !(allowed[j] == 0x8816 && all.diff[k].bad < 2))
+				c[n].reg = allowed[j], c[n++].val = all.diff[k].bad;
+	{
+		static const struct { uint16_t reg; uint32_t val; } more[] = { { 0x88f0, 1 }, { 0x88e8, 1 }, { 0x88e9, 1 }, { 0x88ea, 1 }, { 0x8815, 0 } };
+		for (size_t k = 0; k < ARRAY(more) && n < (int)ARRAY(c); k++) {
+			bool had = false;
+			for (int j = 0; j < n; j++)
+				had |= c[j].reg == more[k].reg;
+			if (!had)
+				c[n].reg = more[k].reg, c[n++].val = more[k].val;
+		}
+	}
+	for (bool found = false; did < n && !found; did++) {
+		const uint32_t was = tx->has_orig ? tx->orig[note_word(c[did].reg)] : c[did].reg == 0x8816;
+		char nm[24];
+		struct txrun *x;
+		const int64_t t = now_ns() + share;
+		snprintf(nm, sizeof(nm), "probe.%x", c[did].reg);
+		x = tx_add(nm, K_GLYPH, 1, "rbnote");
+		snprintf(x->poke, sizeof(x->poke), "%x:%x%.50s", c[did].reg, c[did].val, back);
+		x->many = x->note = x->quiet = x->whole = true;
+		tx_more(path, x, t < end ? t : end);
+		tx_finish(x);
+		found = all_bad(x);
+		snprintf(back + strlen(back), sizeof(back) - strlen(back), ",%x:%x", c[did].reg, was);
+	}
+	if (back[0]) {
+		tx->aux = (struct txrun){ .kind = K_GLYPH, .gm = 1, .quiet = true, .whole = true };
+		snprintf(tx->aux.poke, sizeof(tx->aux.poke), "%s", back + 1);
+		tx_more(path, &tx->aux, now_ns() + share / 4);
+	}
+}
+
+static void tx_plan(const char *path)
+{
+	const struct shares *const p = opt_vmbuf ? &vm_plan : &phone_plan;
+	int64_t end = tx_at(98);
+	struct txrun *raw[2], *mix[4], *bad = NULL;
+	int f;
+	bool shown, done = false;
+/* 太短的那几段（云端试的时候总时间短）至少半秒 */
+#define SHARE(x) ((int64_t)opt_glyph_ms * 1000 * (x) > 500000000 ? (int64_t)opt_glyph_ms * 1000 * (x) : 500000000)
+#define UNTIL(x) (now_ns() + SHARE(x) < end ? now_ns() + SHARE(x) : end)
+/* 和要查的不是一回事，走换选项重跑那条老路：只坏几个小块的；不分块也坏的 */
+#define STRANGE(x) ((x)->hits && strcmp((x)->say, "skip") && ((x)->worst < TX_W * TX_H / 20 || !(x)->gm))
+	tx->mains = 2 + (p->r_busy ? 4 : 3);
+	for (int i = 0; i < 2; i++) {
+		raw[i] = tx_add(i ? "glyph.raw" : "layer.raw", i ? K_GLYPH : K_LAYER, 1, "nocrcntl,rbnote");
+		raw[i]->rest = raw[i]->note = true;
+		tx_one(path, raw[i], UNTIL(p->raw));
+		if (!bad && STRANGE(raw[i]))
+			bad = raw[i];
+	}
+	for (int i = 0; i < 2; i++) {
+		struct txrun *x = &tx->flip[i], *l = &tx->leave[i];
+		*x = (struct txrun){ .kind = K_GLYPH, .gm = 1, .note = true, .quiet = true, .whole = true };
+		snprintf(x->m.tu, sizeof(x->m.tu), "nocrcntl,rbnote"), snprintf(x->poke, sizeof(x->poke), "8816:%d", i);
+		*l = *x, l->poke[0] = 0;
+	}
+	for (int k = 0; k < 4 && !bad; k++)
+		tx_more(path, &tx->flip[k & 1], UNTIL(p->flip));
+	atomic_store(&tx->flip_st, 1);
+	f = flip_of(), shown = f == F_ZERO || f == F_ONE;
+	for (int k = 0; k < 2 && shown; k++) {
+		const int v = f == F_ZERO ? k : !k; /* 会弄坏的那个值先写，最后留下的是好的 */
+		tx->aux = tx->flip[v], tx->aux.runs = 0;
+		if (tx_more(path, &tx->aux, UNTIL(p->poke)))
+			tx_more(path, &tx->leave[v], UNTIL(p->watch));
+	}
+	atomic_store(&tx->leave_st, 1);
+	/* 前面没弄坏，后面要逐个写别的寄存器：先给它留出时间（六个，加上写回去的） */
+	if (p->probe && f == F_NONE)
+		end -= 7 * SHARE(p->probe);
+	if (!bad) {
+		static const char *const names[] = { "mix.raw", "mix.fix", "mix.busy", "mix.sysmem" };
+		static const char *const tus[] = { "nocrcntl,rbnote", "rbnote", "nocrcntl,rbnote", "rbnote" };
+		for (int j = 0; j < 4; j++) {
+			mix[j] = NULL;
+			if (j == 2 && !p->r_busy)
+				continue;
+			mix[j] = tx_add(names[j], K_GLYPH, j != 3, tus[j]);
+			mix[j]->many = mix[j]->rest = mix[j]->note = true, mix[j]->busy = j == 2;
+		}
+		for (int i = 0; i < p->rounds && !done && !bad; i++) {
+			/* 故意写的已经说明问题了：后一半只比原样和修法 */
+			const bool two = shown && i >= p->rounds / 2;
+			const int ms[] = { p->r_raw, p->r_fix + (two ? p->r_busy + p->r_sys : 0), two ? 0 : p->r_busy, two ? 0 : p->r_sys };
+			for (int j = 0; j < 4 && !bad; j++) {
+				if (!ms[j] || !mix[j] || (atomic_load(&mix[j]->m.verdict) && !mix[j]->runs))
+					continue;
+				mix[j]->kind = i & 1 ? K_LAYER : K_GLYPH;
+				tx_more(path, mix[j], UNTIL(ms[j]));
+				if (STRANGE(mix[j]))
+					bad = mix[j];
+			}
+			done = enough(mix[1]) && shown;
+		}
+		/* 剩下的机动时间：能说明问题了就全拿去跑修法，凑够帧数；原样一次也没坏过的，再跑也比不出什么 */
+		while (shown && !done && !bad && mix[1]->need && !mix[1]->hits && now_ns() + SHARE(p->r_fix) / 2 < end) {
+			mix[1]->kind = mix[1]->kind == K_GLYPH ? K_LAYER : K_GLYPH;
+			if (!tx_more(path, mix[1], UNTIL(p->r_fix)))
+				break;
+			done = enough(mix[1]);
+		}
+		for (int j = 0; j < 4; j++)
+			if (mix[j])
+				tx_finish(mix[j]);
+		if (p->probe && f == F_NONE && !bad)
+			end = tx_at(98), tx_probe(path, SHARE(p->probe), end);
+	}
+	if (bad)
+		tx_retry(path, bad, tx_at(98));
+#undef STRANGE
+#undef UNTIL
+#undef SHARE
+}
+
 static void tx_main(const char *path, int go) __attribute__((noreturn));
 static void tx_main(const char *path, int go)
 {
-	/* 各占总时间的百分之几，启动一次驱动要几十毫秒，算在里面。前面有坏了的，后面的减半，留给重跑。
-	   只测它的时候是 full 那张：分块的占三分之二，两种图、分块不分块轮着来；后两格旁边没有别的驱动、帧与帧之间停一停
-	   （虚拟机里旁边本来就没有，只多了停顿） */
-	static const struct { const char *name, *vm; int kind, gm, pct, full; bool alone; } mains[] = {
-		{ "layer", "layer", K_LAYER, 1, 25, 17, false }, { "glyph", "glyph", K_GLYPH, 1, 25, 17, false },
-		{ "layer.sysmem", "layer.sysmem", K_LAYER, 0, 16, 13, false }, { "glyph.sysmem", "glyph.sysmem", K_GLYPH, 0, 16, 13, false },
-		{ "layer.alone", "layer.pause", K_LAYER, 1, 0, 16, true }, { "glyph.alone", "glyph.pause", K_GLYPH, 1, 0, 16, true } };
+	/* 平常那一遍，两秒：各占总时间的百分之几，启动一次驱动要几十毫秒，算在里面。前面有坏了的，后面的减半，留给重跑。
+	   用的是驱动现在的样子（分块时写 0x8816） */
+	static const struct { const char *name; int kind, gm, pct; } mains[] = {
+		{ "layer", K_LAYER, 1, 25 }, { "glyph", K_GLYPH, 1, 25 }, { "layer.sysmem", K_LAYER, 0, 16 }, { "glyph.sysmem", K_GLYPH, 0, 16 } };
 	struct txrun *bad = NULL;
 	ssize_t r;
 	int ms;
@@ -1606,12 +2218,18 @@ static void tx_main(const char *path, int go)
 		_exit(0);
 	opt_glyph_ms = ms;
 	tx->t0 = now_ns();
-	tx->mains = opt_glyph_only ? 6 : 4;
+	if (opt_glyph_only) {
+		tx_plan(path);
+		beside(path, false, false);
+		atomic_store(&tx->done, 1);
+		_exit(0);
+	}
+	tx->mains = ARRAY(mains);
 	for (int i = 0; i < tx->mains; i++) {
-		struct txrun *x = tx_add(opt_vmbuf ? mains[i].vm : mains[i].name, mains[i].kind, mains[i].gm, "");
+		struct txrun *x = tx_add(mains[i].name, mains[i].kind, mains[i].gm, "");
 		/* 手机上旁边总有原厂的驱动在合成画面；虚拟机里没有它，宿主自己就在旁边画 */
-		x->beside = !opt_vmbuf && !mains[i].alone, x->pause = mains[i].alone;
-		tx_one(path, x, now_ns() + (int64_t)opt_glyph_ms * 10000 * (opt_glyph_only ? mains[i].full : mains[i].pct) / (bad ? 2 : 1));
+		x->beside = !opt_vmbuf;
+		tx_one(path, x, now_ns() + (int64_t)opt_glyph_ms * 10000 * mains[i].pct / (bad ? 2 : 1));
 		if (!bad && atomic_load(&x->m.verdict) == V_CORRUPT)
 			bad = x;
 	}
@@ -1644,6 +2262,64 @@ static void tx_fork(const char *path)
 	txp.go = a[1];
 }
 
+/* 「值:坏了几帧/一共几帧」接在 b 后面 */
+static void put_tally(char *b, size_t cap, const char *key, const struct tally *t, size_t n, bool hex)
+{
+	size_t k = strlen(b);
+	bool any = false;
+	for (size_t i = 0; i < n; i++) {
+		if (!t[i].all || k >= cap)
+			continue;
+		k += (size_t)snprintf(b + k, cap - k, "%s%s", any ? "," : key, any ? "" : "=");
+		k += k < cap ? (size_t)snprintf(b + k, cap - k, hex ? "%x:%d/%d" : "%u:%d/%d", t[i].val, t[i].bad, t[i].all) : 0;
+		any = true;
+	}
+	if (any && k < cap - 1)
+		strcat(b, " ");
+}
+static void say_flip(void)
+{
+	const struct txrun *a = &tx->flip[0], *b = &tx->flip[1];
+	const int f = flip_of();
+	if (f == F_SKIP) {
+		say("tiles.flip", "SKIP", "info=skip reason=%s", atomic_load(&a->m.verdict) == V_HANG || atomic_load(&b->m.verdict) == V_HANG ? "hang" : a->m.bw < 0 || b->m.bw < 0 ? "sysmem" : "too_few");
+		return;
+	}
+	/* zero / one：写 0 / 写 1 的那几帧，按那种坏法坏了几帧 / 看得出来的几帧；odd：坏了但不是那种坏法 */
+	say("tiles.flip", "SKIP", "info=%s zero=%d/%d one=%d/%d odd=%d/%d read=%s ms=%d", flips[f], a->skips, a->due, b->skips, b->due, a->odd, b->odd,
+	    reads[a->read > b->read ? a->read : b->read], atomic_load(&a->m.ms) + atomic_load(&b->m.ms));
+}
+static void say_leave(void)
+{
+	const struct txrun *a = &tx->leave[0], *b = &tx->leave[1], *x = flip_of() == F_ONE ? b : a, *y = x == a ? b : a;
+	char s[2][24], heal[40] = "";
+	if (!a->runs || !b->runs) {
+		say("tiles.leave", "SKIP", "info=skip reason=%s", flip_of() == F_NONE ? "no_effect" : "not_run");
+		return;
+	}
+	if (x->lead && x->lead_ms >= 0)
+		snprintf(heal, sizeof(heal), " heal=%d heal_ms=%d", x->lead, x->lead_ms);
+	else if (x->lead)
+		snprintf(heal, sizeof(heal), " heal=never");
+	snprintf(s[0], sizeof(s[0]), "%d/%d", a->bad_frames, a->frames), snprintf(s[1], sizeof(s[1]), "%d/%d", b->bad_frames, b->frames);
+	say("tiles.leave", "SKIP", "info=%s after0=%s after1=%s%s", x->lead && !y->lead ? "follows" : x->bad_frames || y->bad_frames ? "odd" : "no", s[0], s[1], heal);
+}
+/* 什么都不写的那几格，合起来 */
+static void say_regs(void)
+{
+	struct txrun all;
+	char b[200] = "";
+	size_t n;
+	natural(&all, true);
+	put_tally(b, sizeof(b), "cr", all.cr, ARRAY(all.cr), true);
+	n = strlen(b);
+	n += (size_t)snprintf(b + n, sizeof(b) - n, "cmp=%d", all.cmp);
+	/* 寄存器:坏帧的值>好帧的值:几张坏帧是这样 */
+	for (size_t k = 0; k < ARRAY(all.diff) && all.diff[k].n && n < 140; k++)
+		n += (size_t)snprintf(b + n, sizeof(b) - n, "%s%x:%x>%x:%d", k ? "/" : " diff=", all.diff[k].reg, all.diff[k].bad, all.diff[k].good, all.diff[k].n);
+	say("tiles.regs", "SKIP", "read=%s %s", reads[all.read], b);
+}
+
 static int st_texels(void)
 {
 	enum { BADL, ERRL, LEFT, FIXED, UNTRIED, NLIST };
@@ -1652,7 +2328,7 @@ static int st_texels(void)
 	const char *alt[NLIST] = { 0 };
 	const char *again = NULL, *junk = NULL, *info, *reason = NULL, *p;
 	char where[12] = "", like[8] = "";
-	int shown = 0, hits = 0, ran = 0, ok = 0, tried = 0, early = 0, same = 0, ms = opt_glyph_ms;
+	int shown = 0, hits = 0, ran = 0, ok = 0, tried = 0, early = 0, same = 0, ms = opt_glyph_ms, told = 0;
 	const int64_t t0 = now_ns();
 	int64_t end;
 	char b[200];
@@ -1679,24 +2355,31 @@ static int st_texels(void)
 		if (last)
 			tx_close();
 		for (; hits < (int)ARRAY(tx->hit) && atomic_load(&tx->hit[hits].st) == 1; hits++)
-			for (int k = 0; k < 3; k++) {
-				static const char *const part[] = { "", ".pix", ".look" };
+			for (int k = 0; k < 4; k++) {
+				static const char *const part[] = { "", ".pix", ".look", ".reg" };
 				char nm[24];
 				if (!tx->hit[hits].line[k][0])
 					continue;
 				snprintf(nm, sizeof(nm), "tiles.hit%d%s", hits + 1, part[k]);
 				say(nm, "SKIP", "%s", tx->hit[hits].line[k]);
 			}
+		if (told == 0 && opt_glyph_only && shown >= 2 && atomic_load(&tx->flip_st))
+			say_flip(), told++;
+		if (told == 1 && atomic_load(&tx->leave_st))
+			say_leave(), told++;
 		for (; shown < atomic_load(&tx->n); shown++) {
 			struct txrun *r = &tx->r[shown];
 			const bool retry = !strncmp(r->m.name, "retry.", 6);
 			const char *nm = r->m.name;
-			char full[40], bins[48] = "", more[80] = "", line[400];
+			char full[40], bins[48] = "", more[300] = "", line[600];
 			int v, k;
 			if (atomic_load(&r->m.st) != 2) {
 				if (!last)
 					break;
-				give_up(&r->m, V_SKIP, "reason=time", 0);
+				if (r->many)
+					tx_finish(r);
+				else
+					give_up(&r->m, V_SKIP, "reason=time", 0);
 			}
 			v = atomic_load(&r->m.verdict);
 			/* 连着交的说不准，后面几次里有说得准的就用它 */
@@ -1713,8 +2396,24 @@ static int st_texels(void)
 			} else if (r->hits) {
 				snprintf(more, sizeof(more), "hits=%d ", r->hits);
 			}
+			if (opt_glyph_only && !retry) {
+				if (r->bad_frames)
+					snprintf(more + strlen(more), sizeof(more) - strlen(more), "bad_frames=%d ", r->bad_frames);
+				if (r->many)
+					snprintf(more + strlen(more), sizeof(more) - strlen(more), "runs=%d ", r->runs);
+				if (r->need)
+					snprintf(more + strlen(more), sizeof(more) - strlen(more), "need=%d need_ms=%d ", r->need, r->need_ms);
+			}
 			if (r->say[0])
 				snprintf(more + strlen(more), sizeof(more) - strlen(more), "say=%s:%d ", r->say, r->same);
+			if (r->poke[0])
+				snprintf(more + strlen(more), sizeof(more) - strlen(more), "poke=%.*s skip=%d/%d ", (int)strcspn(r->poke, ","), r->poke, r->skips, r->due);
+			if (r->read == RD_BAD)
+				snprintf(more + strlen(more), sizeof(more) - strlen(more), "read=bad ");
+			else if (!retry && !r->poke[0])
+				put_tally(more, sizeof(more), "cr", r->cr, ARRAY(r->cr), true);
+			if (!retry)
+				put_tally(more, sizeof(more), "rest", r->rests, ARRAY(r->rests), false);
 			if (r->same > same && strcmp(nm, "junk"))
 				same = r->same, memcpy(like, r->say, sizeof(like));
 			early += r->early;
@@ -1730,13 +2429,13 @@ static int st_texels(void)
 				while (k > 0 && line[--k] != ' ')
 					;
 			say(full, v == V_CLEAN ? "PASS" : "SKIP", "%s", line);
-			if (!strcmp(nm, "junk")) {
+			if (!strncmp(nm, "probe.", 6)) {
+				; /* 故意写坏的，不算 */
+			} else if (!strcmp(nm, "junk")) {
 				junk = verdicts[v];
 			} else if (retry) {
 				if (!strcmp(nm + 6, "again")) {
 					again = verdicts[v];
-				} else if (r->high && (v == V_CLEAN || v == V_CORRUPT)) {
-					; /* 不是修法：是故意让它更容易坏，看那一行的次数 */
 				} else if (v == V_CLEAN || v == V_CORRUPT) {
 					tried++;
 					if (v == V_CLEAN)
@@ -1759,9 +2458,18 @@ static int st_texels(void)
 	}
 	kill(txp.pid, SIGKILL);
 	waitpid(txp.pid, NULL, WNOHANG);
+	if (opt_glyph_only) {
+		if (told < 1)
+			say_flip();
+		if (told < 2)
+			say_leave();
+		say_regs();
+	}
 	info = l[BADL].n ? "corrupt" : l[ERRL].n ? "failed" : l[LEFT].n || ran < tx->mains ? "partial" : "clean";
 	n = (size_t)snprintf(b, sizeof(b), "info=%s ok=%d/%d ms=%.0f", info, ok, ran, ms_since(t0));
-	if (!opt_vmbuf)
+	if (!opt_vmbuf && opt_glyph_only)
+		n += (size_t)snprintf(b + n, sizeof(b) - n, " busy=%d", atomic_load(&tx->busy));
+	else if (!opt_vmbuf)
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " beside=%d", tx->beside + atomic_load(&mx->other));
 	if (early)
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " early=%d", early);
@@ -1773,10 +2481,29 @@ static int st_texels(void)
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " say=%s:%d", like, same);
 	if (where[0])
 		n += (size_t)snprintf(b + n, sizeof(b) - n, " where=%s", where);
-	if (l[BADL].n && again && !strcmp(again, "clean"))
+	if (opt_glyph_only) {
+		char c[24];
+		n += (size_t)snprintf(b + n, sizeof(b) - n, " cause=%s", cause_of(c, sizeof(c)));
+	}
+	if (l[BADL].n && again && !strcmp(again, "clean")) {
 		alt[FIXED] = "unsure"; /* 原样也没再坏 */
-	else if (l[BADL].n && !l[FIXED].n)
+	} else if (opt_glyph_only && !again) {
+		struct txrun *fix = NULL;
+		for (int i = 0; i < atomic_load(&tx->n); i++)
+			if (!strcmp(tx->r[i].m.name, "mix.fix"))
+				fix = &tx->r[i];
+		/* 驱动现在的写法（写 1）有没有用。flip：故意写 0 每帧坏、写 1 不坏，而且带着它一直没坏；frames：画够了 */
+		if (fix && fix->hits)
+			alt[FIXED] = "none";
+		else if (fix && fix->frames && flip_of() == F_ZERO && !tx->flip[1].bad_frames)
+			alt[FIXED] = "crcntl proof=flip";
+		else if (fix && fix->frames && flip_of() != F_ONE && enough(fix))
+			alt[FIXED] = "crcntl proof=frames";
+		else if (l[BADL].n)
+			alt[FIXED] = "untested";
+	} else if (l[BADL].n && !l[FIXED].n) {
 		alt[FIXED] = tried ? "none" : "untested";
+	}
 	put_lists(b, n, 199 - strlen("GPU tiles.texels SKIP "), NLIST, key, l, alt);
 	report(S_TEXELS, !strcmp(info, "clean") ? "PASS" : "SKIP", "%s", b);
 	return 0;

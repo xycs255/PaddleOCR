@@ -3,7 +3,7 @@
 #   1) kgsl 同步对象（patches/0002、0014 的 tu_kgsl_sync.h）：假 ioctl / poll 跑合并、等待、导出，对结果、fd 不漏不重复关；
 #      一条线程提交一条线程等，用 TSan 看
 #   2) u_gralloc_vm（patches/0001）：假 /dev/vmbuf，合法句柄和各种坏句柄、坏回答
-#   2.5) 补丁 0004、0009：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块写不写那个寄存器（把那几个函数从源码里剪出来跑）
+#   2.5) 补丁 0004、0009、0016：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块写不写那两个寄存器（把那几个函数从源码里剪出来跑）
 #   3) gpu-hello：在 lavapipe 上真的画、真的核对；再逐个注入错误，看它是不是在该报的那一步报 FAIL（分块渲染的只报情况，不算 FAIL）
 # 都不能代替手机：真的 Adreno、kgsl、gralloc 只有真机有。
 #
@@ -56,12 +56,16 @@ snip() { # <文件> <函数名…>：把这几个函数原样剪出来（返回�
 }
 if snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_has_sliced_gmem tu8_emit_leftover_regs use_sysmem_rendering >"$OUT/gmem-default.inc" &&
   { echo '#define BITFIELD64_BIT(b) (1ull << (b))'; sed -n '/^enum tu_debug_flags/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; } >"$OUT/tu_debug.inc" &&
+  { echo '#include <stdlib.h>'; sed -n '/^#define TU_RB_POKES/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; sed -n '/^struct tu_rb_poke tu_rb_poke/,/^unsigned tu_rb_poke_count/p' "$M/src/freedreno/vulkan/tu_util.cc"
+    snip "$M/src/freedreno/vulkan/tu_util.cc" tu_rb_poke_init; } >"$OUT/rb-poke.inc" &&
   g++ -std=c++20 -g -O1 -Wall -Wextra "${SAN[@]}" -I"$OUT" -o "$OUT/gmem-default-test" "$HERE/test/gmem-default-test.cc" && "$OUT/gmem-default-test"; then ok gmem-default-test
 else fail gmem-default-test; fi
 # 每一块都要经过它：分块的 tu6_emit_tile_select → tu6_emit_bin_size_gmem → tu6_emit_bin_size → tu8_emit_leftover_regs，在读回、画、写回之前
 for p in 'tu6_emit_bin_size tu8_emit_leftover_regs(cs,' 'tu6_emit_bin_size_gmem tu6_emit_bin_size<CHIP>(' 'tu6_emit_tile_select tu6_emit_bin_size_gmem<CHIP>(cmd, cs, tile->gmem_extent, BUFFERS_IN_GMEM' 'tu6_render_tile tu6_emit_tile_select<CHIP>('; do
   snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0009：${p%% *} 里没有 ${p#* }"
 done
+# 补丁 0016 的 rbnote：写回的前后各抄一份，抄的那几句和写回之间不许插别的
+snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu6_render_tile | tr -d '\n ' | grep -F 'tu8_emit_rbnote(cmd,cs,2,tile_idx);tu_cs_emit_call(cs,&cmd->tile_store_cs);tu8_emit_rbnote(cmd,cs,3,tile_idx);' >/dev/null || fail "补丁 0016：写回前后没有抄寄存器"
 
 # ---------- 3) gpu-hello ----------
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -o "$OUT/gpu-hello.arm64" \
@@ -80,7 +84,7 @@ gcc "${HC[@]}" -o "$OUT/gpu-hello" "$HELLO/gpu-hello.c" -ldl -lpthread
 gcc "${HC[@]}" -fPIC -shared -I"$M/include/android_stub" -o "$OUT/fake.so" "$HELLO/test/fake-hal.c" -ldl
 echo 'int x;' | gcc -shared -fPIC -xc - -o "$OUT/empty.so"
 
-LINE='^GPU (load|instance|device|info|clear|triangle|compute|fence|syncmerge|stress|tiles|cb\.import|cb\.render|cb\.check|tiles\.[a-z0-9.]+) (PASS|FAIL|SKIP)( [a-z_0-9.]+=[A-Za-z0-9_.:/+-]*)+$'
+LINE='^GPU (load|instance|device|info|clear|triangle|compute|fence|syncmerge|stress|tiles|cb\.import|cb\.render|cb\.check|tiles\.[a-z0-9.]+) (PASS|FAIL|SKIP)( [a-z_0-9.]+=[A-Za-z0-9_.:/+,>-]*)+$'
 # 每行格式、长度，末行 done 且计数对得上
 check_format() { # <输出> <标签> <步骤数>
   local bad p f s c m
@@ -245,48 +249,117 @@ matrix allhang gmemhang "" 'SKIP info=failed .* err=base/' "${QUICK[@]}"
 in_time allhang
 run matrix-vmbuf 0 '^GPU tiles.vmbuf PASS info=clean bins=1x2 ' 17 env GH_FAKE=none "${SLOW[@]}" --vmbuf
 grep -q '^GPU tiles.other SKIP info=skip reason=vm' "$OUT/matrix-vmbuf.txt" || fail "matrix-vmbuf：虚拟机里不该找原厂驱动"
-# 图里的内容（texels.h）：全对的，和注入的各种错。--glyph-only 就是 App 里「字形图五分钟」走的那条路
-texels() { # <标签> <GH_FAKE> <GH_FIX> <期望的 tiles.texels 行> [参数…]
+# 图里的内容（texels.h）。先是平时那一遍走的路（时间放宽）：图传错、层坏了这些，分得清是哪种，换选项重跑说得对
+short() { # <标签> <GH_FAKE> <GH_FIX> <期望的 tiles.texels 行> [参数…]
   local tag="texels-$1" f="$2" fix="$3" re="$4"
   shift 4
-  run "$tag" 0 "^GPU tiles.texels $re" 5 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so" "$@"
+  run "$tag" 0 "^GPU tiles.texels $re" 14 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "${HAL[@]}" --frames 5 --matrix-ms 0 --glyph-ms 24000 --other "$OUT/nothere.so" "$@"
 }
 hast() { grep -qE "$2" "$OUT/texels-$1.txt" || { fail "texels-$1：没有 /$2/"; cat "$OUT/texels-$1.txt" >&2; }; }
-texels clean none "" 'PASS info=clean ok=6/6 ms=[0-9]+ beside=0 junk=clean$'
+short clean none "" 'PASS info=clean ok=4/4 ms=[0-9]+ beside=0 junk=clean$'
 hast clean '^GPU tiles.layer PASS info=clean bins=1x2 frames=[0-9]+ '
 hast clean '^GPU tiles.glyph PASS info=clean bins=1x2 frames=[0-9]+ ms=[0-9]+ uploads=[0-9]{4,}$'
 hast clean '^GPU tiles.glyph.sysmem PASS info=clean frames='
-run texels-asan 0 '^GPU tiles.texels SKIP info=corrupt ok=3/6 .* where=atlas bad=glyph/glyph.sysmem/glyph.alone fix=none' 5 env LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" \
-  GH_REAL="$LAVAPIPE" GH_FAKE=upshift ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$OUT/fake.so" --glyph-only --glyph-ms 40000 --other "$OUT/nothere.so"
-! grep -qE 'AddressSanitizer|runtime error' "$OUT/texels-asan.err" || fail "texels-asan：$(grep -m1 -E 'AddressSanitizer|runtime error' "$OUT/texels-asan.err")"
 # 丢一块、错开几个像素、采样读到上一次的：都要报，还要分得清是图坏了还是读的时候错
-texels drop updrop a2dregs 'SKIP info=corrupt ok=3/6 .* again=corrupt say=[a-z]+:[0-9]+ where=atlas bad=glyph/glyph.sysmem/glyph.alone fix=a2dregs$'
+short drop updrop a2dregs 'SKIP info=corrupt ok=2/4 .* again=corrupt say=[a-z]+:[0-9]+ where=atlas bad=glyph/glyph.sysmem fix=a2dregs$'
 hast drop '^GPU tiles.glyph SKIP info=corrupt .* why=stale tex=r8 '
 hast drop '^GPU tiles.retry.again SKIP info=corrupt .* hits=([3-9]|1[0-9]) runs='
 hast drop '^GPU tiles.retry.a2dregs PASS info=clean .*cell=glyph frames=[0-9]+ .* hits=0 runs=[0-9]+ need=[0-9]+$'
-texels shift upshift syncdraw 'SKIP info=corrupt ok=3/6 .* again=corrupt say=[a-z]+:[0-9]+ where=atlas bad=glyph/glyph.sysmem/glyph.alone fix=sync$'
+short shift upshift syncdraw 'SKIP info=corrupt ok=2/4 .* again=corrupt say=[a-z]+:[0-9]+ where=atlas bad=glyph/glyph.sysmem fix=sync$'
 hast shift '^GPU tiles.glyph SKIP info=corrupt .* why=shift shift=\+3:\+0 '
-texels late uplate "" 'SKIP info=corrupt ok=3/6 .* again=corrupt say=[a-z]+:[0-9]+ where=sample bad=glyph/glyph.sysmem/glyph.alone fix=none$'
+short late uplate "" 'SKIP info=corrupt ok=2/4 .* again=corrupt say=[a-z]+:[0-9]+ where=sample bad=glyph/glyph.sysmem fix=none$'
 hast late '^GPU tiles.glyph SKIP info=corrupt .* why=stale '
 # 条外面被盖了一小块：不能说成采样错。只坏了 16x4 一小块，那里后一半才传：周围是对的，不能说成「还是旧内容」
-texels spill spill "" 'SKIP info=corrupt ok=[3-5]/6 .* say=draw:[0-9]+ where=outside bad=glyph[a-z./]* fix=(none|untested|unsure)( untried=.*)?$'
-hast spill '^GPU tiles.glyph SKIP info=corrupt .* where=outside bad=192 out=192 .* mode=strip( bare=[0-9/]+)?$'
-texels half half "" 'SKIP info=corrupt ok=3/6 .* bad=glyph/glyph.sysmem/glyph.alone fix=none$'
+short spill spill "" 'SKIP info=corrupt ok=[23]/4 .* say=draw:[0-9]+ where=outside bad=glyph[a-z./]* fix=(none|untested|unsure)( untried=.*)?$'
+hast spill '^GPU tiles.glyph[.a-z]* SKIP info=corrupt .* where=outside bad=192 out=192 .* mode=strip( bare=[0-9/]+)?$'
+short half half "" 'SKIP info=corrupt ok=2/4 .* bad=glyph/glyph.sysmem fix=none$'
 hast half '^GPU tiles.glyph SKIP info=corrupt .* why=idle tex=r8 bad=64 part=64 .* mode=pause( bare=[0-9/]+)?$'
-# 碰运气才出、什么开关都治不好的错：不能说哪个有用。每个进程的运气不同，但每次做都一样（GH_SEED）
-luck() { # <标签> <环境变量…>：同 texels，结论里不许有 fix=<某个开关>
-  rm -f "$OUT/luck.seed"
-  run "texels-$1" 0 "$2" 5 env GH_SEED="$OUT/luck.seed" "${@:3}" "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so"
+# 用户截图里的样子：16x4、16x16 的坏块
+short layer4 layer4 noubwc 'SKIP info=corrupt ok=2/4 .* again=corrupt say=[a-z]+:[0-9]+ where=layer bad=layer/layer.sysmem fix=noubwc$'
+hast layer4 '^GPU tiles.layer SKIP info=corrupt .* where=layer grid=16x4 colors=3 '
+short layer16 layer16 "" 'SKIP info=corrupt .* where=layer bad=layer/layer.sysmem fix=none$'
+hast layer16 '^GPU tiles.layer SKIP info=corrupt .* grid=16x16 '
+short layergm layergm "" 'SKIP info=corrupt ok=3/4 .* bad=layer fix=sysmem$'
+# 反向试验只说明残值会不会弄坏，不算进结论；没压缩、没分块的不能说 clean
+short junk junkshift "" 'PASS info=clean ok=4/4 .* junk=corrupt( |$)'
+short noubwc noubwc "" 'SKIP info=partial ok=2/2 .* left=layer/layer.sysmem$'
+short sysmem nogmem "" 'SKIP info=partial ok=2/2 .* left=layer/glyph$'
+# 碰运气才出、什么开关都治不好的错：不能说哪个有用。每个进程的运气不同，但每次做都一样（GH_SEED，每次一个新文件）
+luck() { # <标签> <结论> <环境变量…>
+  run "texels-$1" 0 "$2" 14 env GH_SEED="$(mktemp "$OUT/seed.XXXXXX")" "${@:3}" "${HAL[@]}" --frames 5 --matrix-ms 0 --glyph-ms 12000 --other "$OUT/nothere.so"
 }
 luck rand '^GPU tiles.texels SKIP info=corrupt .* again=corrupt say=[a-z]+:[0-9]+ where=[a-z]+ bad=glyph.* fix=(none|untested)( untried=.*)?$' GH_FAKE=uprand GH_RAND=2500
 luck rare '^GPU tiles.texels SKIP info=corrupt .* fix=(none|untested|unsure)( untried=.*)?$' GH_FAKE=uprand GH_RAND=12000
 # 先坏过几次，后来自己好了：同样不能说换的开关有用。原样重跑一次也没再坏：写 unsure
-luck cured '^GPU tiles.texels SKIP info=corrupt .* again=corrupt say=[a-z]+:[0-9]+ where=atlas bad=glyph/glyph.sysmem/glyph.alone fix=(none|untested) untried=[a-z0-9/]+$' GH_FAKE=uponce GH_ONCE=8
+luck cured '^GPU tiles.texels SKIP info=corrupt .* again=corrupt say=[a-z]+:[0-9]+ where=atlas bad=glyph/glyph.sysmem fix=(none|untested)( untried=[a-z0-9/]+)?$' GH_FAKE=uponce GH_ONCE=7
 luck once '^GPU tiles.texels SKIP info=corrupt .* again=clean say=wrote:[0-9]+ where=atlas bad=glyph[a-z./]* fix=unsure( untried=.*)?$' GH_FAKE=uponce GH_ONCE=2
-# 用户截图里的样子：16x4、16x16 的坏块
+
+# --glyph-only：App 里「字形图五分钟」走的路（tx_plan）
+LONG=("${HAL[@]}" --glyph-only --other "$OUT/nothere.so" --glyph-ms)
+long() { # <标签> <GH_FAKE> <毫秒> <期望的 tiles.texels 行> [参数…]
+  local tag="texels-$1" f="$2" ms="$3" re="$4"
+  shift 4
+  run "$tag" 0 "^GPU tiles.texels $re" 5 env GH_FAKE="$f" "${LONG[@]}" "$ms" "$@"
+}
+long gclean none 20000 'PASS info=clean ok=6/6 ms=[0-9]+ busy=[1-9][0-9]* cause=none$'
+hast gclean '^GPU tiles.flip SKIP info=none zero=0/[0-9]+ one=0/[0-9]+ odd=0/0 read=none '
+hast gclean '^GPU tiles.leave SKIP info=skip reason=no_effect$'
+hast gclean '^GPU tiles.mix.fix PASS info=clean bins=1x2 frames=[0-9]+ ms=[0-9]+ runs=[2-9] '
+# 坏大半屏、可是坏法不一样：照样轮着跑完，不赖那个寄存器
+long gbig bigwrote 20000 'SKIP info=corrupt .* say=wrote:[0-9]+ where=screen cause=other bad=layer.raw/.*mix.fix.* fix=none$'
+hast gbig '^GPU tiles.hit1.reg SKIP hole=0/[0-9]+ spill=[0-9]+ store=none read=none$'
+# 只坏一小块：不是要查的那种，换选项重跑
+long gdrop updrop 20000 'SKIP info=corrupt ok=1/2 .* again=corrupt say=[a-z]+:[0-9]+ where=atlas cause=other bad=glyph.raw fix=none( untried=.*)?$'
+hast gdrop '^GPU tiles.retry.crcntl SKIP info='
+long vmside none 20000 'PASS info=clean ok=5/5 ms=[0-9]+ cause=none$' --vmbuf
+! grep -qE '^GPU tiles.(mix.busy|probe)' "$OUT/texels-vmside.txt" || fail "texels-vmside：虚拟机里不该跑 busy、probe"
+long gsysmem nogmem 15000 'SKIP info=partial ok=1/1 .* left=layer.raw/glyph.raw/mix.raw/mix.fix/mix.busy$'
+hast gsysmem '^GPU tiles.flip SKIP info=skip reason=sysmem$'
+long hang gmemhang 2000 'SKIP info=failed ok=0/[12] .* cause=unknown err=layer.raw(/| left=)glyph.raw(/| left=)mix.raw/mix.fix/mix.busy/mix.sysmem$'
+run texels-asan 0 '^GPU tiles.texels SKIP info=corrupt .* where=atlas .*bad=glyph.raw fix=none' 5 env LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" \
+  GH_REAL="$LAVAPIPE" GH_FAKE=upshift ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$OUT/fake.so" --glyph-only --glyph-ms 40000 --other "$OUT/nothere.so"
+! grep -qE 'AddressSanitizer|runtime error' "$OUT/texels-asan.err" || fail "texels-asan：$(grep -m1 -E 'AddressSanitizer|runtime error' "$OUT/texels-asan.err")"
+
+# 漏了没画到的小块、寄存器（fake-hal.c 的 GH_REG，每次一个新文件）：坏法认得出，原因说得对
+regs() { # <标签> <期望的 tiles.texels 行> <环境变量…>
+  run "texels-$1" 0 "^GPU tiles.texels $2" 5 env GH_REG="$(mktemp "$OUT/regs.XXXXXX")" "${@:3}" "${LONG[@]}" 40000 "${MORE[@]}"
+}
+MORE=()
+# 0 会坏、平时是 1、偶尔有别人改成 0：要查的就是这种
+regs zero 'SKIP info=corrupt .* say=skip:[0-9]+ where=screen cause=cr_cntl bad=[a-z./]*raw[a-z./]* fix=crcntl proof=flip$' GH_BAD=8816:0 GH_ORIG=8816:1 GH_LEAK=60
+hast zero '^GPU tiles.hit[1-6].reg SKIP hole=([0-9]+)/\1 spill=0 store=([0-9]+)/\2 read=ok cr=0/0 at=head diff=8816:0>1$'
+hast zero '^GPU tiles.flip SKIP info=zero zero=([0-9]+)/\1 one=0/[0-9]+ odd=0/0 read=ok '
+hast zero '^GPU tiles.mix.fix PASS info=clean .* need=[0-9]+ need_ms=[0-9]+ '
+hast zero '^GPU tiles.regs SKIP read=ok cr=1:0/[0-9]+,0:([0-9]+)/\1 cmp=[1-9][0-9]* diff=8816:0>1:[1-9]'
+! grep -q '^GPU tiles.probe' "$OUT/texels-zero.txt" || fail "texels-zero：知道了是谁，不该再写别的寄存器"
+# 平时一次没坏，故意写就坏；写完退出，后面什么都不写的进程跟着坏
+regs quiet 'PASS info=clean ok=6/6 .* cause=cr_cntl fix=crcntl proof=flip$' GH_BAD=8816:0 GH_ORIG=8816:1
+hast quiet '^GPU tiles.leave SKIP info=follows after0=([0-9]+)/\1 after1=0/[0-9]+ heal=never$'
+# 反过来，1 才会坏：现在的改法没用
+regs one 'SKIP info=corrupt .* cause=cr_cntl bad=.*mix.fix.* fix=none$' GH_BAD=8816:1 GH_LEAK=60
+hast one '^GPU tiles.flip SKIP info=one '
+# 是别的寄存器：坏帧和好帧一比就知道，写给它看也坏
+regs other 'SKIP info=corrupt .* cause=reg:88f0 bad=.* fix=none$' GH_BAD=88f0:5 GH_LEAK=80
+hast other '^GPU tiles.regs SKIP read=ok .* diff=88f0:5>0:[0-9]+$'
+# 是没抄的寄存器：读到的都一样，不许乱说；逐个写别的也不坏
+regs unread 'SKIP info=corrupt .* cause=unread bad=.* fix=none$' GH_BAD=8999:1 GH_LEAK=80
+hast unread '^GPU tiles.probe.88f0 (PASS|SKIP) info=(clean|corrupt) .* poke=88f0:1 skip=[0-9]+/[0-9]+'
+# 抄来的不对（写了什么读不回来）：寄存器那几样不算数，还是能靠故意写的说清楚
+regs badnote 'SKIP info=corrupt .* cause=cr_cntl bad=.* fix=crcntl proof=flip$' GH_BAD=8816:0 GH_ORIG=8816:1 GH_LEAK=60 GH_FAKE=badnote
+hast badnote '^GPU tiles.flip SKIP info=zero .* read=bad '
+hast badnote '^GPU tiles.regs SKIP read=bad .*cmp=0$'
+# 旧驱动不认得抄寄存器的编号
+regs nonote 'SKIP info=corrupt .* cause=cr_cntl bad=.* fix=crcntl proof=flip$' GH_BAD=8816:0 GH_ORIG=8816:1 GH_LEAK=60 GH_FAKE=nonote
+hast nonote '^GPU tiles.regs SKIP read=none cmp=0$'
+# 逐个写的时候卡死：两次就不再写，前面的结论照样有
+regs pokehang 'PASS info=clean ok=6/6 .* cause=none$' GH_BAD=8999:1 GH_FAKE=pokehang
+hast pokehang '^GPU tiles.probe.88e8 SKIP info=(hang|skip) '
+MORE=(--vmbuf)
+regs vmzero 'SKIP info=corrupt .* cause=cr_cntl bad=.* fix=crcntl proof=flip$' GH_BAD=8816:0 GH_ORIG=8816:1 GH_LEAK=60
+
 # 大半屏坏：坏了当场查的，每一种毛病要落在该落的那一行（texels.h 的 tx_look；毛病见 fake-hal.c 的 big*）
 big() { # <毛病> <期望的 say> <期望的 .look 行> [期望的第一行]
-  run "texels-$1" 0 "^GPU tiles.texels SKIP info=corrupt .* say=$2:[0-9]+ where=" 5 env GH_FAKE="$1" "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so"
+  run "texels-$1" 0 "^GPU tiles.texels SKIP info=corrupt .* say=$2:[0-9]+ where=" 5 env GH_FAKE="$1" "${LONG[@]}" 20000
   hast "$1" "^GPU tiles.hit1 SKIP info=corrupt cell=[a-z.]+ .* say=($2) ${4:-fence=ready wait=[0-9]+ head=ok tail=ok$}"
   hast "$1" "^GPU tiles.hit1.look SKIP $3$"
 }
@@ -294,13 +367,7 @@ B=1866240 # 1296x1440：上面那一整块
 R=row=1296/1296/1296 # 头一个坏的那一行：头一眼 / 马上重读 / 只刷这一行的 CPU 缓存以后
 big bigwrote wrote "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=same redraw=0 tails=ok/ok/ok/ok"
 hast bigwrote "^GPU tiles.hit1.pix SKIP bad=$B up=$B low=0 rows=0-1439 map=0001ffff prev=0 zero=$B clear=0 bin=0 other=0 at=0:0 got=00000000 want=ff[0-9a-f]{6}$"
-hast bigwrote '^GPU tiles.glyph SKIP info=corrupt .* hits=([23]) say=wrote:\1 where=screen .* pics=ok '
-hast bigwrote '^GPU tiles.layer SKIP info=corrupt .* hits=([23]) say=wrote:\1 where=screen .* pics=ok '
-# 坏得多：换的是写回、等待、缓存、插队那几样，不是压缩格式那几样；原样的不许把时间用完
-run texels-bigtries 0 "^GPU tiles.texels SKIP info=corrupt .* again=corrupt " 5 env GH_BIG=3 GH_FAKE=bigwrote "${HAL[@]}" --glyph-only --glyph-ms 15000 --other "$OUT/nothere.so"
-for t in sysmem storesync sleep hiprio; do hast bigtries "^GPU tiles.retry.$t (SKIP|PASS) .* frames=[1-9][0-9]* .* runs=[1-9]"; done
-hast bigtries '^GPU tiles.retry.uncached SKIP info=skip .* reason=no_plain_memory$' # lavapipe 只有一种内存
-! grep -q '^GPU tiles.retry.noubwc' "$OUT/texels-bigtries.txt" || fail "texels-bigtries：换错了选项"
+hast bigwrote '^GPU tiles.(layer|glyph).raw SKIP info=corrupt .* hits=[1-9][0-9]* bad_frames=[1-9][0-9]* say=wrote:[1-9][0-9]* .*where=screen .* pics=ok'
 big biglate late "first=$B $R now=[0-9]+ soon=[0-9]+ later=0 inval=0 idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
 C=$((B - 1296 - 48)) # 只刷了一行（刷的长度凑成 256 字节的整倍数，多带了 48 个像素），别的还是旧的
 big bigcache cache "first=$B row=1296/1296/0 now=$C soon=$C later=$C inval=0 idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=ok/ok/ok/ok"
@@ -314,44 +381,25 @@ big bigcut cut "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2
 big bigdraw draw "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=same redraw=$B tails=ok/ok/ok/ok"
 big bigref ref "first=$B $R now=$B soon=$B later=$B inval=$B idle=$B gpu=$B cpu2=$B ref=diff redraw=0 tails=ok/ok/ok/ok"
 big bigearly early 'first=[0-9]+ .* idle=0 gpu=0 cpu2=0 ref=same redraw=0 tails=no/.*/ok' 'fence=busy wait=[0-9]+ head=(ok|no) tail=no$'
-# 只有不写标记的那些批坏：都落在 bare= 里。字形图不写标记的批里，三帧连着交的和只交一帧的都有，和写标记的一样
+# 只有不写标记的那些批坏：现场全是没写标记的
 big bigbare '[a-z]+' "first=$B $R .*tails=none" 'fence=ready wait=[0-9]+ head=none tail=none$'
-hast bigbare '^GPU tiles.glyph SKIP info=corrupt .* hits=([2-9]) .* bare=\1/[0-9]+$'
-for t in 1 3; do hast bigbare "^GPU tiles.hit[1-6] SKIP info=corrupt cell=glyph .* batch=$t .* head=none"; done
+! grep -qE '^GPU tiles.hit[1-6] .* head=(ok|no) ' "$OUT/texels-bigbare.txt" || fail "texels-bigbare：写了标记的也算坏了"
 # 第一个坏点在底色上，图也坏了：不能说图是好的
-run texels-bigpics 0 '^GPU tiles.glyph SKIP info=corrupt .* where=screen .* pics=[1-9][0-9]* mode=' 5 env GH_FAKE=bigpics "${HAL[@]}" --glyph-only --glyph-ms 9000 --other "$OUT/nothere.so"
+run texels-bigpics 0 '^GPU tiles.glyph.raw SKIP info=corrupt .* where=screen .* pics=[1-9][0-9]*' 5 env GH_FAKE=bigpics "${LONG[@]}" 20000
 # 查到一半卡死：前面看到的照样要报，还要说停在哪一步
-run texels-bighang 0 '^GPU tiles.texels SKIP info=corrupt ' 5 env GH_FAKE=bighang "${HAL[@]}" --glyph-only --glyph-ms 9000 --other "$OUT/nothere.so"
-hast bighang '^GPU tiles.hit1 SKIP info=corrupt cell=layer .* say=unsure .* tail=ok cut_at=idle$'
+run texels-bighang 0 '^GPU tiles.texels SKIP info=corrupt ' 5 env GH_FAKE=bighang "${LONG[@]}" 20000
+hast bighang '^GPU tiles.hit1 SKIP info=corrupt cell=layer.raw .* say=unsure .* tail=ok cut_at=idle$'
 hast bighang "^GPU tiles.hit1.pix SKIP bad=$B "
 hast bighang "^GPU tiles.hit1.look SKIP first=$B $R now=$B soon=$B later=$B inval=$B idle=none gpu=none cpu2=none ref=none redraw=none tails=ok/ok/ok/none$"
-hast bighang '^GPU tiles.layer SKIP info=corrupt .* then=(hang|skip)'
-# 坏得稀，时间不够比几个开关：写明，时间拿去原样再跑
-run texels-rare 0 '^GPU tiles.texels SKIP info=corrupt .* again=corrupt say=wrote:[0-9]+ where=screen bad=[a-z./]+ fix=untested untried=' 5 env GH_BIG=40 GH_FAKE=bigwrote "${HAL[@]}" --glyph-only --glyph-ms 16000 --other "$OUT/nothere.so"
-hast rare '^GPU tiles.retry.hiprio SKIP info=skip cell=[a-z.]+ .* reason=too_rare$'
-# 只坏一次：查得出，但只有一次；原样没再坏，不许说哪个选项有用
-rm -f "$OUT/once.seed"
-run texels-bigonce 0 '^GPU tiles.texels SKIP info=corrupt ok=5/6 .* again=clean say=wrote:1 where=screen bad=layer fix=unsure( untried=.*)?$' 5 env GH_SEED="$OUT/once.seed" GH_FAKE=bigonce \
-  "${HAL[@]}" --glyph-only --glyph-ms 12000 --other "$OUT/nothere.so"
+hast bighang '^GPU tiles.layer.raw SKIP info=corrupt .* then=(hang|skip)'
+# 只坏一次：查得出，但只有一次、只有一个进程，不许说改法有用
+run texels-bigonce 0 '^GPU tiles.texels SKIP info=corrupt ok=5/6 .* say=wrote:1 where=screen cause=other bad=layer.raw fix=untested$' 5 env GH_SEED="$(mktemp "$OUT/seed.XXXXXX")" GH_FAKE=bigonce "${LONG[@]}" 20000
 # 画面是对的，尾标记没到：不算坏，但要数出来
-texels bigtail bigtail "" 'PASS info=clean ok=6/6 .* early=[1-9][0-9]* junk=clean$'
+long bigtail bigtail 20000 'PASS info=clean ok=6/6 .* early=[1-9][0-9]* '
 # 驱动没有写标记的扩展：照样查，说不出是早还是晚
-texels nomarker biglate,nomarker "" 'SKIP info=corrupt .* say=healed:[0-9]+ where='
+long nomarker biglate,nomarker 20000 'SKIP info=corrupt .* say=healed:[0-9]+ where='
 hast nomarker '^GPU tiles.hit1 SKIP .* head=none tail=none$'
-# 虚拟机那边后两格的名字不一样
-texels vmside none "" 'PASS info=clean ok=6/6 .* junk=clean$' --vmbuf
-hast vmside '^GPU tiles.glyph.pause PASS info=clean bins=1x2 '
 
-texels layer4 layer4 noubwc 'SKIP info=corrupt ok=3/6 .* again=corrupt say=[a-z]+:[0-9]+ where=layer bad=layer/layer.sysmem/layer.alone fix=noubwc$'
-hast layer4 '^GPU tiles.layer SKIP info=corrupt .* where=layer grid=16x4 colors=3 '
-texels layer16 layer16 "" 'SKIP info=corrupt .* where=layer bad=layer/layer.sysmem/layer.alone fix=none$'
-hast layer16 '^GPU tiles.layer SKIP info=corrupt .* grid=16x16 '
-texels layergm layergm "" 'SKIP info=corrupt ok=4/6 .* bad=layer/layer.alone fix=sysmem$'
-# 反向试验只说明残值会不会弄坏，不算进结论；没压缩、没分块的不能说 clean
-texels junk junkshift "" 'PASS info=clean ok=6/6 .* junk=corrupt( |$)'
-texels noubwc noubwc "" 'SKIP info=partial ok=3/3 .* left=layer/layer.sysmem/layer.alone$'
-texels sysmem nogmem "" 'SKIP info=partial ok=2/2 .* left=layer/glyph/layer.alone/glyph.alone$'
-texels hang gmemhang "" 'SKIP info=failed ok=0/1 .* err=layer left=glyph/layer.sysmem/glyph.sysmem/layer.alone/glyph.alone$' --glyph-ms 2000
 # 平时那一遍：和对照表合起来不超过它那 4.5 秒
 run texels-default 0 '^GPU tiles.texels (PASS info=clean ok=4/4|SKIP info=partial|SKIP reason=time)' 14 env GH_FAKE=none "${HAL[@]}" --frames 5 --other "$LAVAPIPE"
 awk '/^GPU tiles.(matrix|texels) /{ for (i = 4; i <= NF; i++) if ($i ~ /^ms=/) t += substr($i, 4) } END { exit t > 5200 }' "$OUT/texels-default.txt" || fail "texels-default：对照表加字形图超时"

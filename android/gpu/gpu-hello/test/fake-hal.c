@@ -283,10 +283,180 @@ void *calloc(size_t n, size_t m)
 		refs[nrefs++] = p;
 	return p;
 }
+/* ---- 分块写回漏掉没画到的小块（texels.h 的 tx_plan 查的那种）----
+   GH_REG = 一个文件：假的寄存器，0x8800 起 512 个，后面是交过几次。跨进程一直留着，像真的 GPU。有它才有下面这些：
+     GH_BAD = 寄存器:值（十六进制）。写回的时候它是这个值，清屏以后没画到过的 32x8 小块就不写回，内存里留着以前的内容；
+     GH_LEAK = 每这么多次提交，开头三次之前有「别人」把它改成坏的值，过后改回 GH_ORIG（寄存器:值，没写就是 0）；
+     补丁 0016 的三样照着做：分块时每块写 8816 = 1，nocrcntl 不写；TU_RB_POKE；rbnote 抄寄存器。
+   GH_FAKE 里：nonote = 驱动不认得抄寄存器的编号；badnote = 抄来的全是 0；skipodd = 漏的时候还弄坏一块画过的；
+     pokehang = 写了 88e8 就卡死 */
+struct regs { uint32_t v[512], n; };
+static struct regs *regs(void)
+{
+	static struct regs *m;
+	const char *f = getenv("GH_REG"), *o = getenv("GH_ORIG");
+	struct stat st;
+	unsigned reg, val;
+	int fd;
+	if (m || !f)
+		return m;
+	fd = (int)syscall(SYS_openat, AT_FDCWD, f, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0 || fstat(fd, &st) || (st.st_size < (off_t)sizeof(*m) && ftruncate(fd, sizeof(*m))))
+		abort();
+	m = mmap(NULL, sizeof(*m), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (!st.st_size && o && sscanf(o, "%x:%x", &reg, &val) == 2)
+		m->v[reg - 0x8800] = val;
+	return m;
+}
+struct box { int x0, y0, x1, y1, pass; };
+static struct rec {
+	VkCommandBuffer c;
+	VkFence f;
+	struct lins *l;             /* 画的是哪张屏幕那样的图 */
+	struct box clear, q[700];   /* 清的范围；画了哪些方块，pass：画屏幕的第几个通道 */
+	int nq, passes, on, skip;
+	int bins[64], nb;           /* 每个通道分几块 */
+	uint32_t *note, cap;        /* 抄到哪，最多几份 */
+} recs[8];
+static uint32_t *was[4]; /* 每张屏幕那样的图，上一次画完是什么样 */
+static struct rec *rec_of(VkCommandBuffer c)
+{
+	for (unsigned k = 0; k < 8 && regs(); k++)
+		if (!recs[k].c || recs[k].c == c) {
+			recs[k].c = c;
+			return &recs[k];
+		}
+	return NULL;
+}
+static VkResult VKAPI_CALL f_BeginCommandBuffer(VkCommandBuffer c, const VkCommandBufferBeginInfo *i)
+{
+	struct rec *r = rec_of(c);
+	if (r)
+		*r = (struct rec){ .c = c };
+	return NEXT(BeginCommandBuffer)(c, i);
+}
+static void rec_pass(VkCommandBuffer c, struct lins *l, const VkRenderPassBeginInfo *bi, int clears, int bins)
+{
+	struct rec *r = rec_of(c);
+	const VkRect2D a = bi->renderArea;
+	if (!r)
+		return;
+	r->on = l != NULL;
+	if (r->nb < 64)
+		r->bins[r->nb++] = bins;
+	if (!l)
+		return;
+	if (!r->passes++ && clears)
+		r->clear = (struct box){ a.offset.x, a.offset.y, a.offset.x + (int)a.extent.width, a.offset.y + (int)a.extent.height, 0 };
+	r->l = l;
+}
+static void rec_quad(VkCommandBuffer c, const void *p, uint32_t n)
+{
+	struct rec *r = rec_of(c);
+	const float *d = p;
+	if (r && r->on && n == 52 && r->nq < 700)
+		r->q[r->nq++] = (struct box){ (int)d[0], (int)d[1], (int)(d[0] + d[2]), (int)(d[1] + d[3]), r->passes };
+}
+static int covers(const struct box *b, int x0, int y0, int x1, int y1) { return b->x0 < x1 && b->x1 > x0 && b->y0 < y1 && b->y1 > y0; }
+static void put_note(struct rec *r, const struct regs *m, uint32_t *n, uint32_t what)
+{
+	static const struct { uint16_t reg, count; } list[] = { { 0x8810, 7 }, { 0x88d0, 23 }, { 0x88e8, 3 }, { 0x88f0, 2 }, { 0x8927, 2 } };
+	uint32_t *o = r->note + *n * 64, k = 1;
+	if (!r->note || *n >= r->cap)
+		return;
+	++*n;
+	for (unsigned i = 0; i < 5; i++)
+		for (unsigned j = 0; j < list[i].count; j++)
+			o[k++] = fault("badnote") ? 0 : m->v[list[i].reg - 0x8800 + j];
+	__atomic_store_n(o, what, __ATOMIC_RELEASE);
+}
+/* 交出去的时候按次序把这一次过一遍：开头的寄存器、每块写了什么、写回时该不该漏 */
+static void rec_submit(VkCommandBuffer c, VkFence f)
+{
+	struct regs *m = regs();
+	struct rec *r = m ? rec_of(c) : NULL;
+	const unsigned every = getenv("GH_LEAK") ? (unsigned)atoi(getenv("GH_LEAK")) : 0;
+	const char *bad = getenv("GH_BAD"), *orig = getenv("GH_ORIG"), *poke = getenv("TU_RB_POKE");
+	unsigned reg = 0, val = 0, r2, back = 0;
+	uint32_t n = 0;
+	if (!r)
+		return;
+	if (bad)
+		sscanf(bad, "%x:%x", &reg, &val);
+	if (orig)
+		sscanf(orig, "%x:%x", &r2, &back);
+	r->f = f;
+	if (r->l) {
+		const long k = r->l - lins;
+		if (!was[k])
+			was[k] = malloc(r->l->pitch * r->l->h), memcpy(was[k], r->l->px, r->l->pitch * r->l->h);
+		if (every && reg && m->n % every == every - 3)
+			m->v[reg - 0x8800] = val;
+		if (every && reg && m->n % every == 0 && m->n)
+			m->v[reg - 0x8800] = back;
+		m->n++;
+	}
+	put_note(r, m, &n, 1 << 16);
+	for (int i = 0; i < r->nb && gmem(); i++)
+		for (int b = 0; b < r->bins[i]; b++) {
+			const char *p = poke;
+			int used;
+			unsigned a, v;
+			m->v[0xf1] = 1, m->v[0xd8]++;
+			if (!tu("nocrcntl"))
+				m->v[0x16] = 1;
+			for (; p && sscanf(p, "%x:%x%n", &a, &v, &used) == 2; p++) {
+				m->v[a - 0x8800] = v;
+				if (*(p += used) != ',')
+					break;
+			}
+			put_note(r, m, &n, 2 << 16 | (uint32_t)b);
+			put_note(r, m, &n, 3 << 16 | (uint32_t)b);
+		}
+	r->skip = gmem() && r->l && r->clear.x1 && reg && m->v[reg - 0x8800] == val;
+}
+/* 等到了：该漏的小块换回以前的内容 */
+static void rec_done(VkFence f)
+{
+	for (unsigned k = 0; k < 8 && regs(); k++) {
+		struct rec *r = &recs[k];
+		const size_t pitch = r->l ? r->l->pitch / 4 : 0;
+		uint32_t *old;
+		if (r->f != f || !r->l)
+			continue;
+		old = was[r->l - lins];
+		for (int y = 0; y < (int)r->l->h && r->skip; y += 8)
+			for (int x = 0; x < (int)r->l->w; x += 32) {
+				int drawn = !covers(&r->clear, x, y, x + 32, y + 8);
+				for (int i = 0; i < r->nq && !drawn; i++)
+					drawn = r->q[i].pass == 1 && covers(&r->q[i], x, y, x + 32, y + 8);
+				for (int j = y; j < y + 8 && j < (int)r->l->h && !drawn; j++)
+					for (int i = x; i < x + 32 && i < (int)r->l->w; i++) {
+						int later = 0;
+						for (int q = 0; q < r->nq && r->passes > 1 && !later; q++)
+							later = r->q[q].pass > 1 && covers(&r->q[q], i, j, i + 1, j + 1);
+						if (!later)
+							r->l->px[(size_t)j * pitch + (size_t)i] = old[(size_t)j * pitch + (size_t)i];
+					}
+			}
+		if (r->skip && fault("skipodd") && r->nq)
+			for (size_t j = 0; j < 200; j++)
+				memset(&r->l->px[((size_t)r->q[0].y0 + j) * pitch], 0x33, 1200 * 4);
+		memcpy(old, r->l->px, r->l->pitch * r->l->h);
+		r->f = VK_NULL_HANDLE;
+	}
+}
 /* 头尾标记 */
 static void VKAPI_CALL f_CmdWriteBufferMarkerAMD(VkCommandBuffer c, VkPipelineStageFlagBits st, VkBuffer b, VkDeviceSize o, uint32_t v)
 {
 	static unsigned count;
+	struct rec *r = v >> 8 == 0x524e4f && tu("rbnote") && !fault("nonote") ? rec_of(c) : NULL;
+	for (unsigned k = 0; k < 64 && r; k++)
+		if (bufs[k].b == b && bufs[k].p) {
+			r->note = bufs[k].p + o / 4, r->cap = v & 255;
+			return;
+		}
 	for (unsigned k = 0; k < 8; k++)
 		if (!marks[k].c || marks[k].c == c) {
 			marks[k].c = c, marks[k].now = 1;
@@ -338,6 +508,8 @@ static VkResult VKAPI_CALL f_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitIn
 {
 	static int count;
 	count++;
+	if (tu("rplog") && n && s->commandBufferCount)
+		rec_submit(s->pCommandBuffers[0], f);
 	if (tu("rplog") && n && s->commandBufferCount && f)
 		for (unsigned k = 0; k < 8; k++)
 			if (subs[k].c == s->pCommandBuffers[0] && subs[k].l) {
@@ -378,6 +550,7 @@ static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPas
 	const VkRect2D a = bi->renderArea;
 	uint32_t w = a.extent.width, h = a.extent.height, n;
 	int linear = 1;
+	struct lins *screen = NULL;
 	for (unsigned i = 0; i < 32; i++)
 		if (passes[i].rp == bi->renderPass)
 			now = &passes[i];
@@ -391,10 +564,12 @@ static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPas
 			for (k = 0; k < 7 && subs[k].c && subs[k].c != c; k++)
 				;
 			subs[k].c = c, subs[k].l = &lins[l], subs[k].f = VK_NULL_HANDLE;
+			screen = &lins[l];
 		}
 	/* 驱动的算法：宽按 96 对齐，高平分，按 32 对齐；小图一块就够 */
 	n = h < 1216 ? 1 : now->n;
 	now->th = ((h + n - 1) / n + 31) / 32 * 32;
+	rec_pass(c, screen, bi, now->load == VK_ATTACHMENT_LOAD_OP_CLEAR, (int)n);
 	now->part = a.extent.width == w && a.extent.height == h ? (VkRect2D){ 0 } : a;
 	if (tu("rplog"))
 		fprintf(stderr, "MESA: warning: rp mode=%s bins=1x%u tile=%ux%u layout=full fb=%ux%u area=%d:%d+%ux%u hwbin=0 sub=1 att=37x1%ccs\n",
@@ -684,6 +859,14 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 	late(); /* 第一次等画完就记下开跑的时刻 */
 	if (getenv("GH_SLOW") && tu("rplog"))
 		usleep((useconds_t)atoi(getenv("GH_SLOW")) * 1000);
+	if (fault("pokehang") && getenv("TU_RB_POKE") && strstr(getenv("TU_RB_POKE"), "88e8:1"))
+		for (;;)
+			pause();
+	if (n == 1 && regs() && tu("rplog")) {
+		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
+		rec_done(*f);
+		return r;
+	}
 	if (n == 1 && (any_big() || big("bigref") || big("bigtail"))) {
 		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
 		if (peek)
@@ -743,6 +926,8 @@ static void VKAPI_CALL f_CmdPushConstants(VkCommandBuffer c, VkPipelineLayout l,
 {
 	uint32_t w[32];
 	memcpy(w, p, n);
+	if (regs() && tu("rplog"))
+		rec_quad(c, p, n);
 	if (fault("badpush") && w[3] == 77)
 		w[3] = 9; /* 像是采样到了旧内容 */
 	if (fault("badcompute") && (s & VK_SHADER_STAGE_COMPUTE_BIT))
@@ -772,7 +957,7 @@ static PFN_vkVoidFunction hook(const char *n)
 	H(CreateSemaphore) H(GetSemaphoreFdKHR) H(ImportSemaphoreFdKHR) H(GetFenceFdKHR) H(ImportFenceFdKHR) H(QueueSubmit) H(GetFenceStatus)
 	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
 	H(CreateImageView) H(CreateFramebuffer) H(CreateRenderPass) H(CmdBeginRenderPass) H(CmdClearAttachments) H(BindBufferMemory) H(CmdCopyImageToBuffer)
-	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass) H(CmdWriteBufferMarkerAMD) H(DeviceWaitIdle) H(InvalidateMappedMemoryRanges)
+	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass) H(CmdWriteBufferMarkerAMD) H(DeviceWaitIdle) H(InvalidateMappedMemoryRanges) H(BeginCommandBuffer)
 #undef H
 	return NULL;
 }

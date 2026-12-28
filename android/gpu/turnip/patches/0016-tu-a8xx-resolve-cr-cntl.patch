@@ -1,0 +1,211 @@
+tu: a8xx with sliced GMEM: RB_RESOLVE_CR_CNTL = 1 before every bin
+
+No default changes: the sliced a8xx parts still render straight to memory
+(patch 0004) and those passes get the same commands as before.
+
+Seen on an Adreno 830 (chip_id 0x44050001) in passes that were told to use
+GMEM: in some submissions the stores at the end of a bin leave out every 32x8
+pixel block (RGBA8, 1 KB) that nothing was drawn to since the clear. Computed
+from gpu-hello's random numbers, the number of wrong pixels is exact in all
+six glyph frames that were logged. RB_RESOLVE_CR_CNTL is in the A830's
+register dump list, among the resolve registers, and nothing in this driver
+ever writes it: it holds what the previous program left, or its power-on value.
+
+Guessed, not proven: that this is the register, and that 1 is right (third
+party builds say that the vendor driver writes 1; nobody showed a command
+stream). The other two words are there to find out:
+
+  nocrcntl         does not write it, to compare
+  rbnote           copies the resolve registers to memory, for gpu-hello
+
+TU_RB_POKE=8816:0 in the environment (not a TU_DEBUG word, and on Android not a
+property either) writes other values, for gpu-hello.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -966,6 +966,13 @@
+       tu_cs_emit(cs, 0);
+    }
+ 
++   /* RB_RESOLVE_CR_CNTL. The first suspect for stores that skip the 32x8 pixel
++    * blocks that were only cleared. TU_DEBUG=nocrcntl leaves it alone.
++    */
++   if (bin_w && !TU_DEBUG(NO_CR_CNTL) &&
++       tu8_has_sliced_gmem(cs->device->physical_device))
++      tu_cs_emit_write_reg(cs, 0x8816, 1);
++
+    if (TU_DEBUG(RESOLVE_DIM)) {
+       tu_cs_emit_pkt4(cs, 0x8815, 1); /* RB_RESOLVE_GMEM_DIMENSION */
+       tu_cs_emit(cs, bin_w | (bin_h << 16));
+@@ -988,6 +995,48 @@
+             tu_cs_emit(cs, 0);
+       }
+    }
++
++   for (unsigned i = 0; bin_w && i < tu_rb_poke_count; i++)
++      tu_cs_emit_write_reg(cs, tu_rb_poke[i].reg, tu_rb_poke[i].value);
++}
++
++/* TU_DEBUG=rbnote, for gpu-hello: copy the resolve registers to the buffer the
++ * application named with a marker (see tu_CmdWriteBufferMarker2AMD). An entry
++ * is 64 dwords: what << 16 | bin, written last, then the registers in the order
++ * of this list. All of them are in the A830's own register dump list and
++ * outside the ranges the kernel protects.
++ */
++static void
++tu8_emit_rbnote(struct tu_cmd_buffer *cmd, struct tu_cs *cs, uint32_t what,
++                uint32_t bin)
++{
++   static const struct { uint16_t reg, count; } regs[] = {
++      { 0x8810, 7 }, { 0x88d0, 23 }, { 0x88e8, 3 }, { 0x88f0, 2 }, { 0x8927, 2 },
++   };
++   uint64_t at = cmd->state.rbnote_iova + 4;
++
++   if (!cmd->state.rbnote_left)
++      return;
++
++   /* Registers that were just written read back as they were before without
++    * this.
++    */
++   tu_cs_emit_wfi(cs);
++   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++   for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
++      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
++      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(regs[i].reg) |
++                     CP_REG_TO_MEM_0_CNT(regs[i].count));
++      tu_cs_emit_qw(cs, at);
++      at += regs[i].count * 4;
++   }
++   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
++   tu_cs_emit_qw(cs, cmd->state.rbnote_iova);
++   tu_cs_emit(cs, what << 16 | bin);
++
++   cmd->state.rbnote_iova += 256;
++   cmd->state.rbnote_left--;
+ }
+ 
+ template <chip CHIP>
+@@ -3799,8 +3848,12 @@
+                                    tile0.height * tile->pos.y);
+    }
+ 
++   tu8_emit_rbnote(cmd, cs, 2, tile_idx);
++
+    tu_cs_emit_call(cs, &cmd->tile_store_cs);
+ 
++   tu8_emit_rbnote(cmd, cs, 3, tile_idx);
++
+    /* This bin has to have left GMEM before the next one draws. */
+    if (TU_DEBUG(STORE_SYNC)) {
+       tu_cs_emit_wfi(cs);
+@@ -10524,6 +10577,17 @@
+ 
+    uint64_t va = vk_buffer_address(&buffer->vk, dstOffset);
+ 
++   /* gpu-hello says where the notes go: up to 0xff entries of 256 bytes. The
++    * first one is what the last submission, ours or not, left behind.
++    */
++   if (CHIP >= A8XX && TU_DEBUG(RBNOTE) && !cmd->state.pass &&
++       (marker & 0xffffff00) == 0x524e4f00) {
++      cmd->state.rbnote_iova = va;
++      cmd->state.rbnote_left = marker & 0xff;
++      tu8_emit_rbnote(cmd, &cmd->cs, 1, 0);
++      return;
++   }
++
+    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+    struct tu_cache_state *cache =
+       cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -455,6 +455,10 @@
+ 
+ struct tu_cmd_state
+ {
++   /* TU_DEBUG=rbnote: where the next entry goes, and how many fit */
++   uint64_t rbnote_iova;
++   uint32_t rbnote_left;
++
+    uint32_t dirty;
+ 
+    struct tu_shader *shaders[MESA_SHADER_STAGES];
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -127,6 +127,8 @@
+    { "a2dregs", TU_DEBUG_A2D_REGS },
+    { "a2djunk", TU_DEBUG_A2D_JUNK },
+    { "clearsync", TU_DEBUG_CLEAR_SYNC },
++   { "nocrcntl", TU_DEBUG_NO_CR_CNTL },
++   { "rbnote", TU_DEBUG_RBNOTE },
+    { NULL, 0 }
+ };
+ 
+@@ -196,9 +198,37 @@
+       os_file_notifier_destroy(tu_debug_notifier);
+ }
+ 
++struct tu_rb_poke tu_rb_poke[TU_RB_POKES];
++unsigned tu_rb_poke_count;
++
++static void
++tu_rb_poke_init(const char *str)
++{
++   /* In the A830's own register dump list, next to the resolve engine, and
++    * written by nothing in this driver (0x88e6 since patch 0009).
++    */
++   static const uint16_t allowed[] = {
++      0x8815, 0x8816, 0x88e6, 0x88e8, 0x88e9, 0x88ea, 0x88f0,
++   };
++   unsigned reg, value;
++   int used;
++
++   while (str && tu_rb_poke_count < TU_RB_POKES &&
++          sscanf(str, "%x:%x%n", &reg, &value, &used) == 2) {
++      for (unsigned i = 0; i < ARRAY_SIZE(allowed); i++) {
++         if (reg == allowed[i])
++            tu_rb_poke[tu_rb_poke_count++] = { (uint16_t) reg, value };
++      }
++      str += used;
++      if (*str++ != ',')
++         break;
++   }
++}
++
+ static void
+ tu_env_init_once(void)
+ {
++   tu_rb_poke_init(getenv("TU_RB_POKE"));
+    tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
+ 
+    if (TU_DEBUG(STARTUP))
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -88,6 +88,8 @@
+    TU_DEBUG_A2D_REGS                 = BITFIELD64_BIT(48),
+    TU_DEBUG_A2D_JUNK                 = BITFIELD64_BIT(49),
+    TU_DEBUG_CLEAR_SYNC               = BITFIELD64_BIT(50),
++   TU_DEBUG_NO_CR_CNTL               = BITFIELD64_BIT(51),
++   TU_DEBUG_RBNOTE                   = BITFIELD64_BIT(52),
+ };
+ 
+ /* TU_DEBUG=rpnote: what tu_note() tells apart, each with its own number of
+@@ -115,6 +117,18 @@
+ 
+ extern struct tu_env tu_env;
+ 
++/* TU_RB_POKE=8816:0,88f0:1 (hex), for gpu-hello: written before every bin,
++ * after what the driver writes itself. Only registers of the list in
++ * tu_util.cc are taken.
++ */
++#define TU_RB_POKES 6
++struct tu_rb_poke {
++   uint16_t reg;
++   uint32_t value;
++};
++extern struct tu_rb_poke tu_rb_poke[TU_RB_POKES];
++extern unsigned tu_rb_poke_count;
++
+ /*
+  * Note: tu_env_init() must be called before using the TU_DEBUG* macro.
+  */
