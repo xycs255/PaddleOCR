@@ -90,30 +90,45 @@ final class GpuCheck {
     return "";
   }
 
-  /** 是谁引起的（只有「字形图五分钟」查）。proof=flip：故意写坏的值每一帧都坏，写好的值不坏 */
+  /** Turnip 从来不写的那几个（turnip/README.md）。别的寄存器它自己会写，不能说成「没写」 */
+  private static final String UNWRITTEN = "8815|8816|88e[89a]|88f0";
+
+  /** 是谁引起的（只有「字形图五分钟」查）。「能弄坏」和「平时就是它弄坏的」分开说：后一句要平时坏的那几帧自己读到了会坏的值 */
   private static String cause(Part p) {
     String c = texel(p, "cause");
     if (c.equals("cr_cntl")) {
       return (value(p, "tiles.flip", "info").matches("zero|one") ? "原因查出来了：" : "多半是因为：") + "驱动有个寄存器（0x8816）一直没写，里面留着别的程序的值，GPU 就会漏掉一些地方不写";
     }
-    if (c.startsWith("reg:")) return "多半是因为：驱动有个寄存器（0x" + c.substring(4) + "）没写，里面留着别的程序的值";
+    if (c.startsWith("can_break:")) return "故意往一个寄存器（0x" + c.substring(10) + "）里写坏的值，画面会照那个样子坏；平时画坏是不是因为它，这次没看到";
+    if (c.startsWith("reg:")) {
+      String r = c.substring(4);
+      return r.matches(UNWRITTEN) ? "多半是因为：驱动有个寄存器（0x" + r + "）没写，里面留着别的程序的值" : "画坏的时候有个寄存器（0x" + r + "）和平时不一样，它是驱动自己写的，为什么会变还没查清";
+    }
     if (c.equals("unread")) return "坏的和好的读到的寄存器都一样，不是这些寄存器引起的，原因还没查清";
     if (c.equals("other")) return "坏的样子和「没画到的地方漏了没写」不是一回事，原因还没查清";
     if (c.equals("mixed")) return "几样证据对不上，原因还没查清";
+    if (c.equals("once")) return "只抓到一次，看不出是哪个寄存器，再做一遍";
+    if (c.equals("not_caught")) return "坏的那几帧正好没有记寄存器，再做一遍";
     return c.equals("unknown") ? "寄存器读不到，原因还没查清" : "";
   }
 
-  /** 这一版驱动的改法有没有用（只有「字形图五分钟」查） */
+  /** 这一版驱动的改法有没有用（只有「字形图五分钟」查）。写 crcntl 的，gpu-hello 已经要求画够了 */
   private static String cure(Part p) {
     String f = texel(p, "fix");
     if (texel(p, "cause").isEmpty() || !texel(p, "again").isEmpty()) return "";
-    if (f.equals("crcntl")) return "这一版的驱动已经改了，改过的没画坏" + (texel(p, "proof").equals("frames") ? "，画的也够多了" : "");
-    return f.equals("none") ? "这一版驱动的改法没用，改过的还是坏" : f.equals("untested") ? "这一版驱动的改法画得还不够多，说不准有没有用" : "";
+    if (f.equals("crcntl")) return "这一版的驱动已经改了，改过的没画坏，画的也够多了";
+    return f.equals("none") ? "这一版驱动的改法没用，改过的还是坏" : f.equals("untested") ? "这一版驱动的改法有没有用，这次说不准" : "";
+  }
+
+  /** 逐个写别的寄存器以后没能写回去 */
+  private static boolean left(Part p) {
+    return value(p, "tiles.back", "info").equals("failed");
   }
 
   private static String why(Part p) {
     String c = cause(p), f = cure(p);
-    return (c.isEmpty() ? "" : "。" + c) + (f.isEmpty() ? "" : "。" + f);
+    return (c.isEmpty() ? "" : "。" + c) + (f.isEmpty() ? "" : "。" + f)
+        + (value(p, "tiles.mix.sysmem", "reason").equals("too_short") ? "。不分块的只画了一小会，没坏也说明不了什么" : "");
   }
 
   private static String texel(Part p, String key) {
@@ -367,9 +382,30 @@ final class GpuCheck {
       return l.isEmpty() ? "" : "。" + String.join("，", l);
     }
 
-    /** 手机上自己跑就坏的，和虚拟机没关系：先说清楚 */
+    /**
+     * 手机上自己跑就坏的，和虚拟机没关系：先说清楚。底稿变了、没查出来的不说，那不一定是驱动；
+     * 虚拟机里坏的要是和手机上不是一种，只能说手机上那种
+     */
     private String blame() {
-      return texel(parts[PHONE], "info").equals("corrupt") ? "手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。" : "";
+      Part a = parts[PHONE], b = parts[VM];
+      String s = say(a);
+      if (!texel(a, "info").equals("corrupt") || s.matches("ref|unsure")) return "";
+      if (!texel(b, "info").equals("corrupt") || s.equals(say(b)) && covered("sysmem") && covered("mix.fix")) return "手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。";
+      return "手机上不开虚拟机也画坏了，那是驱动的问题；虚拟机里坏的不一样，要分开查。";
+    }
+
+    private static String say(Part p) {
+      return texel(p, "say").replaceAll(":.*", "");
+    }
+
+    /** 虚拟机里坏的格里有这一种的，手机上也有 */
+    private boolean covered(String cell) {
+      return !texel(parts[VM], "bad").contains(cell) || texel(parts[PHONE], "bad").contains(cell);
+    }
+
+    /** 手机上试寄存器时写过的值没写回去：手机要重启，接着跑的虚拟机那一步也不准 */
+    private String leftover() {
+      return left(parts[PHONE]) ? "。试寄存器时写过的值没能写回去：请重启一次手机，虚拟机里的那一步这次不算数" : "";
     }
 
     /** 有一边的字形图、离屏层画坏了 */
@@ -395,7 +431,7 @@ final class GpuCheck {
       if (end.equals(CohostCheck.Report.CANCEL)) return "中途取消了，没做完";
       if (end.equals(CohostCheck.Report.KILLED)) return "中途 App 没了，没做完";
       if (glyph) return blame() + (passed() ? "手机上画了三分多钟，虚拟机里画了一分多钟，字和透明层都没画错。只能说这次没碰到，不等于不会花" + early() + why(parts[PHONE])
-          : NAME[PHONE] + texels(parts[PHONE]) + "；" + NAME[VM] + texels(parts[VM]));
+          : NAME[PHONE] + texels(parts[PHONE]) + "；" + NAME[VM] + texels(parts[VM])) + leftover();
       boolean p = parts[PHONE].state == OK, v = parts[VM].state == OK;
       if (p && v && troubled()) {
         List<String> l = new ArrayList<>();
@@ -459,7 +495,7 @@ final class GpuCheck {
     private static final int LAST_RANK = 6;
 
     /**
-     * 先后：0 没过的、内核的总数、分块渲染和字形图的结论，查寄存器的那几行；1 原样再跑的、有用的修法、头两次坏了当场查的；2 画错的格；3 没用的修法、后面几次坏了当场查的；4 内核一行行列的计数；
+     * 先后：0 没过的、内核的总数、分块渲染和字形图的结论，查寄存器的那几行，改过的那格；1 原样再跑的、有用的修法、头两次坏了当场查的；2 画错的格；3 没用的修法、后面几次坏了当场查的；4 内核一行行列的计数；
      * 5 通过的；6 没轮到的格（结论里有名单）。计数有二十几行，两千多字，放在格子前面就一格也留不下
      */
     private static int rank(String s) {
@@ -467,12 +503,12 @@ final class GpuCheck {
       Matcher m = STEP.matcher(s);
       if (!m.find() || m.group(2).equals("tiles.matrix") || m.group(2).equals(TEXELS)) return 0;
       boolean pass = m.group(3).equals("PASS");
-      if (m.group(2).matches("tiles\\.(regs|flip|leave)")) return 0;
+      if (m.group(2).matches("tiles\\.(regs|flip|leave|back|mix\\.fix)")) return 0;
       if (!cell(m.group(2))) return pass ? 5 : 0;
       Matcher h = HIT.matcher(m.group(2));
       if (h.find()) return num(h.group(1)) <= 2 ? 1 : 3;
       if (s.contains(" info=skip ")) return 6;
-      if (m.group(2).equals("tiles.again") || m.group(2).equals("tiles.retry.again") || m.group(2).equals("tiles.mix.fix")) return 1;
+      if (m.group(2).equals("tiles.again") || m.group(2).equals("tiles.retry.again")) return 1;
       if (m.group(2).startsWith("tiles.fix.") || m.group(2).startsWith("tiles.retry.")) return pass ? 1 : 3;
       return pass ? 5 : 2;
     }

@@ -308,10 +308,14 @@ public class GpuPassTest {
         "GPU tiles.flip SKIP info=zero zero=90/90 one=0/90 odd=0/0 read=ok ms=8000", "GPU tiles.leave SKIP info=skip reason=x", "GPU tiles.mix.fix PASS info=clean bins=1x2 frames=6000 ms=70000 runs=6 need=3000",
         "GPU tiles.probe.88e8 PASS info=clean frames=90 poke=88e8:1 skip=0/90", "GPU tiles.regs SKIP read=ok cr=1:0/2000,0:5/5 cmp=4 diff=8816:0>1:4", null, "GPU done pass=1 fail=0 skip=1"};
     String[][] want = {
-        {"SKIP info=corrupt say=skip:3 cause=cr_cntl bad=glyph.raw/mix.raw fix=crcntl proof=flip", "画坏了：字形图（没改过的）、轮着画（没改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面。原因查出来了：驱动有个寄存器（0x8816）一直没写，里面留着别的程序的值，GPU 就会漏掉一些地方不写。这一版的驱动已经改了，改过的没画坏"},
+        {"SKIP info=corrupt say=skip:3 cause=cr_cntl bad=glyph.raw/mix.raw fix=crcntl proof=flip", "画坏了：字形图（没改过的）、轮着画（没改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面。原因查出来了：驱动有个寄存器（0x8816）一直没写，里面留着别的程序的值，GPU 就会漏掉一些地方不写。这一版的驱动已经改了，改过的没画坏，画的也够多了"},
         {"SKIP info=corrupt say=skip:3 cause=unread bad=glyph.raw/mix.fix fix=none", "画坏了：字形图（没改过的）、轮着画（改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面。坏的和好的读到的寄存器都一样，不是这些寄存器引起的，原因还没查清。这一版驱动的改法没用，改过的还是坏"},
-        {"SKIP info=corrupt cause=reg:88f0 bad=mix.busy fix=untested", "画坏了：轮着画（没改过的，旁边也在画）。多半是因为：驱动有个寄存器（0x88f0）没写，里面留着别的程序的值。这一版驱动的改法画得还不够多，说不准有没有用"},
-        {"SKIP info=corrupt cause=mixed bad=mix.raw fix=crcntl proof=frames", "画坏了：轮着画（没改过的）。几样证据对不上，原因还没查清。这一版的驱动已经改了，改过的没画坏，画的也够多了"},
+        {"SKIP info=corrupt cause=reg:88f0 bad=mix.busy fix=untested", "画坏了：轮着画（没改过的，旁边也在画）。多半是因为：驱动有个寄存器（0x88f0）没写，里面留着别的程序的值。这一版驱动的改法有没有用，这次说不准"},
+        {"SKIP info=corrupt cause=reg:88d0 bad=mix.raw fix=untested", "画坏了：轮着画（没改过的）。画坏的时候有个寄存器（0x88d0）和平时不一样，它是驱动自己写的，为什么会变还没查清。这一版驱动的改法有没有用，这次说不准"},
+        {"SKIP info=corrupt cause=can_break:8816 bad=mix.raw fix=crcntl proof=frames", "画坏了：轮着画（没改过的）。故意往一个寄存器（0x8816）里写坏的值，画面会照那个样子坏；平时画坏是不是因为它，这次没看到。这一版的驱动已经改了，改过的没画坏，画的也够多了"},
+        {"SKIP info=corrupt cause=once bad=mix.raw fix=untested", "画坏了：轮着画（没改过的）。只抓到一次，看不出是哪个寄存器，再做一遍。这一版驱动的改法有没有用，这次说不准"},
+        {"SKIP info=corrupt cause=not_caught bad=mix.raw fix=untested", "画坏了：轮着画（没改过的）。坏的那几帧正好没有记寄存器，再做一遍。这一版驱动的改法有没有用，这次说不准"},
+        {"SKIP info=corrupt cause=mixed bad=mix.raw fix=untested", "画坏了：轮着画（没改过的）。几样证据对不上，原因还没查清。这一版驱动的改法有没有用，这次说不准"},
         {"SKIP info=corrupt cause=other bad=mix.raw again=corrupt fix=crcntl/sync", "画坏了：轮着画（没改过的），换成 改过的写法、flushall,syncdraw 重跑没坏。坏的样子和「没画到的地方漏了没写」不是一回事，原因还没查清"}};
     for (String[] w : want) {
       rows[10] = "GPU tiles.texels " + w[0];
@@ -324,12 +328,40 @@ public class GpuPassTest {
     }
     // 只有虚拟机里坏：不许说是驱动
     assertTrue(glyphs(TEX_OK, inVm(rows)).summary().startsWith("手机上没画错；虚拟机里画坏了"));
-    // 一次也没自己坏，可是故意写就坏：算过，原因照说
-    rows[10] = "GPU tiles.texels PASS info=clean ok=6/6 ms=1 cause=cr_cntl fix=crcntl proof=flip";
+    // 一次也没自己坏，可是故意写就坏：算过；只能说它能弄坏，不许说原因查出来了
+    rows[10] = "GPU tiles.texels PASS info=clean ok=6/6 ms=1 cause=can_break:8816";
     GpuCheck.Report r = glyphs(rows, inVm(TEX_OK));
-    assertTrue(r.summary(), r.passed() && r.summary().contains("都没画错") && r.summary().contains("。原因查出来了：") && r.summary().endsWith("改过的没画坏"));
+    assertTrue(r.summary(), r.passed() && r.summary().contains("都没画错") && !r.summary().contains("原因查出来了") && r.summary().endsWith("平时画坏是不是因为它，这次没看到"));
     rows[10] = "GPU tiles.texels PASS info=clean ok=6/6 ms=1 cause=none";
     assertTrue(glyphs(rows, inVm(TEX_OK)).summary().endsWith("不等于不会花"));
+  }
+
+  /** 手机上也坏，不等于虚拟机里坏的就是同一回事；底稿变了、没查出来的，不许说是驱动 */
+  @Test public void glyphBlamesTheDriverOnlyWhenItMay() {
+    String same = "手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。", split = "手机上不开虚拟机也画坏了，那是驱动的问题；虚拟机里坏的不一样，要分开查。";
+    String[][] want = {
+        {"say=skip:3 bad=glyph.raw/mix.raw", "say=skip:1 bad=layer.raw", same}, {"say=skip:3 bad=glyph.raw", "say=wrote:3 bad=layer.raw", split},
+        {"say=skip:3 bad=glyph.raw", "say=skip:3 bad=glyph.raw/mix.sysmem", split}, {"say=skip:3 bad=glyph.raw", "say=skip:3 bad=glyph.raw/mix.fix", split},
+        {"say=skip:3 bad=mix.fix/mix.sysmem", "say=skip:3 bad=mix.fix/mix.sysmem", same}, {"say=skip:3 bad=glyph.raw", "say=ref:1 bad=glyph.raw", split},
+        {"say=ref:3 bad=glyph.raw", "say=ref:3 bad=glyph.raw", ""}, {"say=unsure:1 bad=glyph.raw", "say=skip:3 bad=glyph.raw", ""}};
+    for (String[] w : want) {
+      String[][] t = new String[2][];
+      for (int i = 0; i < 2; i++) t[i] = new String[] {"GPU load PASS", "GPU tiles.texels SKIP info=corrupt ok=3/6 ms=1 cause=unread " + w[i] + " fix=untested", "GPU done pass=1 fail=0 skip=1"};
+      String s = glyphs(t[0], inVm(t[1])).summary();
+      assertTrue(w[0] + "\n" + w[1] + "\n" + s, s.startsWith(w[2] + "手机上画坏了：") && (!w[2].isEmpty() || !s.contains("是驱动")));
+    }
+  }
+
+  /** 试别的寄存器以后没写回去的要说；不分块的画得太短，不许当成测过了 */
+  @Test public void glyphSaysWhatItLeftBehind() {
+    String[] rows = {"GPU load PASS", "GPU tiles.mix.sysmem PASS info=clean frames=90 ms=16000 runs=4 need=700 need_ms=60000 reason=too_short", "GPU tiles.back SKIP info=failed read=none poke=88f0:0", "GPU tiles.texels PASS info=clean ok=6/6 ms=1 cause=none",
+        "GPU done pass=1 fail=0 skip=1"};
+    GpuCheck.Report r = glyphs(rows, inVm(TEX_OK));
+    assertTrue(r.summary(), r.passed() && r.summary().contains("不分块的只画了一小会，没坏也说明不了什么") && r.summary().contains("请重启一次手机，虚拟机里的那一步这次不算数"));
+    assertTrue(r.full(), r.section(GpuCheck.MIN_BUDGET).contains("tiles.back "));
+    rows[2] = "GPU tiles.back PASS info=ok read=ok poke=88f0:0";
+    rows[3] = "GPU tiles.texels SKIP info=corrupt ok=5/6 ms=1 cause=unread bad=mix.raw fix=untested";
+    assertFalse(glyphs(rows, inVm(TEX_OK)).summary().contains("重启"));
   }
 
   /** 手机的 GPU 出错计数：前后各读一遍；读不到就写原因 */
