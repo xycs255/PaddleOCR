@@ -571,6 +571,31 @@ public class GpuEngineTest {
     assertTrue(d, d.contains("\n字形图五分钟 ") && d.contains("\nGPU 直通测试 "));
   }
 
+  /** 「分块快不快」：只在手机上跑，没下载系统、没关子进程限制也能做；不开虚拟机，另存一份 */
+  @Test public void theSpeedMinute() throws Exception {
+    HostFacts.setReaderForTest(k -> "true");
+    kernelIs("exit 1", "exit 1");
+    e.setGpuMode(c, GpuPass.STD);
+    assertNotNull(e.cannotGpuCheck(c));
+    assertNull(e.cannotGpuSpeed());
+    int was = boots().length;
+    assertTrue(e.gpuCheckRun(c, GpuCheck.SPEED));
+    assertTrue(e.gpuCheckKind == GpuCheck.SPEED && !e.gpuCheckGlyph);
+    assertEquals("分块快不快，等它做完", e.cannotStart(c));
+    assertTrue(e.cannotGpuSpeed(), e.cannotGpuSpeed().endsWith("等它做完"));
+    idle();
+    assertEquals("没开虚拟机", was, boots().length);
+    assertNull(VmEngine.gpuCheckReport(c));
+    assertNull(VmEngine.gpuCheckReport(c, true));
+    GpuCheck.Report r = VmEngine.gpuCheckReport(c, GpuCheck.SPEED);
+    assertEquals(CohostCheck.Report.DONE, r.end);
+    int[] hi = VmStore.hostInfo();
+    String phone = new String(Files.readAllBytes(new File(c.logs(), "gpuspeed-phone.log").toPath()), StandardCharsets.UTF_8);
+    assertTrue(phone, phone.contains("libvulkan_vm.so --speed-only --size " + hi[0] + "x" + hi[1] + " --speed-ms 60000"));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==GPU 直通==") && d.contains("\n分块快不快 "));
+  }
+
   @Test public void theCheckNeedsTheVmOffAndTheFiles() throws Exception {
     HostFacts.setReaderForTest(k -> "false");
     kernelIs("exec sleep 20", VM_OK);
@@ -578,6 +603,8 @@ public class GpuEngineTest {
     for (int i = 0; i < 1000 && !e.running(); i++) Thread.sleep(10);
     assertNotNull(e.cannotGpuCheck(c));
     assertFalse(e.gpuCheckRun(c));
+    assertTrue(e.cannotGpuSpeed(), e.cannotGpuSpeed().contains("关掉再测"));
+    assertFalse(e.gpuCheckRun(c, GpuCheck.SPEED));
     e.forceStop();
     idle();
     assertNull(e.cannotGpuCheck(c));

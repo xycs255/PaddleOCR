@@ -932,6 +932,44 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 			pause();
 	return NEXT(WaitForFences)(d, n, f, all, t);
 }
+/* ---- 分块快不快（speed.h）----
+   GH_SPEED = 三样各要几微秒，「分块:不分块,…」，照 speed.h 的次序：时间戳里读出来的就是这么多（每帧再晃百分之二）；没写就是真的软件渲染那么久。
+   GH_SWING = 百分之几：分块的那个进程一轮慢这么多、一轮快这么多；GH_HEAT = 百分之几：两边每轮都比上一轮多慢这么多。
+   GH_FAKE 里：speednots = 没有时间戳；speedhang、speedcrash = 分块的画到第 200 帧卡死、崩溃；speedlost = 同上，丢了设备 */
+static void VKAPI_CALL f_GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties *q)
+{
+	NEXT_I(GetPhysicalDeviceQueueFamilyProperties)(p, n, q);
+	for (uint32_t i = 0; q && i < *n && fault("speednots"); i++)
+		q[i].timestampValidBits = 0;
+}
+static VkResult VKAPI_CALL f_GetQueryPoolResults(VkDevice d, VkQueryPool q, uint32_t first, uint32_t n, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags f)
+{
+	static int last = -1, visit[3];
+	static unsigned count;
+	const VkResult r = NEXT(GetQueryPoolResults)(d, q, first, n, size, data, stride, f);
+	const char *e = getenv("GH_SPEED"), *swing = getenv("GH_SWING"), *heat = getenv("GH_HEAT");
+	const int scene = (int)(first / 12);
+	uint64_t *t = data;
+	double us[2] = { 0, 0 };
+	if (++count == 200 && tu("gmem")) {
+		if (fault("speedhang"))
+			for (;;)
+				pause();
+		if (fault("speedcrash"))
+			*(volatile int *)(uintptr_t)16 = 1;
+		if (fault("speedlost"))
+			return VK_ERROR_DEVICE_LOST;
+	}
+	for (int k = 0; e && k < scene; k++)
+		e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL;
+	if (!e || n != 2 || sscanf(e, "%lf:%lf", &us[0], &us[1]) != 2)
+		return r;
+	if (scene != last)
+		visit[last = scene]++;
+	us[0] *= 1 + (swing ? atoi(swing) : 0) * (visit[scene] % 2 ? 0.01 : -0.01);
+	t[1] = t[0] + (uint64_t)(us[!gmem()] * (1 + (heat ? atoi(heat) : 0) * 0.01 * (visit[scene] - 1)) * (1 + (double)(count % 5) * 0.005) * 1000);
+	return r;
+}
 static void VKAPI_CALL f_CmdClearColorImage(VkCommandBuffer c, VkImage i, VkImageLayout l, const VkClearColorValue *v, uint32_t n, const VkImageSubresourceRange *r)
 {
 	VkClearColorValue x = *v;
@@ -975,6 +1013,7 @@ static PFN_vkVoidFunction hook(const char *n)
 	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
 	H(CreateImageView) H(CreateFramebuffer) H(CreateRenderPass) H(CmdBeginRenderPass) H(CmdClearAttachments) H(BindBufferMemory) H(CmdCopyImageToBuffer)
 	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass) H(CmdWriteBufferMarkerAMD) H(DeviceWaitIdle) H(InvalidateMappedMemoryRanges) H(BeginCommandBuffer)
+	H(GetPhysicalDeviceQueueFamilyProperties) H(GetQueryPoolResults)
 #undef H
 	return NULL;
 }
@@ -1030,6 +1069,16 @@ int open(const char *path, int flags, ...)
 		if (fault("novmbuf"))
 			return errno = ENOENT, -1;
 		return vm_fd = memfd_create("vmbuf", MFD_CLOEXEC);
+	}
+	/* 显卡频率：GH_MHZ=分块:不分块。没写就跟手机上的 App 一样，不给读 */
+	if (!strncmp(path, "/sys/class/kgsl/", 16)) {
+		const char *e = getenv("GH_MHZ");
+		char b[32];
+		int fd, hz[2];
+		if (!e || strcmp(path + 16, "kgsl-3d0/clock_mhz") || sscanf(e, "%d:%d", &hz[0], &hz[1]) != 2)
+			return errno = EACCES, -1;
+		fd = memfd_create("mhz", MFD_CLOEXEC);
+		return write(fd, b, (size_t)snprintf(b, sizeof(b), "%d\n", hz[!gmem()])) > 0 ? fd : -1;
 	}
 	return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
 }

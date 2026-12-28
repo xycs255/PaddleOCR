@@ -144,6 +144,8 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 `tiles.texels`（`gpu-hello/texels.h`，v173）：对照表不画字，这一步画字形图和离屏的透明层，见 `gpu/turnip/README.md` 的「字形图和离屏层」。同样只报情况；默认 2 秒（`--glyph-ms`），对照表用剩的不到 2 秒就少画些，两样合起来不超过 4.5 秒。`--glyph-only` 只跑它，App 的「字形图五分钟」用这个（手机 200 秒，虚拟机 100 秒），虚拟机里由内核参数 `vm.gpu.glyph=毫秒` 打开。这样跑时（v175）查的是分块写回为什么漏掉没画到的小块：抄寄存器比对、故意写坏再写好、写完退出看下一个进程（补丁 0016 的 `nocrcntl`、`rbnote`、`TU_RB_POKE`），没在手机上跑过。坏了当场查的 `tiles.hitN` 几行也在那一节。
 
+`--speed-only`（`gpu-hello/speed.h`，v176）：别的都不做，只量分块和不分块各要多久，App 的「分块快不快」用这个，只在手机上跑。见 `gpu/turnip/README.md` 的「分块和不分块谁快」。
+
 查「GPU 出错被吞」的两处（v174，内核补丁 0201、0202，没在手机上跑过）：`/proc/kgslpt` 的 `kgslpt: hostfaults looks=N faults=N no=N` 是向手机问过几次、一共报了几次错、手机不答时的错误号；`fence` 行末尾的 `broken=N` 是坏掉的手机文件描述符有几个（以前当成已经画完）。这个计数包不包括普通缺页没核对过，**没涨不等于没出错**。
 
 `tiles.matrix`（`gpu-hello/matrix.h`）：`tiles.gmem` 重现不了真界面上的错位，所以再用 `TU_DEBUG=gmem,rplog` 画一张对照表，每格只比 `base`（1080×2376 线性图，清屏、画满、写回）多一样东西。同样只报情况，不算失败。总共不超过 4.5 秒（`--matrix-ms`）；一格卡死或崩溃，杀掉它的进程，从下一格接着来，三次以后不再试。

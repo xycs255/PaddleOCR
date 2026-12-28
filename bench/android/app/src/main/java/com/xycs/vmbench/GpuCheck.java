@@ -24,11 +24,15 @@ import java.util.regex.Pattern;
  * <p>「字形图五分钟」走同样的两步，只是 gpu-hello 不测别的，把字形图和离屏层（texels.h）在手机上画三分多钟、虚拟机里画一分多钟：花字是偶尔才出的，
  * 平时那两秒多半碰不上。v174 上手机自己跑也坏过，所以时间多半给手机。除了当场查坏成什么样，还查是不是驱动没写的一个寄存器引起的（v175，见 texels.h 的 tx_plan）：
  * 「原样」的几格特意关掉这一版驱动的改法，它们坏了不等于现在的驱动会坏，要和「改过的」那格对着看。
+ * 「分块快不快」只在手机上量，不开虚拟机：见 {@link GpuSpeed}。
  * 结果单独存一份。全对也只能说这次没碰到。这里只有流程、读输出、判定和存盘，不依赖 Android；单测里换成假的 {@link Host}。
  */
 final class GpuCheck {
   static final String TITLE = "GPU 直通测试", FILE = "gpucheck.txt";
   static final String GLYPH_TITLE = "字形图五分钟", GLYPH_FILE = "gpuglyph.txt";
+  /** 做的是哪一种：平常的、「字形图五分钟」、「分块快不快」 */
+  static final int STD = 0, GLYPH = 1, SPEED = 2;
+  private static final String[] KINDS = {"", "glyph", "speed"};
   /** 「字形图五分钟」手机上、虚拟机里各画多久 */
   static final int[] GLYPH_MS = {200_000, 100_000};
   /** 没过时接下来怎么办：提示、通知、结果页、打开直通的确认框里都用它 */
@@ -63,7 +67,7 @@ final class GpuCheck {
 
   /** 分块渲染对照表、字形图里的一格（gpu-hello 的 matrix.h、texels.h） */
   private static boolean cell(String step) {
-    return step.startsWith("tiles.") && !step.equals("tiles.gmem") && !step.equals("tiles.matrix") && !step.equals(TEXELS);
+    return step.startsWith("speed.") || step.startsWith("tiles.") && !step.equals("tiles.gmem") && !step.equals("tiles.matrix") && !step.equals(TEXELS);
   }
 
   /** 字形图和离屏层的结论那一行 */
@@ -80,7 +84,7 @@ final class GpuCheck {
   private static final Pattern HIT = Pattern.compile("^tiles\\.hit(\\d)");
 
   /** 某一格那一行里的一项；没有那一行、没有这一项都是空串 */
-  private static String value(Part p, String step, String key) {
+  static String value(Part p, String step, String key) {
     for (String l : p.lines) {
       Matcher m = STEP.matcher(l);
       if (!m.find() || !m.group(2).equals(step) || m.group(4) == null) continue;
@@ -213,6 +217,7 @@ final class GpuCheck {
     private final int part;
     /** 是「字形图五分钟」：画坏了、没测全就是这一步没过。平常那项里只报情况 */
     private final boolean glyph;
+    private final int kind;
     private final Part r = new Part();
     private final Prog gpu = new Prog(), g2 = new Prog();
     private final List<String> last = new ArrayList<>();
@@ -221,12 +226,17 @@ final class GpuCheck {
     private int dropped;
 
     Judge(int part) {
-      this(part, false);
+      this(part, STD);
     }
 
     Judge(int part, boolean glyph) {
+      this(part, glyph ? GLYPH : STD);
+    }
+
+    Judge(int part, int kind) {
       this.part = part;
-      this.glyph = glyph;
+      this.kind = kind;
+      this.glyph = kind == GLYPH;
     }
 
     synchronized void line(String raw) {
@@ -291,7 +301,8 @@ final class GpuCheck {
       if (notRun != null) w.add(notRun);
       else {
         String p = gpu.problem("gpu-hello ");
-        if (p != null) w.add(p);
+        String s = kind == SPEED ? GpuSpeed.trouble(r) : null;
+        if (s != null || p != null) w.add(s != null ? s : p);
       }
       if (end == CohostCheck.LATE) {
         r.state = TIMEOUT;
@@ -303,7 +314,7 @@ final class GpuCheck {
         if (glyph && (trouble(r) || w.isEmpty() && !texel(r, "info").equals("clean"))) w.add(0, texels(r));
         r.state = w.isEmpty() ? OK : FAIL;
       }
-      r.why = w.isEmpty() ? "通过 " + (gpu.pass + g2.pass) + " 项" + (gpu.skip + g2.skip > 0 ? "，跳过 " + (gpu.skip + g2.skip) + " 项" : "") : String.join("；", w);
+      r.why = w.isEmpty() && kind == SPEED ? "量完了" : w.isEmpty() ? "通过 " + (gpu.pass + g2.pass) + " 项" + (gpu.skip + g2.skip > 0 ? "，跳过 " + (gpu.skip + g2.skip) + " 项" : "") : String.join("；", w);
       if (dropped > 0) r.lines.add("（还有 " + dropped + " 行略）");
       if (r.state != OK) tail();
       return r;
@@ -354,20 +365,31 @@ final class GpuCheck {
     boolean old;
     /** 是「字形图五分钟」 */
     final boolean glyph;
+    final int kind;
 
     Report(long time, String app, String vm) {
-      this(time, app, vm, false);
+      this(time, app, vm, STD);
     }
 
     Report(long time, String app, String vm, boolean glyph) {
+      this(time, app, vm, glyph ? GLYPH : STD);
+    }
+
+    Report(long time, String app, String vm, int kind) {
       this.time = time;
       this.app = app;
       this.vm = vm;
-      this.glyph = glyph;
+      this.kind = kind;
+      this.glyph = kind == GLYPH;
     }
 
     String title() {
-      return glyph ? GLYPH_TITLE : TITLE;
+      return kind == SPEED ? GpuSpeed.TITLE : glyph ? GLYPH_TITLE : TITLE;
+    }
+
+    /** 做几步：「分块快不快」只在手机上做 */
+    int steps() {
+      return kind == SPEED ? 1 : parts.length;
     }
 
     /** 有一边的字形图、离屏层画坏了、卡死、崩溃 */
@@ -414,7 +436,7 @@ final class GpuCheck {
     }
 
     boolean passed() {
-      return end.equals(CohostCheck.Report.DONE) && parts[PHONE].state == OK && parts[VM].state == OK
+      return end.equals(CohostCheck.Report.DONE) && parts[PHONE].state == OK && (steps() == 1 || parts[VM].state == OK)
           && (!glyph || texel(parts[PHONE], "info").equals("clean") && texel(parts[VM], "info").equals("clean"));
     }
 
@@ -430,6 +452,7 @@ final class GpuCheck {
       if (end.equals(CohostCheck.Report.RUN)) return "还在测";
       if (end.equals(CohostCheck.Report.CANCEL)) return "中途取消了，没做完";
       if (end.equals(CohostCheck.Report.KILLED)) return "中途 App 没了，没做完";
+      if (kind == SPEED) return GpuSpeed.summary(parts[PHONE]);
       if (glyph) return blame() + (passed() ? "手机上画了三分多钟，虚拟机里画了一分多钟，字和透明层都没画错。只能说这次没碰到，不等于不会花" + early() + why(parts[PHONE])
           : NAME[PHONE] + texels(parts[PHONE]) + "；" + NAME[VM] + texels(parts[VM])) + leftover();
       boolean p = parts[PHONE].state == OK, v = parts[VM].state == OK;
@@ -453,6 +476,7 @@ final class GpuCheck {
     String advice() {
       if (!glyph && passed() && troubled()) return "点「复制」把结果发给开发者。有空再做一遍「" + GLYPH_TITLE + "」，看得更准";
       if (!bad()) return null;
+      if (kind == SPEED) return "点「复制」把结果发给开发者";
       if (glyph) return "点「复制」把结果发给开发者" + (corrupt() ? "。平时用着也花的话，把「驱动调试选项」清空，还花就先换回兼容图形" : "");
       return DONT + (end.equals(CohostCheck.Report.KILLED) ? "。再测一次，还是这样就" : "；") + "点「复制」把结果发给开发者";
     }
@@ -467,6 +491,11 @@ final class GpuCheck {
       return text(old || !troubled() ? BRIEF : Math.max(MIN_BUDGET, Math.min(2 * MIN_BUDGET, room - (other ? MIN_BUDGET : 0))));
     }
 
+    /** 「分块快不快」：结论和那几行数都放，原样的输出放得下多少算多少 */
+    String speedSection() {
+      return text(MIN_BUDGET);
+    }
+
     /** 「复制 / 分享」的内容：不限字数 */
     String full() {
       return GpuPass.SECTION + "\n" + text(Integer.MAX_VALUE);
@@ -476,10 +505,14 @@ final class GpuCheck {
       StringBuilder b = new StringBuilder(title() + " " + new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new java.util.Date(time)))
           .append("，App ").append(app).append(vm.isEmpty() ? "" : "，" + vm).append("：").append(summary()).append('\n');
       if (old) b.append(CohostCheck.OLD).append('\n');
-      for (int i = 0; i < parts.length; i++)
+      for (int i = 0; i < steps(); i++)
         b.append(NAME[i]).append("：").append(MARK[parts[i].state]).append(parts[i].why.isEmpty() ? "" : "，" + parts[i].why)
             .append(parts[i].ms > 0 ? String.format(Locale.ROOT, "（%.1f 秒）", parts[i].ms / 1000.0) : "").append('\n');
       if (!stats.isEmpty()) b.append("渲染器：").append(stats).append('\n');
+      if (kind == SPEED) {
+        for (String l : GpuSpeed.rows(parts[PHONE])) b.append(l).append('\n');
+        b.append(GpuSpeed.NOTE).append('\n');
+      }
       // 字数不够时从后面丢
       int left = 0;
       for (int rank = glyph ? -1 : 0; rank <= LAST_RANK; rank++) {
@@ -522,7 +555,7 @@ final class GpuCheck {
     }
 
     String toText() {
-      StringBuilder b = new StringBuilder("v1\t" + time + "\t" + one(app) + "\t" + one(vm) + "\t" + end + "\t" + cur + "\t" + one(stats) + (glyph ? "\tglyph" : "") + "\n");
+      StringBuilder b = new StringBuilder("v1\t" + time + "\t" + one(app) + "\t" + one(vm) + "\t" + end + "\t" + cur + "\t" + one(stats) + (kind == STD ? "" : "\t" + KINDS[kind]) + "\n");
       for (Part p : parts) {
         b.append("P\t").append(p.state).append('\t').append(p.ms).append('\t').append(one(p.why)).append('\n');
         for (String l : p.lines) b.append("L\t").append(one(l)).append('\n');
@@ -539,7 +572,7 @@ final class GpuCheck {
         String[] l = text.split("\n");
         String[] h = l[0].split("\t", -1);
         if (!h[0].equals("v1")) return null;
-        Report r = new Report(Long.parseLong(h[1]), h[2], h[3], h.length > 7 && h[7].equals("glyph"));
+        Report r = new Report(Long.parseLong(h[1]), h[2], h[3], h.length > 7 ? Math.max(STD, java.util.Arrays.asList(KINDS).indexOf(h[7])) : STD);
         r.end = h[4];
         r.cur = Integer.parseInt(h[5]);
         r.stats = h[6];
@@ -624,12 +657,12 @@ final class GpuCheck {
     this.h = h;
   }
 
-  /** 两步都跑：手机上没过也照样测虚拟机，两边对着看才知道问题在哪。取消时 end = CANCEL，不抛异常 */
+  /** 两步都跑（「分块快不快」只有一步）：手机上没过也照样测虚拟机，两边对着看才知道问题在哪。取消时 end = CANCEL，不抛异常 */
   Report run(Report rep) {
-    for (int i = PHONE; i <= VM; i++) {
+    for (int i = PHONE; i < rep.steps(); i++) {
       rep.cur = i;
       h.save(rep);
-      Judge j = new Judge(i, rep.glyph);
+      Judge j = new Judge(i, rep.kind);
       try {
         h.progress(i);
         String[] was = counters(h.gpuDir());
@@ -657,7 +690,7 @@ final class GpuCheck {
   /** App 没了、手机重启了：结果里没有正在做的那一步，它的完整日志里有。只看最后一段 */
   static void recover(Report r, File log) {
     if (!r.end.equals(CohostCheck.Report.KILLED) || r.cur < PHONE || r.cur > VM || r.parts[r.cur].state != SKIP || !r.parts[r.cur].lines.isEmpty() || !log.isFile()) return;
-    Judge j = new Judge(r.cur, r.glyph);
+    Judge j = new Judge(r.cur, r.kind);
     try (RandomAccessFile f = new RandomAccessFile(log, "r")) {
       byte[] raw = new byte[(int) Math.min(f.length(), 128 << 10)];
       f.seek(f.length() - raw.length);
