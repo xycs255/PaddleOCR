@@ -224,18 +224,18 @@ static void check_bt(int keep) {
     char want[700], m[600];
     snprintf(want, sizeof want, LE, keep ? "" : "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n");
     CHECK(same("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", want), "蓝牙 LE 那份");
-    const char *rc = cat("/system/etc/init/hw/init.rc"), *svc = strstr(rc, "\nservice vm-btoff /system/bin/sh -c \"");
+    const char *rc = cat("/system/etc/init/hw/init.rc"), *svc = strstr(rc, "\nservice vm-btset /system/bin/sh -c \""), *off = svc ? strstr(svc, "\nservice vm-btoff /system/bin/sh -c \"") : NULL;
     if (!keep) {
         CHECK(same(BT_XML, GONE) && at(mounts, BT_XML, m) == 1, "%s", m);
-        CHECK(!strstr(rc, "vm-btoff") && !strstr(rc, "vm.bt") && !strstr(rc, "bluetooth"), "init.rc 多了东西");
+        CHECK(!strstr(rc, "vm-bt") && !strstr(rc, "vm.bt") && !strstr(rc, "bluetooth"), "init.rc 多了东西");
         return;
     }
     CHECK(same(BT_XML, "<permissions><feature name=\"android.hardware.bluetooth\"/><feature name=\"android.hardware.bluetooth_le\"/></permissions>\n"), "声明");
-    CHECK(svc && !strchr(svc, '$') && strstr(svc, "\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:shell:s0\n\non property:init.svc.zygote=running\n    start vm-btoff\n"), "%s", svc ? svc : rc);
-    if (!svc) return;
-    const char *off = strstr(svc, "no_bluetooth 1"), *zero = strstr(svc, "bluetooth_on 0");
-    CHECK(off && zero && off < zero, "先限制，再写设置项");
-    printf("BTSH %.*s\n", (int)strcspn(svc + 37, "\""), svc + 37);
+#define BT_OPTS "\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:shell:s0\n"
+    CHECK(off && !strchr(svc, '$') && strstr(svc, BT_OPTS "\nservice vm-btoff ") && strstr(off, BT_OPTS "\non property:init.svc.zygote=running\n    start vm-btset\n    start vm-btoff\n"), "%s", svc ? svc : rc);
+    if (!off) return;
+    // 两个各跑各的，谁也不等谁
+    printf("BTSET %.*s\nBTOFF %.*s\n", (int)strcspn(svc + 37, "\""), svc + 37, (int)strcspn(off + 37, "\""), off + 37);
     // 退路：照 init 那样不截断地写进去（有的版本不截断），剩下的要还是一份完整的 XML
     const char *w = strstr(svc, "    write " BT_XML " \"");
     CHECK(w && strstr(svc, "\non property:init.svc.zygote=restarting && property:vm.bt=1\n    setprop vm.bt 2\n    write "), "退路");

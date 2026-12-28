@@ -193,13 +193,18 @@ public final class RomTrial {
     return PKG.matcher(pkg).matches() && !guarded(pkg, "", keep) && !WHOLE_GUARD.matcher(pkg).matches() && !WHOLE_WORD.matcher(pkg.toLowerCase(java.util.Locale.ROOT)).find();
   }
 
+  /** 像不像包名。把停过的放回去只看这个，不看能不能停 */
+  static boolean pkg(String s) {
+    return s.length() <= 150 && PKG.matcher(s).matches();
+  }
+
   /** 这一条能不能做。存着的文件读回来也要过一遍 */
   static boolean allowed(Act a) {
     if (a.kind.equals(Act.PROP)) {
       for (String[] r : ABORTS) if (r[2].equals(a.name) && r[3].equals(a.value)) return RomProps.mayTouch(a.name);
       return false;
     }
-    if (a.whole()) return a.name.length() <= 150 && whole(a.name, Collections.emptyList());
+    if (a.whole()) return pkg(a.name) && whole(a.name, Collections.emptyList());
     if (!a.kind.equals(Act.STOP) || a.name.length() > 300 || a.name.indexOf(' ') < 0) return false;
     return PKG.matcher(a.pkg()).matches() && CLS.matcher(a.cls()).matches() && !guarded(a.pkg(), a.cls(), Collections.emptyList());
   }
@@ -219,6 +224,8 @@ public final class RomTrial {
     public final Set<String> guide = new HashSet<>();
     /** 在虚拟机里问到过桌面、输入法和装了哪些应用。没问到时按 {@link #GUARD_WORD} 猜 */
     public boolean asked;
+    /** 系统是哪一版安卓（API），不知道是 0 */
+    public int sdk;
 
     /** 不能动的：桌面、输入法、开机引导 */
     Set<String> keep() {
@@ -275,7 +282,7 @@ public final class RomTrial {
     if (!b.read()) return 0;  // 什么也看不出来，上次的症状也留着
     mark(b, k);
     synchronized (a) {
-      for (Item i : a.on()) if (!i.fresh) proof(i, b, full);  // 这次开着的时候才停的：日志里那几次崩溃在停它以前
+      for (Item i : a.on()) if (!i.fresh && a.fromStart(i.act)) proof(i, b, full);  // 这次开着的时候才停的：日志里那几次崩溃在停它以前
       int n = 0;
       for (Map.Entry<Act, String> e : picks(b, a.seen, k).entrySet()) {
         if (!a.free(e.getKey())) continue;
@@ -491,7 +498,7 @@ public final class RomTrial {
       }
     } else {
       if (far || b.read()) base = b;
-      for (Item i : adapt.on()) proof(i, b, blind == null);
+      for (Item i : adapt.on()) if (adapt.fromStart(i.act)) proof(i, b, blind == null);
       for (Item i : group) {
         if (b.still(i.act)) adapt.state(i, State.NO, "停了以后还是一样");
         else if (blind != null && !far) adapt.state(i, State.HINT, blind + "，看不出有没有用");
@@ -580,7 +587,7 @@ public final class RomTrial {
     if (b.sysDied > 0) l.add("系统服务重来过 " + b.sysDied + " 次");
     for (Crash c : b.crashes) {
       if (c.machine != null || c.system) continue;
-      if (!core(c.proc, known) && c.n < 3) continue;
+      if (!core(c.proc, known) && c.n < 3 || adapt.justStopped(c.proc)) continue;  // 到桌面以后停好了：那些回是停它以前的
       l.add((c.guide ? "开机引导 " : "") + c.proc + " 崩了 " + c.n + " 次" + (c.guide && c.n > 1 ? "，卡在引导里（在" + SKIP_AT + "跳过）" : ""));
     }
     if (!b.machines().isEmpty()) l.add("虚拟机的缺口：" + b.machines());

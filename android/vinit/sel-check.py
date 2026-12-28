@@ -65,8 +65,8 @@ ALLOW = [
     ("system_server", "hal_fingerprint_service", "service_manager", "find", "指纹服务找 HAL"),
     ("system_server", "hal_fingerprint_default", "binder", "call", "指纹服务问录过没有"),
     ("system_server", "fingerprint_service", "service_manager", "add", "登记指纹服务"),
-    # 标准布局留着蓝牙功能：关着它的 vm-btoff 走控制台的域；声明是盖过的，系统服务要读得到
-    ("init", "shell_exec", "file", "read open getattr map execute", "init 起 vm-btoff、vm-appback"),
+    # 标准布局留着蓝牙功能：关着它的 vm-btoff、vm-btset 走控制台的域；声明是盖过的，系统服务要读得到
+    ("init", "shell_exec", "file", "read open getattr map execute", "init 起 vm-btoff、vm-btset、vm-appback"),
     ("system_server", "vendor_configs_file", "file", "open read getattr map", "盖过的功能声明"),
     ("system_server", "bluetooth_manager_service", "service_manager", "add", "登记蓝牙管理服务"),
 ]

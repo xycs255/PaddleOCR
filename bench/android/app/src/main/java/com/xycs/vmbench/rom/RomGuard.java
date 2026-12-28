@@ -41,6 +41,14 @@ public final class RomGuard {
   public static final String KNOWN = "没有再停";
   /** 停整个包时 pm 不让 */
   public static final String REFUSED = "想停它没停成";
+  /** 手机存不下记录，所以一条命令也没跑 */
+  public static final String UNSAVED = "手机存不进去，没有停";
+  /**
+   * 只在这一版安卓上停整个包：pm uninstall -k 留得住数据目录，密钥不一定。安卓 14 的 services.jar 里，带不带 -k 都把这个包的 uid
+   * 名下的密钥全清掉（clearPackageStateForUserLIF → clearKeystoreData），uid 1000 的包一停，设置、系统服务和别的 uid 1000 程序的密钥一起没了，放不回来。
+   * 安卓 16 的（看的是一加的）带 -k 时在那以前就返回。15、17 的没看过，不算
+   */
+  public static final int APP_SDK = 36;
   /** 崩的是占着桌面位置的开机引导：App 不替用户跳过，告诉他在哪点 */
   static final String GUIDE = "它是开机引导，占着桌面的位置，所以卡在引导里。要进桌面，在" + RomTrial.SKIP_AT + "点一下";
   /** 一次开机最多停几样：比这还多，多半是整台有别的毛病 */
@@ -87,6 +95,17 @@ public final class RomGuard {
     long last = -1;
     /** 等着下回再看一眼才停整个包的：包名 → 上回看时一共崩了几回 */
     final Map<String, Integer> wait = new HashMap<>();
+    /** 这次开机里停好的整个包 → 什么时候（虚拟机的钟） */
+    final Map<String, Long> off = new HashMap<>();
+
+    /** 看到的最后一行是什么时候，还没有是 -1 */
+    public long last() {
+      return last;
+    }
+
+    public void off(String pkg, long at) {
+      off.put(pkg, at);
+    }
 
     public boolean waiting() {
       return !wait.isEmpty();
@@ -196,6 +215,13 @@ public final class RomGuard {
     return most;
   }
 
+  /** 这以后又崩了几回 */
+  private static int since(Log g, String proc, long from) {
+    int n = 0;
+    for (Event e : g.events) if (e.proc.equals(proc) && e.at > from && !e.what.equals("没有响应")) n++;
+    return n;
+  }
+
   private static String times(int n) {
     return WINDOW_MS / 60_000 + " 分钟里崩了 " + n + " 回";
   }
@@ -229,7 +255,7 @@ public final class RomGuard {
 
   /**
    * 该整个停掉的：一起来就崩、停不下来的常驻系统程序。每一条都要满足，少一条就还是只提示：
-   * 标准布局的厂商系统（一加的不做）；问到过桌面、输入法、哪些是用户装的；是系统自己带的、常驻的或者 uid 1000 的主进程；
+   * 标准布局的厂商系统（一加的不做），安卓版本是 {@link #APP_SDK}；日志从开机收起（中间丢过的，说不了它有没有好好跑过）；问到过桌面、输入法、哪些是用户装的；是系统自己带的、常驻的或者 uid 1000 的主进程；
    * 看不出是哪个组件，也没有碰过它；崩得够快、每回都活不长（{@link #FAST}）；不在 {@link RomTrial#whole} 挡着的里面；
    * 不是虚拟机的缺口、不是被别的程序连累的；隔一眼（十秒）再看，还在崩。
    */
@@ -237,7 +263,7 @@ public final class RomGuard {
     Map<Act, String> l = new LinkedHashMap<>();
     Map<String, Integer> was = new HashMap<>(g.wait);
     g.wait.clear();
-    if (!k.asked || !k.plan.startsWith("vmrom 1\nlayout standard\n") || g.starts.size() > 1) return l;
+    if (!k.asked || k.sdk != APP_SDK || !k.plan.startsWith("vmrom 1\nlayout standard\n") || g.starts.size() != 1) return l;
     String sys = server(head.get());
     if (sys.isEmpty()) return l;
     Set<String> procs = new LinkedHashSet<>();
@@ -321,7 +347,14 @@ public final class RomGuard {
       int n = loops(g, p);
       if (n < TIMES || g.wait.containsKey(p)) continue;
       RomAdapt.Item w = a == null ? null : a.find(Act.app(p));
-      if (w != null && w.state == RomAdapt.State.ON) continue;
+      String still = null;
+      if (w != null && w.state == RomAdapt.State.ON) {
+        // 停好了，崩的那些回是停它以前的，不用说；别的照实说
+        Long off = g.off.get(p);
+        if (off == null && a.waits(w.act)) still = "想停它，还没停成，下次到桌面再试";
+        else if (off != null && since(g, p, off + SETTLE_MS) >= TIMES) still = "停过它了，它还在崩";
+        else continue;
+      }
       String why = null;
       Crash best = null;
       for (Crash c : b.crashes) if (c.proc.equals(p) && (best == null || c.n > best.n)) best = c;
@@ -337,7 +370,9 @@ public final class RomGuard {
         why = i.state == RomAdapt.State.OFF ? "你放回去的，" + KNOWN : "停过它更糟，" + KNOWN;
       }
       if (w != null && w.state == RomAdapt.State.OFF) why = "你放回去的，" + KNOWN;
-      else if (w != null && w.state == RomAdapt.State.NO) why = (w.note.startsWith(REFUSED) ? REFUSED + "，" : "停过它更糟，") + KNOWN;
+      else if (w != null && w.state == RomAdapt.State.NO)
+        why = w.note.startsWith(REFUSED) ? REFUSED + "，它还在崩" : w.note.startsWith(UNSAVED) ? UNSAVED : w.note.startsWith(RomAdapt.NOT_NOW) ? "系统离不开它，没有停" : "停过它更糟，" + KNOWN;
+      if (still != null) why = still;
       l.put(p, times(n) + (why.isEmpty() ? "" : "。" + why));
     }
     return l;
@@ -360,7 +395,7 @@ public final class RomGuard {
     for (Event e : g.events) {
       String key = e.proc + "|" + e.what;
       boolean mine = off.contains(RomTrial.base(e.proc));
-      if (e.at <= from || mine && !next && whole.contains(e.proc) && e.at <= from + SETTLE_MS) old.add(key);
+      if (e.at <= from || mine && !next && whole.contains(e.proc) && e.at <= g.off.getOrDefault(e.proc, from) + SETTLE_MS) old.add(key);
       else if (mine && old.contains(key)) same++;  // 停的那一下，正要起的那个可能再崩一回
       else if (!old.contains(key)) {
         int n = now.merge(key, 1, Integer::sum);

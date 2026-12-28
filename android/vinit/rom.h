@@ -103,10 +103,17 @@ static int rom_keeps_fp(void) {
 // 不检查就用：Flyme 的 com.upuphone.starrynet 每秒崩三次多（v173 真机日志，两分钟 395 次），「设置」的首页也因此打不开。
 // 标准布局上现在留着声明，蓝牙管理服务照常起来，状态一直是「关」。不起 com.android.bluetooth，不连任何设备，也不读手机自己的蓝牙。
 //
-// com.android.bluetooth 起来会断言失败，每 40 秒崩一次，所以两道门都关着，由下面的 vm-btoff 在系统服务刚起来时关：
-//   1. 用户限制 no_bluetooth。蓝牙管理服务在开机阶段看到它就不去绑蓝牙进程；用户点开关，enable() 直接回 false，打不开，不会一遍遍重试。
-//      要先做：它比设置项管得死，用户点开关也越不过去。
-//   2. 全局设置 bluetooth_on=0：上次是关的，开机不自动打开。
+// com.android.bluetooth 起来就断言失败（以前的日志里每 40 秒崩一次）；安卓 14–17 的蓝牙管理服务会重试到 6 次为止，再有人请求又来一轮。
+// 所以两道门都关着，各挡各的路，在系统服务刚起来时同时去关，谁也不等谁：
+//   vm-btoff：用户限制 no_bluetooth。蓝牙管理服务在开机阶段看到它就不去绑蓝牙进程；用户点开关，enable() 直接回 false，打不开，不会一遍遍重试。
+//   vm-btset：全局设置 bluetooth_on=0。关掉飞行模式的那条路不看限制，只看它。
+// 挡不住的两处（看代码知道的，没在手机上看过），都是蓝牙程序崩几次、到上限停下，重开虚拟机就好：
+//   安卓 14 和 15 的头一版，关飞行模式看的是 mEnableExternal，只在蓝牙管理服务构造时照当时的 bluetooth_on 定一次，默认是开。头一次开机
+//   /data 里还没有 0，vm-btset 多半赶不上构造（v173 的 Flyme 日志里只有约 0.2 秒），那次开机里关一次飞行模式就会去起。第二次开机起没有这回事；
+//   15 的后续版到 17 看的是当时的 bluetooth_on，挡得住。
+//   恢复系统的设置备份，备份里开关是开：系统直接去开，两道门都不看。
+// 和真手机还有一处不一样：真手机开过一次蓝牙就存着名字和地址，这里从来没开过，getName() 是 null，有权限的程序拿 getAddress() 也是 null。
+// 不编造地址。厂商程序会不会因此空指针没有证据，下一份日志要看。
 // 两样都存在 /data 里，每次开机再写一遍，一样的值没有别的影响。哪天真要接蓝牙，得先 pm set-user-restriction --user 0 no_bluetooth 0。
 // 这是用户自己的基本限制，不是冒充设备管理员的策略；界面上怎么说由系统决定（可能写着「由管理员停用」），没在手机上看过。
 //
@@ -134,19 +141,22 @@ static int sel_on(void);   // sel.h
 
 static void rom_bt(void) {
     cover_file(ROM_BT_XML, "bluetooth.xml", ROM_BT_HAVE);   // 没有这个文件也要关那两道门：别的文件里可能声明了
-    char rc[2600];
+    char rc[3200];
     int strict = sel_on();
     // 严格的 SELinux 下 init 自己写不了 /vendor 里的文件，换控制台那个域去写。exec 会等它写完
+    const char *dom = strict ? "vm_ctl" : "shell";
     int n = snprintf(rc, sizeof rc,
-        "service vm-btoff /system/bin/sh -c \""
-        ROM_30 "/system/bin/cmd -w package set-user-restriction --user 0 no_bluetooth 1 && log -t vmbt 'restrict ok' && break; sleep 0.2; done; "
+        "service vm-btset /system/bin/sh -c \""
         ROM_30 "/system/bin/cmd -w settings put global bluetooth_on 0 && log -t vmbt 'setting ok' && break; sleep 0.2; done\"\n"
         "    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
-        "\non property:init.svc.zygote=running\n    start vm-btoff\n"
+        "\nservice vm-btoff /system/bin/sh -c \""
+        ROM_30 "/system/bin/cmd -w package set-user-restriction --user 0 no_bluetooth 1 && log -t vmbt 'restrict ok' && break; sleep 0.2; done\"\n"
+        "    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+        "\non property:init.svc.zygote=running\n    start vm-btset\n    start vm-btoff\n"
         "\non early-init\n    setprop vm.bt 1\n\non property:sys.boot_completed=1\n    setprop vm.bt 0\n"
         "\non property:init.svc.zygote=restarting && property:vm.bt=1\n    setprop vm.bt 2\n%s"
         "    write /dev/kmsg \"vinit: rom bluetooth undone\"\n",
-        strict ? "vm_ctl" : "shell",
+        dom, dom,
         strict ? "    exec u:r:vm_ctl:s0 root root -- /system/bin/sh -c \"echo '" ROM_BT_GONE("'\\''") "' > " ROM_BT_XML "\"\n"
                : "    write " ROM_BT_XML " \"" ROM_BT_GONE("'") "\"\n");
     _Static_assert(sizeof ROM_BT_GONE("'") > sizeof ROM_BT_HAVE, "要比原来的长");

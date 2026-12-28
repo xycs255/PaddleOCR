@@ -151,8 +151,8 @@ final class SlideLog {
   /** 每次滑动、每段反复崩是什么时候（日志里的秒数，那一行自己没有就用上一行的）；NaN = 前面一行时间也没有 */
   private final List<Double> when = new ArrayList<>();
   private final List<Object[]> storms = new ArrayList<>();
-  /** 记的那一行写在崩了以后；滑动那一行也晚 1.4 秒才写。放宽一点 */
-  private static final double SLACK = 12;
+  /** 记的那一行写在崩了以后，看一眼要隔十秒，所以往前放宽。往后不能宽：停掉它的时候正好也记这一行，后面就不崩了，只让出滑动那一行晚写的 1.4 秒 */
+  private static final double BEFORE = 12, AFTER = 3;
 
   /** 那次滑动记在 at 秒 */
   void add(String line, double at) {
@@ -175,7 +175,7 @@ final class SlideLog {
     for (Object[] s : storms) {
       double t = (double) s[2], sec = (double) s[3];
       boolean with = false;
-      for (double w : when) if (Double.isNaN(t) ? Double.isNaN(w) : w >= t - sec - SLACK && w <= t + SLACK) with = true;
+      for (double w : when) if (Double.isNaN(t) ? Double.isNaN(w) : w >= t - sec - BEFORE && w <= t + AFTER) with = true;
       if (with && (top == null || (double) s[1] > (double) top[1])) top = s;
     }
     if (top == null) return "";

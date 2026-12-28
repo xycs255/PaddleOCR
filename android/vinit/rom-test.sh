@@ -532,7 +532,7 @@ if grep -q '^vinit: rom bluetooth' "$T/log"; then no "[std-nobt] 日志"; else o
 sed -i 's/^end$/app-back com.a.b\napp-back com.c_d.E1\nend/' "$T/plan"
 expect std-back 0 "system=sysq vendor=vendor system_ext=extq product=prodstd"
 if [ "$(grep -c '^vinit: rom ok app-back com\.' "$T/log")" = 2 ]; then ok "[std-back] 日志"; else no "[std-back] 日志"; fi
-# 那两段脚本换成假的 cmd、log、sleep 真跑：系统服务还没起来时接着试，成了就停，先限制再写设置项
+# 那两段脚本换成假的 cmd、log、sleep 真跑：系统服务还没起来时接着试，成了就停
 mkdir -p "$T/fake"
 cat > "$T/fake/cmd" <<'X'
 #!/bin/sh
@@ -542,7 +542,9 @@ X
 printf '#!/bin/sh\necho "log $*" >> "$F/args"\n' > "$T/fake/log"; printf '#!/bin/sh\n:\n' > "$T/fake/sleep"; chmod 755 "$T/fake"/*
 play() { sed -n "s/^$1 //p" "$T/log" | sed "s#/system/bin/cmd#$T/fake/cmd#g" > "$T/play"; : > "$T/fake/args"; [ -s "$T/play" ] && F="$T/fake" PATH="$T/fake:$PATH" sh "$T/play"; cat "$T/fake/args"; }
 R="-w package set-user-restriction --user 0 no_bluetooth 1"
-if diff <(printf '%s\n' "$R" "$R" "$R" "$R" "log -t vmbt restrict ok" "-w settings put global bluetooth_on 0" "log -t vmbt setting ok") <(play BTSH); then ok "[std-back] 关蓝牙的脚本"; else no "[std-back] 关蓝牙的脚本"; fi
+if diff <(printf '%s\n' "$R" "$R" "$R" "$R" "log -t vmbt restrict ok") <(play BTOFF); then ok "[std-back] 限制蓝牙的脚本"; else no "[std-back] 限制蓝牙的脚本"; fi
+R="-w settings put global bluetooth_on 0"
+if diff <(printf '%s\n' "$R" "$R" "$R" "$R" "log -t vmbt setting ok") <(play BTSET); then ok "[std-back] 关蓝牙的脚本"; else no "[std-back] 关蓝牙的脚本"; fi
 R="-w package install-existing --user 0"
 if diff <(printf '%s\n' "$R com.a.b" "$R com.a.b" "$R com.a.b" "$R com.a.b" "log -t vmback com.a.b" "$R com.c_d.E1" "log -t vmback com.c_d.E1") <(play BACKSH); then ok "[std-back] 放回去的脚本"; else no "[std-back] 放回去的脚本"; fi
 

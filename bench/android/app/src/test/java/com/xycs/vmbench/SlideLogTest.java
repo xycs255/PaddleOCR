@@ -222,9 +222,12 @@ public class SlideLogTest {
 
   @Test public void theDigestTellsWhatKeptCrashing() {
     String slide = SlideLog.PREFIX + LINE, storm = CrashWatch.STORM + "com.upuphone.starrynet 33 10";
-    String d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  104.0] b", slide, "[  105.0] c"), "手机", null);
+    String d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  102.0] b", slide, "[  103.0] c"), "手机", null);
     assertTrue(d, d.contains("这时有程序在反复崩（每秒 3.3 次）"));
     assertFalse("记的那一行不进别的节", d.contains(CrashWatch.STORM));
+    // 停掉它的那一眼也记这一行：以后再滑，它已经不崩了
+    d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  111.0] b", slide, "[  112.0] c"), "手机", null);
+    assertFalse(d, d.contains("这时有程序"));
     d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  204.0] b", slide, "[  205.0] c"), "手机", null);
     assertFalse(d, d.contains("这时有程序"));
     d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", slide, "[  205.0] c"), "手机", null);

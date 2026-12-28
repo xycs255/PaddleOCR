@@ -200,8 +200,8 @@ int main(int argc, char **argv) {
     const char *con = strstr(rc, "service console /system/bin/sh"), *lab = con ? strstr(con, "seclabel ") : NULL;
     CHECK(lab && !strncmp(lab, "seclabel u:r:vm_ctl:s0\n", 23), "控制台的域");
     CHECK(strstr(rc, "setprop sys.use_memfd true"), "以前的改动还在");
-    const char *off = strstr(rc, "\nservice vm-btoff /system/bin/sh -c \""), *und = strstr(rc, "exec u:r:vm_ctl:s0 root root -- /system/bin/sh -c \"echo '<permissions>");
-    CHECK(!!off == std && !!und == std && (!std || (strstr(off, "\n    seclabel u:r:vm_ctl:s0\n") && !strstr(off, "u:r:shell:s0") && !strstr(rc, "    write " ROM_BT_XML))), "蓝牙的开机脚本");
+    const char *off = strstr(rc, "\nservice vm-btset /system/bin/sh -c \""), *off2 = off ? strstr(off, "\nservice vm-btoff /system/bin/sh -c \"") : NULL, *und = strstr(rc, "exec u:r:vm_ctl:s0 root root -- /system/bin/sh -c \"echo '<permissions>");
+    CHECK(!!off == std && !!und == std && (!std || (off2 && strstr(off, "\n    seclabel u:r:vm_ctl:s0\n") < off2 && strstr(off2, "\n    seclabel u:r:vm_ctl:s0\n") && !strstr(off, "u:r:shell:s0") && !strstr(rc, "    write " ROM_BT_XML))), "蓝牙的开机脚本");
     if (und) {   // 真跑一遍那条 echo：引号套了三层
         char sh[600], got[300];
         const char *s = strstr(und, "-c \"") + 4, *to = strstr(s, "> /vendor/");

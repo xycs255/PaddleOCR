@@ -41,13 +41,20 @@ public class CrashAppTest {
   private RomTrial.Known k;
   private long now, ms;
   private int pid = 3000, rc;
+  /** 命令没等到回音；问它还在不在时说在；下次到桌面再停时不让；手机存不进去 */
+  private boolean lost, here, no, full;
+  private Runnable during;
   private String sys = "821";
   private List<String> head;
   private CrashWatch w;
 
   private final CrashWatch.Io io = new CrashWatch.Io() {
-    @Override public GuestShell.Res run(String s) {
+    @Override public GuestShell.Res run(String s) throws IOException {
       ran.add(s);
+      if (during != null) during.run();
+      if (s.startsWith("L=$(pm list packages")) return new GuestShell.Res(0, (here ? "" : "OFF0").getBytes(StandardCharsets.UTF_8), new byte[0]);
+      if (lost) throw new IOException("超时");
+      if (no && s.contains("pm uninstall") && s.contains("echo D")) return new GuestShell.Res(0, new byte[0], new byte[0]);
       boolean app = s.contains("pm uninstall") && !s.contains("echo D");
       String o = app ? "T " + stamp(ms).substring(0, 14) + "\n" : "D0\n";
       return new GuestShell.Res(app ? rc : 0, (app && rc != 0 ? "" : o).getBytes(StandardCharsets.UTF_8), new byte[0]);
@@ -66,7 +73,7 @@ public class CrashAppTest {
     }
 
     @Override public boolean save(RomAdapt x) {
-      return true;
+      return !full;
     }
 
     @Override public void note(String m) {
@@ -98,6 +105,7 @@ public class CrashAppTest {
     a = RomAdapt.of(null, "r", 1);
     k = new RomTrial.Known();
     k.asked = true;
+    k.sdk = 36;
     k.plan = STD;
     k.home.add("com.meizu.flyme.desktop");
     head = Arrays.asList(l(0, "417", "I boot_progress_start: 4489").trim(), l(0, "417", "I Zygote  : System server process 821 has been created").trim());
@@ -107,6 +115,8 @@ public class CrashAppTest {
     noted.clear();
     ms = 100_000;
     rc = 0;
+    lost = here = no = full = false;
+    during = null;
     w = null;
   }
 
@@ -453,12 +463,224 @@ public class CrashAppTest {
     assertEquals(null, app());
   }
 
-  /** 存着的文件：名单里不许的读回来就没了 */
+  /** 安卓 14 上 pm uninstall -k 会清掉 uid 1000 全部的密钥；15、17 没看过代码 */
+  @Test public void onlyOnTheVersionThatKeepsTheKeys() {
+    for (int sdk : new int[] {0, 34, 35, 37}) {
+      setUp();
+      k.sdk = sdk;
+      run(STAR, 1000, PERSISTENT);
+      never("API " + sdk);
+      assertTrue(told.get(0), told.get(0).contains("看不出是它的哪个组件，没有停"));
+    }
+  }
+
+  /** 开机那一段日志没收到：不知道它以前有没有好好跑过 */
+  @Test public void theBeginningIsMissing() {
+    w = new CrashWatch(dir.getRoot(), io, a, a.fresh());
+    assertTrue(w.begin());
+    ms = 600_000;
+    put(l(ms, sys, "I am_crash: [2999,0," + STAR + "," + PERSISTENT + ",java.lang.NullPointerException,null object,SourceFile,3,0]"));
+    for (int i = 0; i < 4; i++) {
+      storm(STAR, 1000, PERSISTENT, 30);
+      tick();
+    }
+    never("没看到开机");
+  }
+
+  /** 停好了、又开过一次机：live 里没有它了 */
+  private void settled() {
+    setUp();
+    run(STAR, 1000, PERSISTENT);
+    a.booted(true, false);
+    a = RomAdapt.of(a.text(), "r", 1);
+    CrashWatch.clean(a, io::run);
+    assertTrue(app().state == RomAdapt.State.ON && a.live().isEmpty());
+    ran.clear();
+    told.clear();
+    noted.clear();
+    a.booting();
+  }
+
+  private RomTrial.Boot look() {
+    RomTrial.Boot b = RomWhy.look(head, Arrays.asList(new File(dir.getRoot(), CrashWatch.DIR + "/crash.txt")));
+    b.desk = true;
+    b.runs = 1;
+    b.watched = RomTrial.LAST_MS;
+    return b;
+  }
+
+  /** 停着它的时候拍的快照，放回以后才导出：新的一台里也要放得回来 */
+  @Test public void aBackupOfAnOldSnapshot() {
+    settled();
+    a.back(app(), "停了它以后，更糟");
+    CrashWatch.clean(a, io::run);
+    assertTrue(a.live().isEmpty());
+    a = RomAdapt.of(RomAdapt.restore(RomAdapt.backup(a.text()), "r"), "r", 1);
+    assertEquals(Collections.singletonList(STAR), a.backs());
+    assertEquals("也不再自动停", RomAdapt.State.NO, app().state);
+    // 只剩建议的也一样
+    settled();
+    a = RomAdapt.of(a.text(), "r", 2);
+    a.booted(false, true);
+    CrashWatch.clean(a, io::run);
+    assertEquals(RomAdapt.State.HINT, app().state);
+    a = RomAdapt.of(RomAdapt.restore(RomAdapt.backup(a.text()), "r"), "r", 2);
+    assertEquals(Collections.singletonList(STAR), a.backs());
+  }
+
+  /** pm 不让：不能还说它停着 */
+  @Test public void refusedAtTheNextDesktop() {
+    settled();
+    a = RomAdapt.of(RomAdapt.dataChanged(a.text()), "r", 1);
+    no = true;
+    open();
+    storm(STAR, 1000, PERSISTENT, 30);
+    tick();
+    assertEquals(RomAdapt.State.NO, app().state);
+    assertTrue(app().effect(), app().effect().contains("想停它没停成"));
+    assertTrue(told.toString(), told.size() == 1 && told.get(0).contains(STAR + "：5 分钟里崩了 30 回。想停它没停成，它还在崩"));
+    assertTrue(noted.toString(), noted.get(0).contains("想停它没停成（系统不让）"));
+    assertEquals("说不准到底停没停，下次开机放一遍", Collections.singletonList(STAR), a.backs());
+    // 用户再拨开：下次到桌面又不让，还是照实说
+    assertTrue(a.set(app().act.id(), true));
+    open();
+    storm(STAR, 1000, PERSISTENT, 30);
+    tick();
+    assertEquals(RomAdapt.State.NO, app().state);
+    assertTrue(w.line(), w.line().contains("想停它没停成，它还在崩"));
+  }
+
+  /** 换过 /data，到桌面以后才又停了一遍：前面那些崩溃不能说成「停了以后还看得到」 */
+  @Test public void stoppedAgainAfterTheDesktop() {
+    settled();
+    a = RomAdapt.of(RomAdapt.dataChanged(a.text()), "r", 1);
+    a.booting();
+    assertTrue(a.waits(app().act));
+    open();
+    storm(STAR, 1000, PERSISTENT, 60);
+    tick();
+    assertTrue(ran.get(0), ran.get(0).startsWith("pm uninstall -k"));
+    assertTrue("停好了，不用说", told.isEmpty());
+    RomTrial.observe(a, look(), k, true);
+    assertEquals("", app().note);
+    assertEquals(0, app().proof);
+    // 停了它还在崩：照实说
+    ms += 16_000;
+    storm(STAR, 1000, PERSISTENT, 6);
+    tick();
+    assertTrue(told.toString(), told.size() == 1 && told.get(0).contains("停过它了，它还在崩"));
+    // 下一次从头就停着的，才算数
+    a = RomAdapt.of(a.text(), "r", 1);
+    a.booting();
+    open();
+    RomTrial.observe(a, look(), k, true);
+    assertEquals(1, app().proof);
+  }
+
+  @Test public void theTrialDoesNotBlameIt() {
+    settled();
+    a = RomAdapt.of(RomAdapt.dataChanged(a.text()), "r", 1);
+    a.booting();
+    RomTrial t = new RomTrial(a, k);
+    t.boot();
+    open();
+    storm(STAR, 1000, PERSISTENT, 60);
+    CrashWatch.clean(a, io::run);  // 引擎到了桌面做的
+    t.judge(look());
+    RomTrial.Step s = t.settle(look());
+    assertEquals(s.text, RomAdapt.Run.GOOD, a.run);
+    assertEquals("", app().note);
+  }
+
+  /** 手机存不进去：什么也没做，不能说「停过它更糟」，也要告诉用户 */
+  @Test public void notSavedIsNotStopped() {
+    full = true;
+    run(STAR, 1000, PERSISTENT);
+    assertTrue(ran.isEmpty() && a.live().isEmpty());
+    assertTrue(w.line(), w.line().contains("手机存不进去，没有停") && !w.line().contains("更糟"));
+    assertTrue("要通知", told.size() > 0 && told.get(0).contains("手机存不进去，没有停"));
+  }
+
+  /** 命令没等到回音，其实做完了：问清楚，照样看有没有变差 */
+  @Test public void theAnswerWasLost() {
+    lost = true;
+    run(STAR, 1000, PERSISTENT);
+    assertEquals(1, ran.size());
+    assertTrue(told.toString(), told.size() == 1 && told.get(0).startsWith("」正在停反复崩溃的程序") && told.get(0).contains("没等到回音"));
+    lost = false;
+    storm(STAR, 1000, PERSISTENT, 90);  // 又过半分钟才真停下
+    tick();
+    assertTrue(ran.get(1), ran.get(1).contains("grep -qxF 'package:" + STAR + "' || echo OFF0"));
+    assertTrue(w.line(), w.line().contains("停好了 " + STAR));
+    tick();
+    assertEquals("前面那些不算没停住", RomAdapt.State.ON, app().state);
+    ms += 3000;
+    crash("com.meizu.flyme.desktop", 10_050, PLAIN, 5000, "no starrynet");
+    tick();
+    assertEquals(RomAdapt.State.NO, app().state);
+    assertTrue(ran.get(2), ran.get(2).startsWith("pm install-existing"));
+  }
+
+  @Test public void theAnswerWasLostAndItWasNotDone() {
+    lost = here = true;
+    run(STAR, 1000, PERSISTENT);
+    for (int i = 0; i < 6; i++) {
+      storm(STAR, 1000, PERSISTENT, 30);
+      tick();
+    }
+    assertEquals("问六回就不问了", 7, ran.size());
+    assertEquals(RomAdapt.State.ON, app().state);
+    assertTrue(a.waits(app().act));
+    assertTrue(told.toString(), told.size() == 2 && told.get(1).contains("想停它，还没停成，下次到桌面再试"));
+    tick();
+    assertEquals(7, ran.size());
+  }
+
+  /** 问它还在不在的那段脚本真跑一遍：pm 答不上来不能当成停好了 */
+  @Test public void askingWhetherItIsStillThere() throws Exception {
+    lost = here = true;
+    run(STAR, 1000, PERSISTENT);
+    tick();
+    String s = ran.get(1);
+    assertEquals("OFF0", sh(s, "echo package:android; echo package:" + STAR + ".x"));
+    assertEquals("", sh(s, "echo package:android; echo package:" + STAR));
+    assertEquals("", sh(s, "echo package:com.a"));
+    assertEquals("", sh(s, "exit 1"));
+  }
+
+  private static String sh(String script, String pm) throws Exception {
+    Process p = new ProcessBuilder("sh", "-c", "pm() { " + pm.replace("exit", "return") + "; }\n" + script).start();
+    String o = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+    p.waitFor();
+    return o;
+  }
+
+  /** 命令跑到一半用户拨了开关：刚做的不是他要的，还记着 */
+  @Test public void theUserFlipsItMeanwhile() {
+    settled();
+    a = RomAdapt.of(RomAdapt.dataChanged(a.text()), "r", 1);
+    during = () -> a.set(app().act.id(), false);
+    CrashWatch.clean(a, io::run);
+    assertEquals(Collections.singletonList(STAR), a.backs());
+  }
+
+  /** 存着的文件：名单里不许的不照做。停过的整个包记录不能丢，要放回去 */
   @Test public void theFileIsCheckedAgain() {
     run("com.maker.sharelink", 1000, PERSISTENT);
     String t = a.text();
     assertEquals(1, RomAdapt.of(t, "r", 1).all().size());
     RomAdapt b = RomAdapt.of(t.replace("com.maker.sharelink", "com.android.settings"), "r", 1);
-    assertTrue(b.all().isEmpty() && b.live().isEmpty() && b.backs().isEmpty());
+    assertEquals(1, b.all().size());
+    assertEquals(RomAdapt.State.NO, b.all().get(0).state);
+    assertEquals(Collections.singletonList("com.android.settings"), b.backs());
+    assertTrue(b.on().isEmpty() && !b.may("app com.android.settings") && !b.set("app com.android.settings", true));
+    b = RomAdapt.of(b.text(), "r", 1);
+    assertEquals("存盘再读还在", Collections.singletonList("com.android.settings"), b.backs());
+    b.cleaned("com.android.settings");
+    b = RomAdapt.of(b.text(), "r", 1);
+    assertTrue("放好了就不再记着", b.backs().isEmpty());
+    assertEquals("换回以前的 /data，再放一遍", Collections.singletonList("com.android.settings"), RomAdapt.of(RomAdapt.dataChanged(b.text()), "r", 1).backs());
+    b = RomAdapt.of(t.replace("com.maker.sharelink", "x; reboot"), "r", 1);
+    assertTrue("不像包名的不要", b.all().isEmpty() && b.live().isEmpty() && b.backs().isEmpty());
   }
 }
