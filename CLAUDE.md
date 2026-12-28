@@ -1,6 +1,6 @@
-# 虚拟安卓（vmbench）项目：给助手会话的工作说明
+# 灵卓 Numen（vmbench）项目：给助手会话的工作说明
 
-这个仓库名叫 PaddleOCR，实际装的是"虚拟安卓"项目：普通 Android App（`com.xycs.vmbench`），不需要 root 和 KVM，用 User-Mode Linux（arm64）在手机上跑完整的 Android 14 虚拟机。
+这个仓库名叫 PaddleOCR，实际装的是"灵卓"项目（英文 Numen；v173 以前叫"虚拟安卓"，包名、签名、数据目录没改）：普通 Android App（`com.xycs.vmbench`），不需要 root 和 KVM，用 User-Mode Linux（arm64）在手机上跑完整的 Android 14 虚拟机。
 用户用中文交流，回答也用中文。**这个仓库是公开的**：不要写进个人信息、密钥、令牌。
 
 ## 核心需求（用户 2026-12-25 说明，定优先级时先看这里）

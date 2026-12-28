@@ -14,7 +14,7 @@ import android.os.PersistableBundle;
  */
 public final class PhoneClip implements ClipboardManager.OnPrimaryClipChangedListener {
   /** 我们写进手机剪贴板时的标签：自己写的不再传回虚拟机 */
-  static final String LABEL = "虚拟安卓里复制的";
+  static final String LABEL = "灵卓里复制的";
   /** 远程测试页复制密钥时用的标签（RemoteLabSecretsScreen.CLIP_LABEL）：那把钥匙绝不能进虚拟机 */
   static final String LAB_LABEL = "远程测试密钥";
   private static final String SENSITIVE = "android.content.extra.IS_SENSITIVE";

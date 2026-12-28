@@ -115,7 +115,7 @@ final class SnapshotStore {
   static String blocked(VmConfig c) {
     if (pending(c)) return "上次恢复快照没做完，先到「快照」页接着做完";
     if (SparseFiles.locked(c.userdata()) || SparseFiles.locked(BootLoader.initBoot(c.dir)))
-      return "这台的磁盘还被虚拟机占着，等它停干净再试；一直这样就在手机设置里强行停止「虚拟安卓」再打开";
+      return "这台的磁盘还被虚拟机占着，等它停干净再试；一直这样就在手机设置里强行停止「灵卓」再打开";
     return null;
   }
 

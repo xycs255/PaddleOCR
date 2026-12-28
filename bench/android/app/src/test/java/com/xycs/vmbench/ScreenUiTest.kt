@@ -285,7 +285,7 @@ class ScreenUiTest {
   }
 
   private fun save(body: (java.io.OutputStream) -> Unit) =
-    MediaOut.save(a.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "a.png", "image/png", "Pictures/虚拟安卓") { body(it) }
+    MediaOut.save(a.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "a.png", "image/png", "Pictures/灵卓") { body(it) }
 
   @Test fun savedPictureIsPublishedAndFailuresLeaveNothing() {
     val g = gallery()
@@ -293,7 +293,7 @@ class ScreenUiTest {
     assertEquals("png", g.file!!.readText())
     val row = g.rows.values.single()
     assertEquals(0, row.getAsInteger(MediaStore.MediaColumns.IS_PENDING))
-    assertEquals("Pictures/虚拟安卓", row.getAsString(MediaStore.MediaColumns.RELATIVE_PATH))
+    assertEquals("Pictures/灵卓", row.getAsString(MediaStore.MediaColumns.RELATIVE_PATH))
     g.rows.clear()
     for (w in listOf("refuse", "open", "publish", "ok")) {
       g.write = w

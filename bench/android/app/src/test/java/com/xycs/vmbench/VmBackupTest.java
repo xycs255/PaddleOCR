@@ -149,7 +149,7 @@ public class VmBackupTest {
       int cut = (int) ((long) end * i / 12);
       byte[] t = java.util.Arrays.copyOf(z, cut);
       String w = refused(t);
-      assertTrue(w, w.contains("不是虚拟安卓的备份") || w.contains("不完整"));
+      assertTrue(w, w.contains("不是灵卓的备份") || w.contains("不完整"));
       why(() -> VmBackup.read(new ByteArrayInputStream(t), null, null, null));
     }
     int rejected = 0;
@@ -174,16 +174,16 @@ public class VmBackupTest {
   }
 
   @Test public void otherFilesAreRefusedPlainly() throws Exception {
-    assertEquals("不是虚拟安卓的备份文件", refused(new byte[0]));
-    assertEquals("不是虚拟安卓的备份文件", refused("hello".getBytes()));
+    assertEquals("不是灵卓的备份文件", refused(new byte[0]));
+    assertEquals("不是灵卓的备份文件", refused("hello".getBytes()));
     ByteArrayOutputStream bo = new ByteArrayOutputStream();
     try (ZipOutputStream o = new ZipOutputStream(bo)) {
       o.putNextEntry(new ZipEntry("../../config.json"));
       o.write(1);
     }
-    assertEquals("不是虚拟安卓的备份文件", refused(bo.toByteArray()));
+    assertEquals("不是灵卓的备份文件", refused(bo.toByteArray()));
     byte[] z = export(null);
-    assertEquals("不是虚拟安卓的备份文件", refused(head(z, "type", "x")));
+    assertEquals("不是灵卓的备份文件", refused(head(z, "type", "x")));
     assertTrue(refused(head(z, "v", 2)).contains("先升级"));
     assertTrue(refused(head(z, "dataLen", LEN * 2L)).contains("对不上"));
     assertTrue(refused(head(z, "dataLen", 1L << 50)).contains("大小不对"));
@@ -275,7 +275,7 @@ public class VmBackupTest {
 
   @Test public void fileNameIsSafe() {
     String n = VmBackup.fileName("a/b:c\n*?");
-    assertTrue(n, n.startsWith("虚拟安卓-a_b_c___-") && n.endsWith(".vmbak.zip"));
+    assertTrue(n, n.startsWith("灵卓-a_b_c___-") && n.endsWith(".vmbak.zip"));
   }
 
   @Test public void tornImageLengthIsNotExported() throws Exception {

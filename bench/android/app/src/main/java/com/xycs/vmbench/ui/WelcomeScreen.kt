@@ -63,7 +63,7 @@ fun WelcomeScreen() {
       Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = Dim.Edge), verticalAlignment = Alignment.CenterVertically) {
         AppMark(28.dp)
         Spacer(Modifier.width(10.dp))
-        Txt("虚拟安卓", Ty.Section)
+        Txt("灵卓", Ty.Section)
       }
     },
     bottomBar = {

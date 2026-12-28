@@ -256,7 +256,7 @@ class TransfersTest {
     waitIdle()
     assertEquals(setOf("相册.tar", "图 1.PNG", "空.txt"), saved.keys)
     assertArrayEquals("hello 你好".toByteArray(), saved["图 1.PNG"]!!.third)
-    assertEquals("虚拟安卓", saved["图 1.PNG"]!!.second)
+    assertEquals("灵卓", saved["图 1.PNG"]!!.second)
     assertEquals(0, saved["空.txt"]!!.third.size)
     assertTrue(saved["相册.tar"]!!.third.size >= 1024)
     assertTrue(log().all { it.state == TransferLog.OK && it.uri.startsWith("content://") && it.mime.isNotEmpty() })

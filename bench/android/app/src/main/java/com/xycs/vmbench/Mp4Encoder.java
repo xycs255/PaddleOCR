@@ -15,9 +15,9 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-/** 录屏的编码器：手机自带的 H.264 硬件编码，写进相册 Movies/虚拟安卓 的 mp4。只有画面，不碰麦克风（也没有那个权限） */
+/** 录屏的编码器：手机自带的 H.264 硬件编码，写进相册 Movies/灵卓 的 mp4。只有画面，不碰麦克风（也没有那个权限） */
 final class Mp4Encoder implements VmRecorder.Encoder {
-  private static final String DIR = "Movies/虚拟安卓";
+  private static final String DIR = "Movies/灵卓";
   /** 给手机留的空间；mp4 用 32 位偏移，再大就写不下了 */
   private static final long KEEP_FREE = 300L << 20, MAX_FILE = 3900L << 20;
 

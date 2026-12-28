@@ -25,7 +25,7 @@
   <uses-feature android:name="android.hardware.camera.front" android:required="false" />
   <!-- largeHeap：导入 7z / xz 压缩的 GSI 时，解压字典要放在 Java 堆里（7z 常见 64–256 MB） -->
   <application
-    android:label="虚拟安卓"
+    android:label="灵卓"
     android:icon="@mipmap/ic_launcher"
     android:extractNativeLibs="true"
     android:largeHeap="true"

@@ -36,7 +36,7 @@ public final class RelaunchActivity extends Activity {
   protected void onCreate(Bundle state) {
     super.onCreate(state);
     TextView t = new TextView(this);
-    t.setText("正在重开虚拟安卓……");
+    t.setText("正在重开灵卓……");
     t.setTextSize(16);
     t.setTextColor(0xFFF2F3F5);
     t.setBackgroundColor(0xE60B0C0F);

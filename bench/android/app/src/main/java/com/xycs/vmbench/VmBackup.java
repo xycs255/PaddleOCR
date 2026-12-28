@@ -199,9 +199,9 @@ final class VmBackup {
         z.closeEntry();  // 读完剩下的并校验 CRC
       }
     } catch (java.util.zip.ZipException | java.io.EOFException | IllegalArgumentException e) {  // 条目名是乱码时抛 IllegalArgumentException
-      throw new IOException(h == null ? "不是虚拟安卓的备份文件" : "备份文件坏了或者不完整");
+      throw new IOException(h == null ? "不是灵卓的备份文件" : "备份文件坏了或者不完整");
     }
-    throw new IOException(h == null ? "不是虚拟安卓的备份文件" : "备份文件不完整");
+    throw new IOException(h == null ? "不是灵卓的备份文件" : "备份文件不完整");
   }
 
   private static void readBoot(InputStream z, File dst) throws IOException {
@@ -237,15 +237,15 @@ final class VmBackup {
     int n;
     while ((n = in.read(b)) > 0) {
       o.write(b, 0, n);
-      if (o.size() > (1 << 16)) throw new IOException("不是虚拟安卓的备份文件");
+      if (o.size() > (1 << 16)) throw new IOException("不是灵卓的备份文件");
     }
     Head h = new Head();
     try {
       h.o = new JSONObject(new String(o.toByteArray(), StandardCharsets.UTF_8));
     } catch (JSONException ex) {
-      throw new IOException("不是虚拟安卓的备份文件");
+      throw new IOException("不是灵卓的备份文件");
     }
-    if (!MAGIC.equals(h.o.optString("type"))) throw new IOException("不是虚拟安卓的备份文件");
+    if (!MAGIC.equals(h.o.optString("type"))) throw new IOException("不是灵卓的备份文件");
     if (h.o.optInt("v") > 1) throw new IOException("这个备份是更新的 App 导出的，先升级 App");
     h.gsi = !VmConfig.STOCK.equals(h.o.optString("system", VmConfig.STOCK));
     String name = h.o.optString("name", "").replaceAll("\\p{Cntrl}", "").trim();
@@ -257,10 +257,10 @@ final class VmBackup {
     return h;
   }
 
-  /** 导出的文件名：「虚拟安卓-名字-20261223-1405.vmbak.zip」；名字里不能进文件名的字符换掉 */
+  /** 导出的文件名：「灵卓-名字-20261223-1405.vmbak.zip」；名字里不能进文件名的字符换掉 */
   static String fileName(String vm) {
     String n = vm.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
-    return "虚拟安卓-" + (n.isEmpty() ? "虚拟手机" : n) + "-"
+    return "灵卓-" + (n.isEmpty() ? "虚拟手机" : n) + "-"
         + new java.text.SimpleDateFormat("yyyyMMdd-HHmm", Locale.ROOT).format(new java.util.Date()) + SUFFIX;
   }
 

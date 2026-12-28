@@ -1650,7 +1650,7 @@ public final class VmEngine {
           post("系统下载完成");
           dlOkSeq++;
           swapImage();
-          VmService.notifyDone(ctx, "系统下好了", store.image.pending() ? "虚拟机关机后换上新的" : "点这里回到虚拟安卓");
+          VmService.notifyDone(ctx, "系统下好了", store.image.pending() ? "虚拟机关机后换上新的" : "点这里回到灵卓");
         }
         unlock(wl);
         VmService.update(ctx);

@@ -1,4 +1,4 @@
-# 安卓虚拟机项目
+# 灵卓 Numen
 
 在手机里运行一台完整的虚拟安卓手机：有自己的 bootloader、fastboot、recovery，
 虚拟机里的系统可以是 Android 6 到 17，并且自带 root（可以装 KernelSU）。

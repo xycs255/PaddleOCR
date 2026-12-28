@@ -17,7 +17,7 @@ import java.util.Locale
 /** 还挂在屏幕上、surface 有效的那个画面；没有返回 null（拿离开了屏幕的去截图会直接抛异常） */
 fun liveView(): VmScreen? = liveScreen?.get()?.takeIf { it.isAttachedToWindow && it.holder.surface?.isValid == true }
 
-/** 截虚拟机画面：读手机这边的 surface，存成虚拟机全分辨率的 PNG，放进相册 Pictures/虚拟安卓 */
+/** 截虚拟机画面：读手机这边的 surface，存成虚拟机全分辨率的 PNG，放进相册 Pictures/灵卓 */
 internal object Shots {
   /** 上一张还没截完（毫秒，0 = 没有）：连点只算一次；万一回调丢了，3 秒后又能点 */
   private var busySince = 0L
@@ -69,10 +69,10 @@ internal object Shots {
   private fun save(act: Activity, bmp: Bitmap, ui: Handler, say: (String) -> Unit) {
     val name = "vm-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date()) + ".png"
     val msg = try {
-      MediaOut.save(act.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, name, "image/png", "Pictures/虚拟安卓") { o ->
+      MediaOut.save(act.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, name, "image/png", "Pictures/灵卓") { o ->
         if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, o)) throw IOException("图片写不进去")
       }
-      "已存到相册：Pictures/虚拟安卓/$name"
+      "已存到相册：Pictures/灵卓/$name"
     } catch (e: Exception) {
       "截图没存成：${e.message}"
     }

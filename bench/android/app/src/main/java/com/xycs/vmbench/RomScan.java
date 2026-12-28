@@ -395,7 +395,7 @@ public final class RomScan {
       seq++;
       stopping = false;
       phase = Phase.IDLE;
-      if (ok != null) VmService.notifyDone(engine.store.ctx, "ROM 查完了", "点这里回到虚拟安卓看结果");
+      if (ok != null) VmService.notifyDone(engine.store.ctx, "ROM 查完了", "点这里回到灵卓看结果");
       VmEngine.unlock(wl);
       VmService.update(engine.store.ctx);
       engine.changed();

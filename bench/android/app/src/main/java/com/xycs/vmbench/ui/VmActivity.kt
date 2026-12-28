@@ -419,7 +419,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         startActivity(RelaunchActivity.intent(this, android.os.Process.myPid(), bootId))
       } else {
         pendingRelaunch = bootId
-        if (bootId == null) toast("回到虚拟安卓后再点一次重开")
+        if (bootId == null) toast("回到灵卓后再点一次重开")
       }
     }
     h.post(object : Runnable {

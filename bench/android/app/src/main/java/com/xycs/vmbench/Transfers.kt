@@ -24,7 +24,7 @@ object Transfers {
     private set
 
   /** 取回的文件放在手机 Download 下的这个目录 */
-  const val PHONE_DIR = "虚拟安卓"
+  const val PHONE_DIR = "灵卓"
 
   /** 手机可用空间；测试里换成假的 */
   @JvmField
@@ -62,7 +62,7 @@ object Transfers {
   // ---- 取文件 ----
 
   /**
-   * 取回到手机的 Download/虚拟安卓；文件夹打成 .tar。to = 用户自己选的位置（安卓 10 以下没有存储权限，只能这样，一次一个），
+   * 取回到手机的 Download/灵卓；文件夹打成 .tar。to = 用户自己选的位置（安卓 10 以下没有存储权限，只能这样，一次一个），
    * 这时 list 只能有一个。没能开始（有别的活在做）返回 false，已经提示过。
    */
   fun fetch(e: VmEngine, list: List<GuestFiles.Entry>, to: Uri? = null): Boolean {

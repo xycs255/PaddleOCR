@@ -168,7 +168,7 @@ fun HomeBar(onNew: () -> Unit) {
   Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = Dim.Edge, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
     AppMark(28.dp)
     Spacer(Modifier.width(10.dp))
-    Txt("虚拟安卓", Ty.Section, modifier = Modifier.weight(1f).semantics { heading() })
+    Txt("灵卓", Ty.Section, modifier = Modifier.weight(1f).semantics { heading() })
     CircleIconButton(Ic.Plus, "新建虚拟手机", onNew)
   }
 }

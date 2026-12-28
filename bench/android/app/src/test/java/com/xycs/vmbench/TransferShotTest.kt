@@ -75,7 +75,7 @@ class TransferShotTest {
       val log = TransferLog.of(c.dir)  // 重开 App：进行中的变中断
       log.end(log.add(TransferLog.APK, "微信_8.0.50.apk 等 4 个文件", 260_000_000), TransferLog.OK, "装好了")
       log.end(log.add(TransferLog.APK, "old-game.apk", 40_000_000), TransferLog.FAIL, "这个 App 只有 armeabi-v7a 的版本，虚拟机只能装 arm64-v8a")
-      log.edit(log.add(TransferLog.FETCH, "这是一个名字特别长的文档用来看看列表里会不会挤（最终版 3）.docx", 120_000)) { it.state = TransferLog.OK; it.uri = "content://x/1"; it.note = "在手机的 Download/虚拟安卓 里" }
+      log.edit(log.add(TransferLog.FETCH, "这是一个名字特别长的文档用来看看列表里会不会挤（最终版 3）.docx", 120_000)) { it.state = TransferLog.OK; it.uri = "content://x/1"; it.note = "在手机的 Download/灵卓 里" }
       log.end(log.add(TransferLog.SEND, "照片.jpg", 3_000_000), TransferLog.CANCEL, "")
       e.current = c
       set("vm", kit.process())

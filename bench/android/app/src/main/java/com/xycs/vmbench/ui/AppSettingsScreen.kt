@@ -186,7 +186,7 @@ private fun Rest() {
   }
 }
 
-/** 虚拟安卓占的总空间：每台的目录 + 系统镜像 + 导入的系统 + 缓存（算法同存储页，渲染器自己的 gfx 缓存不算） */
+/** 灵卓占的总空间：每台的目录 + 系统镜像 + 导入的系统 + 缓存（算法同存储页，渲染器自己的 gfx 缓存不算） */
 private fun storageTotal(): Long {
   var s = 0L
   for (c in store.list()) s += VmStore.usedBytes(c.dir)
@@ -237,7 +237,7 @@ fun AboutScreen() {
         }
         SectionLabel("它是什么")
         Txt(
-          "在手机里用用户态 Linux 内核跑一台完整的安卓，画面走 gfxstream，用手机的 GPU 画。内核、KernelSU 补丁和这个 App 都是开源的。",
+          "灵卓（Numen）：在手机里用用户态 Linux 内核跑一台完整的安卓，画面走 gfxstream，用手机的 GPU 画。内核、KernelSU 补丁和这个 App 都是开源的。",
           Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),
         )
       }

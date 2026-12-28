@@ -212,7 +212,7 @@ class ScreenRailTest {
     assertNull(pages.peek)
     assertEquals(Route.Screen(c.id), AppState.top)
     has("展开按键条")
-    not("虚拟安卓")
+    not("灵卓")
     // 拖过三成：收起，从现在的大小接着缩
     at = pull(260f)
     step(48)
