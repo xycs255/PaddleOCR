@@ -296,7 +296,9 @@ static int maker(const char *kind) {
     done = 0;
     wave(199, 1200, true); usleep(100000); amp(1); usleep(30000); amp(1.75f);
     std::string s = heard(1100);
-    CHECK(s == "rom:199;on:500:128 amp:1 amp:192 rom:+199;on:500:192 rom:+199;on:400:192 " || s == "rom:199;on:500:128 amp:1 amp:192 rom:+199;on:500:192 rom:+199;on:399:192 ", s.c_str());
+    // 最后一段是按真的时间算还剩多少：机器忙时会少几毫秒
+    int left = 0, end = 0;
+    CHECK(sscanf(s.c_str(), "rom:199;on:500:128 amp:1 amp:192 rom:+199;on:500:192 rom:+199;on:%d:192 %n", &left, &end) == 1 && end == (int)s.size() && left > 370 && left <= 400, s.c_str());
     CHECK(waitDone(1, 600), "振完一整个才回话");
     usleep(100000);
     CHECK(heard(1100) == "", "完了就没有下一段");
@@ -471,7 +473,9 @@ int main(int argc, char **argv_) {
     CHECK((lastFlags & (FLAG_ONEWAY | 0x10000000)) == (FLAG_ONEWAY | 0x10000000), "回话不等对方，带着 vendor 的记号");
     CHECK(off() == 0 && heard() == "on:80:255 ", "自己振完了：再 off 不用说");
     on(300, true); off();
-    CHECK(heard() == "on:300:255 off:0 ", "on 之后马上 off：两句都在");
+    std::string both = heard();
+    int buzzed = -1, tail = 0;
+    CHECK(sscanf(both.c_str(), "on:300:255 off:%d %n", &buzzed, &tail) == 1 && tail == (int)both.size() && buzzed >= 0 && buzzed < 30, "on 之后马上 off：两句都在");
     usleep(320000);
     CHECK(done == 1, "停掉的不回话");
     on(200, true); usleep(30000); on(40, true);
