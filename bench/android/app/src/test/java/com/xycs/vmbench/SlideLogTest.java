@@ -202,4 +202,35 @@ public class SlideLogTest {
     assertTrue(d, d.contains("==滑动==\n") && d.contains("一共 2 次") && d.contains("last line"));
     assertFalse(d, d.contains("want="));
   }
+
+  /** 滑的时候有程序在反复崩：结论后面跟一句。不在那段时间里的不说 */
+  @Test public void somethingKeptCrashingMeanwhile() {
+    SlideLog l = new SlideLog();
+    l.add(LINE, 150);
+    l.storm("com.a.b 35 10", 200);  // 说的是 190 到 200 秒
+    assertFalse(text(l), text(l).contains("反复崩"));
+    l.storm("com.upuphone.starrynet 33 10", 155);
+    l.storm("com.a.c 21 10", 155);
+    l.storm("坏的 一行", 155);
+    l.storm("com.a.b 5 0", 155);
+    String s = "这时有程序在反复崩（每秒 3.3 次），会拖慢整机，先治它再看流畅度：com.upuphone.starrynet";
+    assertEquals("排在结论后面", s, l.lines().get(1));
+    l = new SlideLog();
+    l.storm("com.a.b 33 10", 155);
+    assertTrue(l.lines().isEmpty());
+  }
+
+  @Test public void theDigestTellsWhatKeptCrashing() {
+    String slide = SlideLog.PREFIX + LINE, storm = CrashWatch.STORM + "com.upuphone.starrynet 33 10";
+    String d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  102.0] b", slide, "[  103.0] c"), "手机", null);
+    assertTrue(d, d.contains("这时有程序在反复崩（每秒 3.3 次）"));
+    assertFalse("记的那一行不进别的节", d.contains(CrashWatch.STORM));
+    // 停掉它的那一眼也记这一行：以后再滑，它已经不崩了
+    d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  111.0] b", slide, "[  112.0] c"), "手机", null);
+    assertFalse(d, d.contains("这时有程序"));
+    d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", storm, "[  204.0] b", slide, "[  205.0] c"), "手机", null);
+    assertFalse(d, d.contains("这时有程序"));
+    d = LogDigest.digest(java.util.Arrays.asList("[  100.0] a", slide, "[  205.0] c"), "手机", null);
+    assertFalse(d, d.contains("这时有程序"));
+  }
 }

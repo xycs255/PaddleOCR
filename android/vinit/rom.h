@@ -19,6 +19,7 @@
 //   hapfiles <目录> <后缀> <名字,名字…>        只有标准布局能写。放一个厂商找波形文件的目录，见 hapfile.h；也不算在 rom done 里
 //   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
+//   app-back <包名>                         开机时把这个包给 0 号用户放回去（App 停过它，停了以后更糟，或者用户按了放回），见 rom_back()
 //   end                                    最后一行，没有就是文件不全
 //
 // 标准布局（rom_std）和上面不同的：
@@ -96,6 +97,72 @@ static int rom_keeps_fp(void) {
     if (!rom_std || (cmdline_get("vm.rom.fp", v, sizeof v) && !strcmp(v, "0"))) return 0;
     say("rom fingerprint 标准布局：功能声明留着（没有录入）");
     return 1;
+}
+
+// ---- 蓝牙：有适配器，状态是关（标准布局） ----
+// 虚拟机没有蓝牙芯片。以前把两条功能声明都删掉，系统就没有 bluetooth_manager，BluetoothAdapter.getDefaultAdapter() 是 null，厂商的程序
+// 不检查就用：Flyme 的 com.upuphone.starrynet 每秒崩三次多（v173 真机日志，两分钟 395 次），「设置」的首页也因此打不开。
+// 标准布局上现在留着声明，蓝牙管理服务照常起来，状态一直是「关」。不起 com.android.bluetooth，不连任何设备，也不读手机自己的蓝牙。
+//
+// com.android.bluetooth 起来就断言失败（以前的日志里每 40 秒崩一次）；安卓 14–17 的蓝牙管理服务会重试到 6 次为止，再有人请求又来一轮。
+// 所以两道门都关着，各挡各的路，在系统服务刚起来时同时去关，谁也不等谁：
+//   vm-btoff：用户限制 no_bluetooth。蓝牙管理服务在开机阶段看到它就不去绑蓝牙进程；用户点开关，enable() 直接回 false，打不开，不会一遍遍重试。
+//   vm-btset：全局设置 bluetooth_on=0。关掉飞行模式的那条路不看限制，只看它。
+// 挡不住的两处（看代码知道的，没在手机上看过），都是蓝牙程序崩几次、到上限停下，重开虚拟机就好：
+//   安卓 14 和 15 的头一版，关飞行模式看的是 mEnableExternal，只在蓝牙管理服务构造时照当时的 bluetooth_on 定一次，默认是开。头一次开机
+//   /data 里还没有 0，vm-btset 多半赶不上构造（v173 的 Flyme 日志里只有约 0.2 秒），那次开机里关一次飞行模式就会去起。第二次开机起没有这回事；
+//   15 的后续版到 17 看的是当时的 bluetooth_on，挡得住。
+//   恢复系统的设置备份，备份里开关是开：系统直接去开，两道门都不看。
+// 和真手机还有一处不一样：真手机开过一次蓝牙就存着名字和地址，这里从来没开过，getName() 是 null，有权限的程序拿 getAddress() 也是 null。
+// 不编造地址。厂商程序会不会因此空指针没有证据，下一份日志要看。
+// 两样都存在 /data 里，每次开机再写一遍，一样的值没有别的影响。哪天真要接蓝牙，得先 pm set-user-restriction --user 0 no_bluetooth 0。
+// 这是用户自己的基本限制，不是冒充设备管理员的策略；界面上怎么说由系统决定（可能写着「由管理员停用」），没在手机上看过。
+//
+// 没进桌面就死了 zygote：把声明改回「没有」再起，和 v173 一样（日志 rom bluetooth undone）。功能声明在系统服务起来时才读，来得及。
+// 进了桌面以后不撤：那时候系统服务再死，不是它的事。
+//
+// 只有标准布局默认开。原版、GSI 没见过因为没有蓝牙适配器而崩的；一加的已经按组件停好了（App 的 RomSlot）。附加内核参数：
+//   vm.rom.bt=0 退回 v173 的样子；vm.rom.bt=1 不管哪种系统都留（安卓 10–13 的底座除外），给手工试的
+static int rom_keeps_bt(void) {
+    static int keep = -1;
+    char v[8];
+    if (keep >= 0) return keep;
+    int set = cmdline_get("vm.rom.bt", v, sizeof v) != 0;
+    keep = !old_api && (set && (!strcmp(v, "0") || !strcmp(v, "1")) ? v[0] == '1' : rom_std);
+    if (keep) say("rom bluetooth %s：功能声明留着，状态是关", rom_std ? "标准布局" : "vm.rom.bt=1");
+    return keep;
+}
+
+static int sel_on(void);   // sel.h
+#define ROM_BT_XML "/vendor/etc/permissions/android.hardware.bluetooth.xml"
+// 要比 bt_gone() 的短：init 的 write 不保证先截断
+#define ROM_BT_HAVE "<permissions><feature name=\"android.hardware.bluetooth\"/><feature name=\"android.hardware.bluetooth_le\"/></permissions>\n"
+#define ROM_BT_GONE(q) "<permissions><unavailable-feature name=" q "android.hardware.bluetooth" q " /><unavailable-feature name=" q "android.hardware.bluetooth_le" q " /></permissions>"
+#define ROM_30 "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do "   // 脚本里不能有美元符号，init 会当成属性去展开
+
+static void rom_bt(void) {
+    cover_file(ROM_BT_XML, "bluetooth.xml", ROM_BT_HAVE);   // 没有这个文件也要关那两道门：别的文件里可能声明了
+    char rc[3200];
+    int strict = sel_on();
+    // 严格的 SELinux 下 init 自己写不了 /vendor 里的文件，换控制台那个域去写。exec 会等它写完
+    const char *dom = strict ? "vm_ctl" : "shell";
+    int n = snprintf(rc, sizeof rc,
+        "service vm-btset /system/bin/sh -c \""
+        ROM_30 "/system/bin/cmd -w settings put global bluetooth_on 0 && log -t vmbt 'setting ok' && break; sleep 0.2; done\"\n"
+        "    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+        "\nservice vm-btoff /system/bin/sh -c \""
+        ROM_30 "/system/bin/cmd -w package set-user-restriction --user 0 no_bluetooth 1 && log -t vmbt 'restrict ok' && break; sleep 0.2; done\"\n"
+        "    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+        "\non property:init.svc.zygote=running\n    start vm-btset\n    start vm-btoff\n"
+        "\non early-init\n    setprop vm.bt 1\n\non property:sys.boot_completed=1\n    setprop vm.bt 0\n"
+        "\non property:init.svc.zygote=restarting && property:vm.bt=1\n    setprop vm.bt 2\n%s"
+        "    write /dev/kmsg \"vinit: rom bluetooth undone\"\n",
+        dom, dom,
+        strict ? "    exec u:r:vm_ctl:s0 root root -- /system/bin/sh -c \"echo '" ROM_BT_GONE("'\\''") "' > " ROM_BT_XML "\"\n"
+               : "    write " ROM_BT_XML " \"" ROM_BT_GONE("'") "\"\n");
+    _Static_assert(sizeof ROM_BT_GONE("'") > sizeof ROM_BT_HAVE, "要比原来的长");
+    if (n < 0 || (size_t)n >= sizeof rc) die("rom bluetooth rc 太长");
+    append_file(init_rc(), "init-bt.rc", rc, n);
 }
 
 // ---- 读计划 ----
@@ -184,7 +251,7 @@ static int hapf_line(char *const w[]);   // 见 hapfile.h
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words, oplus; } V[] = {   // words：0 = 后面整段算一个；oplus：1 = 标准布局不认，-1 = 只有标准布局认
-        { "disk", 2, 1 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
+        { "disk", 2, 1 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "app-back", 1, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
         { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "hapfiles", 3, -1 }, { "group", 0, 0 }, { "passwd", 0, 0 },
     };
     size_t i = 0;
@@ -205,7 +272,8 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     case 'd': good = l->verb[3] != 'k' ? rom_script(w[0]) && rom_chars(w[1], ".-", 100) : rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
     case 'e': good = rom_my(w[0], "/mnt/vendor/my_"); break;
     case 'b': good = l->verb[1] == 'l' ? rom_blankable(w[0]) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
-    case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
+    case 'a': if (l->verb[2] == 'p') { good = 1; break; }   // app-back，在下面看
+              good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
                      w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
     case 'h': good = l->verb[3] == 'f' ? hapf_line(w) : !strcmp(w[0], ROM_WAVES) && !strcmp(w[1], ROM_LMOTOR) && !strcmp(w[2], ROM_QMOTOR) && !strcmp(w[3], ROM_XMOTOR); break;
     case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
@@ -217,6 +285,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
         good = eq && rom_chars(w[0], ".:@-", 200);
         if (eq) *eq = '=';
     }
+    if (!strcmp(l->verb, "app-back")) good = rom_chars(w[0], ".", 150) && strchr(w[0], '.');
     if (!strcmp(l->verb, "feature-off")) good = !strcmp(w[0], ROM_FEATURES) && rom_chars(w[1], "", 60);
     if (!strcmp(l->verb, "file") && good) {
         w[1] = strchr(w[0], ' ');
@@ -799,7 +868,6 @@ static size_t rom_bg(char *out, size_t sz) {
 // 在哪个 SELinux 域里跑：宽容时借 bpfloader 的（哪个系统都有）。严格时系统策略只让 init 写属性的共享内存，bpfloader 写不了，
 // 改用控制台的 vm_ctl（见 sel.h）：不用为它给别的域加规则
 #define ROM_SOC "    exec_background u:r:%s:s0 root root -- /postinstall/romsoc"
-static int sel_on(void);
 static size_t rom_soc(char *out, size_t sz) {
     char v[8] = "";
     int i = 0;
@@ -846,6 +914,29 @@ static void rom_rc(int qperf) {
     append_file("/system/etc/init/hw/init.rc", "init-rom.rc", rc, n);
 }
 
+// App 停过一整个反复崩的系统程序（pm uninstall -k --user 0，数据留着），停了以后更糟，或者用户按了放回。
+// 上次没进得去桌面的，等桌面再放就晚了，所以系统服务一起来就放。已经在的再放一遍没有影响。常驻的程序要到下次开机才会自己起来
+#define ROM_BACK 8
+static void rom_back(void) {
+    char rc[ROM_BACK * 520 + 400];
+    size_t n = snprintf(rc, sizeof rc, "service vm-appback /system/bin/sh -c \"");
+    int k = 0;
+    for (int i = 0; i < rom_n; i++) {
+        if (!rom_is(i, "app-back")) continue;
+        if (k == ROM_BACK) { rom_bad("app-back", rom[i].w[0], "太多了", 0); continue; }
+        k++;
+        n += snprintf(rc + n, sizeof rc - n, "%s" ROM_30 "/system/bin/cmd -w package install-existing --user 0 %s && log -t vmback '%s' && break; sleep 0.2; done",
+                      k > 1 ? "; " : "", rom[i].w[0], rom[i].w[0]);
+        if (n >= sizeof rc) die("app-back 太长");
+        rom_good("app-back", rom[i].w[0], "");
+    }
+    if (!k) return;
+    n += snprintf(rc + n, sizeof rc - n, "\"\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+                  "\non property:init.svc.zygote=running\n    start vm-appback\n", sel_on() ? "vm_ctl" : "shell");
+    if (n >= sizeof rc) die("app-back 太长");
+    append_file(init_rc(), "init-back.rc", rc, n);
+}
+
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调
 static void rom_run(char *const names[], int nnames) {
     if (!rom_on) return;
@@ -870,7 +961,7 @@ static void rom_run(char *const names[], int nnames) {
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
     // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
     // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
-    if (!rom_fail) rom_rc(!rom_std && rom_qperf());
+    if (!rom_fail) rom_rc(!rom_std && rom_qperf()), rom_back();
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;

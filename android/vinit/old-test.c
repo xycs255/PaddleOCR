@@ -187,6 +187,10 @@ int main(int argc, char **argv) {
     CHECK(strstr(cat("/vendor/etc/seccomp_policy/mediaextractor.policy"), "memfd_create: 1"), "解析服务的沙箱");
     CHECK(camera_left() == 0, "相机功能");
     CHECK(strstr(cat("/vendor/etc/permissions/android.hardware.fingerprint.xml"), "unavailable-feature"), "指纹功能");
+    // 命令行里有 vm.rom.bt=1：安卓 10–13 的底座照样不留蓝牙（以太网那份见下面，两行都还在），14 的才留
+    CHECK(rom_keeps_bt() == (api >= 34) && !!strstr(cat(init_rc()), "vm-btoff") == (api >= 34), "蓝牙");
+    CHECK(api == 29 || !strstr(cat("/vendor/etc/permissions/android.hardware.bluetooth.xml"), "unavailable-feature") == (api >= 34), "蓝牙功能");
+    CHECK(!strstr(cat(api == 29 ? "/vendor/etc/permissions/android.hardware.wifi.direct.xml" : "/vendor/etc/permissions/android.hardware.bluetooth_le.xml"), "unavailable-feature") == (api >= 34), "蓝牙 LE 功能");
     if (api < 34) {
         int seen = 0, on = 0;
         static char hw[300 * 1024];

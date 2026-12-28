@@ -215,6 +215,39 @@ static void check_untouched(void) {
     CHECK(!at(mounts, "/system_ext/apex", m), "%s", m);
 }
 
+// 蓝牙：两份声明，和 init.rc 里关着它的那一段。keep = 0 时要和 v173 一个字节不差
+#define BT_XML "/vendor/etc/permissions/android.hardware.bluetooth.xml"
+static void check_bt(int keep) {
+    static const char GONE[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
+    static const char LE[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n%s    <feature name=\"android.hardware.ethernet\" />\n    <feature name=\"android.hardware.usb.accessory\" />\n</permissions>\n";
+    char want[700], m[600];
+    snprintf(want, sizeof want, LE, keep ? "" : "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n");
+    CHECK(same("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", want), "蓝牙 LE 那份");
+    const char *rc = cat("/system/etc/init/hw/init.rc"), *svc = strstr(rc, "\nservice vm-btset /system/bin/sh -c \""), *off = svc ? strstr(svc, "\nservice vm-btoff /system/bin/sh -c \"") : NULL;
+    if (!keep) {
+        CHECK(same(BT_XML, GONE) && at(mounts, BT_XML, m) == 1, "%s", m);
+        CHECK(!strstr(rc, "vm-bt") && !strstr(rc, "vm.bt") && !strstr(rc, "bluetooth"), "init.rc 多了东西");
+        return;
+    }
+    CHECK(same(BT_XML, "<permissions><feature name=\"android.hardware.bluetooth\"/><feature name=\"android.hardware.bluetooth_le\"/></permissions>\n"), "声明");
+#define BT_OPTS "\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:shell:s0\n"
+    CHECK(off && !strchr(svc, '$') && strstr(svc, BT_OPTS "\nservice vm-btoff ") && strstr(off, BT_OPTS "\non property:init.svc.zygote=running\n    start vm-btset\n    start vm-btoff\n"), "%s", svc ? svc : rc);
+    if (!off) return;
+    // 两个各跑各的，谁也不等谁
+    printf("BTSET %.*s\nBTOFF %.*s\n", (int)strcspn(svc + 37, "\""), svc + 37, (int)strcspn(off + 37, "\""), off + 37);
+    // 退路：照 init 那样不截断地写进去（有的版本不截断），剩下的要还是一份完整的 XML
+    const char *w = strstr(svc, "    write " BT_XML " \"");
+    CHECK(w && strstr(svc, "\non property:init.svc.zygote=restarting && property:vm.bt=1\n    setprop vm.bt 2\n    write "), "退路");
+    if (!w) return;
+    w += strlen("    write " BT_XML " \"");
+    size_t n = strcspn(w, "\"\n");
+    int fd = open(BT_XML, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    CHECK(fd >= 0 && write(fd, w, n) == (ssize_t)n, "%s", strerror(errno));
+    if (fd >= 0) close(fd);
+    CHECK(same(BT_XML, "<permissions><unavailable-feature name='android.hardware.bluetooth' /><unavailable-feature name='android.hardware.bluetooth_le' /></permissions>"), "改回没有");
+}
+
 static int t_exec(const char *path, char *const argv[]) {
     char m[600];
     struct stat st = { 0 };
@@ -230,7 +263,10 @@ static int t_exec(const char *path, char *const argv[]) {
             char root[300], rest[600];
             if (sscanf(l, "%*s %*s %*s %299s %599[^\n]", root, rest) == 2) printf("M %s %s\n", root, rest);
         }
-    } else if (!strcmp(which, "full")) {
+    } else if (!strcmp(which, "plain-bt")) {
+        check_bt(1);
+    } else if (!strncmp(which, "full", 4)) {
+        check_bt(!strcmp(which, "full-bt"));
         CHECK(at(mounts, FP_XML, m) == 1 && strstr(cat(FP_XML), "<unavailable-feature name=\"android.hardware.fingerprint\" />"), "一加的照旧换掉：%s", cat(FP_XML));
         CHECK(at(mounts, "/mnt/vendor/my_product", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs "), "%s", m);
         CHECK(at(mounts, "/my_product", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs "), "%s", m);
@@ -331,7 +367,11 @@ static int t_exec(const char *path, char *const argv[]) {
         const char *P = "/product/etc/build.prop", *add = "ro.product.first_api_level=34\nro.two=a b=c\n" OURS;
         char want[1000];
         // init 按名字后读的算：我们的在最后，用户用 vm.prop 给的又在我们后面。别的分区那两份和原版一样
-        if (!strcmp(which, "std") || !strcmp(which, "std-nofp")) {
+        check_bt(strcmp(which, "std-nobt"));
+        const char *back = strstr(cat("/system/etc/init/hw/init.rc"), "\nservice vm-appback /system/bin/sh -c \"");
+        CHECK(!!back == !strcmp(which, "std-back") && (!back || (!strchr(back, '$') && strstr(back, "\n    disabled\n    oneshot\n    seclabel u:r:shell:s0\n\non property:init.svc.zygote=running\n    start vm-appback\n"))), "放回去的");
+        if (back) printf("BACKSH %.*s\n", (int)strcspn(back + 39, "\""), back + 39);
+        if (!strcmp(which, "std") || !strcmp(which, "std-nofp") || !strcmp(which, "std-nobt") || !strcmp(which, "std-back")) {
             snprintf(want, sizeof want, "p=1\nro.two=maker\nro.product.first_api_level=36\n%s", add);
             CHECK(same(P, want) && at(mounts, P, m) == 1 && !at(mounts, "/product/etc", m), "%s", m);
         } else if (!strcmp(which, "std-old")) {   // 多了一个文件，那个目录另搭了一层，别的都还在
@@ -465,6 +505,7 @@ static int bad_plans(void) {
         { "disable /system/etc/init/a.xml a", OUT }, { "disable /vendor/etc/init/a.rc a", OUT }, { "disable /system/etc/a.rc a", OUT }, { "disable /system/x/etc/init/a.rc a", OUT },
         { "disable /product/etc/init a", OUT }, { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", NULL },
+        { "app-back com.a.b", NULL }, { "app-back com.a_b.C1", NULL }, { "app-back", WORDS }, { "app-back com.a.b x", WORDS }, { "app-back abc", OUT }, { "app-back com.a.b;reboot", OUT }, { "app-back com.a.$b", OUT }, { "app-back com.a/b", OUT }, { "app-back ", OUT },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml", WORDS }, { "haptics /etc/a.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", OUT },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_richctap oplus.hardware.vibrator_xlinear_type", OUT },
         { "hapfiles /vendor/etc/awa .he a", "只有标准布局有这一行" },
@@ -480,7 +521,7 @@ static int bad_plans(void) {
     // 前面都加一行 layout standard
     static const char STD[] = "标准布局没有这一行";
     static const struct { const char *line, *want; } PLAIN[] = {
-        { "prop a=1", NULL }, { "overlay /product/app /system_ext/app:/product/app", NULL }, { "group a::1:", NULL },
+        { "app-back com.a.b", NULL }, { "prop a=1", NULL }, { "overlay /product/app /system_ext/app:/product/app", NULL }, { "group a::1:", NULL },
         { "disk my_a /mnt/vendor/my_a", STD }, { "empty /mnt/vendor/my_company", STD }, { "bind /mnt/vendor/my_a /my_a", STD }, { "blank /system_ext/etc/a.xml", STD },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", STD },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", STD },

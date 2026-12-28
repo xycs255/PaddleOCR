@@ -159,6 +159,8 @@ int main(int argc, char **argv) {
     if (std) CHECK(has("system_file", SP) && has("system_file", SA) && has("system_file", SB) && has("system_file", "/product/etc/sysconfig"), "%s", list);
     // 标准布局留着「有指纹」：vendor 自己那份没有盖，标签也就不用改
     if (!old) CHECK(!!strstr(list, "/android.hardware.fingerprint.xml\n") == !std && slurp(NEWROOT "/vendor/etc/permissions/android.hardware.fingerprint.xml", props, sizeof props) > 0 && !!strstr(props, "unavailable-feature") == !std, "指纹功能");
+    // 标准布局留着「有蓝牙」，状态是关：控制台的域去关，也由它去改回来
+    if (!old) CHECK(has("vendor_configs_file", ROM_BT_XML) && slurp(NEWROOT ROM_BT_XML, props, sizeof props) > 0 && !!strstr(props, "unavailable-feature") == !std, "蓝牙功能");
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/romsoc") && access(NEWROOT "/postinstall/romsoc", X_OK) == 0, "romsoc");
@@ -202,6 +204,14 @@ int main(int argc, char **argv) {
     const char *con = strstr(rc, "service console /system/bin/sh"), *lab = con ? strstr(con, "seclabel ") : NULL;
     CHECK(lab && !strncmp(lab, "seclabel u:r:vm_ctl:s0\n", 23), "控制台的域");
     CHECK(strstr(rc, "setprop sys.use_memfd true"), "以前的改动还在");
+    const char *off = strstr(rc, "\nservice vm-btset /system/bin/sh -c \""), *off2 = off ? strstr(off, "\nservice vm-btoff /system/bin/sh -c \"") : NULL, *und = strstr(rc, "exec u:r:vm_ctl:s0 root root -- /system/bin/sh -c \"echo '<permissions>");
+    CHECK(!!off == std && !!und == std && (!std || (off2 && strstr(off, "\n    seclabel u:r:vm_ctl:s0\n") < off2 && strstr(off2, "\n    seclabel u:r:vm_ctl:s0\n") && !strstr(off, "u:r:shell:s0") && !strstr(rc, "    write " ROM_BT_XML))), "蓝牙的开机脚本");
+    if (und) {   // 真跑一遍那条 echo：引号套了三层
+        char sh[600], got[300];
+        const char *s = strstr(und, "-c \"") + 4, *to = strstr(s, "> /vendor/");
+        if (snprintf(sh, sizeof sh, "%.*s> " NEWROOT "%.*s", (int)(to - s), s, (int)strcspn(to + 2, "\""), to + 2) >= (int)sizeof sh) return 1;
+        CHECK(system(sh) == 0 && slurp(NEWROOT ROM_BT_XML, got, sizeof got) > 0 && !strcmp(got, "<permissions><unavailable-feature name='android.hardware.bluetooth' /><unavailable-feature name='android.hardware.bluetooth_le' /></permissions>\n"), "%s → %s", sh, got);
+    }
 
     // 照单子改标签：在新根里跑，和真的一样
     pid_t pid = fork();
@@ -224,6 +234,9 @@ int main(int argc, char **argv) {
         CHECK(open(NEWROOT "/vendor/etc/new", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS && !mkdir(NEWROOT "/vendor/etc/awa/new.he", 0755), "只有放名字的那个目录写得了");
     }
     if (std) {
+        int bt = open(NEWROOT ROM_BT_XML, O_WRONLY);   // 退路要改它：不能跟着变成只读
+        CHECK(bt >= 0 && !strcmp(xa(NEWROOT ROM_BT_XML), "u:object_r:vendor_configs_file:s0"), "%s", xa(NEWROOT ROM_BT_XML));
+        if (bt >= 0) close(bt);
         static const char *const F[] = { SP, SA, SB, "/product/etc/sysconfig" };
         for (int i = 0; i < 4; i++) {
             snprintf(q, sizeof q, NEWROOT "%s", F[i]);

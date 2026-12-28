@@ -650,7 +650,11 @@ public final class LogDigest {
         return;
       }
       if (raw.startsWith(SlideLog.PREFIX)) {
-        slides.add(raw.substring(SlideLog.PREFIX.length()));
+        slides.add(raw.substring(SlideLog.PREFIX.length()), seenTs);
+        return;
+      }
+      if (raw.startsWith(CrashWatch.STORM)) {  // 只给「滑动」一节用
+        slides.storm(raw.substring(CrashWatch.STORM.length()), seenTs);
         return;
       }
       if (raw.startsWith(KernelStalls.PREFIX, body)) {  // 里面有函数名，别的节会当成出了事

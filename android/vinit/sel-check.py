@@ -68,6 +68,10 @@ ALLOW = [
     ("system_server", "hal_fingerprint_service", "service_manager", "find", "指纹服务找 HAL"),
     ("system_server", "hal_fingerprint_default", "binder", "call", "指纹服务问录过没有"),
     ("system_server", "fingerprint_service", "service_manager", "add", "登记指纹服务"),
+    # 标准布局留着蓝牙功能：关着它的 vm-btoff、vm-btset 走控制台的域；声明是盖过的，系统服务要读得到
+    ("init", "shell_exec", "file", "read open getattr map execute", "init 起 vm-btoff、vm-btset、vm-appback"),
+    ("system_server", "vendor_configs_file", "file", "open read getattr map", "盖过的功能声明"),
+    ("system_server", "bluetooth_manager_service", "service_manager", "add", "登记蓝牙管理服务"),
 ]
 DENY = [
     (UNTRUSTED + ["shell", "platform_app", "priv_app", "system_app", "radio", "mediaserver", "cameraserver"], "vm_hostfs", "file", "open read write execute", "读写和手机共用的目录"),
@@ -90,6 +94,7 @@ DENY = [
     (UNTRUSTED, "loop_control_device", "chr_file", "open read write", "loop 设备"),
     (UNTRUSTED, "vendor_configs_file", "file", "write", "改 vendor 的配置"),
     (UNTRUSTED + ["shell", "system_server", "system_app", "platform_app", "priv_app", "hal_vibrator_default"], "vendor_configs_file", "dir", "write add_name create", "往放波形文件的目录里添东西（那一处没有挂成只读。App 学到新名字是控制台去添的，那个域是宽容的，拦不住也不用拦）"),
+    (["init", "shell", "system_server"], "vendor_configs_file", "file", "write", "改盖过的功能声明（蓝牙的退路走 vm_ctl，就是因为 init 写不了）"),
     (UNTRUSTED + ["shell", "system_app", "platform_app", "priv_app", "system_server"], "system_file", "file", "write append unlink", "改换过的 product/etc/build.prop、组件名单"),
     (UNTRUSTED, "selinuxfs", "file", "write", "改 SELinux 的状态"),
     (UNTRUSTED, "vm_vendor_service", "service_manager", "add find", "厂商框架的服务"),

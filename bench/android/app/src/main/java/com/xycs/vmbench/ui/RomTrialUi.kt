@@ -233,12 +233,12 @@ internal fun TrialReport(v: TrialView) = Column {
 // ---------------- App 自己改的地方 ----------------
 
 /** 一次读出来的：试的情况、现在不能试的原因、开机前就定好的改动和用户关掉的 */
-private class AdaptFacts(val v: TrialView?, val cannot: String?, val fixes: List<RomFix>, val off: Set<String>)
+private class AdaptFacts(val v: TrialView?, val cannot: String?, val fixes: List<RomFix>, val off: Set<String>, val btOff: Boolean)
 
 @Composable
 internal fun AdaptScreen(c: VmConfig) {
   AppState.tick  // 开关拨了、试的进度变了
-  val f = rememberOff<AdaptFacts?>(null, c.id, AppState.tick) { AdaptFacts(engine.trialView(c), engine.trialCannot(c), engine.romFixes(c), engine.romFixesOff(c)) }
+  val f = rememberOff<AdaptFacts?>(null, c.id, AppState.tick) { AdaptFacts(engine.trialView(c), engine.trialCannot(c), engine.romFixes(c), engine.romFixesOff(c), engine.btOff(c)) }
   var all by remember(c.id) { mutableStateOf(false) }
   AppPage(header = { BackHeader("App 自己改的地方", badge = "Beta", who = c.name) }) {
     val v = f?.v
@@ -254,7 +254,11 @@ internal fun AdaptScreen(c: VmConfig) {
     if (did.isNotEmpty()) item("did") { AdaptRows(c, "试出来的", did) }
     if (hint.isNotEmpty()) item("hint") { AdaptRows(c, "建议", hint) }
     if (v.rows.isNotEmpty()) item("note") {
-      Txt("开关下次开机生效。改动只写在开机用的清单里，系统和你的数据都不动，关掉就回到原样。你关掉的，App 不会再自己打开。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp))
+      Txt("开关下次开机生效。改动只写在开机用的清单里，系统和你的数据都不动，关掉就回到原样。你关掉的，App 不会再自己打开。" +
+        (if (v.rows.any { it.id.startsWith("app ") }) "停用整个程序的不一样：记在虚拟机里，只对当前用户，它的数据留着；放回以后，常驻的程序下次开机才起来。" else ""), Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp))
+    }
+    if (f.btOff) item("bt") {
+      Txt("虚拟机没有蓝牙芯片：系统里看得到蓝牙，状态一直是关，开关打不开是有意的。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp))
     }
     if (f.fixes.isNotEmpty()) item("fixes") { AdaptFixes(c, f.fixes, f.off, all) { all = !all } }
     if (v.report.isNotEmpty()) item("report") { TrialReport(v) }

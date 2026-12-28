@@ -148,6 +148,41 @@ final class SlideLog {
     return Integer.parseInt(m.get(k));
   }
 
+  /** 每次滑动、每段反复崩是什么时候（日志里的秒数，那一行自己没有就用上一行的）；NaN = 前面一行时间也没有 */
+  private final List<Double> when = new ArrayList<>();
+  private final List<Object[]> storms = new ArrayList<>();
+  /** 记的那一行写在崩了以后，看一眼要隔十秒，所以往前放宽。往后不能宽：停掉它的时候正好也记这一行，后面就不崩了，只让出滑动那一行晚写的 1.4 秒 */
+  private static final double BEFORE = 12, AFTER = 3;
+
+  /** 那次滑动记在 at 秒 */
+  void add(String line, double at) {
+    Slide s = parse(line);
+    if (s == null) return;
+    add(s);
+    if (when.size() < 10_000) when.add(at);
+  }
+
+  /** 有程序在很快地反复崩（{@link CrashWatch#STORM} 后面的那些字）：「进程名 回数 秒数」 */
+  void storm(String s, double at) {
+    String[] f = s.trim().split(" ");
+    if (f.length != 3 || !f[0].matches("[\\w.:]{1,150}") || !f[1].matches("\\d{1,6}") || !f[2].matches("[1-9]\\d{0,3}") || storms.size() >= 400) return;
+    storms.add(new Object[] {f[0], Integer.parseInt(f[1]) / (double) Integer.parseInt(f[2]), at, (double) Integer.parseInt(f[2])});
+  }
+
+  /** 滑的时候有没有程序在反复崩，挑最勤的一段；没有是空串 */
+  String crashing() {
+    Object[] top = null;
+    for (Object[] s : storms) {
+      double t = (double) s[2], sec = (double) s[3];
+      boolean with = false;
+      for (double w : when) if (Double.isNaN(t) ? Double.isNaN(w) : w >= t - sec - BEFORE && w <= t + AFTER) with = true;
+      if (with && (top == null || (double) s[1] > (double) top[1])) top = s;
+    }
+    if (top == null) return "";
+    String p = (String) top[0];
+    return "这时有程序在反复崩（每秒 " + one((double) top[1]) + " 次），会拖慢整机，先治它再看流畅度：" + (p.length() > 60 ? p.substring(0, 59) + "…" : p);
+  }
+
   private final ArrayDeque<Slide> last = new ArrayDeque<>();
   private Slide worst;
   private int slides, real, want, got, miss, drop, late, crowd, noisy, faster;
@@ -311,6 +346,7 @@ final class SlideLog {
     List<String> o = new ArrayList<>();
     if (slides == 0) return o;
     o.add(verdict());
+    if (!crashing().isEmpty()) o.add(crashing());
     double lat = latency();
     o.add("一共 " + slides + " 次 " + one(ms / 1000.0) + " 秒：该有 " + want + " 帧，上屏 " + got + "，少了 " + miss + "，手机丢 "
         + (real > 0 ? "" + drop : "拿不到") + "；间隔超过 1.5 帧 " + late + " 次" + (late > 0 ? "（" + whys() + "）" : "")

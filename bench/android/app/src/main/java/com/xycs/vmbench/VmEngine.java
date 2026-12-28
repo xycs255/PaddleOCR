@@ -2526,9 +2526,9 @@ public final class VmEngine {
         if (with == null) return "（自己试：手机存不进去，没有开）";
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
         if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
-        for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
+        for (RomAdapt.Item i : with) note((adaptOf(c).waits(i.act) ? "到桌面以后再做一遍：" : "这次开机") + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
         String buzzFiles = MakerBuzz.line(gsi, rom, RomLog.old(c), this::note);
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)), buzzFiles),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()), buzzFiles),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -4497,6 +4497,12 @@ public final class VmEngine {
     return l;
   }
 
+  /** 这台是不是「有蓝牙适配器、状态一直是关」的（vinit 的 rom_keeps_bt）：标准布局的厂商系统，附加内核参数没有写 vm.rom.bt=0 */
+  public boolean btOff(VmConfig c) {
+    RomSlot rom = romOf(c);
+    return rom != null && !rom.oplus() && !Arrays.asList(extraArgs().split("\\s+")).contains("vm.rom.bt=0");
+  }
+
   /** 上面那些里用户关掉的，放的是 {@link RomFix#id} */
   public java.util.Set<String> romFixesOff(VmConfig c) {
     RomAdapt a = adaptOf(c);
@@ -4510,6 +4516,7 @@ public final class VmEngine {
   public String adaptSwitch(VmConfig c, String id, boolean on) {
     RomAdapt a = adaptOf(c);
     boolean fix = a != null && romFixes(c).stream().anyMatch(x -> x.canTurnOff() && x.id().equals(id));
+    if (!fix && a != null && on && !a.may(id)) return "这个程序不能停：系统可能离不开它";
     if (fix) a.fix(id, on);
     else if (a == null || !a.set(id, on)) return "没有这一条了";
     if (!fix && a.unstop(id) != null && isRunning(c) && stage >= DONE && !trialBoot)  // 开着的时候停的，现在就能放回来
@@ -4527,6 +4534,7 @@ public final class VmEngine {
     RomTrial.Known k = new RomTrial.Known();
     RomSlot rom = romOf(c);
     if (rom != null) k.plan = rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c));
+    if (rom != null) k.sdk = rom.sdk();
     k.typed.addAll(Identity.typedProps(Arrays.asList(extraArgs().split("\\s+"))));
     return k;
   }
@@ -4603,6 +4611,7 @@ public final class VmEngine {
     RomTrial t = trialing(c);
     trialBoot = t != null;
     RomAdapt a = adaptOf(c);
+    a.booting();
     if (t == null) {
       if (a.plain()) adaptSave(c, a);
       return a.on();
@@ -4837,9 +4846,13 @@ public final class VmEngine {
 
   /** 刚到桌面，{@link #adaptBooted} 以前。自己试的那几次不看：那边有自己的规矩；测试用的开机也不看，免得多一样变数 */
   private void crashBegin(VmConfig c) {
-    if (trialBoot || labBoot || !store.prefs().getBoolean(CrashWatch.PREF, true)) return;
+    if (labBoot) return;
     RomAdapt a = romLogs ? adaptOf(c) : null;
     Process p = vm;
+    if (trialBoot || !store.prefs().getBoolean(CrashWatch.PREF, true)) {
+      crashAgain(c, a, p);
+      return;
+    }
     CrashWatch w = new CrashWatch(shareDir(), new CrashWatch.Io() {
       @Override
       public GuestShell.Res run(String script) throws IOException {
@@ -4875,6 +4888,11 @@ public final class VmEngine {
       }
 
       @Override
+      public void log(String msg) {
+        logOnly(msg);
+      }
+
+      @Override
       public void tell(String title, String text) {
         VmService.notifyCrash(ctx, c, title, text);
       }
@@ -4894,6 +4912,17 @@ public final class VmEngine {
       if (vm != p || p == null || stopping || shuttingDown) return;
       send(CrashWatch.command());
       crashTick(w, p);
+    }, CrashWatch.START_MS);
+  }
+
+  /** 不看着的那几次（自己试、开关关着）：以前停过、用户放回的整个包记在 /data 里，清单管不了停，到了桌面照现在的状态做一遍。没有这样的就什么都不做 */
+  private void crashAgain(VmConfig c, RomAdapt a, Process p) {
+    if (a == null || a.live().stream().allMatch(n -> n.indexOf(' ') >= 0)) return;
+    ui.postDelayed(() -> {
+      if (vm != p || p == null || stopping || shuttingDown) return;
+      new Thread(() -> {
+        if (CrashWatch.clean(a, s -> guest.run(s, 30_000), new ArrayList<>(), s -> note("反复崩：" + s))) adaptSave(c, a);
+      }, "crash-back").start();
     }, CrashWatch.START_MS);
   }
 
