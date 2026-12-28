@@ -92,6 +92,35 @@ public class HapFilesTest {
     assertEquals("hapfiles /vendor/etc/awa .he 10_back,7_x,A_simple_password,D_click", HapFiles.read(tmp.getRoot()).line());
   }
 
+  /** 导入时没认出是哪一家、后来从日志里认出来的：下次开机从头补找，哪怕那时的日志里已经没有它了 */
+  @Test
+  public void foundOutLaterIsSearchedAgain() throws Exception {
+    Map<String, RomFs> m = sys(RomKit.zip(false, "classes.dex", dex("C_plain", "z.he")), RomKit.zip(false));
+    ((RomKit.MemFs) m.get("system")).put("system/priv-app/SystemUI/SystemUI.apk", RomKit.zip(false, "classes.dex", dex("6_lock")));
+    assertFalse(find(m).any());
+    assertTrue(HapFiles.read(tmp.getRoot()).whole);
+    HapFiles.learned(tmp.getRoot(), "/vendor/etc/awa/7_x.he\n");
+    assertFalse("还要补找", HapFiles.read(tmp.getRoot()).whole);
+    assertEquals("hapfiles /vendor/etc/awa .he 10_back,6_lock,7_x,A_simple_password,C_plain,D_click,z", find(m).line());
+    assertTrue(HapFiles.read(tmp.getRoot()).whole);
+    // 已经找完的，再学到新的不用重来
+    HapFiles.learned(tmp.getRoot(), "/vendor/etc/awa/8_x.he\n");
+    assertTrue(HapFiles.read(tmp.getRoot()).whole);
+  }
+
+  /** 「试震动」只打开自己的那个名字，不碰系统会用的 */
+  @Test
+  public void tryOpensOnlyOurOwnName() throws Exception {
+    File awa = tmp.newFolder("vendor", "etc", "awa");
+    assertTrue(new File(awa, "10_back.he").mkdir());
+    for (int rc : new int[] {3, 0}) {
+      Process q = new ProcessBuilder("/bin/sh", "-c", HapFiles.tryScript().replace("/vendor/etc/awa", awa.getPath())).start();
+      assertEquals(rc, q.waitFor());
+      assertTrue(new File(awa, "vm_try.he").mkdir() || rc == 0);
+    }
+    assertFalse(HapFiles.tryScript().contains("10_back"));
+  }
+
   @Test
   public void oldLogsTellToo() throws Exception {
     File log = tmp.newFile("boot.txt");

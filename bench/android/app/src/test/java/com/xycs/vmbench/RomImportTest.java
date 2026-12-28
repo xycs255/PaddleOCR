@@ -394,6 +394,22 @@ public class RomImportTest {
     assertEquals("", ls(o.dir));
   }
 
+  /** 头一次补找没在几秒里找完：不再等，让它到后台慢慢找 */
+  @Test public void aLongSearchMovesOutOfTheWay() throws Exception {
+    File log = new File(dir.newFolder("f"), "boot.txt");  // 没有人往里写的管道：读到它就一直停在那里
+    assertEquals(0, new ProcessBuilder("mkfifo", log.getPath()).start().waitFor());
+    SystemImport o = new SystemImport(dir.newFolder("o"));
+    java.util.List<String> said = new java.util.ArrayList<>();
+    assertNull(MakerBuzz.line(o, RomSamples.standardReport(RomSamples.standardOta()).slot(), java.util.Collections.singletonList(log), said::add));
+    assertTrue(said.toString(), said.get(0).contains("还没找完，下次开机再用"));
+    Thread t = Thread.getAllStackTraces().keySet().stream().filter(x -> x.getName().equals("maker-buzz")).findFirst().get();
+    assertEquals(Thread.MIN_PRIORITY, t.getPriority());
+    new java.io.FileOutputStream(log).close();
+    t.join(5000);
+    assertFalse(t.isAlive());
+    assertTrue(com.xycs.vmbench.rom.HapFiles.read(o.dir).whole);
+  }
+
   /** 开着机时从系统日志里学到的：记下来，说一声；同一个不说第二遍；虚拟机没答就下次 */
   @Test public void namesLearnedWhileRunning() throws Exception {
     File d = dir.newFolder("l");

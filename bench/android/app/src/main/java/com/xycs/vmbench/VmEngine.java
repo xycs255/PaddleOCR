@@ -7577,7 +7577,7 @@ public final class VmEngine {
 
   /** 「试震动」里再加一下：厂商自己读波形文件的，像系统那样打开一次 */
   private String tryFiles() {
-    int before = vib.opened(), sent = vib.sent();
+    int before = vib.tried(), sent = vib.sent();
     String no = null;
     try {
       GuestShell.Res r = guest.run(com.xycs.vmbench.rom.HapFiles.tryScript(), 10_000);
@@ -7585,13 +7585,13 @@ public final class VmEngine {
     } catch (IOException e) {
       no = e.getMessage();
     }
-    for (int i = 0; no == null && vib.opened() == before && i < 10; i++) SystemClock.sleep(100);
+    for (int i = 0; no == null && vib.tried() == before && i < 10; i++) SystemClock.sleep(100);
     SystemClock.sleep(100);
     VmConfig c = current;
     SystemImport s = c == null ? null : store.gsiOf(c);
     if (s != null && romLogs && !romOplus) MakerBuzz.learn(s.dir, guest::run, this::note);
-    return "再一下，厂商自己读波形文件的触感：" + (no != null ? "没试成（" + no + "）" : vib.opened() == before ? "没有传到 App" : vib.sent() > sent ? "传到了，已经叫手机振" : "传到了，没叫手机振" + (vib.lastDrop().isEmpty() ? "" : "：" + vib.lastDrop()))
-        + (vib.opened() > 1 ? "；这次开机系统一共打开过 " + vib.opened() + " 次" : "") + "。\n";
+    return "再一下，厂商自己读波形文件的触感：" + (no != null ? "没试成（" + no + "）" : vib.tried() == before ? "没有传到 App" : vib.sent() > sent ? "传到了，已经叫手机振" : "传到了，没叫手机振" + (vib.lastDrop().isEmpty() ? "" : "：" + vib.lastDrop()))
+        + "；这次开机系统自己打开过 " + vib.opened() + " 次。\n";
   }
 
   /** 虚拟手机自己的几个开关里关着的。上面那几下不看它们，平常用的时候看 */

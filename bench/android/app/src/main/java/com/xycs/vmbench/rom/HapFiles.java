@@ -40,6 +40,9 @@ public final class HapFiles {
   static final int MAX = 400;
   private static final int NAME_MAX = 60, FILE_MAX = 64 << 10;
 
+  /** 「试震动」打开的名字：vinit（hapfile.h）总会放上，振动服务（vmvib-hapfile.h）、VibHub 都认得，不和系统自己打开的混在一起 */
+  public static final String TRY = "vm_try";
+
   /** 一家厂商的一套。要加别家就在 {@link #KINDS} 里加一行，vinit 和 vmvib 不用改 */
   static final class Kind {
     final String dir, ext, tag;
@@ -137,14 +140,17 @@ public final class HapFiles {
     }
   }
 
-  /** 开着机时 {@link #script} 打出来的：新的记下来，下次开机用。返回新的那几个。以前没看出来是哪一家的，这时也能补上 */
+  /**
+   * 开着机时 {@link #script} 打出来的：新的记下来，下次开机用。返回新的那几个。以前没看出来是哪一家的，这时也能补上，
+   * 但当作没找完：那时系统界面、桌面没有翻，扫到的名字也没留下，下次开机再找一遍
+   */
   public static synchronized List<String> learned(File dir, String text) {
     List<String> news = new ArrayList<>();
     HapFiles h = read(dir);
     for (Kind k : KINDS) {
       LinkedHashSet<String> l = in(k, text);
       if (l.isEmpty() || h != null && h.kind != null && h.kind != k) continue;
-      if (h == null || h.kind == null) h = new HapFiles(k, h != null && h.whole, Collections.emptyList());
+      if (h == null || h.kind == null) h = new HapFiles(k, false, Collections.emptyList());
       for (String s : l) if (h.add(Collections.singletonList(s)) > 0) news.add(s);
       if (!news.isEmpty() || read(dir) == null || read(dir).kind == null) h.write(dir);
     }
@@ -153,7 +159,7 @@ public final class HapFiles {
 
   // ---- 从日志里学 ----
 
-  /** 虚拟机里跑的：系统说没有的那几个，当场补上，再打出来。普通模式补上马上就管用；SELinux 严格时补不上，下次开机才有 */
+  /** 虚拟机里跑的：系统说没有的那几个，当场补上，再打出来，补上马上就管用。SELinux 严格时照规则也补得上（控制台那个域是宽容的），没在手机上看过 */
   public static String script() {
     StringBuilder b = new StringBuilder();
     for (Kind k : KINDS)
@@ -162,10 +168,10 @@ public final class HapFiles {
     return b.toString();
   }
 
-  /** 虚拟机里跑的：像系统那样打开一个。放的都是空目录，列一下就是打开一次 */
+  /** 虚拟机里跑的：像系统那样打开一个，用自己的名字 {@link #TRY}。放的都是空目录，列一下就是打开一次 */
   public static String tryScript() {
     StringBuilder b = new StringBuilder("for f in");
-    for (Kind k : KINDS) b.append(' ').append(k.dir).append('/').append(k.seen.get(0)).append(k.ext);
+    for (Kind k : KINDS) b.append(' ').append(k.dir).append('/').append(TRY).append(k.ext);
     return b + "; do [ ! -d $f ] || { ls $f; exit; }; done; echo 目录没放上 >&2; exit 3";
   }
 
@@ -229,7 +235,8 @@ public final class HapFiles {
     synchronized (HapFiles.class) {  // 日志里已经有了：先记下，这次开机不等下面慢慢找
       if (read(dir) == null) for (Map.Entry<Kind, LinkedHashSet<String>> e : found.entrySet()) new HapFiles(e.getKey(), false, e.getValue()).write(dir);
     }
-    Scan s = new Scan(guard, !found.isEmpty());
+    HapFiles before = read(dir);
+    Scan s = new Scan(guard, !found.isEmpty() || before != null && before.any());
     boolean whole = true;
     try {
       s.run(fs);
@@ -260,7 +267,7 @@ public final class HapFiles {
 
     private final boolean known;
 
-    /** known = 日志里已经看出来是哪一家 */
+    /** known = 从日志里、以前记下的已经知道是哪一家 */
     Scan(Guard guard, boolean known) {
       this.guard = guard;
       this.known = known;

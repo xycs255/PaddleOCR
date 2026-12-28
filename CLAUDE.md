@@ -208,7 +208,7 @@
     **登记和 `vmvib` 认厂商的编号要一起有、一起没有**：只登记，系统会改用 `setAmplitude(1–2)` + `perform(波形编号)`，不认的话现在能振的也不振。所以由 vinit 在换上 `vmvib` 以后才登记，不能写进普通的功能文件。`vm.vib_rom=0` 退回。
     编号和安卓的 `Effect` 重着，只能靠紧挨着的那句强度分；所以有波形表时总要报能调强弱。厂商不看 `perform` 的返回值，也不等回调，自己按表里的时长叫 `off`。登记以后来电、通知要 `vibrate_when_ringing`=1，`VmEngine.RING_BUZZ` 每台打开一次。
     `vinit: vmvib …` 那几行 `VibHub.vinit` 在读，改了两边一起改；`rom:`、`odd:` 两种话也是。改了跑 `rom-test.sh`、`vmvib-test.sh`、`VibHubTest`、`RomTrialEngineTest`。`richtap` 要另一个 HAL，没做。
-  - 厂商自己读波形文件的触感（v174，魅族 Flyme，没在手机上跑过；真机日志只证明了它打开 `/vendor/etc/awa/<名字>.he`、没有就算了）：清单里的 `hapfiles` 一行（`HapFiles.line` 写，`rom.h`、`vinit/hapfile.h` 读，只有标准布局认）放一个目录，里面的名字都是**空目录**；`vmvib` 用 inotify 看着它（`vinit/vmvib-hapfile.h`），按名字分轻重，说给 App 的是 `own:<名字>;<次数>;<一句>`。
+  - 厂商自己读波形文件的触感（v174，魅族 Flyme，没在手机上跑过；真机日志只证明了它打开 `/vendor/etc/awa/<名字>.he`、没有就算了）：清单里的 `hapfiles` 一行（`HapFiles.line` 写，`rom.h`、`vinit/hapfile.h` 读，只有标准布局认）放一个目录，里面的名字都是**空目录**；`vmvib` 用 inotify 看着它（`vinit/vmvib-hapfile.h`），按名字分轻重，说给 App 的是 `own:<名字>;<次数>;<一句>`。「试震动」只打开自己的 `vm_try`（`hapfile.h`、`vmvib-hapfile.h`、`HapFiles.TRY` 三处一样），不算进「系统打开了 N 次」：那个数是 Flyme 真的走了这条路的唯一证据，别的东西不要算进去。
     **不要换成读得懂的 `.he` 文件**：那样系统会接着去叫不在的 `vendor.awa.reality.IRealityTap`，在系统服务的主线程里。那个接口不要猜着实现，厂商的波形文件不拷贝、不仿写。不要用 FUSE 代替目录：它卡一下，系统服务的主线程就跟着卡。
     名字记在导入目录的 `HAPFILES`（跟着那套系统），找和学在 `rom/HapFiles.java`，什么时候找在 `MakerBuzz`；改了找法把 `HEAD` 的号加一。加别的厂商在 `HapFiles.KINDS` 加一行，目录要在 `/vendor/etc` 下。`vinit: vmvib files …` 那两种话 `VibHub.vinit` 在读。
     改了跑 `rom-test.sh`、`vmvib-test.sh`、`sel-test.sh`、`HapFilesTest`、`VibHubTest`、`RomImportTest`。`HapFilesTest` 设 `VM_HAP_SYSTEM=<放 system.img 的目录>` 可以拿真的系统量时间。

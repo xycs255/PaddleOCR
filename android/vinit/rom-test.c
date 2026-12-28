@@ -299,8 +299,8 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(at(mounts, "/vendor/etc", m) == on, "%s", m);
         CHECK(same("/vendor/etc/group", "vendor_x::5001:\n") && strstr(cat("/vendor/etc/fstab.ranchu"), "vinit") && strstr(cat("/vendor/etc/vintf/manifest.xml"), "<manifest"), "原来的都在");
         if (on) {
-            CHECK(!strcmp(ls("/vendor/etc/awa"), "10_back.he A_simple_password.he D_click.he") && ro("/vendor/etc") && at(mounts, "/vendor/etc/awa", m) == 1, "%s %s", ls("/vendor/etc/awa"), m);
-            CHECK(!stat("/vendor/etc/awa/10_back.he", &st) && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0755 && !*ls("/vendor/etc/awa/10_back.he"), "要是空目录：%o", st.st_mode);
+            CHECK(!strcmp(ls("/vendor/etc/awa"), "10_back.he A_simple_password.he D_click.he vm_try.he") && ro("/vendor/etc") && at(mounts, "/vendor/etc/awa", m) == 1, "%s %s", ls("/vendor/etc/awa"), m);
+            CHECK(!stat("/vendor/etc/awa/10_back.he", &st) && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0755 && !*ls("/vendor/etc/awa/10_back.he") && !stat("/vendor/etc/awa/vm_try.he", &st) && (st.st_mode & 07777) == 0755, "要是空目录：%o", st.st_mode);
             CHECK(!mkdir("/vendor/etc/awa/new.he", 0755), "开着机还要能添");
             // 起不来时 init 照退路揭掉的两处还在原来的路径上，揭得掉
             CHECK(!umount("/vendor/bin/hw/android.hardware.vibrator-service.example") && !umount("/vendor/etc/init/vibrator-default.rc") && same("/vendor/bin/hw/android.hardware.vibrator-service.example", "SAMPLE\n"), "退路");

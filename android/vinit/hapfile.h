@@ -13,8 +13,11 @@
 // 目录只能是 /vendor/etc 下面的一个，底座里本来就有的不动。附加内核参数 vm.vib_files=0 不做。
 // 开着机还能往里添：App 从系统日志里学到新名字，root 直接 mkdir 就行，所以这里不挂成只读（里面没有内容，改了也没有用处）。
 //
+// 另外总有一个 HAPF_TRY：「试震动」打开的是它，真的系统不会要这个名字，次数就不会和系统自己打开的混在一起。不算在 <几个名字> 里。
+//
 // App 要认的日志：vmvib files ok <几个名字> <目录>、vmvib files skipped（<原因>）
 #define HAPF_COPY "/debug_ramdisk/hapfiles"
+#define HAPF_TRY "vm_try"   // 和 vmvib-hapfile.h、HapFiles.TRY 一样
 
 // 清单里的名字，逗号隔开
 static int hapf_names(const char *s) {
@@ -47,7 +50,8 @@ static const char *hapf_lay(void) {
     fd = -1;
     if (!why) {
         // 这时还没切换根目录，/debug_ramdisk 是我们自己挂的内存盘，里面没有镜像的东西
-        if (mkdir(NEWROOT HAPF_COPY, 0755) < 0 || chmod(NEWROOT HAPF_COPY, 0755) < 0) why = strerror(errno);
+        snprintf(p, sizeof p, NEWROOT HAPF_COPY "/" HAPF_TRY "%s", rom[i].w[1]);
+        if (mkdir(NEWROOT HAPF_COPY, 0755) < 0 || chmod(NEWROOT HAPF_COPY, 0755) < 0 || mkdir(p, 0755) < 0 || chmod(p, 0755) < 0) why = strerror(errno);
         for (const char *s = rom[i].w[2]; !why; s++) {
             size_t n = strcspn(s, ",");
             snprintf(p, sizeof p, NEWROOT HAPF_COPY "/%.*s%s", (int)n, s, rom[i].w[1]);

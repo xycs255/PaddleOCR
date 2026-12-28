@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import com.xycs.vmbench.rom.HapFiles;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
@@ -119,12 +120,14 @@ final class VibHub {
   private volatile long lastAt, tookSum, tookMax;
   private final Map<String, Integer> drops = Collections.synchronizedMap(new TreeMap<>());
   /** 每一类收到几次；厂商要了、表里没有的编号各几次 */
-  static final String PLAIN = "普通", EFFECT = "效果", PRIM = "触感", MAKER = "厂商", FILES = "厂商波形文件";
+  static final String PLAIN = "普通", EFFECT = "效果", PRIM = "触感", MAKER = "厂商", FILES = "厂商波形文件", TRIED = "试厂商波形文件";
   private static final int ODD_MAX = 20;
   private final Map<String, Integer> kinds = Collections.synchronizedMap(new TreeMap<>());
   private final Map<Integer, Integer> odd = Collections.synchronizedMap(new TreeMap<>());
   /** 厂商自己读波形文件的（vmvib-hapfile.h）：打开了几次，各是哪些名字；没当成一下振动的，为什么 */
   private volatile int opened;
+  /** 里面我们自己的「试震动」打开的，不算在上面 */
+  private volatile int tried;
   private static final int NAMES_MAX = 60;
   private final Map<String, Integer> names = Collections.synchronizedMap(new TreeMap<>());
   private final Map<String, Integer> skipped = Collections.synchronizedMap(new TreeMap<>());
@@ -167,7 +170,7 @@ final class VibHub {
     conns.clear();
     motor.post(() -> {
       stop();
-      heard = sent = opened = 0;
+      heard = sent = opened = tried = 0;
       last = lastDrop = "";
       lastAt = tookSum = tookMax = 0;
       drops.clear();
@@ -215,9 +218,14 @@ final class VibHub {
     return files.equals("ok");
   }
 
-  /** 厂商读波形文件的，收到几次 */
+  /** 厂商读波形文件的，系统自己打开了几次 */
   int opened() {
     return opened;
+  }
+
+  /** 「试震动」打开的那一下，收到几次 */
+  int tried() {
+    return tried;
   }
 
   /** 振动还没到 App 就断了的原因；null = 没看出来 */
@@ -366,8 +374,14 @@ final class VibHub {
       return null;
     }
     if (!p[0].matches("[A-Za-z0-9_.-]{1,60}")) return null;
-    int n = number(p[1], 1, 1_000_000);
-    opened += n;
+    boolean ours = p[0].equals(HapFiles.TRY);
+    opened += number(p[1], ours ? 0 : 1, 1_000_000);
+    if (ours) {
+      tried++;
+      if (!booted || !say.matches("(on|fx|mix):.*")) return null;
+      file = p[0];
+      return say;
+    }
     if (names.containsKey(p[0]) || names.size() < NAMES_MAX) count(names, p[0]);
     if (say.startsWith("no:")) count(skipped, say.equals("no:scan") ? "一下打开一串" : "正在振别的");
     else if (!booted) count(skipped, "还没到桌面");
@@ -423,7 +437,7 @@ final class VibHub {
   private void begin(int id, int ms, boolean t, int a, String kind, String what, long at, Go go) {
     if (!more) {
       heard++;
-      count(kinds, file != null ? FILES : wave < 0 ? kind : MAKER);
+      count(kinds, file != null ? file.equals(HapFiles.TRY) ? TRIED : FILES : wave < 0 ? kind : MAKER);
     }
     if (file != null) what = file + "，" + what;
     if (wave >= 0) what = "厂商 " + wave + " 号，" + what;
@@ -567,6 +581,7 @@ final class VibHub {
     b.append("；系统打开了 ").append(opened).append(" 次，当成振动的 ").append(heardOf(FILES)).append(" 次");
     if (!skipped.isEmpty()) b.append("（没算：").append(list(skipped, "")).append('）');
     if (!names.isEmpty()) b.append("；名字：").append(list(names, ""));
+    if (tried > 0) b.append("；「试震动」自己试过 ").append(tried).append(" 次，不算在里面");
     return b.toString();
   }
 

@@ -47,11 +47,9 @@ final class MakerBuzz {
     boolean first = h == null;
     if (first || !h.whole) {
       long t = System.nanoTime();
-      Thread th = new Thread(() -> {
-        if (!first) android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);  // 没人等它
-        find(s, logs);
-      }, "maker-buzz");
+      Thread th = new Thread(() -> find(s, logs), "maker-buzz");
       th.setDaemon(true);
+      if (!first) th.setPriority(Thread.MIN_PRIORITY);  // 没人等它：别和开机抢 CPU（安卓上这一档就是后台的）
       th.start();
       if (first) {
         try {
@@ -59,6 +57,7 @@ final class MakerBuzz {
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
         }
+        th.setPriority(Thread.MIN_PRIORITY);  // 不等了，也一样。已经找完的没有影响
         h = HapFiles.read(s.dir);
         say.note("头一次在这套系统里找厂商自己的触感：" + (h == null ? "还没找完，下次开机再用" : !h.any() ? "没有这种" : "有，" + h.size() + " 个名字" + (h.whole ? "" : "（还没找完，先用着）"))
             + "，等了 " + (System.nanoTime() - t) / 1_000_000 + " 毫秒");

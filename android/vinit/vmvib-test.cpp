@@ -318,7 +318,7 @@ static int files(const std::string &kind, const char *dir) {
     auto at = [&](const std::string &n) { return std::string(dir) + "/" + n + ".he"; };
     // 和系统里 Java 打开的一样：打开是成的，读不了
     auto open1 = [&](const std::string &n) { int f = open(at(n).c_str(), O_RDONLY | O_CLOEXEC); char c; bool dir = f >= 0 && read(f, &c, 1) < 0; close(f); return dir; };
-    if (!gone) for (const char *n : {"10_back", "A_simple_password", "D_click", "LongPress", "2_long", "belonging", "E_scroll", "x1", "x2", "x3", "x4", "x5"}) mkdir(at(n).c_str(), 0755);
+    if (!gone) for (const char *n : {"10_back", "A_simple_password", "D_click", "LongPress", "2_long", "belonging", "E_scroll", "x1", "x2", "x3", "x4", "x5", "vm_try"}) mkdir(at(n).c_str(), 0755);
     pthread_t t;
     pthread_create(&t, nullptr, service, argv);
     while (!up) usleep(1000);
@@ -370,6 +370,12 @@ static int files(const std::string &kind, const char *dir) {
     usleep(70000); open1("D_click"); s = heard();
     CHECK(sscanf(s.c_str(), "own:D_click;%d;mix:0,1,60;", &k) == 1 && n + k == 7, "没振的次数记在后一句里，一次也不少");
 
+    puts("  试震动：");
+    usleep(70000); open1("vm_try");
+    CHECK(heard() == "own:vm_try;0;mix:0,1,60; ", "照样振，不算进次数");
+    open1("D_click"); open1("vm_try"); usleep(70000); open1("vm_try"); s = heard();
+    CHECK(s == "own:D_click;1;no:busy own:vm_try;0;mix:0,1,60; " || s == "own:D_click;1;mix:0,1,60; own:vm_try;0;mix:0,1,60; ", s.c_str());
+
     puts("  和平常那条路撞在一起：");
     usleep(150000);
     on(200, true); usleep(20000); open1("10_back");
@@ -390,16 +396,43 @@ static int files(const std::string &kind, const char *dir) {
     off(); heard(); usleep(100000);
     fx(0);
     CHECK(heard() == "fx:0:20 ", "没有撞上的照旧");
+    // on 压着等强弱的 8 毫秒里打开了一个文件：on 照样和强弱并成一句。上一下是最强，这一下要很轻
+    for (int i = 0; i < 5; i++) {
+        usleep(100000);
+        on(30); amp(1); heard(); usleep(100000);
+        on(200); usleep(1500); open1("D_click"); usleep(1500); amp(0.1f); s = heard();
+        off(); heard();
+        if (s.find("on:") != std::string::npos && s.find("amp:") == std::string::npos) break;   // 机器太忙时这几毫秒会被拖长，再来
+    }
+    CHECK(s == "own:D_click;1;no:busy on:200:26 ", s.c_str());
+    usleep(100000);
+    amp(1); on(200); usleep(1500); open1("D_click"); s = heard();
+    CHECK(s == "own:D_click;1;no:busy on:200:255 " || s == "on:200:255 own:D_click;1;no:busy ", "没有人说强弱：on 等够了照样出去，一句不少");
+    off(); heard();
 
     puts("  翻目录：");
     usleep(250000);
     for (const char *x : {"x1", "x2", "x3", "x4", "x5", "10_back", "D_click"}) open1(x);
     CHECK(heard() == "own:x1;1;mix:0,1,60; own:x4;3;no:scan ", "一下打开一串的：头一下以后都不振");
-    usleep(400000); open1("10_back");
+    usleep(100000); open1("10_back");
     CHECK(heard() == "", "安静一会儿");
-    usleep(1100000);
+    usleep(500000);
     open1("10_back");
     CHECK(heard() == "own:10_back;5;mix:0,1,60; ", "过了又认，次数一起说");
+    // 翻完接着输密码：安静的时间不会被一下一下地往后推
+    usleep(250000);
+    for (const char *x : {"x1", "x2", "x3", "x4", "x5"}) open1(x);
+    heard();
+    int buzz = 0;
+    for (int i = 0; i < 6; i++) { usleep(250000); open1("A_simple_password"); buzz += heard(20).find("mix:") != std::string::npos; }
+    CHECK(buzz >= 4, "接着按的：顶多头一两下不振");
+    // 翻得慢、翻得久的：一直在翻就一直不振
+    usleep(700000);
+    for (int i = 0; i < 12; i++) for (const char *x : {"x1", "x2", "x3", "x4", "x5"}) { open1(x); usleep(15000); }
+    s = heard();
+    n = 0;
+    for (size_t p = 0; (p = s.find("mix:", p)) != std::string::npos; p++) n++;
+    CHECK(n >= 1 && n <= 2 && s.find("no:scan") != std::string::npos, s.c_str());
     return bad != 0;
 }
 

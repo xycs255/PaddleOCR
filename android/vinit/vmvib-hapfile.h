@@ -2,10 +2,12 @@
 // 波形的内容我们没有也不去读，只分轻重。App 那边不认识的名字也振，给轻的一下：漏掉比轻一点更难受。
 //
 // 说给 App 的话：own:<名字>;<从上一句到这一句一共打开了几次>;<振什么，和平常一样的一句 | no:<原因>>
+//   名字是 HAP_TRY 的是「试震动」自己打开的，照样振，不算进次数（所以次数可以是 0）
 //   原因：busy 正在振别的，或者同一下系统已经走平常的路振过了；scan 一下打开一大串，是有人在翻目录。名字空着的是说自己：on 看上了，no:<为什么> 没看上。
 // 开机那一阵系统可能先把它们都读一遍，App 等到了桌面才让手机振。用户在系统里关掉触感时，照理系统自己就不去打开了。
 #include <sys/inotify.h>
-enum { HAP_GAP_MS = 40, HAP_SAME_MS = 60, HAP_SHORT_MS = 100, HAP_SCAN = 4, HAP_SCAN_MS = 150, HAP_QUIET_MS = 1000, HAP_NAME = 60 };
+enum { HAP_GAP_MS = 40, HAP_SAME_MS = 60, HAP_SHORT_MS = 100, HAP_SCAN = 4, HAP_SCAN_MS = 150, HAP_QUIET_MS = 500, HAP_NAME = 60 };
+#define HAP_TRY "vm_try"   // 和 hapfile.h、HapFiles.TRY 一样
 
 // 名字里有没有这些词。词是用 _ - . 和大小写、数字隔开的一段：long 认得 LongPress、10_long，不认 belong
 static int hap_word(const char *name, const char *words) {
@@ -50,8 +52,7 @@ static void hap_open(const char *name) {
     int64_t t = now_ms();
     int fresh = 0, slot = 0;
     char s[80];
-    hap_opened++;
-    if (t < hap_quiet) { hap_quiet = t + HAP_QUIET_MS; return; }
+    if (strcmp(name, HAP_TRY)) hap_opened++;
     for (int i = 0; i < HAP_SCAN; i++) {
         if (!strcmp(seen[i].s, name)) { slot = i; break; }
         if (seen[i].at < seen[slot].at) slot = i;
@@ -59,15 +60,25 @@ static void hap_open(const char *name) {
     snprintf(seen[slot].s, sizeof seen[slot].s, "%s", name);
     seen[slot].at = t;
     for (int i = 0; i < HAP_SCAN; i++) fresh += seen[i].at && t - seen[i].at < HAP_SCAN_MS;
+    // 还在翻就往后顺延；翻完了只再安静这么久。人接着按的是一个两个名字，不会让它一直安静下去
+    int quiet = t < hap_quiet;
+    if (fresh == HAP_SCAN) hap_quiet = t + HAP_QUIET_MS;
+    if (quiet) return;
     hap_pick(name, s, sizeof s);
     pthread_mutex_lock(&lock);
-    if (fresh == HAP_SCAN) { hap_quiet = t + HAP_QUIET_MS; snprintf(s, sizeof s, "no:scan"); }
+    if (fresh == HAP_SCAN) snprintf(s, sizeof s, "no:scan");
     else if (t < until || t - tapped < HAP_SAME_MS) snprintf(s, sizeof s, "no:busy");
     else if (t - hap_last < HAP_GAP_MS) *s = 0;
     else hap_last = t;
     if (*s) {
-        put(s[0] != 'n', "own:%s;%d;%s", name, hap_opened, s);
+        struct msg *m = put(s[0] != 'n', "own:%s;%d;%s", name, hap_opened, s), *on = &queue[(head + count + QUEUE - 2) % QUEUE];
         hap_opened = 0;
+        // 前面那句 on 还压着等强弱（见 start_on()）：不振的这句插到它前头。夹在后面，on 就等不到强弱，带着上一下的先出去了
+        if (m && s[0] == 'n' && count > 1 && on->on > 0) {
+            struct msg held = *on;
+            *on = *m;
+            *m = held;
+        }
     }
     pthread_mutex_unlock(&lock);
 }

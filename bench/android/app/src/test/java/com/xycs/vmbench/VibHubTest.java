@@ -432,6 +432,33 @@ public class VibHubTest {
     assertEquals(VibHub.AWAY, v.lastDrop());
   }
 
+  /** 「试震动」自己打开的那一下：手机照样振，但不能看着像系统打开过 */
+  @Test public void ourOwnTryIsNotTheSystem() {
+    v.vinit("[    0.5] vinit: vmvib files ok 12 /vendor/etc/awa");
+    say("own:;0;on");
+    v.booted();
+    say("own:vm_try;0;mix:0,1,60;");
+    assertEquals("mix [0][1][0.6]", f.take());
+    f.run(100);
+    say("own:vm_try;0;no:busy");
+    assertEquals("", f.take());
+    assertEquals(2, v.tried());
+    assertEquals(0, v.opened());
+    assertEquals(0, v.heardOf(VibHub.FILES));
+    String s = v.section();
+    assertTrue(s, s.startsWith("==震动==\n收到 1 次（试厂商波形文件 1），转给手机 1 次，"));
+    assertTrue(s, s.contains("放了 12 个名字；系统打开了 0 次，当成振动的 0 次；「试震动」自己试过 2 次，不算在里面\n"));
+    // 前面有几次系统打开的还没说，跟着这一句来：那几次是系统的
+    f.run(100);
+    say("own:vm_try;2;mix:0,1,60;");
+    assertEquals(2, v.opened());
+    f.run(100);
+    say("own:10_back;1;mix:0,1,60;");
+    assertTrue(v.section(), v.section().contains("系统打开了 3 次，当成振动的 1 次；名字：10_back 1；「试震动」自己试过 3 次，不算在里面\n"));
+    v.start(c, null);
+    assertEquals(0, v.tried());
+  }
+
   @Test public void filesNonsense() {
     v.booted();
     for (String s : new String[] {"own:", "own:a", "own:a;1", "own:a;x;fx:0:20", "own:a;0;fx:0:20", "own:a b;1;fx:0:20", "own:a;1;rom:3;on:20:255", "own:a;1;own:a;1;fx:0:20", "own:a;1;off:0", "own:;0;fx:0:20", "own:a;1;fx:3:20"}) say(s);
