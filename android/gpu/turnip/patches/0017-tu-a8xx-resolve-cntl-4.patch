@@ -1,0 +1,149 @@
+tu: a8xx with sliced GMEM: RB_RESOLVE_CNTL_4 = 0 before every bin and its stores
+
+No default changes: the sliced a8xx parts still render straight to memory
+(patch 0004) and those passes get the same commands as before.
+
+Seen on an Adreno 830 (chip_id 0x44050001), with the registers copied to memory
+(rbnote, patch 0016) and passes told to use GMEM: whenever a frame lost the
+32x8 pixel blocks that were only cleared, RB_RESOLVE_CNTL_4 (0x88f0) was 1 from
+the start of the command buffer on, and 0 in the good frames next to it (7 of 7
+on the phone). Writing 1 before every bin broke 163 of 163 frames the same way.
+Nothing in this driver writes the register, so the 1 is another program's; it
+is not known whose, or what the bit means.
+
+RB_RESOLVE_CR_CNTL (0x8816), the first suspect of patch 0016, is not it: about
+430 frames each with 0 and with 1 were all right, and frames with our 1 in it
+broke. The write stays: a fixed value is better than somebody else's, and
+thousands of frames were drawn with it.
+
+The register does not belong to our context, so another program can change it
+while a bin is being drawn. That is why it is written again in front of the
+stores, in the one function that all GMEM stores and resolves go through: at the
+end of a bin, between subpasses, for multisampled-render-to-single-sampled, and
+for render passes that were suspended and resumed. What stays open is the
+moment between that write and the store itself.
+
+  nocntl4          does not write it, to compare
+
+TU_RB_POKE still comes after what the driver writes, now in both places. The
+write that resolvedim (patch 0008) did is gone, this one replaces it.
+
+Not tried on a phone yet: this patch itself. RB_RESOLVE_GMEM_DIMENSION (0x8815)
+and 0x88e8-0x88ea are not written either; they were the same in good and bad
+frames, so they are left alone.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -945,6 +945,25 @@
+    return phys_dev->info->chip == A8XX && phys_dev->info->tile_align_w > 32;
+ }
+ 
++/* RB_RESOLVE_CNTL_4. With 1 in it the stores leave out the 32x8 pixel blocks
++ * that were only cleared. Other programs do leave a 1, it is not saved with our
++ * context, and nothing else in this driver writes it. So it is written twice:
++ * before every bin, and again right before the stores and resolves, because
++ * somebody else may have had the GPU while the bin was drawn.
++ *
++ * TU_DEBUG=nocntl4 leaves it alone. TU_RB_POKE has the last word in both
++ * places, or it could not break anything on purpose.
++ */
++static void
++tu8_emit_resolve_cntl4(struct tu_cs *cs)
++{
++   if (!TU_DEBUG(NO_CNTL4) && tu8_has_sliced_gmem(cs->device->physical_device))
++      tu_cs_emit_write_reg(cs, 0x88f0, 0);
++
++   for (unsigned i = 0; i < tu_rb_poke_count; i++)
++      tu_cs_emit_write_reg(cs, tu_rb_poke[i].reg, tu_rb_poke[i].value);
++}
++
+ /* Registers of the a8xx resolve engine and of the bin offsets that nothing
+  * else in this driver writes: it runs with what the previous context left.
+  * Each group is a separate debug option, to find out which one matters.
+@@ -966,8 +985,9 @@
+       tu_cs_emit(cs, 0);
+    }
+ 
+-   /* RB_RESOLVE_CR_CNTL. The first suspect for stores that skip the 32x8 pixel
+-    * blocks that were only cleared. TU_DEBUG=nocrcntl leaves it alone.
++   /* RB_RESOLVE_CR_CNTL. Nothing else writes it either. Stores came out right
++    * with 0 and with 1; this only keeps it from changing under us.
++    * TU_DEBUG=nocrcntl leaves it alone.
+     */
+    if (bin_w && !TU_DEBUG(NO_CR_CNTL) &&
+        tu8_has_sliced_gmem(cs->device->physical_device))
+@@ -978,8 +998,6 @@
+       tu_cs_emit(cs, bin_w | (bin_h << 16));
+       tu_cs_emit_pkt4(cs, 0x88af, 1); /* RB_RESOLVE_GMEM_PARTITION */
+       tu_cs_emit(cs, 0);
+-      tu_cs_emit_pkt4(cs, 0x88f0, 1); /* RB_RESOLVE_CNTL_4 */
+-      tu_cs_emit(cs, 0);
+    }
+ 
+    if (TU_DEBUG(FOVEAT0)) {
+@@ -996,8 +1014,8 @@
+       }
+    }
+ 
+-   for (unsigned i = 0; bin_w && i < tu_rb_poke_count; i++)
+-      tu_cs_emit_write_reg(cs, tu_rb_poke[i].reg, tu_rb_poke[i].value);
++   if (bin_w)
++      tu8_emit_resolve_cntl4(cs);
+ }
+ 
+ /* TU_DEBUG=rbnote, for gpu-hello: copy the resolve registers to the buffer the
+@@ -2163,6 +2181,12 @@
+ 
+    bool scissor_emitted = false;
+ 
++   /* Every GMEM store and resolve comes through here, those between subpasses
++    * too. Sysmem never does.
++    */
++   if (CHIP >= A8XX)
++      tu8_emit_resolve_cntl4(cs);
++
+    /* Resolve should happen before store in case BLIT_EVENT_STORE_AND_CLEAR is
+     * used for a store.
+     *
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -129,6 +129,7 @@
+    { "clearsync", TU_DEBUG_CLEAR_SYNC },
+    { "nocrcntl", TU_DEBUG_NO_CR_CNTL },
+    { "rbnote", TU_DEBUG_RBNOTE },
++   { "nocntl4", TU_DEBUG_NO_CNTL4 },
+    { NULL, 0 }
+ };
+ 
+@@ -205,7 +206,7 @@
+ tu_rb_poke_init(const char *str)
+ {
+    /* In the A830's own register dump list, next to the resolve engine, and
+-    * written by nothing in this driver (0x88e6 since patch 0009).
++    * written by nothing in upstream's driver.
+     */
+    static const uint16_t allowed[] = {
+       0x8815, 0x8816, 0x88e6, 0x88e8, 0x88e9, 0x88ea, 0x88f0,
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -90,6 +90,7 @@
+    TU_DEBUG_CLEAR_SYNC               = BITFIELD64_BIT(50),
+    TU_DEBUG_NO_CR_CNTL               = BITFIELD64_BIT(51),
+    TU_DEBUG_RBNOTE                   = BITFIELD64_BIT(52),
++   TU_DEBUG_NO_CNTL4                 = BITFIELD64_BIT(53),
+ };
+ 
+ /* TU_DEBUG=rpnote: what tu_note() tells apart, each with its own number of
+@@ -117,9 +118,9 @@
+ 
+ extern struct tu_env tu_env;
+ 
+-/* TU_RB_POKE=8816:0,88f0:1 (hex), for gpu-hello: written before every bin,
+- * after what the driver writes itself. Only registers of the list in
+- * tu_util.cc are taken.
++/* TU_RB_POKE=8816:0,88f0:1 (hex), for gpu-hello: written before every bin and
++ * again before its stores, after what the driver writes itself. Only registers
++ * of the list in tu_util.cc are taken.
+  */
+ #define TU_RB_POKES 6
+ struct tu_rb_poke {

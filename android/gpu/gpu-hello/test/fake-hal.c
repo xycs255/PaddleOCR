@@ -209,7 +209,7 @@ static uint32_t *before;
      bigwrote = 就这样了，重画才好；biglate = 40 毫秒以后自己好；bigcache = 刷 CPU 缓存才好（刷到哪好到哪）；
      bigevict = 同 bigcache，另外测试自己抄整张图也会好（十几 MB，把 CPU 缓存里旧的挤掉了）；bigidle = 等到设备空了才好；
      bigmap = GPU 抄出来是好的，CPU 一直看着坏；bigflush = GPU 一抄，CPU 看着也好了；bigbare = 只有没写标记的那些提交坏；
-     bigpics = 同 bigwrote，坏的那一帧字形图也传错了；bighang = 同 bigwrote，坏了以后一等设备空就卡死；bigcut = 尾标记也没到；bigdraw = 第 7 次以后每次都坏；bigonce = 只有头一个进程的头一次；
+     bigpics = 同 bigwrote，坏的那一帧字形图也传错了；bighang = 同 bigwrote，坏了以后一等设备空就卡死；bigcut = 尾标记也没到；bigdraw = 第 7 次以后每次都坏；bigonce = 只有头一个进程（不算没改过的）的头一次；
      bigearly = 没画完就说画完了；bigref = 图是对的，底稿被改了（每 7 次）；bigtail = 图是对的，尾标记没到；bigsys = 同 bigwrote，分不分块都坏 */
 static int big(const char *f) { return fault(f) && tu("rplog") && (tu("gmem") || !strcmp(f, "bigsys")); }
 static int any_big(void)
@@ -285,22 +285,24 @@ void *calloc(size_t n, size_t m)
 }
 /* ---- 分块写回漏掉没画到的小块（texels.h 的 tx_plan 查的那种）----
    GH_REG = 一个文件：假的寄存器，0x8800 起 512 个，后面是交过几次。跨进程一直留着，像真的 GPU。有它才有下面这些：
-     GH_BAD = 寄存器:值（十六进制，可以有几个，逗号分开）。写回的时候哪个是这个值，清屏以后没画到过的 32x8 小块就不写回，内存里留着以前的内容；
-     GH_LEAK = 每这么多次提交，开头三次之前有「别人」把 GH_BAD 的头一个改成坏的值，过后改回 GH_ORIG（寄存器:值，可以有几个，没写就是 0）；
-     GH_ALSO = 寄存器:值，那个「别人」顺手也改了它，过后改回 0：和毛病没关系，只是碰巧一起变；
-     GH_SKIPRAW = 每这么多次提交漏三次，和寄存器没关系，只在 nocrcntl、又没有故意写的时候；
-     补丁 0016 的三样照着做：分块时每块写 8816 = 1，nocrcntl 不写；TU_RB_POKE；rbnote 抄寄存器。
+     GH_BAD = 寄存器:值（十六进制，可以有几个，逗号分开）。写回一块的时候哪个是这个值，清屏以后没画到过的 32x8 小块就不写回，内存里留着以前的内容；
+     GH_LEAK = 每这么多次提交，开头三次之前有「别人」把 GH_BAD 的头一个改成坏的值，过后改回 0；GH_ALSO = 寄存器:值，那个「别人」顺手也改了它，
+       过后改回 0：和毛病没关系，只是碰巧一起变；GH_SKIP = 每这么多次提交漏三次，和寄存器没关系。
+       这两样都要等故意留 1 的那个程序停了 0.3 秒以后才有：不然前面那几轮就先碰上了；
+     驱动照补丁 0016、0017 做：分块时每块开头写 8816 = 1（nocrcntl 不写）、88f0 = 0（nocntl4 不写），再写 TU_RB_POKE；写回之前 88f0、TU_RB_POKE
+       又写一遍；rbnote 抄寄存器，写回前那份在第二遍以前。
    GH_FAKE 里：nonote = 驱动不认得抄寄存器的编号；badnote = 抄来的全是 0；skipodd = 漏的时候还弄坏一块画过的；
-     notemask = 分块里抄寄存器就不漏（多等的那一下把毛病盖住了）；notehide = 只要抄就不漏。这两样不管故意写的；
-     pokehang = 往 88e8、88e9 写 1 就卡死；pokestuck = 只要写 88e8 就卡死，写回去也一样 */
-struct regs { uint32_t v[512], n; };
+     nopatch = 驱动里没有补丁 0017；headonly = 只在每块开头写，写回之前没写；midbin = 每五次提交有一次，块画到一半时有「别人」把 88f0 改成 1；
+     heals = 留下的 1 等不到下一次提交就变回 0；heals3 = 只留得住三分之一；
+     notemask = 分块里抄寄存器就不漏（多等的那一下把毛病盖住了）；
+     planthang = 往 88f0 写 1 的那个程序自己卡死；rawhang = nocntl4 的程序画到第四次卡死；pokestuck = 写回 0 的那个卡死 */
+struct regs { uint32_t v[512], n; int64_t planted; /* 上次有人故意往 88f0 写 1 是什么时候（毫秒） */ int busy; /* 一次只做一个提交，像真的 GPU */ };
 static struct regs *regs(void)
 {
 	static struct regs *m;
-	const char *f = getenv("GH_REG"), *o = getenv("GH_ORIG");
+	const char *f = getenv("GH_REG");
 	struct stat st;
-	unsigned reg, val;
-	int fd, used;
+	int fd;
 	if (m || !f)
 		return m;
 	fd = (int)syscall(SYS_openat, AT_FDCWD, f, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -308,11 +310,6 @@ static struct regs *regs(void)
 		abort();
 	m = mmap(NULL, sizeof(*m), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	close(fd);
-	for (; !st.st_size && o && sscanf(o, "%x:%x%n", &reg, &val, &used) == 2; o++) {
-		m->v[reg - 0x8800] = val;
-		if (*(o += used) != ',')
-			break;
-	}
 	return m;
 }
 struct box { int x0, y0, x1, y1, pass; };
@@ -377,57 +374,81 @@ static void put_note(struct rec *r, const struct regs *m, uint32_t *n, uint32_t 
 			o[k++] = fault("badnote") ? 0 : m->v[list[i].reg - 0x8800 + j];
 	__atomic_store_n(o, what, __ATOMIC_RELEASE);
 }
+static void poke_regs(struct regs *m)
+{
+	const char *p = getenv("TU_RB_POKE");
+	unsigned a, v;
+	int used;
+	for (; p && sscanf(p, "%x:%x%n", &a, &v, &used) == 2; p++) {
+		m->v[a - 0x8800] = v;
+		if (*(p += used) != ',')
+			break;
+	}
+}
+static int64_t ms_now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 /* 交出去的时候按次序把这一次过一遍：开头的寄存器、每块写了什么、写回时该不该漏 */
 static void rec_submit(VkCommandBuffer c, VkFence f)
 {
 	struct regs *m = regs();
 	struct rec *r = m ? rec_of(c) : NULL;
-	const unsigned every = getenv("GH_LEAK") ? (unsigned)atoi(getenv("GH_LEAK")) : 0;
-	const char *bad = getenv("GH_BAD"), *orig = getenv("GH_ORIG"), *poke = getenv("TU_RB_POKE"), *also = getenv("GH_ALSO"), *raw = getenv("GH_SKIPRAW");
-	unsigned reg = 0, val = 0, r2, back = 0, reg3 = 0, val3 = 0;
+	const char *leak = getenv("GH_LEAK"), *bad = getenv("GH_BAD"), *poke = getenv("TU_RB_POKE"), *also = getenv("GH_ALSO"), *any = getenv("GH_SKIP");
+	const int ours = !tu("nocntl4") && !fault("nopatch"), alone = m && ms_now() - m->planted > 300;
+	unsigned reg = 0, val = 0, reg3 = 0, val3 = 0, a, v;
 	uint32_t n = 0;
+	int mid;
 	if (!r)
 		return;
 	if (bad)
 		sscanf(bad, "%x:%x", &reg, &val);
-	if (orig && (sscanf(orig, "%x:%x", &r2, &back) != 2 || r2 != reg))
-		back = 0;
 	if (also)
 		sscanf(also, "%x:%x", &reg3, &val3);
 	r->f = f;
+	for (int k = 0; __atomic_exchange_n(&m->busy, 1, __ATOMIC_ACQUIRE) && k < 20000; k++) /* 拿着它的进程被杀了：等两秒就不等了 */
+		usleep(100);
 	if (r->l) {
 		const long k = r->l - lins;
+		const unsigned every = leak ? (unsigned)atoi(leak) : any ? (unsigned)atoi(any) : 0;
 		if (!was[k])
 			was[k] = malloc(r->l->pitch * r->l->h), memcpy(was[k], r->l->px, r->l->pitch * r->l->h);
-		if (every && reg && m->n % every == every - 3)
+		if (leak && reg && alone && m->n % every == every - 3)
 			m->v[reg - 0x8800] = val, m->v[reg3 ? reg3 - 0x8800 : 0] = val3;
-		if (every && reg && m->n % every == 0 && m->n)
-			m->v[reg - 0x8800] = back, m->v[reg3 ? reg3 - 0x8800 : 0] = 0;
-		if (raw && tu("nocrcntl") && !poke)
-			r->skip = m->n % (unsigned)atoi(raw) >= (unsigned)atoi(raw) - 3;
+		if (leak && reg && alone && m->n % every == 0)
+			m->v[reg - 0x8800] = 0, m->v[reg3 ? reg3 - 0x8800 : 0] = 0;
+		r->skip = any && alone && m->n % every >= every - 3;
+		if (fault("heals") || (fault("heals3") && m->n % 3))
+			m->v[0xf0] = 0;
 		m->n++;
 	}
+	mid = r->l && fault("midbin") && m->n % 5 == 4;
 	put_note(r, m, &n, 1 << 16);
 	for (int i = 0; i < r->nb && gmem(); i++)
 		for (int b = 0; b < r->bins[i]; b++) {
-			const char *p = poke;
-			int used;
-			unsigned a, v;
 			m->v[0xf1] = 1, m->v[0xd8]++;
 			if (!tu("nocrcntl"))
 				m->v[0x16] = 1;
-			for (; p && sscanf(p, "%x:%x%n", &a, &v, &used) == 2; p++) {
-				m->v[a - 0x8800] = v;
-				if (*(p += used) != ',')
-					break;
-			}
+			if (ours)
+				m->v[0xf0] = 0;
+			poke_regs(m);
+			if (mid)
+				m->v[0xf0] = 1;
 			put_note(r, m, &n, 2 << 16 | (uint32_t)b);
+			if (ours && !fault("headonly"))
+				m->v[0xf0] = 0;
+			poke_regs(m);
+			for (const char *p = bad; p && !r->skip; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL)
+				r->skip = sscanf(p, "%x:%x", &a, &v) == 2 && m->v[a - 0x8800] == v;
 			put_note(r, m, &n, 3 << 16 | (uint32_t)b);
 		}
-	for (const char *p = bad; p && !r->skip; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL)
-		r->skip = sscanf(p, "%x:%x", &reg, &val) == 2 && m->v[reg - 0x8800] == val;
+	if (poke && !strcmp(poke, "88f0:1"))
+		m->planted = ms_now();
+	__atomic_store_n(&m->busy, 0, __ATOMIC_RELEASE);
 	r->skip &= gmem() && r->l && r->clear.x1;
-	if (!poke && r->note && (fault("notehide") || (fault("notemask") && r->cap > 1)))
+	if (r->note && fault("notemask") && r->cap > 1)
 		r->skip = 0;
 }
 /* 等到了：该漏的小块换回以前的内容 */
@@ -511,7 +532,7 @@ static void big_done(VkFence f)
 			for (unsigned i = 0; i < nrefs; i++)
 				for (unsigned p = 0; p < 1296 * 1440; p++)
 					refs[i][p] ^= 0x00010101;
-		if (any_big() && (big("bigcut") ? subs[k].c == cut_cb : big("bigdraw") ? subs[k].n >= 6 : big("bigonce") ? subs[k].n == 6 && !nth() : big("bigbare") ? subs[k].bare : subs[k].n % every == every - 1))
+		if (any_big() && (big("bigcut") ? subs[k].c == cut_cb : big("bigdraw") ? subs[k].n >= 6 : big("bigonce") ? subs[k].n == 6 && !tu("nocntl4") && !nth() : big("bigbare") ? subs[k].bare : subs[k].n % every == every - 1))
 			harm(subs[k].l);
 		if (subs[k].c == cut_cb)
 			cut_cb = VK_NULL_HANDLE;
@@ -522,7 +543,7 @@ static VkResult VKAPI_CALL f_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitIn
 {
 	static int count;
 	count++;
-	if (tu("rplog") && n && s->commandBufferCount)
+	if ((tu("rplog") || getenv("TU_RB_POKE")) && n && s->commandBufferCount)
 		rec_submit(s->pCommandBuffers[0], f);
 	if (tu("rplog") && n && s->commandBufferCount && f)
 		for (unsigned k = 0; k < 8; k++)
@@ -873,12 +894,14 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 	late(); /* 第一次等画完就记下开跑的时刻 */
 	if (getenv("GH_SLOW") && tu("rplog"))
 		usleep((useconds_t)atoi(getenv("GH_SLOW")) * 1000);
-	if (fault("pokehang") && getenv("TU_RB_POKE") && (strstr(getenv("TU_RB_POKE"), "88e8:1") || strstr(getenv("TU_RB_POKE"), "88e9:1")))
-		for (;;)
-			pause();
-	if (fault("pokestuck") && getenv("TU_RB_POKE") && strstr(getenv("TU_RB_POKE"), "88e8:"))
-		for (;;)
-			pause();
+	{
+		static int waits;
+		const char *poke = getenv("TU_RB_POKE");
+		waits += tu("rplog");
+		if ((fault("planthang") && poke && !strcmp(poke, "88f0:1")) || (fault("pokestuck") && poke && !strcmp(poke, "88f0:0")) || (fault("rawhang") && tu("nocntl4") && !poke && waits == 4))
+			for (;;)
+				pause();
+	}
 	if (n == 1 && regs() && tu("rplog")) {
 		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
 		rec_done(*f);

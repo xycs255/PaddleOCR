@@ -21,16 +21,15 @@ import java.util.regex.Pattern;
  * <p>和 {@link CohostCheck} 一样：单独起进程，不走正式开机，不碰这台的 /data，不写 last.log，不动任何设置。**通过也不会自动打开直通**，
  * 虚拟机里打印的字只当参考。
  *
- * <p>「字形图五分钟」走同样的两步，只是 gpu-hello 不测别的，把字形图和离屏层（texels.h）在手机上画三分多钟、虚拟机里画一分多钟：花字是偶尔才出的，
- * 平时那两秒多半碰不上。v174 上手机自己跑也坏过，所以时间多半给手机。除了当场查坏成什么样，还查是不是驱动没写的一个寄存器引起的（v175，见 texels.h 的 tx_plan）：
- * 「原样」的几格特意关掉这一版驱动的改法，它们坏了不等于现在的驱动会坏，要和「改过的」那格对着看。
- * 结果单独存一份。全对也只能说这次没碰到。这里只有流程、读输出、判定和存盘，不依赖 Android；单测里换成假的 {@link Host}。
+ * <p>「字形图三分钟」走同样的两步，只是 gpu-hello 不测别的，单看画字、画透明层会不会花（texels.h 的 tx_plan）。v175 在手机上查到了原因：驱动没写的一个
+ * 寄存器（0x88f0）里留着别的程序的 1。所以先故意留一个 1，看没改过的坏不坏、改过的坏不坏，几秒就有结论；再照平时的样子画一会，看还有没有别的原因。
+ * 结果单独存一份。这里只有流程、读输出、判定和存盘，不依赖 Android；单测里换成假的 {@link Host}。
  */
 final class GpuCheck {
   static final String TITLE = "GPU 直通测试", FILE = "gpucheck.txt";
-  static final String GLYPH_TITLE = "字形图五分钟", GLYPH_FILE = "gpuglyph.txt";
-  /** 「字形图五分钟」手机上、虚拟机里各画多久 */
-  static final int[] GLYPH_MS = {200_000, 100_000};
+  static final String GLYPH_TITLE = "字形图三分钟", GLYPH_FILE = "gpuglyph.txt";
+  /** 「字形图三分钟」手机上、虚拟机里各画多久。分胜负只要十来秒，剩下的用来找别的原因（为什么是这么久，见 texels.h 的 tx_plan） */
+  static final int[] GLYPH_MS = {90_000, 60_000};
   /** 没过时接下来怎么办：提示、通知、结果页、打开直通的确认框里都用它 */
   static final String DONT = "先别打开「" + GpuPass.TITLE + "」";
   static final int OK = 0, FAIL = 1, TIMEOUT = 2, SKIP = 3;
@@ -71,7 +70,8 @@ final class GpuCheck {
   private static final Pattern KV = Pattern.compile("(?:^| )([a-z]+)=(\\S+)");
   private static final String[][] TEX_NAMES = {{"layer.sysmem", "离屏层（不分块）"}, {"glyph.sysmem", "字形图（不分块）"}, {"layer", "离屏层（分块）"}, {"glyph", "字形图（分块）"},
       {"layer.raw", "离屏层（没改过的）"}, {"glyph.raw", "字形图（没改过的）"}, {"mix.raw", "轮着画（没改过的）"}, {"mix.fix", "轮着画（改过的）"}, {"mix.busy", "轮着画（没改过的，旁边也在画）"}, {"mix.sysmem", "轮着画（不分块）"},
-      // 下面四个只有 v174 的结果里有
+      {"plant.fix", "先留了坏值再画（改过的）"}, {"long", "照平时画"}, {"long.busy", "照平时画，旁边不停地留坏值"},
+      // 上面 .raw、mix 那几个只有 v175 的结果里有，下面四个只有 v174 的有
       {"layer.alone", "离屏层（分块，旁边没有别的在画）"}, {"glyph.alone", "字形图（分块，旁边没有别的在画）"}, {"layer.pause", "离屏层（分块，画画停停）"}, {"glyph.pause", "字形图（分块，画画停停）"}};
   /** 坏了当场查出来像什么（texels.h 的 tx_look）。连着三次一样才算数 */
   private static final String[][] TEX_SAY = {{"skip", "没画到字的地方漏了没写，留着上一帧的画面"}, {"ref", "拿来比的底稿自己变了，是内存或 CPU 那边的问题，画得对不对说不准"}, {"early", "没画完就说画完了"}, {"late", "说画完了，内容过一会才到内存"}, {"healed", "过一会自己就好了"},
@@ -93,7 +93,49 @@ final class GpuCheck {
   /** Turnip 从来不写的那几个（turnip/README.md）。别的寄存器它自己会写，不能说成「没写」 */
   private static final String UNWRITTEN = "8815|8816|88e[89a]|88f0";
 
-  /** 是谁引起的（只有「字形图五分钟」查）。「能弄坏」和「平时就是它弄坏的」分开说：后一句要平时坏的那几帧自己读到了会坏的值 */
+  // ---- v176 起的「字形图三分钟」：结论那一行有 other=。老的走后面 cause、cure 那套，词的意思不一样 ----
+
+  /** 从好到坏，两边不一样时按坏的那边说 */
+  private static final int FIXED = 0, UNSURE = 1, OTHER = 2, UNFIXED = 3;
+  private static final String[] GRADE = {"改好了", "这次说不准", "还有别的原因", "没改好"};
+
+  /** 是 v176 起的结果 */
+  private static boolean planted(Part p) {
+    return !texel(p, "other").isEmpty();
+  }
+
+  /** 改过的照平时画，还是坏了 */
+  private static boolean elsewhere(Part p) {
+    return texel(p, "info").equals("corrupt") && !texel(p, "other").matches("none|untested");
+  }
+
+  private static int grade(Part p) {
+    String f = texel(p, "fix");
+    if (f.equals("none") || f.equals("partly")) return UNFIXED;
+    // 故意留值那步没比出来，可是改过的自己画还是坏：不能说成说不准
+    if (!f.equals("cntl4")) return elsewhere(p) ? UNFIXED : UNSURE;
+    // 卡死、崩溃、后面那段没做成：前面对了也不能说全好
+    return elsewhere(p) || trouble(p) ? OTHER : texel(p, "info").equals("clean") ? FIXED : UNSURE;
+  }
+
+  /** 一边的结论：先说改没改好，再说凭什么 */
+  private static String verdict(Part p) {
+    String f = texel(p, "fix"), o = texel(p, "other"), c = texel(p, "cause");
+    int g = grade(p);
+    String how = f.equals("cntl4") ? "先故意留下会画坏的值，没改过的几乎帧帧都坏，改过的一帧没坏"
+        : f.equals("none") ? "先故意留下会画坏的值，改过的和没改过的一样坏"
+        : f.equals("partly") ? "先故意留下会画坏的值，改过的坏得少多了，可是还有几帧坏"
+        : c.equals("healed") ? "故意留下的坏值自己变回去了，没画错也不能算改好"
+        : c.equals("not_cntl4") ? "故意留下了坏值，没改过的也没画坏，比不出来"
+        : c.equals("mixed") ? "故意留下了坏值，没改过的时坏时不坏，比不出来"
+        : c.equals("unknown") ? "寄存器读不到，不知道坏值留没留住" : "故意留坏值的那一步没做成";
+    String then = o.equals("none") ? g == FIXED ? "；接着照平时的样子画，也没坏" : "；改过的照平时的样子画，没画坏"
+        : !elsewhere(p) ? "；照平时的样子画的那一段没做成"
+        : "；改过的照平时的样子画，还是坏了" + (o.equals("odd") ? "，坏的样子也不一样" : o.startsWith("reg:") ? "，坏的时候寄存器 0x" + o.substring(4) + " 和平时不同" : "，还没看出为什么");
+    return GRADE[g] + "：" + how + then;
+  }
+
+  /** 是谁引起的（只有 v175 的「字形图五分钟」查）。「能弄坏」和「平时就是它弄坏的」分开说：后一句要平时坏的那几帧自己读到了会坏的值 */
   private static String cause(Part p) {
     String c = texel(p, "cause");
     if (c.equals("cr_cntl")) {
@@ -112,7 +154,7 @@ final class GpuCheck {
     return c.equals("unknown") ? "寄存器读不到，原因还没查清" : "";
   }
 
-  /** 这一版驱动的改法有没有用（只有「字形图五分钟」查）。写 crcntl 的，gpu-hello 已经要求画够了 */
+  /** 那一版驱动的改法有没有用（只有 v175 的「字形图五分钟」查）。写 crcntl 的，gpu-hello 已经要求画够了 */
   private static String cure(Part p) {
     String f = texel(p, "fix");
     if (texel(p, "cause").isEmpty() || !texel(p, "again").isEmpty()) return "";
@@ -120,7 +162,7 @@ final class GpuCheck {
     return f.equals("none") ? "这一版驱动的改法没用，改过的还是坏" : f.equals("untested") ? "这一版驱动的改法有没有用，这次说不准" : "";
   }
 
-  /** 逐个写别的寄存器以后没能写回去 */
+  /** 故意往寄存器里写过的值没能写回去 */
   private static boolean left(Part p) {
     return value(p, "tiles.back", "info").equals("failed");
   }
@@ -149,6 +191,11 @@ final class GpuCheck {
   /** 画字和透明层那一步怎么样了，一句话 */
   private static String texels(Part p) {
     String early = texel(p, "early");
+    if (planted(p)) {
+      List<String> l = new ArrayList<>();
+      for (String n : texel(p, "bad").split("/")) if (!n.isEmpty()) l.add(texName(n));
+      return verdict(p) + (l.isEmpty() ? "" : "。画坏的是：" + String.join("、", l) + seen(p) + retried(p)) + stopped(p) + (early.isEmpty() ? "" : "。另外有 " + early + " 帧没画完就说画完了");
+    }
     if (texel(p, "info").equals("clean")) return "没画错" + (early.isEmpty() ? "" : "，但有 " + early + " 帧没画完就说画完了") + why(p);
     List<String> w = new ArrayList<>();
     if (!texel(p, "bad").isEmpty()) {
@@ -156,6 +203,13 @@ final class GpuCheck {
       for (String n : texel(p, "bad").split("/")) l.add(texName(n));
       w.add("画坏了：" + String.join("、", l) + seen(p) + retried(p));
     }
+    w.addAll(errors(p));
+    return (w.isEmpty() ? "没测全" : String.join("，另外", w)) + why(p);
+  }
+
+  /** 卡死、崩溃、出错的各是哪几种 */
+  private static List<String> errors(Part p) {
+    List<String> w = new ArrayList<>();
     for (String[] k : new String[][] {{"hang", "画到一半卡死"}, {"crash", "画到一半崩溃"}, {"", "画的时候出错"}}) {
       List<String> l = new ArrayList<>();
       for (String n : texel(p, "err").split("/")) {
@@ -164,7 +218,12 @@ final class GpuCheck {
       }
       if (!l.isEmpty()) w.add(k[1] + "：" + String.join("、", l));
     }
-    return (w.isEmpty() ? "没测全" : String.join("，另外", w)) + why(p);
+    return w;
+  }
+
+  private static String stopped(Part p) {
+    List<String> w = errors(p);
+    return w.isEmpty() ? "" : "。" + String.join("，", w);
   }
 
   /** 坏了当场查出来像什么 */
@@ -177,7 +236,7 @@ final class GpuCheck {
 
   /** 画坏了以后重跑的结果。原样也没再坏时，换什么都会「没坏」，不能说成有用（gpu-hello 那边的规矩见 texels.h 的 tx_need） */
   private static String retried(Part p) {
-    String again = texel(p, "again"), fix = texel(p, "fix");
+    String again = texel(p, "again"), fix = texel(p, planted(p) ? "cured" : "fix");
     if (again.equals("clean")) return "，原样重跑没再坏，看不出换哪个有用";
     if (!again.equals("corrupt") || fix.isEmpty()) return "";
     if (!fix.matches("none|untested|unsure")) return "，换成 " + fix.replace("/", "、").replaceAll("\\bsync\\b", "flushall,syncdraw").replaceAll("\\bcrcntl\\b", "改过的写法").replaceAll("\\bsleep\\b", "画完多等 5 毫秒").replaceAll("\\buncached\\b", "不带缓存的内存") + " 重跑没坏";
@@ -211,7 +270,7 @@ final class GpuCheck {
   /** 逐行喂，最后给出这一步的结果。读的线程喂、等的线程问，所以都同步 */
   static final class Judge {
     private final int part;
-    /** 是「字形图五分钟」：画坏了、没测全就是这一步没过。平常那项里只报情况 */
+    /** 是「字形图三分钟」：画坏了、没测全就是这一步没过。平常那项里只报情况 */
     private final boolean glyph;
     private final Part r = new Part();
     private final Prog gpu = new Prog(), g2 = new Prog();
@@ -319,7 +378,8 @@ final class GpuCheck {
       closed = true;
       List<String> bad = new ArrayList<>();
       for (String[] t : TEX_NAMES) if (value(r, "tiles." + t[0], "info").equals("corrupt")) bad.add(t[1]);
-      r.why = why + (bad.isEmpty() ? "" : "。停之前已经画坏了：" + String.join("、", bad));
+      r.why = why + (bad.isEmpty() ? "" : "。停之前已经画坏了：" + String.join("、", bad))
+          + (value(r, "tiles.plant", "info").equals("proven") ? "。停之前已经看到：故意留下会画坏的值，改过的没坏" : "");
       tail();
       return r;
     }
@@ -352,7 +412,7 @@ final class GpuCheck {
     String stats = "";
     /** 旧版本 App 测的；不存盘，读出来时由引擎填 */
     boolean old;
-    /** 是「字形图五分钟」 */
+    /** 是「字形图三分钟」（v175 以前叫「字形图五分钟」，老结果也用现在的名字） */
     final boolean glyph;
 
     Report(long time, String app, String vm) {
@@ -368,6 +428,16 @@ final class GpuCheck {
 
     String title() {
       return glyph ? GLYPH_TITLE : TITLE;
+    }
+
+    /** 「字形图三分钟」的结果（v176 起）：两边都没有结论那一行时按老的说 */
+    private boolean modern() {
+      return glyph && (planted(parts[PHONE]) || planted(parts[VM]));
+    }
+
+    /** 两边合起来。另一边没有结论的算说不准 */
+    private int grade() {
+      return Math.max(planted(parts[PHONE]) ? GpuCheck.grade(parts[PHONE]) : UNSURE, planted(parts[VM]) ? GpuCheck.grade(parts[VM]) : UNSURE);
     }
 
     /** 有一边的字形图、离屏层画坏了、卡死、崩溃 */
@@ -405,6 +475,7 @@ final class GpuCheck {
 
     /** 手机上试寄存器时写过的值没写回去：手机要重启，接着跑的虚拟机那一步也不准 */
     private String leftover() {
+      if (modern()) return left(parts[PHONE]) || left(parts[VM]) ? "。最后没能把寄存器写回原样：别的应用画面不对劲的话，重启一次手机" : "";
       return left(parts[PHONE]) ? "。试寄存器时写过的值没能写回去：请重启一次手机，虚拟机里的那一步这次不算数" : "";
     }
 
@@ -430,6 +501,13 @@ final class GpuCheck {
       if (end.equals(CohostCheck.Report.RUN)) return "还在测";
       if (end.equals(CohostCheck.Report.CANCEL)) return "中途取消了，没做完";
       if (end.equals(CohostCheck.Report.KILLED)) return "中途 App 没了，没做完";
+      if (modern()) {
+        if (grade() == FIXED) return "改好了。手机上和虚拟机里都先故意留下了会画坏的值：没改过的几乎帧帧都坏，改过的一帧没坏。接着照平时的样子画了一两分钟，也没坏" + early() + leftover()
+            + (passed() ? "" : "。不过这次别的项目有没过的，看下面的原因");
+        List<String> l = new ArrayList<>();
+        for (int i = PHONE; i <= VM; i++) l.add(NAME[i] + (planted(parts[i]) ? texels(parts[i]) : "没测成"));
+        return GRADE[grade()] + "。" + String.join("。", l) + leftover();
+      }
       if (glyph) return blame() + (passed() ? "手机上画了三分多钟，虚拟机里画了一分多钟，字和透明层都没画错。只能说这次没碰到，不等于不会花" + early() + why(parts[PHONE])
           : NAME[PHONE] + texels(parts[PHONE]) + "；" + NAME[VM] + texels(parts[VM])) + leftover();
       boolean p = parts[PHONE].state == OK, v = parts[VM].state == OK;
@@ -451,6 +529,13 @@ final class GpuCheck {
 
     /** 没过时给用户的下一步；不用说就是 null */
     String advice() {
+      if (modern() && end.equals(CohostCheck.Report.DONE)) {
+        int g = grade();
+        return g == FIXED && !passed() ? "点「复制」把结果发给开发者"
+            : g == FIXED ? "下一步可以试分块画：到「开发与测试 → 图形 → 驱动调试选项」里填 gmem，开一台开了 GPU 直通的虚拟机用一阵，看字还花不花。默认不会替你打开；不想试了就清空"
+            : g == UNSURE ? "再做一遍。还是说不准，就点「复制」把结果发给开发者。「驱动调试选项」先别填 gmem"
+            : "点「复制」把结果发给开发者。「驱动调试选项」先别填 gmem；填着的请清空";
+      }
       if (!glyph && passed() && troubled()) return "点「复制」把结果发给开发者。有空再做一遍「" + GLYPH_TITLE + "」，看得更准";
       if (!bad()) return null;
       if (glyph) return "点「复制」把结果发给开发者" + (corrupt() ? "。平时用着也花的话，把「驱动调试选项」清空，还花就先换回兼容图形" : "");
@@ -462,7 +547,7 @@ final class GpuCheck {
       return text(Math.max(MIN_BUDGET, Math.min(BUDGET, budget)));
     }
 
-    /** 「字形图五分钟」排在平常那份前面：这个版本测的、有问题的才多放几行，别的只放结论。room = 两份一共还能放多少 */
+    /** 「字形图三分钟」排在平常那份前面：这个版本测的、有问题的才多放几行，别的只放结论。room = 两份一共还能放多少 */
     String glyphSection(int room, boolean other) {
       return text(old || !troubled() ? BRIEF : Math.max(MIN_BUDGET, Math.min(2 * MIN_BUDGET, room - (other ? MIN_BUDGET : 0))));
     }
@@ -503,7 +588,7 @@ final class GpuCheck {
       Matcher m = STEP.matcher(s);
       if (!m.find() || m.group(2).equals("tiles.matrix") || m.group(2).equals(TEXELS)) return 0;
       boolean pass = m.group(3).equals("PASS");
-      if (m.group(2).matches("tiles\\.(regs|flip|leave|back|mix\\.fix)")) return 0;
+      if (m.group(2).matches("tiles\\.(regs|flip|leave|back|mix\\.fix|plant(\\.raw|\\.fix)?|long(\\.busy)?)")) return 0;
       if (!cell(m.group(2))) return pass ? 5 : 0;
       Matcher h = HIT.matcher(m.group(2));
       if (h.find()) return num(h.group(1)) <= 2 ? 1 : 3;
@@ -820,7 +905,7 @@ final class GpuCheck {
     return l;
   }
 
-  /** 手机上那步：测试程序和驱动，后面是「字形图五分钟」多出来的 */
+  /** 手机上那步：测试程序和驱动，后面是「字形图三分钟」多出来的 */
   static List<String> phoneArgs(String hello, String driver, boolean glyph) {
     List<String> l = new ArrayList<>();
     Collections.addAll(l, hello, driver);

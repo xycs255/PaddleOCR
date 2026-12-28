@@ -1,5 +1,5 @@
-// 补丁 0004、0008、0009、0016 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）和
-// RB_RESOLVE_CR_CNTL（0x8816），TU_RB_POKE 认哪些写法。
+// 补丁 0004、0008、0009、0016、0017 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）、
+// RB_RESOLVE_CR_CNTL（0x8816）和 RB_RESOLVE_CNTL_4（0x88f0，写回之前还要再写一次），TU_RB_POKE 认哪些写法。
 // 被测的几个函数由 ../check.sh 从打好补丁的 tu_cmd_buffer.cc 里原样剪出来（gmem-default.inc），这里只补它们用到的类型。
 // 只看驱动写出的命令对不对；画面对不对只有手机知道。
 
@@ -63,8 +63,8 @@ static const struct { const char *name; uint64_t id; struct fd_dev_info info; } 
 };
 
 enum { SYS, GM, TUNE };
-struct result { int mode; std::vector<uint32_t> bin, direct, cr; };
-/* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么；cr：一块之前往 0x8816 写了什么 */
+struct result { int mode; std::vector<uint32_t> bin, direct, cr, c4, store; };
+/* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么；cr、c4：一块之前往 0x8816、0x88f0 写了什么；store：写回之前往 0x88f0 写了什么 */
 static struct result ask(unsigned g, uint64_t flags)
 {
 	struct tu_physical_device p = { { 0, gpus[g].id }, &gpus[g].info };
@@ -72,7 +72,7 @@ static struct result ask(unsigned g, uint64_t flags)
 	struct tu_device d = { &p, &at };
 	static const struct tu_tiling_config t = { true, { true, true } };
 	struct tu_cmd_buffer cmd = {};
-	struct tu_cs a = { &d, {}, {} }, b = { &d, {}, {} };
+	struct tu_cs a = { &d, {}, {} }, b = { &d, {}, {} }, s = { &d, {}, {} };
 	tu_autotune::rp_ctx_t ctx = NULL;
 	struct result r;
 	cmd.device = &d, cmd.state.tiling = &t;
@@ -83,19 +83,27 @@ static struct result ask(unsigned g, uint64_t flags)
 		r.mode = TUNE;
 	tu8_emit_leftover_regs(&a, 1344, 1440);
 	tu8_emit_leftover_regs(&b, 0, 0);
-	CHECK(a.regs.size() == a.vals.size() && b.regs.size() == b.vals.size(), "%s：包头和内容对不上", gpus[g].name);
+	tu8_emit_resolve_cntl4(&s);
+	CHECK(a.regs.size() == a.vals.size() && b.regs.size() == b.vals.size() && s.regs.size() == s.vals.size(), "%s：包头和内容对不上", gpus[g].name);
 	for (size_t i = 0; i < a.regs.size(); i++)
 		if (a.regs[i] == 0x88e6)
 			r.bin.push_back(a.vals[i]);
 		else if (a.regs[i] == 0x8816)
 			r.cr.push_back(a.vals[i]);
+		else if (a.regs[i] == 0x88f0)
+			r.c4.push_back(a.vals[i]);
 		else
 			CHECK(flags & (TU_DEBUG_RESOLVE_DIM | TU_DEBUG_FOVEAT0), "%s：没要求就写了 %x", gpus[g].name, a.regs[i]);
 	for (size_t i = 0; i < b.regs.size(); i++) {
 		if (b.regs[i] == 0x88e6)
 			r.direct.push_back(b.vals[i]);
-		CHECK(b.regs[i] != 0x8816, "%s：直接画到内存的通道里写了 8816", gpus[g].name);
+		CHECK(b.regs[i] != 0x8816 && b.regs[i] != 0x88f0, "%s：直接画到内存的通道里写了 %x", gpus[g].name, b.regs[i]);
 	}
+	for (size_t i = 0; i < s.regs.size(); i++)
+		if (s.regs[i] == 0x88f0)
+			r.store.push_back(s.vals[i]);
+		else
+			CHECK(tu_rb_poke_count, "%s：写回之前没要求就写了 %x", gpus[g].name, s.regs[i]);
 	return r;
 }
 
@@ -132,12 +140,25 @@ int main(void)
 		/* 0016：分块时每一块之前写 0x8816 = 1，只管多片的 A8xx；nocrcntl 不写，和以前一样 */
 		CHECK(ask(g, TU_DEBUG_GMEM).cr == (sliced ? one : none), "%s：8816", n);
 		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CR_CNTL).cr == none, "%s：nocrcntl", n);
+		/* 0017：每一块之前、写回之前都写 0x88f0 = 0，也只管多片的 A8xx；nocntl4 两处都不写，和以前一样。两个词各管各的 */
+		r = ask(g, TU_DEBUG_GMEM);
+		CHECK(r.c4 == (sliced ? zero : none) && r.store == r.c4, "%s：88f0", n);
+		r = ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CNTL4);
+		CHECK(r.c4 == none && r.store == none && r.cr == (sliced ? one : none), "%s：nocntl4", n);
+		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CR_CNTL).c4 == (sliced ? zero : none), "%s：nocrcntl 不该管 88f0", n);
 		/* 抄寄存器的那个词自己不多写 */
-		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_RBNOTE).cr == (sliced ? one : none), "%s：rbnote", n);
+		r = ask(g, TU_DEBUG_GMEM | TU_DEBUG_RBNOTE);
+		CHECK(r.cr == (sliced ? one : none) && r.c4 == (sliced ? zero : none), "%s：rbnote", n);
 		/* 故意写的排在最后，压得过驱动自己写的；直接画到内存的通道里不写（ask 里查了） */
 		tu_rb_poke_count = 0, tu_rb_poke_init("8816:0");
 		CHECK(ask(g, TU_DEBUG_GMEM).cr == (sliced ? V{ 1, 0 } : zero), "%s：TU_RB_POKE", n);
 		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CR_CNTL).cr == zero, "%s：nocrcntl 加 TU_RB_POKE", n);
+		/* 写回之前那一次也要压得过，不然故意弄坏的对照弄不坏 */
+		tu_rb_poke_count = 0, tu_rb_poke_init("88f0:1");
+		r = ask(g, TU_DEBUG_GMEM);
+		CHECK(r.c4 == (sliced ? V{ 0, 1 } : one) && r.store == r.c4, "%s：TU_RB_POKE=88f0:1", n);
+		r = ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CNTL4);
+		CHECK(r.c4 == one && r.store == one, "%s：nocntl4 加 TU_RB_POKE", n);
 		tu_rb_poke_count = 0;
 	}
 	/* 只认名单里的寄存器，最多 6 个；写坏了就停在那里 */

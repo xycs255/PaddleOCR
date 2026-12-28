@@ -160,7 +160,7 @@ class GpuShotTest {
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8-result")
     assertTrue(texts(root), texts(root).contains("先别打开「${GpuPass.TITLE}」；点「复制」把结果发给开发者"))
-    // 字形图五分钟：自己一张卡、自己的结果
+    // 字形图三分钟：自己一张卡、自己的结果
     val g = GpuCheck.Report(System.currentTimeMillis(), r.app, r.vm, true)
     g.end = CohostCheck.Report.DONE
     g.cur = 1
@@ -176,7 +176,20 @@ class GpuShotTest {
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8b-glyph")
     assertTrue("结论和那一步都要说", texts(root).split("画坏了：离屏层（分块）").size >= 3)
-    assertTrue(texts(root), texts(root).contains("测五分钟") && texts(root).contains("「字形图五分钟」的结果") && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
+    assertTrue(texts(root), texts(root).contains("测三分钟") && texts(root).contains("「字形图三分钟」的结果") && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
+    // v176 起的结果：改好了，下一步怎么试也写着
+    for (i in 0..1) {
+      val j = GpuCheck.Judge(i, true)
+      for (l in listOf("cohost: policy all, x", "G2 begin PASS v=1", "G2 done pass=1 fail=0 skip=0", "GPU load PASS", "GPU tiles.plant PASS info=proven raw=300/300 fix=0/310",
+        "GPU tiles.texels PASS info=clean ok=3/3 ms=83000 busy=9000 cause=cntl4 fix=cntl4 proof=planted other=none", "GPU done pass=2 fail=0 skip=0", "vinit: gpu-selftest 完，关机")) j.line(l)
+      g.parts[i] = j.result(CohostCheck.ENDED, 0, 61_000)
+    }
+    g.save(File(c.logs(), GpuCheck.GLYPH_FILE))
+    AppState.reset(Route.Developer)
+    shot(root, "0")
+    AppState.reset(Route.Developer, Route.GpuCheck(c.id))
+    shot(root, "8c-glyph-ok")
+    assertTrue(texts(root), texts(root).contains("改好了。手机上和虚拟机里都先故意留下了会画坏的值") && texts(root).contains("里填 gmem"))
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
     val rep = VmEngine.gpuCheckReport(c)
     gpuPassOn(c, rep)

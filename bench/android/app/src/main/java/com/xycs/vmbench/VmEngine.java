@@ -5226,7 +5226,7 @@ public final class VmEngine {
   // ---- GPU 直通测试（GpuCheck）：和同址逐项测试一样，单独起进程，占着 job ----
 
   volatile boolean gpuCheckBusy;
-  /** 正在做的是「字形图五分钟」 */
+  /** 正在做的是「字形图三分钟」 */
   volatile boolean gpuCheckGlyph;
   /** 正在做哪一步（给界面） */
   volatile int gpuCheckPart;
@@ -5276,7 +5276,7 @@ public final class VmEngine {
     return gpuCheckRun(c, false);
   }
 
-  /** glyph = 「字形图五分钟」 */
+  /** glyph = 「字形图三分钟」 */
   public boolean gpuCheckRun(VmConfig c, boolean glyph) {
     String why = cannotGpuCheck(c);
     if (why != null) {

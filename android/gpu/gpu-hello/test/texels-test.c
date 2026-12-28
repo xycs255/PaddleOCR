@@ -1,58 +1,36 @@
-/* texels.h 的结论说得对不对（cause_of、fix_of）：不画画，直接填好「各格看到了什么」，看它怎么说。check.sh 编了就跑。
+/* texels.h 的结论说得对不对（plant_of、other_of）：不画画，直接填好「各格看到了什么」，看它怎么说。check.sh 编了就跑。
    画出来的那一头由 fake-hal.c 管；这里管的是碰巧才有、画起来等不到的那些情形。 */
 #define main gpu_hello_main
 #include "../gpu-hello.c"
 #undef main
 
 static int bad_n;
-static struct txrun *cell(const char *name, bool many, int runs, int bad_runs, int frames, int ms)
+static struct txrun *cell(const char *name, int frames, int bad)
 {
 	struct txrun *r = tx_add(name, K_GLYPH, 1, "");
-	r->many = many, r->runs = runs, r->bad_runs = r->hits = r->bad_frames = r->skips = bad_runs;
-	r->frames = r->due = r->upto = frames, r->upto_ms = ms, r->m.bw = 1, r->m.bh = 2;
-	atomic_store(&r->m.ms, ms);
-	r->read = RD_OK, r->cmp = bad_runs;
+	r->many = true, r->runs = 3, r->hits = bad > 0, r->bad_frames = r->skips = bad;
+	r->frames = r->due = frames, r->m.bw = 1, r->m.bh = 2;
+	atomic_store(&r->m.verdict, bad ? V_CORRUPT : V_CLEAN);
+	r->read = RD_OK, r->cmp = bad;
 	return r;
 }
-static void cr(struct txrun *r, uint32_t v, int bad, int good)
+static struct txrun *raw, *fix;
+/* 故意留 1 的两格：没改过的、改过的各有 60 帧，开头都读到 1，漏了几帧 */
+static void plant2(int a, int b)
 {
-	tally(r->cr, ARRAY(r->cr), v, true, bad), tally(r->cr, ARRAY(r->cr), v, false, good);
-	if (good)
-		add_val(&r->good[W_8816], v);
+	raw = cell("plant.raw", 60, a), fix = cell("plant.fix", 60, b);
+	raw->held = fix->held = 60, raw->held_skip = a, fix->held_skip = b;
 }
-/* 故意写 0、写 1：各坏了几帧（共 60 帧），是不是那种坏法 */
-static void flip(int zero, int one, bool same)
-{
-	for (int i = 0; i < 2; i++) {
-		struct txrun *r = &tx->flip[i];
-		const int n = i ? one : zero;
-		r->due = r->frames = 60, r->bad_frames = n, r->m.bw = 1, r->read = RD_OK;
-		*(same ? &r->skips : &r->odd) = n;
-	}
-}
-static void want(const char *what, const char *cause, const char *fix)
+static void want(const char *what, const char *plant, const char *cause, const char *cure, const char *other)
 {
 	char b[24];
-	const char *c = cause_of(b, sizeof(b)), *f = "";
-	for (int i = 0; i < atomic_load(&tx->n); i++)
-		if (!strcmp(tx->r[i].m.name, "mix.fix"))
-			f = fix_of(&tx->r[i], c);
-	if (strcmp(c, cause) || strcmp(f, fix))
-		bad_n++, printf("FAIL %s：cause=%s fix=%s，应为 %s、%s\n", what, c, f, cause, fix);
-	memset(tx, 0, sizeof(*tx));
+	const char *w = NULL, *o = other_of(b, sizeof(b));
+	const int p = plant_of(&w);
+	if (strcmp(plants[p], plant) || strcmp(causes[p], cause) || strcmp(cures[p], cure) || strcmp(o, other) || (p == PL_SKIP && raw && !w))
+		bad_n++, printf("FAIL %s：%s cause=%s fix=%s other=%s，应为 %s %s %s %s\n", what, plants[p], causes[p], cures[p], o, plant, cause, cure, other);
+	memset(tx, 0, sizeof(*tx)), raw = fix = NULL;
 }
-/* 原样六个进程坏了 bad 个，坏的读到 v，好的读到 good；改过的四个，画了 fix 帧没坏 */
-static struct txrun *usual(int bad, uint32_t v, uint32_t good, int fix)
-{
-	struct txrun *r = cell("mix.raw", true, 6, bad, 800, 60000);
-	if (v != good)
-		cr(r, v, bad, 0);
-	cr(r, good, v == good ? bad : 0, 800 - bad);
-	if (v != good)
-		add_diff(r, 0x8816, v, good, bad);
-	cell("mix.fix", true, 4, 0, fix, fix * 75);
-	return r;
-}
+#define SKIPPED "skip", "untested", "untested"
 
 int main(void)
 {
@@ -61,83 +39,77 @@ int main(void)
 	tx = &one;
 	opt_glyph_only = true;
 
-	usual(5, 0, 1, 3000), flip(60, 0, true);
-	want("就是它，改法也画够了", "cr_cntl", "crcntl proof=flip");
-	usual(5, 0, 1, 100), flip(60, 0, true);
-	want("就是它，改过的画得太少", "cr_cntl", "untested");
-	usual(5, 1, 0, 3000), flip(0, 60, true);
-	want("反过来，1 才会坏", "cr_cntl", "untested");
-	/* 审查时举的几种：乱写能弄坏，不等于平时就是它 */
-	usual(5, 5, 5, 3000), flip(60, 0, false);
-	want("写坏的坏法不一样，坏帧好帧读到一样的", "unread", "untested");
-	usual(5, 0, 1, 3000), flip(60, 0, false);
-	want("坏帧读到 0，写 0 坏成别的样子", "mixed", "untested");
-	usual(5, 5, 5, 3000), flip(60, 0, true);
-	want("坏帧好帧读到一样的", "mixed", "untested");
-	usual(5, 1, 0, 3000), flip(60, 0, true);
-	want("坏帧读到的是不会坏的那个值", "mixed", "untested");
-	usual(3, 0, 1, 3000)->read = RD_BAD, flip(60, 0, true);
-	want("寄存器不可信", "can_break:8816", "untested");
-	usual(6, 0, 1, 3000)->read = RD_NONE, flip(60, 0, true);
-	want("寄存器读不到，六个进程全坏、改过的四个全不坏", "can_break:8816", "crcntl proof=frames");
-	r = usual(4, 5, 5, 3000), add_diff(r, 0x88f0, 7, 0, 4), add_val(&r->good[note_word(0x88f0)], 0), flip(60, 0, true);
-	want("次次不同的是别的寄存器", "reg:88f0", "untested");
-	r = usual(4, 0, 1, 3000), r->skips = 1, flip(60, 0, true);
-	want("平时的坏法不是这一种", "other", "untested");
-	r = cell("mix.raw", true, 6, 0, 800, 60000), cr(r, 1, 0, 800), cell("mix.fix", true, 4, 0, 3000, 200000), flip(60, 0, true);
-	want("平时一次没坏", "can_break:8816", "untested");
-	r = cell("mix.raw", true, 6, 2, 800, 60000), r->cmp = 0, cr(r, 1, 0, 500), cell("mix.fix", true, 4, 0, 100, 7500), flip(60, 0, true);
-	want("坏的正好没抄，能弄坏", "can_break:8816", "untested");
-	r = cell("mix.raw", true, 6, 2, 800, 60000), r->cmp = 0, cr(r, 1, 0, 500), flip(0, 0, true);
-	want("坏的正好没抄", "not_caught", "");
+	want("一格也没跑", SKIPPED, "untested");
+	plant2(60, 0), cell("long.busy", 500, 0), cell("long", 3000, 0);
+	want("改好了，后面也没坏", "proven", "cntl4", "cntl4 proof=planted", "none");
+	plant2(55, 0);
+	want("没改过的有几帧没坏", "proven", "cntl4", "cntl4 proof=planted", "untested");
+	plant2(60, 60), cell("long", 3000, 9);
+	want("改过的照样坏", "useless", "cntl4", "none", "unknown");
+	plant2(60, 1);
+	want("改过的坏了一帧", "partly", "cntl4", "partly", "untested");
+	/* 坏的那一帧开头读到的不是 1：不进 held，可是改过的坏了就是坏了 */
+	plant2(60, 0), fix->bad_frames = 1;
+	want("改过的在别的帧里坏了", "partly", "cntl4", "partly", "untested");
+	plant2(60, 0), fix->bad_frames = fix->held_odd = 1;
+	want("改过的坏成别的样子", "partly", "cntl4", "partly", "untested");
 
-	/* 写 0、写 1 都不坏 */
-	usual(5, 5, 5, 9000), flip(0, 0, true);
-	want("读到的都一样", "unread", "untested");
-	usual(6, 0, 1, 9000), flip(0, 0, true);
-	want("读到 0 才坏，写 0 却不坏", "mixed", "untested");
-	usual(6, 3, 1, 9000), flip(0, 0, true);
-	want("第三个值，坏的进程不像碰巧", "cr_cntl", "crcntl proof=frames");
-	usual(3, 3, 1, 9000), flip(0, 0, true);
-	want("第三个值，坏的进程可能是碰巧", "cr_cntl", "untested");
-	usual(1, 3, 1, 9000), flip(0, 0, true);
-	want("第三个值，只坏过一次", "once", "untested");
+	/* 对照不成立：改过的没坏也不能算 */
+	plant2(0, 0);
+	want("留着 1 也不坏", "harmless", "not_cntl4", "untested", "untested");
+	plant2(30, 0);
+	want("时坏时不坏", "mixed", "mixed", "untested", "untested");
+	plant2(0, 0), raw->held_odd = raw->bad_frames = 60;
+	want("坏的样子不对", "mixed", "mixed", "untested", "untested");
+	plant2(11, 0), raw->held = 11, raw->lost = 49;
+	want("留的 1 多半变回去了", "healed", "healed", "untested", "untested");
+	plant2(60, 0), fix->held = 0, fix->lost = 60;
+	want("只有改过的那边变回去了：画对了不算", "healed", "healed", "untested", "untested");
+	plant2(20, 0), raw->held = 20, raw->lost = 40;
+	want("变回去过，可是读到 1 的也够多了", "proven", "cntl4", "cntl4 proof=planted", "untested");
+	plant2(5, 0), raw->held = 5;
+	want("画得太少", SKIPPED, "untested");
+	plant2(60, 0), raw->runs = 1;
+	want("没改过的只跑了一轮", SKIPPED, "untested");
+	plant2(60, 0), raw->read = RD_BAD;
+	want("寄存器不可信", "unread", "unknown", "untested", "untested");
+	plant2(0, 0), raw->held = fix->held = 0, raw->blind = fix->blind = 60, raw->read = fix->read = RD_NONE;
+	want("寄存器读不到", "unread", "unknown", "untested", "untested");
+	plant2(60, 0), raw->m.bw = -1;
+	want("没有分块", SKIPPED, "untested");
+	plant2(60, 0), atomic_store(&fix->m.verdict, V_HANG);
+	want("改过的卡死了", SKIPPED, "untested");
+	plant2(60, 0), fix->cut = true;
+	want("改过的画到一半停了", SKIPPED, "untested");
+	plant2(60, 0), raw->cut = true;
+	want("没改过的到第三轮才卡死，前面够了", "proven", "cntl4", "cntl4 proof=planted", "untested");
+	plant2(10, 0), raw->held = 10, raw->runs = 1, raw->cut = true;
+	want("没改过的头一轮就卡死", SKIPPED, "untested");
 
-	/* 别的寄存器 */
-#define F0(n, was) (r = usual(n, 1, 1, 9000), add_diff(r, 0x88f0, 5, 0, n), add_val(&r->good[note_word(0x88f0)], was), flip(0, 0, true))
-	F0(1, 0);
-	want("别的寄存器，只有一次", "once", "untested");
-	F0(2, 0);
-	want("别的寄存器，两次都是", "reg:88f0", "untested");
-	F0(2, 5);
-	want("好帧里也读到过这个值", "mixed", "untested");
-	F0(3, 0), r = cell("probe.88f0", true, 1, 0, 60, 1000), snprintf(r->poke, sizeof(r->poke), "88f0:5");
-	want("拿坏帧的值写了不坏", "mixed", "untested");
-	F0(1, 0), r = cell("probe.88f0", true, 1, 60, 60, 1000), snprintf(r->poke, sizeof(r->poke), "88f0:5");
-	want("只有一次，写了也坏", "reg:88f0", "untested");
-	usual(3, 1, 1, 9000), flip(0, 0, true), r = cell("probe.88e8", true, 1, 60, 60, 1000), snprintf(r->poke, sizeof(r->poke), "88e8:1");
-	want("碰巧能弄坏的别的寄存器", "mixed", "untested");
-	F0(2, 0), add_diff(&tx->r[0], 0x88ea, 1, 0, 2);
-	want("两个寄存器都不同", "mixed", "untested");
-	F0(5, 1);
-	for (int k = 2; k < 5; k++)
-		add_val(&tx->r[0].good[note_word(0x88f0)], (uint32_t)k + 10), add_val(&tx->r[0].good[note_word(0x88f0)], (uint32_t)k + 20);
-	want("好帧里的值多得记不下", "mixed", "untested");
+	/* 后面自己画的那一段坏了，是什么引起的 */
+#define LONG(n) (plant2(60, 0), r = cell("long", 3000, n), add_val(&r->good[note_word(0x8815)], 0))
+#define PROVEN "proven", "cntl4", "cntl4 proof=planted"
+	LONG(3), add_diff(r, 0x8815, 5, 0, 3);
+	want("次次都是这个寄存器不同", PROVEN, "reg:8815");
+	LONG(3), add_diff(r, 0x8815, 5, 0, 2);
+	want("有一次不是它", PROVEN, "unknown");
+	LONG(3), add_diff(r, 0x8815, 5, 0, 3), add_val(&r->good[note_word(0x8815)], 5);
+	want("好帧里也读到过这个值", PROVEN, "unknown");
+	LONG(3), add_diff(r, 0x8815, 5, 0, 3), add_diff(r, 0x88ea, 1, 0, 3);
+	want("两个寄存器都不同", PROVEN, "unknown");
+	LONG(3), add_diff(r, 0x8815, 5, 0, 3), r->read = RD_BAD;
+	want("寄存器不可信，说不出是哪个", PROVEN, "unknown");
+	LONG(3), r->skips = 1;
+	want("坏的样子不是这一种", PROVEN, "odd");
+	LONG(3), r->cmp = 0;
+	want("坏的正好没抄", PROVEN, "unknown");
+	LONG(3), add_diff(r, 0x8815, 5, 0, 3);
+	for (int k = 0; k < 5; k++)
+		add_val(&r->good[note_word(0x8815)], (uint32_t)k + 10);
+	want("好帧里的值多得记不下", PROVEN, "unknown");
+	LONG(0), cell("long.busy", 100, 2);
+	want("只有旁边在画的时候坏", PROVEN, "unknown");
 
-	/* 同一个进程里坏很多次只算一次：审查时算的「十个进程碰巧两个坏」是三分之一的机会 */
-	r = usual(2, 0, 1, 100000), r->hits = r->bad_frames = r->skips = 40, r->read = RD_NONE, flip(60, 0, true);
-	want("两个进程里坏了四十次", "can_break:8816", "untested");
-	/* 一个进程算到头一次坏 */
-	r = cell("glyph.raw", false, 0, 1, 1000, 15000), r->first_at = 90, r->first_ms = 1200, one_run(r);
-	if (r->upto != 90 || r->upto_ms != 1200 || r->runs != 1)
-		bad_n++, printf("FAIL one_run\n");
-	memset(tx, 0, sizeof(*tx));
-	/* 最多那么长的六项，一个字也不能少 */
-	r = cell("probe.8815", true, 1, 0, 1, 1);
-	for (int k = 0; k < 6; k++)
-		snprintf(r->poke + strlen(r->poke), sizeof(r->poke) - strlen(r->poke), "%s88f0:%x", k ? "," : "", 0xfedcba90u + (unsigned)k);
-	if (strlen(r->poke) != 6 * 14 - 1 || strcmp(r->poke + strlen(r->poke) - 8, "fedcba95"))
-		bad_n++, printf("FAIL poke 放不下六项\n");
 	printf("%s\n", bad_n ? "有失败" : "ok");
 	return bad_n != 0;
 }

@@ -206,7 +206,7 @@ public class GpuPassTest {
     assertTrue(l.toString(), l.size() == 3 && l.get(0).contains("不是出错") && l.get(1).endsWith(up) && l.get(2).endsWith(st));
   }
 
-  // ---- 字形图五分钟（gpu-hello 的 texels.h）----
+  // ---- 字形图三分钟（gpu-hello 的 texels.h）。v175 以前叫「字形图五分钟」，词也不一样，老结果照样要读得懂 ----
 
   private static final String[] TEX_OK = {"GPU load PASS entry=HMI", "GPU tiles.layer PASS info=clean bins=1x2 frames=900 ms=15000", "GPU tiles.glyph PASS info=clean bins=1x2 frames=2400 ms=15000 uploads=500000",
       "GPU tiles.junk SKIP info=corrupt bins=1x2 frames=1 ms=300 where=atlas why=shift shift=+16:+4 tex=r8 bad=9", "GPU tiles.texels PASS info=clean ok=4/4 ms=52000 beside=4000 junk=corrupt", "GPU done pass=8 fail=0 skip=1"},
@@ -242,7 +242,7 @@ public class GpuPassTest {
     assertTrue(r.glyph && r.passed() && !r.corrupt() && !r.bad());
     assertEquals("手机上画了三分多钟，虚拟机里画了一分多钟，字和透明层都没画错。只能说这次没碰到，不等于不会花", r.summary());
     assertNull(r.advice());
-    assertTrue(r.full(), r.full().contains("\n字形图五分钟 ") && !r.full().contains("GPU 直通测试 "));
+    assertTrue(r.full(), r.full().contains("\n字形图三分钟 ") && !r.full().contains("GPU 直通测试 "));
     // 格子不算项数
     assertEquals("通过 2 项", r.parts[0].why);
   }
@@ -364,6 +364,87 @@ public class GpuPassTest {
     assertFalse(glyphs(rows, inVm(TEX_OK)).summary().contains("重启"));
   }
 
+  private static String[] planted(String plant, String tex, String... more) {
+    List<String> l = new ArrayList<>(Arrays.asList("GPU load PASS", "GPU tiles.plant " + plant, "GPU tiles.plant.raw SKIP info=corrupt bins=1x2 frames=300 ms=4500 hits=3 bad_frames=300 runs=3 held=300 skip=300 lost=0"));
+    l.addAll(Arrays.asList(more));
+    l.addAll(Arrays.asList("GPU tiles.regs SKIP read=ok c4=0:0/900 cmp=0", "GPU tiles.texels " + tex, "GPU done pass=1 fail=0 skip=1"));
+    return l.toArray(new String[0]);
+  }
+
+  private static final String PROOF = "PASS info=proven raw=300/300 fix=0/310", CURED = " cause=cntl4 fix=cntl4 proof=planted other=", HOW = "先故意留下会画坏的值，没改过的几乎帧帧都坏，改过的一帧没坏";
+  private static final String[] CURE_OK = planted(PROOF, "PASS info=clean ok=3/3 ms=83000 busy=9000" + CURED + "none", "GPU tiles.back PASS info=ok read=ok poke=88f0:0");
+
+  /** v176：两边都改好了才说改好了，并且说下一步怎么试 */
+  @Test public void glyphSaysTheFixWorks() {
+    GpuCheck.Report r = glyphs(CURE_OK, inVm(CURE_OK));
+    assertTrue(r.full(), r.passed() && !r.troubled() && !r.bad() && r.parts[0].state == GpuCheck.OK);
+    assertEquals("改好了。手机上和虚拟机里都先故意留下了会画坏的值：没改过的几乎帧帧都坏，改过的一帧没坏。接着照平时的样子画了一两分钟，也没坏", r.summary());
+    assertTrue(r.advice(), r.advice().contains("里填 gmem") && r.advice().contains("默认不会替你打开"));
+    // 没写回去的要说，但不影响结论
+    String[] stuck = planted(PROOF, CURE_OK[5].substring(17), "GPU tiles.back SKIP info=failed read=none poke=88f0:0");
+    r = glyphs(stuck, inVm(CURE_OK));
+    assertTrue(r.summary(), r.passed() && r.summary().startsWith("改好了。") && r.summary().endsWith("重启一次手机"));
+    // 字形图对了，可是虚拟机那步里别的项目没过：不劝人去试
+    String[] vm = inVm(CURE_OK);
+    vm[2] = "G2 done pass=1 fail=1 skip=0";
+    r = glyphs(CURE_OK, vm);
+    assertTrue(r.summary(), !r.passed() && r.summary().startsWith("改好了。") && r.summary().endsWith("看下面的原因") && !r.advice().contains("gmem"));
+  }
+
+  /** 没改好、还有别的原因、说不准：一开头就看得出是哪一种，都不许劝人填 gmem */
+  @Test public void glyphSaysWhenTheFixDoesNotWork() {
+    String[][] want = {
+        {"SKIP info=useless raw=300/300 fix=300/300", "SKIP info=corrupt ok=0/3 ms=9 say=skip:9 where=screen cause=cntl4 fix=none other=unknown bad=plant.fix/long",
+            "没改好。手机上没改好：先故意留下会画坏的值，改过的和没改过的一样坏；改过的照平时的样子画，还是坏了，还没看出为什么。画坏的是：先留了坏值再画（改过的）、照平时画。当场查的：没画到字的地方漏了没写，留着上一帧的画面"},
+        {"SKIP info=partly raw=300/300 fix=4/300", "SKIP info=corrupt ok=2/3 ms=9 say=skip:3 cause=cntl4 fix=partly other=none bad=plant.fix",
+            "没改好。手机上没改好：先故意留下会画坏的值，改过的坏得少多了，可是还有几帧坏；改过的照平时的样子画，没画坏。画坏的是：先留了坏值再画（改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面"},
+        {PROOF, "SKIP info=corrupt ok=2/3 ms=9 say=skip:3" + CURED + "reg:8815 bad=long",
+            "还有别的原因。手机上还有别的原因：" + HOW + "；改过的照平时的样子画，还是坏了，坏的时候寄存器 0x8815 和平时不同。画坏的是：照平时画。当场查的：没画到字的地方漏了没写，留着上一帧的画面"},
+        {PROOF, "SKIP info=corrupt ok=2/3 ms=9 again=corrupt say=wrote:3" + CURED + "odd bad=long.busy cured=noubwc",
+            "还有别的原因。手机上还有别的原因：" + HOW + "；改过的照平时的样子画，还是坏了，坏的样子也不一样。画坏的是：照平时画，旁边不停地留坏值。当场查的：写进内存的就是错的，重画就好，换成 noubwc 重跑没坏"},
+        {PROOF, "SKIP info=failed ok=2/3 ms=9" + CURED + "none err=long", "还有别的原因。手机上还有别的原因：" + HOW + "；改过的照平时的样子画，没画坏。画到一半卡死：照平时画"},
+        {PROOF, "SKIP info=partial ok=1/1 ms=9" + CURED + "untested left=long.busy/long", "这次说不准。手机上这次说不准：" + HOW + "；照平时的样子画的那一段没做成"},
+        {"SKIP info=healed raw=0/0 fix=0/0 lost=300/300", "SKIP info=partial ok=3/3 ms=9 cause=healed fix=untested other=none", "这次说不准。手机上这次说不准：故意留下的坏值自己变回去了，没画错也不能算改好；改过的照平时的样子画，没画坏"},
+        {"SKIP info=harmless raw=0/300 fix=0/300", "SKIP info=partial ok=3/3 ms=9 cause=not_cntl4 fix=untested other=none", "这次说不准。手机上这次说不准：故意留下了坏值，没改过的也没画坏，比不出来；改过的照平时的样子画，没画坏"},
+        {"SKIP info=unread raw=0/0 fix=0/0", "SKIP info=corrupt ok=2/3 ms=9 say=skip:3 cause=unknown fix=untested other=unknown bad=long",
+            "没改好。手机上没改好：寄存器读不到，不知道坏值留没留住；改过的照平时的样子画，还是坏了，还没看出为什么。画坏的是：照平时画。当场查的：没画到字的地方漏了没写，留着上一帧的画面"},
+        {"SKIP info=mixed raw=150/300 fix=0/300", "SKIP info=partial ok=3/3 ms=9 cause=mixed fix=untested other=none", "这次说不准。手机上这次说不准：故意留下了坏值，没改过的时坏时不坏，比不出来；改过的照平时的样子画，没画坏"},
+        {"SKIP info=unread raw=0/0 fix=0/0", "SKIP info=partial ok=3/3 ms=9 cause=unknown fix=untested other=none", "这次说不准。手机上这次说不准：寄存器读不到，不知道坏值留没留住；改过的照平时的样子画，没画坏"},
+        {"SKIP info=skip reason=no_planter raw=0/0 fix=0/0", "SKIP info=partial ok=1/1 ms=9 cause=untested fix=untested other=none left=plant.fix/long.busy", "这次说不准。手机上这次说不准：故意留坏值的那一步没做成；改过的照平时的样子画，没画坏"}};
+    for (String[] w : want) {
+      GpuCheck.Report r = glyphs(planted(w[0], w[1], "GPU tiles.long SKIP info=hang frames=9 ms=9"), inVm(CURE_OK));
+      assertEquals(w[2] + "。虚拟机里改好了：" + HOW + "；接着照平时的样子画，也没坏", r.summary());
+      assertTrue(r.full(), !r.passed() && r.bad() && r.parts[0].state == GpuCheck.FAIL && r.parts[1].state == GpuCheck.OK);
+      assertTrue(r.advice(), r.advice().contains("先别填 gmem") && r.advice().contains("发给开发者") && r.advice().startsWith("再做一遍") == w[2].startsWith("这次说不准"));
+      // 字数不够时，这几行也要在
+      String s = r.section(GpuCheck.MIN_BUDGET);
+      for (String k : new String[] {"plant", "plant.raw", "regs", "long"}) assertTrue(k + "\n" + s, s.contains("手机 GPU tiles." + k + " "));
+      // 反过来只有虚拟机里不好
+      assertTrue(glyphs(CURE_OK, inVm(planted(w[0], w[1], "GPU tiles.long SKIP info=hang frames=9 ms=9"))).summary().startsWith(w[2].substring(0, w[2].indexOf("手机上")) + "手机上改好了："));
+    }
+    // 有一边没测成：不能说改好了
+    GpuCheck.Report r = glyphs(CURE_OK, inVm("GPU load FAIL err=x", "GPU tiles.texels SKIP reason=load_failed", "GPU done pass=0 fail=1 skip=4"));
+    assertTrue(r.summary(), r.summary().startsWith("这次说不准。手机上改好了：") && r.summary().endsWith("虚拟机里没测成"));
+  }
+
+  /** v175 手机上发回来的那份：换了新的 App 以后照样读得懂，说法不变 */
+  @Test public void glyphStillReadsTheOldPhone() {
+    GpuCheck.Report r = glyphs(new String[] {"GPU load PASS", "GPU tiles.flip SKIP info=none zero=0/435 one=0/428 odd=0/0 read=ok ms=7890", "GPU tiles.leave SKIP info=skip reason=no_effect",
+        "GPU tiles.mix.fix SKIP info=corrupt bins=1x2 frames=2419 ms=48023 hits=3 bad_frames=7 runs=4 need=8712 need_ms=183863 say=skip:3 cr=0:0/829,1:5/127", "GPU tiles.back PASS info=ok read=ok poke=88f0:0",
+        "GPU tiles.texels SKIP info=corrupt ok=1/6 ms=166244 busy=65629 say=skip:6 where=screen cause=reg:88f0 bad=layer.raw/glyph.raw/mix.raw/mix.fix/mix.busy fix=none", "GPU done pass=6 fail=0 skip=30"},
+        inVm("GPU tiles.texels SKIP info=corrupt ok=3/5 ms=89365 say=skip:1 where=screen cause=not_caught bad=mix.raw/mix.fix fix=none", "GPU done pass=7 fail=0 skip=14"));
+    assertEquals("手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。手机上画坏了：离屏层（没改过的）、字形图（没改过的）、轮着画（没改过的）、轮着画（改过的）、轮着画（没改过的，旁边也在画）。当场查的：没画到字的地方漏了没写，留着上一帧的画面。多半是因为：驱动有个寄存器（0x88f0）没写，里面留着别的程序的值。这一版驱动的改法没用，改过的还是坏"
+        + "；虚拟机里画坏了：轮着画（没改过的）、轮着画（改过的）。当场查的：没画到字的地方漏了没写，留着上一帧的画面（只有 1 次，还不能算）。坏的那几帧正好没有记寄存器，再做一遍。这一版驱动的改法没用，改过的还是坏", r.summary());
+    assertTrue(r.advice(), r.advice().contains("把「驱动调试选项」清空"));
+  }
+
+  /** 做到一半停了：故意留值的那几轮做完了的要说，没改过的坏了是应该的 */
+  @Test public void glyphStoppedAfterTheProof() {
+    GpuCheck.Judge j = new GpuCheck.Judge(GpuCheck.PHONE, true);
+    for (String l : CURE_OK) if (!l.contains("texels")) j.line(l);
+    assertEquals("取消了。停之前已经看到：故意留下会画坏的值，改过的没坏", j.partial("取消了").why);
+  }
+
   /** 手机的 GPU 出错计数：前后各读一遍；读不到就写原因 */
   @Test public void gpuCounters() throws Exception {
     File d = Files.createTempDirectory("kgsl").toFile(), dev = new File(d, "device");
@@ -417,7 +498,7 @@ public class GpuPassTest {
     GpuCheck.Report r = report(judge(0, CohostCheck.ENDED, 0, TEX_BAD), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
     assertTrue(r.passed() && r.troubled() && !r.bad());
     assertEquals("两步都通过，但画字或透明层时不对。手机上不开虚拟机也画坏了：不是虚拟机的问题，是驱动。手机上画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
-    assertTrue(r.advice(), r.advice().contains("复制") && r.advice().contains("字形图五分钟"));
+    assertTrue(r.advice(), r.advice().contains("复制") && r.advice().contains("字形图三分钟"));
     r = report(judge(0, CohostCheck.ENDED, 0, TEX_OK), judge(1, CohostCheck.ENDED, 0, inVm(TEX_OK)));
     assertTrue(r.summary(), r.summary().startsWith("两步都通过，可以到") && r.advice() == null);
   }
@@ -477,8 +558,8 @@ public class GpuPassTest {
 
   @Test public void glyphMinuteArguments() {
     assertEquals(Arrays.asList("/h.so", "/d.so"), GpuCheck.phoneArgs("/h.so", "/d.so", false));
-    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "200000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
-    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=100000"));
+    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "90000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
+    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=60000"));
     assertFalse(GpuCheck.vmArgs("/s", "/v", null, "").toString().contains("vm.gpu.glyph"));
     assertTrue("手机上那步放得下", GpuCheck.GLYPH_MS[GpuCheck.PHONE] + 30_000 < GpuCheck.PHONE_MS && GpuCheck.GLYPH_MS[GpuCheck.VM] + 120_000 < GpuCheck.VM_MS);
   }
