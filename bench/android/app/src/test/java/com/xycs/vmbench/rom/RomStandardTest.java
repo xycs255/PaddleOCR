@@ -258,4 +258,19 @@ public class RomStandardTest {
   public void theNoticesNameNoBrand() {
     for (String s : RomReport.NOTICES) assertFalse(s, s.contains("一加") || s.contains("OPPO"));
   }
+
+  /** 要放回去的整个包：接在最后。没有就和以前一字不差；名字不像包名的不写，最多 8 个 */
+  @Test
+  public void packagesToPutBack() throws Exception {
+    RomSlot s = good();
+    java.util.Set<String> none = new java.util.HashSet<>();
+    java.util.List<String> e = new java.util.ArrayList<>();
+    String old = s.plan(true, false, none, e, e);
+    assertEquals(old, s.plan(true, false, none, e, e, e));
+    assertEquals(old.replaceFirst("end\\n$", "app-back com.upuphone.starrynet\napp-back a.b_c\nend\n"),
+        s.plan(true, false, none, e, e, java.util.Arrays.asList("com.upuphone.starrynet", "a b.c", "x", "a.b;c", "a.$b", "a.b_c")));
+    java.util.List<String> many = new java.util.ArrayList<>();
+    for (int i = 0; i < 12; i++) many.add("com.a" + i);
+    assertEquals(8, s.plan(true, false, none, e, e, many).split("app-back ").length - 1);
+  }
 }

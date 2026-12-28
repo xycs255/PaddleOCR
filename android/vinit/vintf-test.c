@@ -407,7 +407,7 @@ static void test_usb(const char *outdir) {
     // 目标不存在：只记日志，不新建、不绑定、不停机
     unlink(COPY);   // 之前的运行（工作目录复用）可能留下副本
     CHECK(rename(REAL, AWAY) == 0, "挪不走目标");
-    cover_bt_eth_usb(1);
+    cover_bt_eth_usb(1, 0);
     CHECK(access(COPY, F_OK) != 0 && access(REAL, F_OK) != 0, "目标缺失时不该产生文件");
     CHECK(cover_file_try(P, "no-bluetooth-le.xml", "x") == 0, "目标缺失应返回 0");
     CHECK(rename(AWAY, REAL) == 0, "挪不回目标");
@@ -438,14 +438,14 @@ static void test_usb(const char *outdir) {
     unlink(CMDLINE_PATH);
 
     // 开：蓝牙不可用 + ethernet + usb.accessory，不含 usb.host；重复调用结果一样
-    cover_bt_eth_usb(usb_feature_on());
+    cover_bt_eth_usb(usb_feature_on(), 0);
     char *b1 = slurp_root(P);
     CHECK(count(b1, "<feature name=\"android.hardware.usb.accessory\" />") == 1 &&
           count(b1, "<feature name=\"android.hardware.ethernet\" />") == 1 &&
           count(b1, "<unavailable-feature name=\"android.hardware.bluetooth\" />") == 1 &&
           count(b1, "<unavailable-feature name=\"android.hardware.bluetooth_le\" />") == 1 &&
           count(b1, "usb.host") == 0 && count(b1, "ro.boot.qemu") == 0, "开启时内容不对：%s", b1);
-    cover_bt_eth_usb(usb_feature_on());
+    cover_bt_eth_usb(usb_feature_on(), 0);
     char *b2 = slurp_root(P);
     CHECK(!strcmp(b1, b2), "重复调用内容变了");
     save(outdir, "usb-on.xml", b1, strlen(b1));
@@ -454,11 +454,27 @@ static void test_usb(const char *outdir) {
     FILE *f = fopen(CMDLINE_PATH, "w");
     if (!f || fputs("vm.usb_service=0\n", f) < 0) { perror(CMDLINE_PATH); exit(2); }
     fclose(f);
-    cover_bt_eth_usb(usb_feature_on());
+    cover_bt_eth_usb(usb_feature_on(), 0);
     char *b3 = slurp_root(P);
     CHECK(count(b3, "usb") == 0 && count(b3, "<feature name=\"android.hardware.ethernet\" />") == 1 &&
           count(b3, "<unavailable-feature name=\"android.hardware.bluetooth\" />") == 1, "关闭时内容不对：%s", b3);
     unlink(CMDLINE_PATH);
+    // 蓝牙不留时和 v173 一个字节不差；留着时只少那两行（有没有由 bluetooth.xml 说）
+    static const char X[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n", BT[] = "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n",
+        NET[] = "    <feature name=\"android.hardware.ethernet\" />\n", ACC[] = "    <feature name=\"android.hardware.usb.accessory\" />\n", END[] = "</permissions>\n";
+    char want[1000];
+    snprintf(want, sizeof want, "%s%s%s%s%s", X, BT, NET, ACC, END);
+    CHECK(!strcmp(b1, want), "和 v173 不一样：%s", b1);
+    snprintf(want, sizeof want, "%s%s%s%s", X, BT, NET, END);
+    CHECK(!strcmp(b3, want), "和 v173 不一样：%s", b3);
+    for (int usb = 0; usb < 2; usb++) {
+        cover_bt_eth_usb(usb, 1);
+        char *b4 = slurp_root(P);
+        snprintf(want, sizeof want, "%s%s%s%s", X, NET, usb ? ACC : "", END);
+        CHECK(!strcmp(b4, want), "留着蓝牙：%s", b4);
+        free(b4);
+    }
+    cover_bt_eth_usb(usb_feature_on(), 0);
     free(b1); free(b2); free(b3);
 }
 

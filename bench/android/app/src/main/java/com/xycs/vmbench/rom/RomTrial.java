@@ -142,7 +142,7 @@ public final class RomTrial {
         for (String[] r : ABORTS) if (r[2].equals(a.name)) for (String s : aborts) if (s.startsWith(r[0]) && s.contains(r[1])) return true;
         return false;
       }
-      for (Crash c : crashes) if (c.pkg.equals(a.pkg()) && c.cls.equals(a.cls())) return true;
+      for (Crash c : crashes) if (a.whole() ? c.proc.equals(a.name) : c.pkg.equals(a.pkg()) && c.cls.equals(a.cls())) return true;
       return false;
     }
 
@@ -178,12 +178,28 @@ public final class RomTrial {
     return GUARD.matcher(pkg).matches() || GUARD_WORD.matcher(s).find() || home.contains(pkg);
   }
 
+  /** 整个包不能停的，在上面那些以外再加：安卓、谷歌、芯片厂商自己的，和一加那一家的（它们按组件停，规矩不变） */
+  private static final Pattern WHOLE_GUARD = Pattern.compile("(?:android|com\\.android|com\\.google|com\\.qualcomm|com\\.qti|com\\.mediatek|com\\.sprd|com\\.unisoc|vendor|org\\.codeaurora"
+      + "|com\\.oplus|com\\.coloros|com\\.oppo|com\\.realme|com\\.heytap|com\\.nearme|com\\.oneplus|net\\.oneplus|com\\.vm|com\\.xycs)(?:\\..*)?");
+  /**
+   * 包名里有哪一段是这样的，整个包就不停：电话、网络、蓝牙、设置、权限、装应用、系统框架、声音画面、KernelSU 这些管理器。
+   * 按段认：com.upuphone.starrynet 里有 phone 也有 net，可它不是电话也不是网络
+   */
+  private static final Pattern WHOLE_WORD = Pattern.compile("(?:^|[._])(?:phone|tele|network|net(?:d|work\\w*)?(?:$|[._])|connect|wifi|wlan|blue|bt(?:$|[._])|nfc|ims(?:$|[._])|radio|sim(?:$|[._])|stk|sms|call|perm|package|pkg|instal|setting|system(?:$|[._]|ui|serv)|frame|core(?:$|[._])"
+      + "|server|service|provider|shell|su(?:$|[._])|superuser|kernelsu|ksu|sukisu|magisk|apatch|xposed|lsposed|media|audio|camera|display|graphic|power|therm|locat|gps|vpn|update|ota(?:$|[._])|setup|desk|theme|wallpaper)");
+
+  /** 整个包能不能停。{@link #guarded} 里不能停的它都不能停，另外还多挡一批 */
+  static boolean whole(String pkg, Collection<String> keep) {
+    return PKG.matcher(pkg).matches() && !guarded(pkg, "", keep) && !WHOLE_GUARD.matcher(pkg).matches() && !WHOLE_WORD.matcher(pkg.toLowerCase(java.util.Locale.ROOT)).find();
+  }
+
   /** 这一条能不能做。存着的文件读回来也要过一遍 */
   static boolean allowed(Act a) {
     if (a.kind.equals(Act.PROP)) {
       for (String[] r : ABORTS) if (r[2].equals(a.name) && r[3].equals(a.value)) return RomProps.mayTouch(a.name);
       return false;
     }
+    if (a.whole()) return a.name.length() <= 150 && whole(a.name, Collections.emptyList());
     if (!a.kind.equals(Act.STOP) || a.name.length() > 300 || a.name.indexOf(' ') < 0) return false;
     return PKG.matcher(a.pkg()).matches() && CLS.matcher(a.cls()).matches() && !guarded(a.pkg(), a.cls(), Collections.emptyList());
   }

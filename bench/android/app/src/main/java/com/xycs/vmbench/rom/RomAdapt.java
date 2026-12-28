@@ -16,8 +16,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 一台厂商虚拟机自己学到的改动：vms/编号/adapt.json。改动只有两种（{@link Act}）：不启动一个组件、改一个属性，都只写在每次开机现拼的挂载清单里，
- * 系统镜像和 /data 不动，去掉一行就回到原样。每一条处在哪个状态见 {@link State}；试的规矩在 {@link RomTrial}。
+ * 一台厂商虚拟机自己学到的改动：vms/编号/adapt.json。改动有三种（{@link Act}）：不启动一个组件、改一个属性，这两种只写在每次开机现拼的挂载清单里，
+ * 系统镜像和 /data 不动，去掉一行就回到原样；第三种是给当前用户停用一整个包，只有 {@link RomGuard} 会用，记在 /data 里（见 {@link Act#APP}）。每一条处在哪个状态见 {@link State}；试的规矩在 {@link RomTrial}。
  *
  * <p>「正在试的」先落盘再开机：App 中途没了，平常开机只用「能用的」那些（{@link #on}）。用户关掉的（{@link State#OFF}）自动试不再打开。
  * 认的是哪个 ROM 看 {@link #rom}（各分区的校验合起来），不对就当没有这份。
@@ -44,9 +44,16 @@ public final class RomAdapt {
   /** 最近一轮自己试怎么样了 */
   public enum Run { NONE, RUNNING, GOOD, USABLE, FAILED, PAUSED }
 
-  /** 一个改动。{@link #STOP} 的 name 是「包名 类名」，{@link #PROP} 的是属性名 */
+  /**
+   * 一个改动。{@link #STOP} 的 name 是「包名 类名」，{@link #PROP} 的是属性名，{@link #APP} 的是包名。
+   *
+   * <p>{@link #APP}：给 0 号用户停用一整个包，用的是 pm uninstall -k --user 0：系统分区不动，它的数据留着，pm install-existing 就放回来。
+   * 不用 pm disable-user：看过 AOSP（安卓 14、16）的代码，常驻（persistent）的程序不看停没停用，崩了照样重拉，下次开机也照样起；
+   * 对这个用户没装的包，系统服务拉不起来，循环当场就断。清单里的 component-override 也只管组件，治不了一起来就崩在 Application 里的。
+   * 所以它和前两种不一样，记在 /data 里：清单不管停，只管放回（{@link #backs}）。
+   */
   public static final class Act {
-    public static final String STOP = "stop", PROP = "prop";
+    public static final String STOP = "stop", PROP = "prop", APP = "app";
     public final String kind, name, value;
 
     private Act(String kind, String name, String value) {
@@ -63,12 +70,20 @@ public final class RomAdapt {
       return new Act(PROP, name, value);
     }
 
+    public static Act app(String pkg) {
+      return new Act(APP, pkg, "");
+    }
+
+    public boolean whole() {
+      return kind.equals(APP);
+    }
+
     public String id() {
       return kind + " " + name;
     }
 
     public String pkg() {
-      return kind.equals(STOP) ? name.substring(0, name.indexOf(' ')) : "";
+      return whole() ? name : kind.equals(STOP) ? name.substring(0, name.indexOf(' ')) : "";
     }
 
     public String cls() {
@@ -78,6 +93,7 @@ public final class RomAdapt {
     /** 给人看的：做了什么 */
     public String title() {
       if (kind.equals(PROP)) return value.isEmpty() ? "清空属性 " + name : "属性 " + name + " 改成 " + value;
+      if (whole()) return "停用「" + brief() + "」整个程序（" + name + "）";
       return "不启动「" + brief() + "」（" + pkg() + "）";
     }
 
@@ -152,7 +168,7 @@ public final class RomAdapt {
 
   /**
    * 开着的时候用 pm 停过、放回过的组件（「包名 类名」）：那记在 /data 里。清单接手以后，下次到桌面要清回默认，
-   * 不然用户以后关掉这一条，它还是停着的
+   * 不然用户以后关掉这一条，它还是停着的。整个包的（{@link Act#APP}）这里只有包名：下次到桌面要照它的状态再停或者再放一遍
    */
   private final Set<String> live = new LinkedHashSet<>();
 
@@ -197,7 +213,7 @@ public final class RomAdapt {
       JSONArray s = j.optJSONArray("seen"), l = j.optJSONArray("acts"), b = j.optJSONArray("boots"), k = j.optJSONArray("skip"), v = j.optJSONArray("live");
       for (int i = 0; b != null && i < b.length() && i < RomTrial.STARTS; i++) a.boots.add(cut(b.getString(i)));
       for (int i = 0; k != null && i < k.length() && i < MAX_ITEMS; i++) if (k.getString(i).startsWith("prop:")) a.skip.add(k.getString(i));
-      for (int i = 0; v != null && i < v.length() && i < MAX_ITEMS; i++) if (RomTrial.allowed(new Act(Act.STOP, v.getString(i), ""))) a.live.add(v.getString(i));
+      for (int i = 0; v != null && i < v.length() && i < MAX_ITEMS; i++) if (RomTrial.allowed(new Act(v.getString(i).indexOf(' ') < 0 ? Act.APP : Act.STOP, v.getString(i), ""))) a.live.add(v.getString(i));
       for (int i = 0; s != null && i < s.length() && i < MAX_ITEMS; i++) a.seen.add(s.getString(i));
       for (int i = 0; l != null && i < l.length() && i < MAX_ITEMS; i++) {
         JSONObject o = l.getJSONObject(i);
@@ -263,7 +279,7 @@ public final class RomAdapt {
     List<String> r = new ArrayList<>();
     for (Item i : l) {
       if (!i.act.kind.equals(kind)) continue;
-      if (kind.equals(Act.STOP)) r.add(i.act.name);
+      if (!kind.equals(Act.PROP)) r.add(i.act.name);
       else if (!typed.contains(i.act.name)) r.add(i.act.name + "=" + i.act.value);
     }
     return r;
@@ -295,6 +311,7 @@ public final class RomAdapt {
     if (i.state == State.OFF) return;  // 试的中间用户关掉了：听他的
     i.state = s;
     i.note = cut(note);
+    if (i.act.whole() && s != State.ON) live.add(i.act.name);  // 不管为什么不带着它了，都要放回去
   }
 
   /** 正在试的都放下：没试出结果，不算否决 */
@@ -312,6 +329,7 @@ public final class RomAdapt {
     i.note = "";
     i.proof = 0;
     i.fresh = false;
+    if (i.act.whole()) live.add(i.act.name);  // 清单管不了它：下次到桌面照新的状态做
     return true;
   }
 
@@ -332,6 +350,32 @@ public final class RomAdapt {
     state(i, State.NO, note);
   }
 
+  /** 没停成：不带着它，也不再试 */
+  public synchronized void refused(Item i, String note) {
+    i.fresh = false;
+    state(i, State.NO, note);
+    live.remove(i.act.name);
+  }
+
+  /** 要给用户放回去的整个包：写进清单，系统服务一起来就放（上次可能就是因为停了它才没进桌面，等不到桌面再放）。{@link RomSlot#plan} */
+  public synchronized List<String> backs() {
+    List<String> l = new ArrayList<>();
+    for (String n : live) if (n.indexOf(' ') < 0 && !stopped(n)) l.add(n);
+    return l;
+  }
+
+  /** 整个包现在是不是该停着 */
+  public synchronized boolean stopped(String pkg) {
+    Item i = items.get(Act.app(pkg).id());
+    return i != null && i.state == State.ON;
+  }
+
+  /** 这个包碰过没有：停过它的组件、整个停过、放回过。只是建议的不算 */
+  synchronized boolean touched(String pkg) {
+    for (Item i : items.values()) if (i.act.pkg().equals(pkg) && i.state != State.HINT) return true;
+    return false;
+  }
+
   /** 刚自动停的，还没有带着它从头开到过桌面 */
   public synchronized List<Item> fresh() {
     List<Item> l = on();
@@ -339,7 +383,7 @@ public final class RomAdapt {
     return l;
   }
 
-  /** 这一条是自动停的：用户放回去时，开着的虚拟机里也马上放。返回组件的「包名 类名」，不是就是 null */
+  /** 这一条是自动停的：用户放回去时，开着的虚拟机里也马上放。返回组件的「包名 类名」或者整个包的包名，不是就是 null */
   public synchronized String unstop(String id) {
     Item i = items.get(id);
     if (i == null || !i.auto || i.state != State.OFF) return null;
@@ -431,12 +475,12 @@ public final class RomAdapt {
 
   // ---- 复制、换数据 ----
 
-  /** /data 换过了（恢复快照、恢复出厂）：改动不在 /data 里，照旧；上次的症状和正在试的不算了 */
+  /** /data 换过了（恢复快照、恢复出厂）：改动不在 /data 里（整个包的在，记进 live 里，下次到桌面再做一遍），照旧；上次的症状和正在试的不算了 */
   synchronized void dataChanged() {
     mine = false;
     broke = 0;
     seen.clear();
-    for (Item i : items.values()) if (i.auto) live.add(i.act.name);  // 换回来的 /data 里可能还停着
+    for (Item i : items.values()) if (i.auto || i.act.whole()) live.add(i.act.name);  // 换回来的 /data 里可能还停着
     drop("还没试出结果");
     if (run == Run.RUNNING) run = Run.PAUSED;
   }

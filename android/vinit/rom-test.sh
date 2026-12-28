@@ -56,6 +56,8 @@ put "$I/vendor/etc/fstab.ranchu" 'super\n'
 put "$I/vendor/etc/group" ''
 put "$I/vendor/etc/passwd" 'vendor_old::2900:2900::/:/bin/sh'   # 末尾没有换行
 put "$I/vendor/etc/permissions/android.hardware.fingerprint.xml" '<permissions/>\n'
+put "$I/vendor/etc/permissions/android.hardware.bluetooth.xml" '<permissions><feature name="android.hardware.bluetooth" /></permissions>\n'
+put "$I/vendor/etc/permissions/android.hardware.bluetooth_le.xml" '<permissions><feature name="android.hardware.bluetooth_le" /></permissions>\n'
 put "$I/vendor/etc/vintf/manifest.xml" '<manifest version="1.0" type="device" target-level="7">\n    <hal format="aidl"><name>android.hardware.radio</name></hal>\n</manifest>\n'
 put "$I/sys/system/lib64/lib_oplus_security.so" 'elf\n'
 put "$I/sys/system/etc/mkshrc" '# sh\n'
@@ -196,6 +198,7 @@ done
 if cmp "$T/log.base" "$T/log.new" && [ "$(grep -c '^M ' "$T/log.new")" -gt 15 ] && grep -q '交给 /system/bin/init' "$T/log.new" && ! grep -q '^vinit: rom' "$T/log.new"; then
     ok "日志 $(grep -c '^vinit' "$T/log.new") 行、挂载 $(grep -c '^M ' "$T/log.new") 个，一字不差"
 else no "没有计划时和原来不一样"; diff "$T/log.base" "$T/log.new" || true; fi
+ARGS=vm.rom.bt=1 expect plain-bt 0 "$MAIN userdata=junk init_boot=junk"   # 手工试：原版、GSI 也留着蓝牙
 
 echo "== 正常的计划"
 APEX="apex vndksrc /system/apex/com.android.vndk.current.apex /system_ext/apex com.android.vndk.v34.apex"
@@ -231,6 +234,7 @@ group vendor_saures::2989:
 passwd vendor_launcher::2988:2988::/:/bin/sh
 end
 P
+ARGS=vm.rom.bt=1 expect full-bt 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"   # 手工试：一加也留着蓝牙
 expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
 # 从 main() 走到 hwc_patch() 时 rom_on 已经定了：厂商系统要打亮度补丁（这里的 vendor 没有 hwc3，所以说一声没打），没有计划的一个字都不提
 if [ "$(grep 'brightness patch' "$T/log")" = "vinit: brightness patch skipped (nohwc)" ] && ! grep -q 'brightness patch' "$T/log.new"; then ok "只有厂商系统打 hwc3 的亮度补丁"
@@ -478,6 +482,7 @@ file /product/etc/sysconfig/com.vm.adapt.xml <config/>
 group vendor_x::5001:
 end
 P
+BT_LINE="rom bluetooth 标准布局：功能声明留着，状态是关"
 # 有 QPerformance.jar、有高通性能库、vendor 没有 hwc3：替身和亮度补丁一个字都不提
 for w in std:prodstd std-old:prodold std-link:prodlink; do
     expect ${w%:*} 0 "system=sysq vendor=vendor system_ext=extq product=${w#*:}"
@@ -498,12 +503,13 @@ rom $P
 rom ok group /vendor/etc/group 1 行
 rom done $E fail=0
 rom fingerprint 标准布局：功能声明留着（没有录入）
+$BT_LINE
 L
     if grep -qE 'brightness patch|rom perf|rom soc|vmvib' "$T/log"; then no "[${w%:*}] 给 OPLUS 的也做了"; else ok "[${w%:*}] 给 OPLUS 的都没做"; fi
 done
 if [ "$(sed -n 's/^CALM //p' "$T/log")" = "<config>$CALM</config>" ]; then ok "[std] 组件名单的内容"; else no "[std] 组件名单的内容不一样"; fi
 expect std-none 0 "$MAIN"   # product 里连 etc 都没有
-rom_log std-none <<'L'
+rom_log std-none <<L
 rom plan lines=7
 rom layout standard（只给一加、OPPO、realme 的几处改动不做）
 rom ok overlay /product/app 没有这个目录，不用挂
@@ -515,9 +521,30 @@ rom warn prop /product/etc/build.prop 添不进去（No such file or directory�
 rom ok group /vendor/etc/group 1 行
 rom done ok=3 warn=3 fail=0
 rom fingerprint 标准布局：功能声明留着（没有录入）
+$BT_LINE
 L
 ARGS=vm.rom.fp=0 expect std-nofp 0 "system=sysq vendor=vendor system_ext=extq product=prodstd"   # 退回 v171：照旧换掉
 if grep -q '^vinit: rom fingerprint' "$T/log"; then no "[std-nofp] 日志"; else ok "[std-nofp] 日志"; fi
+# 退回 v173：两份蓝牙的声明、init.rc 和一加、原版的一模一样，见 rom-test.c
+ARGS=vm.rom.bt=0 expect std-nobt 0 "system=sysq vendor=vendor system_ext=extq product=prodstd"
+if grep -q '^vinit: rom bluetooth' "$T/log"; then no "[std-nobt] 日志"; else ok "[std-nobt] 日志"; fi
+# 放回去的：两种布局都认
+sed -i 's/^end$/app-back com.a.b\napp-back com.c_d.E1\nend/' "$T/plan"
+expect std-back 0 "system=sysq vendor=vendor system_ext=extq product=prodstd"
+if [ "$(grep -c '^vinit: rom ok app-back com\.' "$T/log")" = 2 ]; then ok "[std-back] 日志"; else no "[std-back] 日志"; fi
+# 那两段脚本换成假的 cmd、log、sleep 真跑：系统服务还没起来时接着试，成了就停，先限制再写设置项
+mkdir -p "$T/fake"
+cat > "$T/fake/cmd" <<'X'
+#!/bin/sh
+echo "$*" >> "$F/args"
+[ "$(wc -l < "$F/args")" -gt 3 ]
+X
+printf '#!/bin/sh\necho "log $*" >> "$F/args"\n' > "$T/fake/log"; printf '#!/bin/sh\n:\n' > "$T/fake/sleep"; chmod 755 "$T/fake"/*
+play() { sed -n "s/^$1 //p" "$T/log" | sed "s#/system/bin/cmd#$T/fake/cmd#g" > "$T/play"; : > "$T/fake/args"; [ -s "$T/play" ] && F="$T/fake" PATH="$T/fake:$PATH" sh "$T/play"; cat "$T/fake/args"; }
+R="-w package set-user-restriction --user 0 no_bluetooth 1"
+if diff <(printf '%s\n' "$R" "$R" "$R" "$R" "log -t vmbt restrict ok" "-w settings put global bluetooth_on 0" "log -t vmbt setting ok") <(play BTSH); then ok "[std-back] 关蓝牙的脚本"; else no "[std-back] 关蓝牙的脚本"; fi
+R="-w package install-existing --user 0"
+if diff <(printf '%s\n' "$R com.a.b" "$R com.a.b" "$R com.a.b" "$R com.a.b" "log -t vmback com.a.b" "$R com.c_d.E1" "log -t vmback com.c_d.E1") <(play BACKSH); then ok "[std-back] 放回去的脚本"; else no "[std-back] 放回去的脚本"; fi
 
 echo "== 叠加"
 # 依次是：三层加一个不在的；只有它自己；只剩别处的一层；要叠的地方不在；来源都不在；整个 system_ext；外面套里面；

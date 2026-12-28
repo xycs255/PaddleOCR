@@ -22,6 +22,8 @@ import java.util.Set;
  *
  * <p>停一个 = 先记进「App 自己改的地方」（以后每次开机的清单里不启动它），再 pm disable 让这次也停。pm 的记在 /data 里，
  * 下次到桌面时清回默认（{@link #clean}），所以关掉那一条以后不会还停着。
+ * 停整个包（{@link RomGuard#loopers}）用的是 pm uninstall -k --user 0，见 {@link RomAdapt.Act#APP}。命令都从控制台走，
+ * SELinux 严格时控制台在 vm_ctl 域里，和 pm disable 一样能做。
  */
 final class CrashWatch {
   /** 引擎那边的；测试换成假的 */
@@ -42,6 +44,9 @@ final class CrashWatch {
 
     void note(String msg);
 
+    /** 只进日志，不上界面 */
+    default void log(String msg) {}
+
     /** 发通知 */
     void tell(String title, String text);
 
@@ -54,6 +59,9 @@ final class CrashWatch {
   /** 到桌面以后多久开始收（开机时记下的也收得到）；多久看一眼 */
   static final long START_MS = 20_000, TICK_MS = 10_000;
   private static final int READ = 4 << 20, LINE = 4096;
+  /** 有程序在很快地反复崩时，日志里记的那一行的开头，后面是「进程名 回数 秒数」。摘要的「滑动」一节认它；最多记这么多行 */
+  static final String STORM = "反复崩着：";
+  private static final int STORMS = 360;
 
   private final File dir;
   private final Io io;
@@ -69,7 +77,7 @@ final class CrashWatch {
   private List<RomAdapt.Item> watching = new ArrayList<>();
   private boolean next;
   private long from, until;
-  private int stopped;
+  private int stopped, storms;
   /** 给摘要的 */
   private final List<String> did = new ArrayList<>();
   private final Map<String, String> hints = new LinkedHashMap<>();
@@ -121,6 +129,12 @@ final class CrashWatch {
     clean();
     read();
     worse();
+    String s = dirty ? RomGuard.storm(log) : null;
+    if (s != null && storms < STORMS) {
+      storms++;
+      io.log(STORM + s + " " + RomGuard.stormSec());
+    }
+    dirty |= log.waiting();  // 上一眼看着像要停整个包的，这一眼要有个说法
     if (!dirty) return;
     if (!known.asked && (adapt != null ? loops() : RomGuard.guideLoops(log))) {
       known = io.known();
@@ -128,7 +142,11 @@ final class CrashWatch {
     }
     dirty = false;
     RomTrial.Boot b = adapt == null || !loops() ? new RomTrial.Boot() : boot();
-    if (adapt != null) stop(RomGuard.due(log, b, known, adapt));
+    if (adapt != null) {
+      Map<RomAdapt.Act, String> due = new LinkedHashMap<>(RomGuard.due(log, b, known, adapt));
+      due.putAll(RomGuard.loopers(log, b, known, adapt, io::head));
+      stop(due);
+    }
     List<String> say = new ArrayList<>();
     for (Map.Entry<String, String> e : RomGuard.hints(log, b, known, adapt).entrySet()) {
       hints.put(e.getKey(), e.getValue());
@@ -192,6 +210,7 @@ final class CrashWatch {
   private void stop(Map<RomAdapt.Act, String> due) {
     List<RomAdapt.Item> l = new ArrayList<>();
     StringBuilder say = new StringBuilder();
+    boolean any = false;
     for (Map.Entry<RomAdapt.Act, String> e : due.entrySet()) {
       if (stopped >= RomGuard.MOST) break;
       RomAdapt.Item i = adapt.guard(e.getKey(), e.getValue());
@@ -201,10 +220,20 @@ final class CrashWatch {
       }
       stopped++;
       long t = -1;
+      boolean whole = i.act.whole();
       try {
-        GuestShell.Res r = io.run("pm disable --user 0 " + name(i.act.name) + " | grep -q 'new state: disabled' || exit 1\necho \"T $(date '+%m-%d %H:%M:%S')\"");
+        GuestShell.Res r = io.run(whole
+            ? "T=$(date '+%m-%d %H:%M:%S')\npm uninstall -k --user 0 " + name(i.act.name) + " | grep -q '^Success' || exit 1\necho \"T $T\""
+            : "pm disable --user 0 " + name(i.act.name) + " | grep -q 'new state: disabled' || exit 1\necho \"T $(date '+%m-%d %H:%M:%S')\"");
         String o = r.outText();
         if (r.rc == 0 && o.startsWith("T ")) t = RomGuard.clock(o.substring(2).trim());
+        if (whole && r.rc != 0) {  // 清单管不了整个包，没停成就是没停成，照实说
+          adapt.refused(i, RomGuard.REFUSED + "（系统不让）");
+          io.save(adapt);
+          did.add(RomGuard.REFUSED + "：" + i.act.name);
+          io.note("反复崩：" + i.act.name + " " + RomGuard.REFUSED + "（pm 返回 " + r.rc + "），它还在崩");
+          continue;
+        }
       } catch (IOException x) {
         io.note("反复崩：没能马上停（" + x.getMessage() + "）");
       }
@@ -212,8 +241,10 @@ final class CrashWatch {
         from = l.isEmpty() ? t : from;
         l.add(i);
       }
-      String what = i.act.pkg() + " 的 " + i.act.cls().substring(i.act.cls().lastIndexOf('.') + 1) + (t >= 0 ? "" : "（这次没停成，下次开机起不启动它）") + "：" + i.why;
-      did.add("停了 " + what);
+      String what = i.act.pkg() + (whole ? " 整个程序（只对当前用户，它的数据留着）" + (t >= 0 ? "" : "（这次没停成，下次到桌面再停）")
+          : " 的 " + i.act.cls().substring(i.act.cls().lastIndexOf('.') + 1) + (t >= 0 ? "" : "（这次没停成，下次开机起不启动它）")) + "：" + i.why;
+      any |= whole;
+      did.add((whole ? "停用了 " : "停了 ") + what);
       say.append(say.length() == 0 ? "" : "\n").append(what);
     }
     if (say.length() == 0) return;
@@ -224,15 +255,18 @@ final class CrashWatch {
       until = io.now() + RomGuard.WATCH_MS;
     }
     io.note("反复崩，自动停了：" + say.toString().replace("\n", "；"));
-    io.tell("」停了反复崩溃的服务", say + "\n在「App 自己改的地方」里能放回去");
+    io.tell(any ? "」停用了反复崩溃的程序" : "」停了反复崩溃的服务", say + "\n在「App 自己改的地方」里能放回去");
   }
 
   private void worse() {
     if (watching.isEmpty()) return;
     watching.removeIf(i -> i.state != RomAdapt.State.ON);  // 用户自己放回去了
-    Set<String> pkgs = new LinkedHashSet<>();
-    for (RomAdapt.Item i : watching) pkgs.add(i.act.pkg());
-    String why = watching.isEmpty() ? null : RomGuard.worse(log, next ? -1 : from, pkgs, known, next);
+    Set<String> pkgs = new LinkedHashSet<>(), whole = new LinkedHashSet<>();
+    for (RomAdapt.Item i : watching) {
+      pkgs.add(i.act.pkg());
+      if (i.act.whole()) whole.add(i.act.pkg());
+    }
+    String why = watching.isEmpty() ? null : RomGuard.worse(log, next ? -1 : from, pkgs, whole, known, next);
     if (why == null) {
       if (io.now() >= until) watching.clear();
       return;
@@ -249,7 +283,7 @@ final class CrashWatch {
     io.tell("」里自动停的放回去了", text);
   }
 
-  /** 用 pm 停过的清回默认：这次开机的清单已经不启动它们了，或者用户、我们自己要放回去。没成的下次再来 */
+  /** 整个包的照它现在该停还是该放再做一遍（/data 可能换过，上次也可能没做成）。用 pm 停过的组件清回默认：这次开机的清单已经不启动它们了，或者用户、我们自己要放回去。没成的下次再来 */
   private void clean() {
     if (cleaned || adapt == null) return;
     cleaned = true;
@@ -265,7 +299,13 @@ final class CrashWatch {
     List<String> l = a.live();
     if (l.isEmpty()) return false;
     StringBuilder b = new StringBuilder();
-    for (int i = 0; i < l.size(); i++) b.append("pm default-state --user 0 ").append(name(l.get(i))).append(" | grep -q 'new state: default' && echo D").append(i).append('\n');
+    for (int i = 0; i < l.size(); i++) {
+      String n = name(l.get(i));
+      if (l.get(i).indexOf(' ') >= 0) b.append("pm default-state --user 0 ").append(n).append(" | grep -q 'new state: default'");
+      else if (a.stopped(l.get(i))) b.append("pm uninstall -k --user 0 ").append(n).append(" | grep -Eq '^Success|not installed for'");
+      else b.append("pm install-existing --user 0 ").append(n).append(" | grep -Eq 'installed for user|exist'");  // 包已经不在了：没有什么可放回的
+      b.append(" && echo D").append(i).append('\n');
+    }
     boolean any = false;
     try {
       List<String> o = java.util.Arrays.asList(io.run(b + "true").outText().split("\\s+"));

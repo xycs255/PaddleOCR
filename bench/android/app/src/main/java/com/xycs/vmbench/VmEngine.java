@@ -2527,7 +2527,7 @@ public final class VmEngine {
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
         if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -4496,6 +4496,12 @@ public final class VmEngine {
     return l;
   }
 
+  /** 这台是不是「有蓝牙适配器、状态一直是关」的（vinit 的 rom_keeps_bt）：标准布局的厂商系统，附加内核参数没有写 vm.rom.bt=0 */
+  public boolean btOff(VmConfig c) {
+    RomSlot rom = romOf(c);
+    return rom != null && !rom.oplus() && !Arrays.asList(extraArgs().split("\\s+")).contains("vm.rom.bt=0");
+  }
+
   /** 上面那些里用户关掉的，放的是 {@link RomFix#id} */
   public java.util.Set<String> romFixesOff(VmConfig c) {
     RomAdapt a = adaptOf(c);
@@ -4871,6 +4877,11 @@ public final class VmEngine {
       @Override
       public void note(String msg) {
         VmEngine.this.note(msg);
+      }
+
+      @Override
+      public void log(String msg) {
+        logOnly(msg);
       }
 
       @Override

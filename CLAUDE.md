@@ -114,7 +114,9 @@
   - **两种布局**，按分区认、不按牌子（`RomSlot.oplus()`）：有 `my_*` 的是一加、OPPO、realme；系统这边只有 system、system_ext、product 的是标准布局（v171；魅族 22 的 Flyme 在手机上到过桌面，头一次卡在引导的指纹页，引导是怎么过去的不清楚，所以没写 `BOOTED`）。清单第二行 `layout standard` 告诉 vinit（`rom_std`），只给 OPLUS 的动词在它后面会让整份清单作废。
     - 写死给 OPLUS 的东西（`com.oplus.*`、`my_*`、`oplus-feature`、它自己的设置和属性）只能放在 `oplus()` 或 `!rom_std` 后面；`SystemImport.maker()`、`isMaker`、`rom != null` 是「任何厂商系统」，别拿来当「是一加」。
     - 属性：一加写 `my_company/build.prop`，标准布局接在 `/product/etc/build.prop` 后面。AOSP 13–16 的 init 最后读 product，读完才一起设。停用组件都用安卓自己的 `component-override`，标准布局放 `/product/etc/sysconfig/com.vm.*.xml`，vinit 只许这个名字。
-    - **在标准布局上删功能声明会让厂商程序崩**：vinit 在 /vendor 里写 `unavailable-feature`，标准布局真的删得掉，对应的管理器就是 null，厂商的程序不检查就用（v171：指纹没了，Flyme 的开机引导反复崩，到了桌面还有常驻的程序三分钟崩 309 次）。一加的常常删不掉，所以在一加上没事不能说明别家没事。要「没有硬件」，先想能不能留着声明、让服务答「一个都没有」；指纹就是这样（`rom.h` 的 `rom_keeps_fp`，`vm.rom.fp=0` 退回）。蓝牙只能删，碰它就崩、又没用的服务写进 `RomSlot.STANDARD_OFF`（要有真机日志，`RomFixes` 里写来由）。
+    - **在标准布局上删功能声明会让厂商程序崩**：vinit 在 /vendor 里写 `unavailable-feature`，标准布局真的删得掉，对应的管理器就是 null，厂商的程序不检查就用（v171：指纹没了，Flyme 的开机引导反复崩，到了桌面还有常驻的程序三分钟崩 309 次）。一加的常常删不掉，所以在一加上没事不能说明别家没事。要「没有硬件」，先想能不能留着声明、让服务答「一个都没有」；指纹就是这样（`rom.h` 的 `rom_keeps_fp`，`vm.rom.fp=0` 退回）。碰了没有的硬件就崩、又没用的服务写进 `RomSlot.STANDARD_OFF`（要有真机日志，`RomFixes` 里写来由）。
+    - **蓝牙是「有适配器，状态是关」**（v174，没在手机上跑过；`rom.h` 的 `rom_keeps_bt`，`vm.rom.bt=0` 退回，`=1` 给别的系统手工试）：只有标准布局默认这样，原版、GSI、一加照旧声明成没有。留声明就一定要同时关两道门，少一道 `com.android.bluetooth` 又会每 40 秒崩一次：先 `no_bluetooth` 用户限制，再 `bluetooth_on=0`（`vm-btoff`，跟着 zygote 起）。
+      .rc 里的脚本不能有美元符号，init 会先当属性展开；init 的 `write` 不保证截断，新内容要比旧的长；严格 SELinux 下 init 写不了 /vendor 里盖过的文件，要用 `vm_ctl` 的 `exec`。`com.android.bluetooth` 要一直留在 `RomTrial.GUARD` 里。改了跑 `rom-test.sh`、`vintf-test.sh`、`old-test.sh`、`sel-test.sh`。
       指纹 HAL 和它的 VINTF 声明要一起留着；它不空转靠的是渲染器接住 `fingerprintlisten` 不断开（`vmgfx.cpp` 的 `isQemudService`），别把那一条去掉。
     - 一加的清单一个字都不能因为别家变：`RomPlanOldTest` 拿 v170 的存样逐字比。真要改一加的，先改代码，看清楚差在哪，再更新 `src/test/resources/rom/v170/`。
   - 新认一家：先看它是不是标准布局。不是的（小米 `mi_ext`、三星 `prism` / `optics`、传音 `tr_*`、不认识的分区）现在由 `RomSlot.other` 拦下并说为什么；要做就改它和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `holes` / `why`），再看 `HANDLED`（哪些「要处理」不拦着导入），然后查它的 init 最后读哪份属性文件。没有真机日志不要写 `BOOTED`。
@@ -141,10 +143,12 @@
     - 什么时候能说「有效」「能用了」：`Boot.read()`（收到了系统日志）和 `Boot.watched`（到桌面后看了多久）都够才行。`mine` 只由 `RomTrial.handOver` 清掉，也就是虚拟机留着给用户用的那一刻；中途停下的一律是 `PAUSED`。
     - 正在试的那台不能进画面，`Routes.kt` 的 `Route.Screen` 统一挡；加新的入口不用另外判断，但按钮上要说明原因。
     - 备份的头里带 `adapt`（`RomAdapt.backup`、`restore`），只有能用的和用户关掉的，读回来照样过名单、对指纹。
-  - **反复崩的自动停**（没在手机上跑过）：`rom/RomGuard`（规矩，纯逻辑）、`CrashWatch`（收日志、停、放回、通知），管用户正在用的那台；「自己试」只管刚建的。五分钟里同一句崩四回才算，只停说得出名字的服务或接收者，一次开机最多三个；不是厂商系统只提示。
+  - **反复崩的自动停**（没在手机上跑过）：`rom/RomGuard`（规矩，纯逻辑）、`CrashWatch`（收日志、停、放回、通知），管用户正在用的那台；「自己试」只管刚建的。五分钟里同一句崩四回才算，只停说得出名字的服务或接收者（例外见下面「停整个程序」），一次开机最多三个；不是厂商系统只提示。
     - 能停谁和「自己试」用同一份 `RomTrial.allowed`、`guarded`，没问到桌面、输入法、用户自己装了什么就不停。停过更糟的、用户放回去的，不再自动停。
     - 先存 `adapt.json` 再 `pm disable`。`pm` 记的留在 /data 里，所以记在 `RomAdapt.live`，下次到桌面由 `CrashWatch.clean` 清回默认；新加别的「开着就改 /data」的做法也要这样能收回来。
     - 刚停的（`RomAdapt.fresh`）头一次从头开没到桌面，归在「学到的改动」那一档里先放回；到桌面后两分钟里系统界面、桌面反复崩也放回。
+    - **停整个程序**（`RomGuard.loopers`、`RomAdapt.Act.APP`，v174，没在手机上跑过）是上面「只停组件」唯一的例外：标准布局、系统自带的常驻程序、每秒几次停不下来的才做，一加的永远不做。条件只许收紧，放宽要有真机日志，`CrashAppTest` 正反两边都加。不能停的在 `RomTrial.whole`，按包名的段认（`upuphone` 不是 phone）。
+      常驻的程序不看 `pm disable`，只有 `pm uninstall -k --user 0` 断得了循环，放回是 `pm install-existing`。它记在 /data 里、清单不管停：`RomAdapt.live` 里没有空格的就是它，下次到桌面照状态再做一遍；要放回的写进清单 `app-back`（`rom_back`），不等到桌面。
     - 收日志的 logcat 一直开着，只许收 events、crash 两份：标签是在 logcat 自己那边筛的，收 main、system 等于把全部日志都搬一遍。
   - **跳过开机引导**（`SkipGuide.java`，v172，没在手机上跑过）：每台的「设置 → 系统」里，任何系统都能用，只由用户自己点。先问（`look`）再判断（`plan`）再做；做以前重新问一遍，和说明里写的不一样就不做。只停引导占着桌面位置的界面，改以前的样子先记进 `/data/.vm-guide`，每一步失败都放回。
     - 绝不能用它绕过恢复出厂保护、激活锁、账号锁：看到一点样子就不做，宁可错认；看不到屏幕上是哪一页也不做；要看开着的全部界面，不能只看最上面的（锁那页会被别的页盖着）。提示里不能教人换一页再试。`LOCKED` 的名字认不全，见到新的就加，并在 `SkipGuideTest` 两边都加一行。

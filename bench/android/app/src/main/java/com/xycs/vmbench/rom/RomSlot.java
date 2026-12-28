@@ -480,6 +480,11 @@ public final class RomSlot {
    * 两个都空就和上面的一字不差。skip 同上。名字不对的跳过；放不下（rom.h 的 ROM_LINES、ROM_BYTES）就都不带，不能让清单整份作废。
    */
   public String plan(boolean lean, boolean few, java.util.Set<String> skip, List<String> off, List<String> props) {
+    return plan(lean, few, skip, off, props, new ArrayList<>());
+  }
+
+  /** 再带上要给用户放回去的整个包（{@link RomAdapt#backs}，rom.h 的 app-back，最多 8 个）。没有就和上面的一字不差 */
+  public String plan(boolean lean, boolean few, java.util.Set<String> skip, List<String> off, List<String> props, List<String> back) {
     String base = plan(lean, few, skip);
     StringBuilder b = new StringBuilder(base.substring(0, base.length() - "end\n".length())), c = new StringBuilder();
     for (String p : props) if (p.matches("[A-Za-z0-9_.-]{1,80}=[ -~]{0,90}")) b.append("prop ").append(p).append('\n');
@@ -487,6 +492,8 @@ public final class RomSlot {
       if (o.matches("[A-Za-z0-9_.]{1,150} [A-Za-z0-9_.$]{1,200}"))
         c.append("<component-override package=\"").append(o.replace(" ", "\"><component class=\"")).append("\" enabled=\"false\"/></component-override>");
     if (c.length() > 0 && !sysconfig().isEmpty()) b.append("file ").append(sysconfig()).append("/com.vm.adapt.xml <config>").append(c).append("</config>\n");
+    int n = 0;
+    for (String p : back) if (n < 8 && p.matches("[A-Za-z0-9_]{1,80}(\\.[A-Za-z0-9_]{1,80})+") && p.length() <= 150 && ++n > 0) b.append("app-back ").append(p).append('\n');
     String s = b.append("end\n").toString();
     return s.split("\n").length > 256 || s.length() > 64 << 10 ? base : s;
   }
@@ -551,7 +558,8 @@ public final class RomSlot {
   /**
    * 标准布局的那一份，只收真机日志里崩过、又不用它的（同一份清单给各家用，没有这个包就不起作用）。
    * 都是没有蓝牙、碰到空的蓝牙适配器，服务一建就崩，从来没有起来过，所以不启动不会少什么。魅族的耳机和智能家居是控制中心的设备控制去连的；
-   * launcherflow（看名字是连车机的）是桌面一起来就去连的。包留着，点图标打开照样会崩。
+   * launcherflow（看名字是连车机的）是桌面一起来就去连的。包留着。
+   * v174 起标准布局有蓝牙适配器了，状态一直是关（vinit 的 rom_keeps_bt），它们多半不会再崩；没在手机上看过，先照旧不启动。
    */
   static final String[] STANDARD_OFF = {
       "com.meizu.earphone com.meizu.earphone.biz.devicecontrol.TWSControlService", "com.meizu.smarthome com.meizu.smarthome.AndroidDevicesService",

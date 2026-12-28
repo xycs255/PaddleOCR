@@ -11,7 +11,7 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 gcc -Wall -Wextra -Werror -Wno-return-type -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DNEWROOT='"/mnt"' -o "$T/old-test" "$HERE/old-test.c"
-echo "vm.prop.qemu.hw.mainkeys=0 androidboot.hardware=ranchu androidboot.opengles.version=196608" > "$T/cmdline"
+echo "vm.prop.qemu.hw.mainkeys=0 androidboot.hardware=ranchu androidboot.opengles.version=196608 vm.rom.bt=1" > "$T/cmdline"
 bad=0
 
 # old-test 自己调 char_nodes()，测不出 main() 里漏了那一句。漏了的话所有版本的 /dev/null、/dev/urandom 都会出错，所以看一眼源码：

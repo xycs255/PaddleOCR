@@ -792,23 +792,24 @@ static int usb_feature_on(void) {
     return 1;
 }
 
-// 盖住 /vendor/etc/permissions/android.hardware.bluetooth_le.xml：蓝牙、蓝牙 LE 声明成不可用，
+// 盖住 /vendor/etc/permissions/android.hardware.bluetooth_le.xml：蓝牙、蓝牙 LE 声明成不可用（|bt| 非 0 时不写这两行，见 rom_keeps_bt），
 // 声明 ethernet，|usb| 非 0 时再声明 usb.accessory。只能盖镜像里已有的文件（见 cover_file_try），
 // 找不到这个文件（比如换了别家的 GSI）就都不声明，只记日志。
 // 写副本或绑定失败就停机，和以前直接用 cover_file 一样；不为 USB 另做退路（写不出带 USB 的副本，
 // 同一个目录下写不带 USB 的副本多半也会失败，退路几乎走不到）。
 // 重复调用没有副作用：绑定到同一路径，后一次盖住前一次，内容一样
-#define BT_ETH_HEAD "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n" \
-        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n" \
-        "    <feature name=\"android.hardware.ethernet\" />\n"
+#define BT_ETH_XML "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+#define BT_ETH_NOBT "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n"
+#define BT_ETH_NET "    <feature name=\"android.hardware.ethernet\" />\n"
+#define BT_ETH_HEAD BT_ETH_XML BT_ETH_NOBT BT_ETH_NET
 #define BT_ETH_USB "    <feature name=\"android.hardware.usb.accessory\" />\n"
 #define BT_ETH_TAIL "</permissions>\n"
-static void cover_bt_eth_usb(int usb) {
+static void cover_bt_eth_usb(int usb, int bt) {
     static const char HEAD[] = BT_ETH_HEAD, USB_FEAT[] = BT_ETH_USB, TAIL[] = BT_ETH_TAIL;
     static const char P[] = "/vendor/etc/permissions/android.hardware.bluetooth_le.xml";
     char buf[sizeof HEAD + sizeof USB_FEAT + sizeof TAIL];
-    snprintf(buf, sizeof buf, "%s%s%s", HEAD, usb ? USB_FEAT : "", TAIL);
+    snprintf(buf, sizeof buf, "%s%s%s", bt ? BT_ETH_XML BT_ETH_NET : HEAD, usb ? USB_FEAT : "", TAIL);
     int r = cover_file_try(P, "no-bluetooth-le.xml", buf);
     if (r < 0) die("盖住 %s", P);
     if (!usb) return;
@@ -1886,13 +1887,17 @@ static void setup_root(int turnip) {
         }
     }
     // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
-    // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
+    // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了 bluetooth，没有 _le，
     // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙。
-    // OPLUS 的分高低档，低档的删不掉高档的（见上面指纹那段）；蓝牙只有 /vendor 这一档声明，同档删得掉，v166 日志里是 Removed
+    // OPLUS 的分高低档，低档的删不掉高档的（见上面指纹那段）；蓝牙只有 /vendor 这一档声明，同档删得掉，v166 日志里是 Removed。
+    // 厂商系统的标准布局不删：没有适配器，厂商的程序会反复崩。见 rom.h 的 rom_keeps_bt
     static const char NO_BT[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
         "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
         "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
-    cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
+    int bt = 0;
+    bt = rom_keeps_bt();
+    if (!bt) cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
+    else rom_bt();
     // vec0 带 wifi=1 时内核把网卡做成 wlan0，做不成还叫 eth1。这里只写一行，方便对日志；/sys 还没挂，问内核要编号
     say("网卡：%s", if_nametoindex("wlan0") ? "wlan0（Wi-Fi）" : if_nametoindex("eth1") ? "eth1（以太网）" : "没有");
     // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
@@ -1901,7 +1906,7 @@ static void setup_root(int turnip) {
     if (old_api) {
         old_features(usb_feature_on());
     } else {
-        cover_bt_eth_usb(usb_feature_on());
+        cover_bt_eth_usb(usb_feature_on(), bt);
         cover_camera(camera_lens());
         libui_patch();
         swcodec_ui_rc();
