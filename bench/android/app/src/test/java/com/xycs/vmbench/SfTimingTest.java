@@ -70,20 +70,20 @@ public class SfTimingTest {
     assertArrayEquals(new long[] {15666666, 15666666, 15666666}, a.app);
     assertArrayEquals(new long[] {12500000, 12500000, 9000000}, a.sf);
     assertArrayEquals(new long[] {120, 7, 100}, a.miss);
-    assertEquals("合成服务：app 15666666、SF 12500000 纳秒，早 15666666/12500000，GL 早 15666666/9000000；漏帧 总 120、HWC 7、GPU 100（第一次问，从它启动算起）", SfTiming.say(a, null, 0, 3));
+    assertEquals("合成服务：app 15666666、SF 12500000 纳秒，早 15666666/12500000，GL 早 15666666/9000000；系统记的漏帧 总 120、HWC 7、GPU 没赶上 100（第一次问，从它启动算起）", SfTiming.say(a, null, 0, 3));
     SfTiming.Seen b = SfTiming.parse(OUT.replace(" 120", " 125").replace(" 100", " 104"));
-    assertTrue(SfTiming.say(b, a, 31, 8).endsWith("；31 秒里滑了 8 下，多了 总 5、HWC 0、GPU 4"));
+    assertTrue(SfTiming.say(b, a, 31, 8).endsWith("；31 秒里滑了 8 下，多了 总 5、HWC 0、GPU 没赶上 4"));
     assertTrue(SfTiming.say(a, b, 31, 8).endsWith("（比上次少：它重启过）"));
     // 有的没有：认得多少算多少
     SfTiming.Seen c = SfTiming.parse("Total missed frame count: 9\n");
-    assertEquals("合成服务：没说时长；漏帧 总 9、HWC ?、GPU ?（第一次问，从它启动算起）", SfTiming.say(c, null, 0, 0));
-    assertTrue(SfTiming.say(c, SfTiming.parse("Total missed frame count: 4\nHWC missed frame count: 1\n"), 5, 1).endsWith("多了 总 5、HWC ?、GPU ?"));
+    assertEquals("合成服务：没说时长；系统记的漏帧 总 9、HWC ?、GPU 没赶上 ?（第一次问，从它启动算起）", SfTiming.say(c, null, 0, 0));
+    assertTrue(SfTiming.say(c, SfTiming.parse("Total missed frame count: 4\nHWC missed frame count: 1\n"), 5, 1).endsWith("多了 总 5、HWC ?、GPU 没赶上 ?"));
     for (String x : new String[] {"", "Permission Denial", "app duration: x ns SF duration: 1 ns", "Total missed frame count: 99999999999999999999"}) assertNull(x, SfTiming.parse(x));
   }
 
   @Test public void theSummary() {
     assertEquals("", SfTiming.section(null, null));
-    assertEquals("==合成服务的时长==\n没有另外设（用系统自己的）\nx\n", SfTiming.section(null, "x"));
+    assertEquals("==合成服务的时长==\n没有另外设（用系统自己的）\nx\n（「GPU 没赶上」是系统自己记的，不等于手机的显卡慢；GPU 直通时一直是 0。卡不卡看「滑动」那一节）\n", SfTiming.section(null, "x"));
     assertEquals("==合成服务的时长==\nsf timing off\n还没滑过，没问\n", SfTiming.section("sf timing off", null));
     assertTrue("日志里的字不能冒充标题", !SfTiming.section("a\n==b==", null).contains("\n==b"));
   }
