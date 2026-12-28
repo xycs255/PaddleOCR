@@ -83,6 +83,19 @@ class PhoneMem {
     }
   }
 
+  /** 进程从起来到现在读盘缺页几次（/proc/[pid]/stat 第 12 项）：内存被压走了、映射的文件要重读，都算。读不到是 -1 */
+  static long majflt(File proc, int pid) {
+    if (pid <= 0) return -1;
+    try (FileInputStream in = new FileInputStream(new File(proc, pid + "/stat"))) {
+      byte[] b = new byte[1024];
+      int n = in.read(b);
+      String s = n <= 0 ? "" : new String(b, 0, n, StandardCharsets.UTF_8);
+      return Long.parseLong(s.substring(s.lastIndexOf(')') + 2).split(" ")[9]);  // 括号里是名字，可能有空格；后面从第 3 项起
+    } catch (IOException | RuntimeException e) {
+      return -1;
+    }
+  }
+
   private String read(String path) {
     try (FileInputStream in = new FileInputStream(path)) {
       byte[] b = new byte[8192];

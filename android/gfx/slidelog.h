@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -24,9 +25,11 @@
 namespace vmgfx {
 
 struct SlideFrame {
-    int64_t flush = 0, arrive = 0, start = 0, swap = 0, handed = 0, gpu = 0, latch = 0, present = 0;  // 0 = 不知道
+    // flush 是上一次合成以后应用头一次交帧；flushLast 是最后一次，flushes 是一共几次
+    int64_t flush = 0, flushLast = 0, arrive = 0, start = 0, swap = 0, handed = 0, gpu = 0, latch = 0, present = 0;  // 0 = 不知道
     int64_t buffer = 0, card = 0;  // 花的时间，不是时刻
     uint32_t hash = 0;  // 合成了些什么；和上一帧一样 = 画面没变
+    int flushes = 0;
     int8_t state = 0;   // 1 = 上屏了，-1 = 手机说没有显示它，0 = 不知道
 };
 
@@ -55,6 +58,10 @@ struct SlideReport {
     // 另一种数法：两次上屏之间有不知道上没上屏的，不是整段扔掉，而是按隔了几个周期算。不知道的最多顶掉这么多次，还空着的才算少了；
     // 周期里放不下的，一定是没上屏就被盖住了（cover）
     int want2 = 0, miss2 = 0, cover = 0;
+    // 说不清的（rest）：松手以后空了 80 毫秒以上，整段里除了最后一拍应用一帧也没交。多半是滑完停下了，也可能是应用卡住了，两种长得一样。
+    // 照样算在 want、miss 里；want3、miss3 是去掉它们的。看不到应用交帧时没有这一项
+    int rests = 0, rested = 0;        // 几处，一共少了几次
+    int skip = 0;                     // 应用早就交了新的一帧，客户机的合成服务却整整一拍以上没合成，几次（疑似它在等显卡）。-1 = 看不到应用交帧
     bool lates = false;               // 下面两个有没有：画完比「赶上上一帧以后那一次刷新」的期限晚多少毫秒，负的是提前
     double late50 = 0, late90 = 0;
     int64_t pauseMax = 0;             // 毫秒
@@ -71,7 +78,10 @@ struct SlideReport {
         int64_t at;  // 离第一次动多少毫秒
         double gap, come, queue, draw, window, gpu, phone;  // 毫秒；-1 = 拿不到
         int why;
-    } bad[5];
+        // 空档里应用交帧：头一次离这次合成多久（没有是 -1）、上一次合成以前的最后一次早了多久（没有、早过一拍是 -1）、空档里几次
+        double fresh, before;
+        int flushes;
+    } bad[8];
     int bads = 0;
 };
 
@@ -92,10 +102,13 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
     const int64_t kMs = 1000000;
 
     struct One {
+        size_t at;  // in 的下标
         SlideFrame f;
         bool sameBefore;  // 上一次画面变了以后，客户机还合成过，内容没变
     };
     std::vector<One> v;
+    std::vector<SlideFrame> in;    // 手指动了以后的每一次合成，没变的、没上屏的都在
+    std::vector<bool> fresh;       // 内容变了
     uint32_t hash = 0;
     bool any = false, same = false;
     int64_t beforeMove = 0;
@@ -103,22 +116,23 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
     int64_t lastArrive = 0;
     for (const SlideFrame& f : all) {
         if (f.start < s.down || f.start > s.end) continue;
-        const bool in = f.start >= s.first;
+        const bool moving = f.start >= s.first;
         const bool changed = !any || f.hash != hash;
         any = true, hash = f.hash;
-        if (!in) {
+        if (!moving) {
             if (changed && f.start > beforeMove) beforeMove = f.start;
             continue;
         }
         if (f.arrive && lastArrive) come.push_back(f.arrive - lastArrive);
         if (f.arrive) lastArrive = f.arrive;
+        in.push_back(f), fresh.push_back(changed);
         if (!changed) {
             r.same++, same = true;
             continue;
         }
         if (!f.handed) continue;  // 没有窗口：没往手机送
         if (f.flush && f.arrive) lag.push_back(f.arrive - f.flush);
-        v.push_back({f, same});
+        v.push_back({in.size() - 1, f, same});
         same = false;
     }
     r.comeMs = ms(median(come));
@@ -179,6 +193,16 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
 
     if (!(s.quiet < 100 * kMs || (beforeMove && s.first - beforeMove < 100 * kMs))) r.firstMs = ms(at(v[on[0]]) - s.first);
 
+    // 应用交了帧、过这么久合成的指令才到，还算平常
+    const int64_t kUsual = std::max(P, mlag + P / 2), kRest = 80 * kMs;
+    if (!r.flushes) r.skip = -1;
+    for (size_t i = 1; i < in.size() && r.flushes; i++) {
+        const SlideFrame &a = in[i - 1], &b = in[i];
+        if (!a.arrive || !b.arrive || (b.arrive - a.arrive) * 2 < P * 3) continue;
+        // 比平常晚了将近一拍以上；或者空档里没交、画面却变了：用的是上一次合成以前就交了的（太长的空档说不准，不算）
+        if (b.flush ? b.arrive - b.flush >= mlag + P * 3 / 4 : fresh[i] && b.arrive - a.arrive < kRest && a.flushLast && a.arrive - a.flushLast <= P) r.skip++;
+    }
+
     std::vector<int64_t> gaps, behind;
     int64_t total = 0;  // 该一直动着的时间，分成 runs 段
     int runs = 1;
@@ -222,6 +246,15 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
         if (turns < 2) continue;
         r.miss += (int)turns - 1, r.late++;
 
+        // 这一段空档里应用交过几次，头一次是什么时候。中间合成过、没变的、没上屏的那几次以前交的也算
+        int64_t first = 0;
+        int flushes = 0;
+        for (size_t i = a.at + 1; i <= b.at; i++) {
+            if (!first) first = in[i].flush;
+            flushes += in[i].flushes;
+        }
+        if (r.flushes && cb > up && up - ca < still && gap >= kRest && (!first || cb - first <= kUsual)) r.rests++, r.rested += (int)turns - 1;
+
         // 这一帧本来该在 due 上屏。画好的时候还赶得上，就是手机的事；赶不上，看哪一段比平时多花得最多
         const int64_t due = ta + P;
         const int64_t slack = kMs / 2;
@@ -253,7 +286,8 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
         r.why[why]++;
         bad.push_back({(ta - s.first) / kMs, ms(gap), ms(cb - ca), b.f.arrive ? ms(b.f.start - b.f.arrive) : -1, ms(b.f.swap - b.f.start),
                        ms(b.f.handed - b.f.swap), b.f.gpu ? ms(std::max<int64_t>(0, b.f.gpu - b.f.handed)) : -1,
-                       r.real ? ms(b.f.present - ready(b)) : -1, why});
+                       r.real ? ms(b.f.present - ready(b)) : -1, why, first ? ms(cb - first) : -1,
+                       a.f.flushLast && ca - a.f.flushLast <= P ? ms(ca - a.f.flushLast) : -1, flushes});
     }
     r.want = runs + (int)((total + P / 2) / P);
     r.want2 += r.want;
@@ -268,22 +302,24 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
     }
     std::stable_sort(bad.begin(), bad.end(), [](const auto& x, const auto& y) { return x.gap > y.gap; });
     for (const auto& b : bad)
-        if (r.bads < 5) r.bad[r.bads++] = b;
+        if (r.bads < (int)std::size(r.bad)) r.bad[r.bads++] = b;
     return r;
 }
 
 // 一次滑动一行，App 的 SlideLog.java 认它：改键名两边一起改。
 // v=2（v174）：late 从「迟到的几次」改成「画完比期限晚多少毫秒：中位,九成」，原来那个数改叫 lates；多了 miss2、want2、cover、pace。
+// v=3（v175）：多了 rest=几处:几次、miss3、want3、skip；bad 从 5 条加到 8 条，每条末尾多三个数（SlideReport::Bad 的 fresh、before、flushes）。
 // 别的字段算法没动，前后版本能比
 inline std::string slideLine(int n, const Slide& s, const SlideReport& r) {
-    char b[600], late[40] = "-";
+    char b[800], late[40] = "-";
     if (r.lates) snprintf(late, sizeof late, "%.1f,%.1f", r.late50, r.late90);
     snprintf(b, sizeof b,
-             "v=2 n=%d ms=%lld hold=%lld real=%d want=%d got=%d miss=%d drop=%d same=%d crowd=%d idle=%d pause=%d:%lld unk=%d cut=%d lates=%d "
-             "miss2=%d want2=%d cover=%d late=%s pace=%s,%d,%d "
+             "v=3 n=%d ms=%lld hold=%lld real=%d want=%d got=%d miss=%d drop=%d same=%d crowd=%d idle=%d pause=%d:%lld unk=%d cut=%d lates=%d "
+             "miss2=%d want2=%d cover=%d rest=%d:%d miss3=%d want3=%d skip=%d late=%s pace=%s,%d,%d "
              "gap=%.1f/%.1f/%.1f/%.1f first=%.0f come=%.1f see=%d%d hz=%d/%d/%d/%d part=%.1f/%.1f,%.1f/%.1f,%.1f/%.1f why=",
              n, (long long)r.ms, (long long)r.hold, r.real, r.want, r.got, r.miss, r.drop, r.same, r.crowd, r.idle, r.pause,
-             (long long)r.pauseMax, r.unknown, r.cut, r.late, r.miss2, r.want2, r.cover, late, s.locked ? "locked" : "free", s.phase, s.margin, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
+             (long long)r.pauseMax, r.unknown, r.cut, r.late, r.miss2, r.want2, r.cover, r.rests, r.rested,
+             r.miss - r.rested, r.want - r.rested, r.skip, late, s.locked ? "locked" : "free", s.phase, s.margin, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
              (s.phone0 + 500) / 1000, (s.phone1 + 500) / 1000, s.timer, r.part[0].p50, r.part[0].p90, r.part[1].p50, r.part[1].p90, r.part[2].p50,
              r.part[2].p90);
     std::string o = b;
@@ -293,8 +329,8 @@ inline std::string slideLine(int n, const Slide& s, const SlideReport& r) {
     if (!some) o += "-";
     for (int i = 0; i < r.bads; i++) {
         const auto& x = r.bad[i];
-        snprintf(b, sizeof b, "%s%lld:%.1f:%s:%.1f:%.1f:%.1f:%.1f:%.1f:%.1f", i ? "," : " bad=", (long long)x.at, x.gap, slideWhy(x.why), x.come,
-                 x.queue, x.draw, x.window, x.gpu, x.phone);
+        snprintf(b, sizeof b, "%s%lld:%.1f:%s:%.1f:%.1f:%.1f:%.1f:%.1f:%.1f:%.1f:%.1f:%d", i ? "," : " bad=", (long long)x.at, x.gap, slideWhy(x.why), x.come,
+                 x.queue, x.draw, x.window, x.gpu, x.phone, x.fresh, x.before, x.flushes);
         o += b;
     }
     return o;
@@ -331,7 +367,7 @@ class SlideLog {
         std::lock_guard<std::mutex> lock(mLock);
         stop();
         mComeR = mComeW = 0;
-        mFlush = mLastCome = 0;
+        mFlush = {}, mLastCome = 0;
         mSlot = mKey = 0, mTimer = 60;
         mPaceAt = 0, mPhase = 0, mMargin = -1;
     }
@@ -366,27 +402,29 @@ class SlideLog {
 
     void flushed(int64_t now) {
         std::lock_guard<std::mutex> lock(mLock);
-        if (!mFlush) mFlush = now;
+        if (!mFlush.first) mFlush.first = now;
+        mFlush.last = now, mFlush.n++;
     }
     // 客户机的一条合成指令到了。和 begin() 一一对应，不管记没记都要叫
     void come(int64_t now) {
         std::lock_guard<std::mutex> lock(mLock);
         if (mComeW - mComeR >= kComes) mComeR = mComeW;  // 对不上了：扔掉重来
         mCome[mComeW++ % kComes] = {now, mFlush};
-        mFlush = 0;
+        mFlush = {};
         mLastCome = now;
     }
     bool recording(int64_t now) const { return now < mUntil.load(std::memory_order_relaxed); }
     // 渲染线程轮到它了
     void begin(int64_t now, uint32_t hash) {
         std::lock_guard<std::mutex> lock(mLock);
-        Come c = {0, 0};
+        Come c = {0, {}};
         if (mComeR != mComeW) c = mCome[mComeR++ % kComes];
         mOpen = recording(now);
         if (!mOpen) return;
         SlideFrame& f = mFrame[mFrames++ % kFrames];
         f = {};
-        f.flush = c.flush, f.arrive = c.at, f.start = now, f.hash = hash;
+        f.flush = c.flush.first, f.flushLast = c.flush.last, f.flushes = c.flush.n;
+        f.arrive = c.at, f.start = now, f.hash = hash;
     }
     // 画这一帧时停下来等了多久：等显卡（card），或者等手机还一块空的
     void waited(bool card, int64_t ns) {
@@ -443,8 +481,13 @@ class SlideLog {
     }
 
   private:
+    struct Flush {  // 上一次合成以来应用交的帧
+        int64_t first = 0, last = 0;
+        int n = 0;
+    };
     struct Come {
-        int64_t at, flush;
+        int64_t at;
+        Flush flush;
     };
     Slide& slide() { return mSlide_[(mSlides - 1) % kSlides]; }
     SlideFrame& last() { return mFrame[(mFrames - 1) % kFrames]; }
@@ -491,7 +534,8 @@ class SlideLog {
     int mSlot = 0, mKey = 0, mFar = 0;
     int mPos[10][2] = {}, mFrom[10][2] = {};
     bool mFresh[10] = {};
-    int64_t mFlush = 0, mLastCome = 0;
+    Flush mFlush;
+    int64_t mLastCome = 0;
     int64_t mPaceAt = 0;
     int mPhase = 0, mMargin = -1;
     Come mCome[kComes] = {};

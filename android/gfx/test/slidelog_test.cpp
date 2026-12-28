@@ -55,7 +55,7 @@ struct Sim {
             SlideFrame x;
             const int64_t drawn = vsync + c.app;
             x.arrive = drawn + c.compose;
-            if (flush) x.flush = drawn;
+            if (flush) x.flush = x.flushLast = drawn, x.flushes = 1;
             x.start = std::max(x.arrive + c.queue, thread);
             x.swap = x.start + c.draw;
             x.buffer = c.buffer, x.card = c.card;
@@ -312,13 +312,109 @@ static void still() {
     CHECK(r.pause == 0 && r.late == 1 && r.max > 150);
 }
 
+static std::vector<SlideFrame> later(std::vector<SlideFrame> f, size_t from, int64_t by) {
+    for (size_t i = from; i < f.size(); i++)
+        for (int64_t* p : {&f[i].flush, &f[i].flushLast, &f[i].arrive, &f[i].start, &f[i].swap, &f[i].handed, &f[i].gpu, &f[i].present})
+            if (*p) *p += by;
+    return f;
+}
+
+// 松手后空了一大段：应用一帧没交的单独数（分不清是停下还是卡住），交过的就是漏。大数一个不动
+static void rest() {
+    Sim k;
+    k.upAt = 10;
+    k.run();
+    const auto f = later(k.f, 30, 150 * MS);
+    SlideReport r = analyzeSlide(k.s, f, k.moves);
+    const int miss = r.miss, want = r.want;
+    CHECK(miss == 9 && r.rests == 1 && r.rested == miss && r.skip == 0 && r.late == 1 && r.why[kApp] == 1);
+    CHECK(r.bads == 1 && fabs(r.bad[0].fresh - 8) < 0.01 && fabs(r.bad[0].before - 8) < 0.01 && r.bad[0].flushes == 1);
+    CHECK(slideLine(1, k.s, r).find(" rest=1:9 miss3=0 want3=" + std::to_string(want - 9) + " skip=0 late=") != std::string::npos);
+    auto counted = [&](const std::vector<SlideFrame>& g, const char* what) {  // 照旧算漏
+        const SlideReport x = analyzeSlide(k.s, g, k.moves);
+        if (x.rests || x.miss != miss || x.want != want) fprintf(stderr, "  %s：rest=%d miss=%d want=%d\n", what, x.rests, x.miss, x.want);
+        CHECK(x.rests == 0 && x.rested == 0 && x.miss == miss && x.want == want);
+        return x;
+    };
+    // 真卡：空档里应用交过帧，早早就交了
+    auto g = f;
+    g[30].flush = g[30].arrive - 100 * MS, g[30].flushes = 3;
+    r = counted(g, "中间交过");
+    CHECK(r.skip == 1 && r.why[kCompose] == 1 && fabs(r.bad[0].fresh - 100) < 0.01 && fabs(r.bad[0].before - 8) < 0.01 && r.bad[0].flushes == 3);
+    // 交在空档中间一次没变的合成以前：也是交过
+    g = f;
+    SlideFrame x = g[29];
+    x.arrive += 70 * MS, x.start += 70 * MS, x.swap += 70 * MS, x.handed += 70 * MS, x.flush += 70 * MS, x.flushLast += 70 * MS;
+    x.gpu = x.present = 0, x.state = 0;
+    g.insert(g.begin() + 30, x);
+    r = counted(g, "中间合成过、没变");
+    CHECK(r.same == 1 && r.bad[0].flushes == 2 && r.bad[0].fresh > 80);
+    // 只在中间合成过一次、应用没交：还是说不清
+    g[30].flush = g[30].flushLast = 0, g[30].flushes = 0;
+    CHECK(analyzeSlide(k.s, g, k.moves).rests == 1);
+    // 看不到应用交帧（GPU 直通）
+    g = f;
+    for (auto& y : g) y.flush = y.flushLast = 0, y.flushes = 0;
+    r = counted(g, "看不到应用");
+    CHECK(r.skip == -1 && !r.flushes && r.bad[0].fresh == -1 && r.bad[0].before == -1 && r.bad[0].flushes == 0);
+    // 停下以前的最后一帧手机没显示：空档从再前一帧算起，里面有它那一次交帧，照旧算漏
+    g = f;
+    g[29].state = -1, g[29].present = 0;
+    r = analyzeSlide(k.s, g, k.moves);
+    CHECK(r.drop == 1 && r.rests == 0 && r.rested == 0 && r.miss > miss && r.bad[0].flushes == 2);
+    // 不到 80 毫秒
+    CHECK(analyzeSlide(k.s, later(k.f, 30, 50 * MS), k.moves).rests == 0);
+    // 手指还按着（一直在动）
+    Slide s = k.s;
+    s.up += 700 * MS, s.end += 700 * MS;
+    std::vector<int64_t> all;
+    for (int64_t t = T0; t < s.up; t += 4 * MS) all.push_back(t);
+    r = analyzeSlide(s, f, all);
+    CHECK(r.miss == miss && r.rests == 0);
+    // 空档从手指还在动的时候就开始了，松手以后才又有画面：是卡
+    s = k.s;
+    s.up = f[29].arrive + 120 * MS, s.end = s.up + 1000 * MS;
+    all.clear();
+    for (int64_t t = T0; t < s.up; t += 4 * MS) all.push_back(t);
+    r = analyzeSlide(s, f, all);
+    CHECK(r.miss == miss && r.rests == 0);
+    // 差一点点就松手的（最后一帧合成完才抬起）：算松手以后的
+    s.up = f[29].arrive + 14 * MS, s.end = s.up + 1000 * MS;
+    CHECK(analyzeSlide(s, f, k.moves).rests == 1);
+}
+
+// 有东西却整拍没合成
+static void skips() {
+    // 上一次合成以前应用就把下一帧也交了：这一帧自己没有交帧的时刻
+    Sim m = one(20, [](Cost& c) { c.compose += 1000 * MS / 60; });
+    m.guest = 120, m.edit = [](int i, Cost& c) { if (i >= 20) c.compose += 1000 * MS / 120; };
+    m.run();
+    auto g = m.f;
+    g[19].flushLast = g[19].arrive - MS, g[19].flushes = 2, g[20].flush = g[20].flushLast = 0, g[20].flushes = 0;
+    SlideReport r = analyzeSlide(m.s, g, m.moves);
+    CHECK(r.skip == 1 && r.miss == 1 && whyOf(r) == kCompose && r.rests == 0);
+    CHECK(r.bad[0].fresh == -1 && fabs(r.bad[0].before - 1) < 0.01 && r.bad[0].flushes == 0);
+    // 上一次交帧早过一拍：说不准是谁的
+    g[19].flush = g[19].flushLast = g[19].arrive - 9 * MS;
+    r = analyzeSlide(m.s, g, m.moves);
+    CHECK(r.skip == 0 && r.miss == 1 && r.bad[0].before == -1);
+    // 应用自己晚了一拍：不是跳过
+    r = one(20, [](Cost& c) { c.app += 1000 * MS / 60; }).run();
+    CHECK(r.miss >= 1 && r.skip == 0 && whyOf(r) == kApp);
+    // 每一拍都合成了，慢在后面：也不是
+    for (auto how : {+[](Cost& c) { c.gpu += 30 * MS; }, +[](Cost& c) { c.lost = true; }}) {
+        r = one(20, how).run();
+        CHECK(r.miss >= 1 && r.skip == 0);
+    }
+}
+
 static void percentiles() {
     Sim m;
     m.frames = 101, m.upAt = 100;
     m.edit = [](int i, Cost& c) { if (i % 5 == 2) c.app += 17 * MS; if (i == 50) c.app += 60 * MS; };
     const SlideReport r = m.run();
     CHECK(fabs(r.p50 - 16.7) < 0.1 && fabs(r.p90 - 33.3) < 0.2 && r.p99 >= r.p90 && r.max > 60);
-    CHECK(r.bads == 5 && r.late >= 10);
+    CHECK(r.bads == 8 && r.late >= 10);
     for (int i = 1; i < r.bads; i++) CHECK(r.bad[i - 1].gap >= r.bad[i].gap);
     CHECK(whyOf(r) == kApp);
 }
@@ -411,6 +507,34 @@ static void recorder() {
     d.g->shown(1, 1, 1, 1), d.g->shown(1u << 30, 1, 1, 1);
 }
 
+// 应用交帧记在紧跟着的那次合成头上。一下 120 Hz 滑两秒、松手后再记一秒，过 1.4 秒才算账：前头的也还在
+static void flushes() {
+    Drive d;
+    d.g->set(1, 120000, 120), d.g->timer(120);
+    const int64_t P = 1000 * MS / 120;
+    d.touch(0, 20000);
+    auto frame = [&](std::initializer_list<int64_t> flushes) {  // 几次交帧，各比合成早多久
+        for (int64_t a : flushes) d.g->flushed(d.t - a);
+        d.g->come(d.t), d.g->begin(d.t, ++d.hash);
+        const uint64_t k = d.g->handing(d.t + MS / 10);
+        d.g->handed(d.t + MS / 5), d.g->shown(k, d.t + MS, 0, d.t + 10 * MS);
+    };
+    for (int i = 1; i <= 350; i++) {
+        d.t += P;
+        if (i <= 240) d.touch(1, 20000 - i * 60);
+        if (i == 240) d.touch(2, 0);
+        if (i == 10) frame({7 * MS, MS});           // 下一帧的也交了
+        else if (i == 11) d.t += P, frame({});      // 却隔了两拍才合成
+        else if (i == 100) d.t += 3 * P, frame({25 * MS, 15 * MS, 7 * MS});
+        else frame({7 * MS});
+    }
+    d.t += 1400 * MS;
+    const std::string l = d.drain();
+    CHECK(field(l, "v") == 3 && field(l, "miss") == 4 && field(l, "miss3") == 4 && field(l, "skip") == 2 && l.find(" rest=0:0 ") != std::string::npos);
+    CHECK(l.find(":25.0:7.0:3") != std::string::npos && l.find(":-1.0:1.0:0") != std::string::npos);
+    if (gFail) fprintf(stderr, "%s", l.c_str());
+}
+
 // 跟着手机的 vsync 没有，哪一次滑动的归哪一次
 static void paced() {
     Drive d;
@@ -459,12 +583,20 @@ static void line() {
     m.s.locked = true, m.s.phase = -1500, m.s.margin = 2900;
     const std::string l = slideLine(3, m.s, r);
     const std::string want =
-        "v=2 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
-        "miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 "
-        "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
+        "v=3 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
+        "miss2=2 want2=60 cover=0 rest=0:0 miss3=2 want3=60 skip=0 late=0.0,0.0 pace=locked,-1500,2900 "
+        "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3:8.0:8.0:1";
     if (l != want) fprintf(stderr, "%s\n", l.c_str());
     CHECK(l == want);
     CHECK(l.size() < 600);
+    // 数都很大时也不许断在半截（App 那边一行放得下多少见 vmgfx_jni.cpp）
+    SlideReport big = r;
+    big.want = big.got = big.miss = big.drop = big.same = big.crowd = big.late = big.want2 = big.miss2 = big.cover = big.rests = big.rested = 99999;
+    big.p50 = big.p90 = big.p99 = big.max = 99999, big.bads = 8;
+    for (int& w : big.why) w = 99999;
+    for (auto& b : big.bad) b = {99999, 99999, 99999, 99999, 99999, 99999, 99999, 99999, kCompose, 99999, 99999, 9999};
+    const std::string huge = slideLine(99999, m.s, big);
+    CHECK(huge.find(" why=app:99999,") != std::string::npos && std::count(huge.begin(), huge.end(), ':') > 90 && huge.size() < 1800);
 }
 
 static void threads() {  // 给 TSAN：触摸、合成到达、渲染、手机的回调、算账各一个线程
@@ -494,7 +626,7 @@ static void threads() {  // 给 TSAN：触摸、合成到达、渲染、手机�
 }
 
 int main() {
-    smooth(), blame(), parts(), app(), beat(), phoneSaysNothing(), hidden(), behind(), still(), percentiles(), recorder(), paced(), waits(), line(), threads();
+    smooth(), blame(), parts(), app(), beat(), phoneSaysNothing(), hidden(), behind(), still(), rest(), skips(), percentiles(), recorder(), flushes(), paced(), waits(), line(), threads();
     fprintf(stderr, "slidelog_test：%d 项通过，%d 项失败\n", gPass, gFail);
     return gFail ? 1 : 0;
 }

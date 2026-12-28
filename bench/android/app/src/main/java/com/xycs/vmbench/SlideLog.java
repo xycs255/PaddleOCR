@@ -45,6 +45,9 @@ final class SlideLog {
   static final class Bad {
     double at, gap, come, queue, draw, window, gpu, phone;
     String why;
+    /** v175 起：空档里应用头一次交帧离这次合成多久、上一次合成以前最后一次交帧早了多久（毫秒，-1 = 没有），空档里交了几次。老的行里是 -1 */
+    double fresh = -1, before = -1;
+    int flushes = -1;
   }
 
   static final class Slide {
@@ -56,6 +59,13 @@ final class SlideLog {
     double[] part;
     /** v174 起（行首 v=2）：另一种数法的「该有、少了、被盖住」，不知道上没上屏的帧不再整段扔掉。老的行里没有，是 -1 */
     int want2 = -1, miss2 = -1, cover = -1;
+    /**
+     * v175 起（v=3）：松手后空了 80 毫秒以上、应用一帧也没交的有几处、一共几次（停下了还是应用卡住了，分不清），已经算在 miss、want 里；
+     * 去掉它们的 miss3、want3；应用早交了、合成服务却整拍没合成的几次。老的行里没有、看不到应用交帧时 skip，是 -1
+     */
+    int rests = -1, rested, miss3 = -1, want3 = -1, skip = -1;
+    /** App 接在后面的：这一下里手机上虚拟机主进程多了几次读盘缺页、手机可用多少 MB；-1 = 没有 */
+    int faults = -1, avail = -1;
     /** 画完比期限晚多少毫秒，中位、九成，负的是提前。老的行里没有、手机不说上屏的时刻，是 NaN */
     double lateMid = Double.NaN, lateP90 = Double.NaN;
     /** 客户机跟着手机的 vsync 没有；挪了多少、余量，微秒，余量 -1 = 没量到 */
@@ -117,6 +127,16 @@ final class SlideLog {
         s.phaseUs = Integer.parseInt(v[1]);
         s.marginUs = Integer.parseInt(v[2]);
       }
+      if (m.get("rest") != null) {
+        String[] v = m.get("rest").split(":");
+        s.rests = Integer.parseInt(v[0]);
+        s.rested = Integer.parseInt(v[1]);
+        s.miss3 = num(m, "miss3");
+        s.want3 = num(m, "want3");
+        s.skip = num(m, "skip");
+      }
+      if (m.get("flt") != null) s.faults = num(m, "flt");
+      if (m.get("avail") != null) s.avail = num(m, "avail");
       s.unknown = num(m, "unk");
       s.cut = num(m, "cut") == 1;
       String[] p = m.get("pause").split(":");
@@ -159,6 +179,11 @@ final class SlideLog {
           b.window = Double.parseDouble(v[6]);
           b.gpu = Double.parseDouble(v[7]);
           b.phone = Double.parseDouble(v[8]);
+          if (v.length > 11) {
+            b.fresh = Double.parseDouble(v[9]);
+            b.before = Double.parseDouble(v[10]);
+            b.flushes = Integer.parseInt(v[11]);
+          }
           s.bad.add(b);
         }
       return s;
@@ -220,6 +245,9 @@ final class SlideLog {
   private final List<double[]> parts = new ArrayList<>();
   private int newer, want2, miss2, cover, locked;
   private Slide lastLocked;
+  private int rests, rested, skips, skipSeen, blind, availMin = -1;
+  /** 知道读盘缺页几次的每一下：{几次, 少了几次, 该有几次} */
+  private final List<int[]> faults = new ArrayList<>();
   private final List<Double> lateMid = new ArrayList<>(), lateP90 = new ArrayList<>();
 
   void add(String line) {
@@ -255,6 +283,17 @@ final class SlideLog {
       miss2 += s.miss2;
       cover += s.cover;
     }
+    if (s.rests >= 0) {
+      if (!s.seesApp) blind++;
+      rests += s.rests;
+      rested += s.rested;
+    }
+    if (s.skip >= 0) {
+      skipSeen++;
+      skips += s.skip;
+    }
+    if (s.avail >= 0) availMin = availMin < 0 ? s.avail : Math.min(availMin, s.avail);
+    if (s.faults >= 0 && faults.size() < 10_000) faults.add(new int[] {s.faults, s.lost(), s.want});
     if (s.locked) {
       locked++;
       lastLocked = s;
@@ -336,6 +375,8 @@ final class SlideLog {
     if (slides == 0) return "没有滑动";
     String how = lost() < 2 ? "滑得顺" : lost() < 8 ? "有点卡" : "卡";
     String s = how + "：每 100 次刷新少 " + one(lost()) + " 次新画面";
+    // 判断仍用上面那个数：停下来和应用卡住长得一样，不能把它们当成没有
+    if (rests > 0 && want > rested) s += "（其中 " + rests + " 处空了一大段、应用一帧没交，不算它们是 " + one(100.0 * Math.max(0, miss - rested) / (want - rested)) + "）";
     if (late == 0) return s + (lost() < 2 ? "。" : "，没有哪一帧特别晚，是一直出得慢。");
     int t = top();
     s += "，" + (why[t] * 2 > late ? "主要是" : "最多的是") + WHY[t][2] + "（" + late + " 次里 " + why[t] + " 次）。";
@@ -395,6 +436,31 @@ final class SlideLog {
     return b.toString();
   }
 
+  /** v175 起的几个数，一行；老的行不说，是空串 */
+  String clues() {
+    StringBuilder b = new StringBuilder();
+    if (skipSeen > 0) b.append("应用交了、合成却隔了一拍以上 ").append(skips).append(" 次");
+    if (blind > 0) b.append(b.length() == 0 ? "" : "；").append(blind).append(" 次看不到应用交帧，松手后停下的也算成少了");
+    if (!faults.isEmpty()) {
+      List<int[]> v = new ArrayList<>(faults);
+      v.sort((x, y) -> Integer.compare(x[0], y[0]));
+      b.append(b.length() == 0 ? "" : "；").append("手机读盘缺页每下中位 ").append(v.get(v.size() / 2)[0]).append("、最多 ").append(v.get(v.size() - 1)[0]);
+      if (v.size() >= 8 && v.get(0)[0] < v.get(v.size() - 1)[0])  // 分成两半比：内存紧和漏帧是不是一回事
+        b.append("，少的一半每 100 次少 ").append(share(v.subList(0, v.size() / 2))).append("、多的一半少 ").append(share(v.subList(v.size() / 2, v.size())));
+    }
+    if (availMin >= 0) b.append(b.length() == 0 ? "" : "；").append("手机可用最少 ").append(availMin).append(" MB");
+    return b.toString();
+  }
+
+  private static String share(List<int[]> v) {
+    long miss = 0, want = 0;
+    for (int[] x : v) {
+      miss += x[1];
+      want += x[2];
+    }
+    return one(want == 0 ? 0 : 100.0 * miss / want);
+  }
+
   /** 诊断摘要的「滑动」一节；没有滑动过是空的。加起来不超过 {@link #MAX} 个字（一行多算一个换行） */
   List<String> lines() {
     List<String> o = new ArrayList<>();
@@ -408,6 +474,7 @@ final class SlideLog {
         + "；手指动到画面动 " + (lat < 0 ? "拿不到" : one(lat) + " ms"));
     if (!parts.isEmpty()) o.add(draws());
     if (newer > 0) o.add(timing());
+    if (!clues().isEmpty()) o.add(clues());
     if (real < slides) o.add((real == 0 ? "" : (slides - real) + " 次") + "真正上屏的时刻手机没说，按交给手机的时刻算（之后手机丢没丢看不出来）");
     if (faster > 0) o.add(faster + " 次里虚拟机交帧比它说的刷新率快得多：两边的刷新率没对上，画面会一步长一步短");
     if (faster > 0 && wantPhone > want) o.add("刷新率记的不可信：按记下的算，每 100 次刷新少 " + one(lost()) + " 次；都按手机屏幕的算，少 " + atPhone() + " 次。哪几次是哪种，这里分不出来");
@@ -416,10 +483,10 @@ final class SlideLog {
     List<String> tail = new ArrayList<>();
     Slide w = worst;
     if (w != null && !w.bad.isEmpty()) {
-      tail.add("最卡的是第 " + w.n + " 次，最慢的几帧（第几毫秒：隔多久｜虚拟机交帧间隔、排队、渲染、交窗口、显卡、等上屏）");
-      for (Bad b : w.bad)
+      tail.add("最卡的是第 " + w.n + " 次，最慢的几帧（第几毫秒：隔多久｜虚拟机交帧间隔、排队、渲染、交窗口、显卡、等上屏" + (w.rests < 0 ? "" : "、应用交了几帧") + "）");
+      for (Bad b : w.bad.subList(0, Math.min(5, w.bad.size())))  // v175 起一行有 8 条，全的在日志里
         tail.add(" " + Math.round(b.at) + "：" + one(b.gap) + "｜" + one(b.come) + " " + ms(b.queue) + " " + ms(b.draw) + " " + ms(b.window) + " "
-            + ms(b.gpu) + " " + ms(b.phone) + "｜" + shortWhy(b.why));
+            + ms(b.gpu) + " " + ms(b.phone) + (b.flushes < 0 ? "" : " " + b.flushes) + "｜" + shortWhy(b.why));
     }
     int room = MAX - size(o) - size(tail) - 60;
     List<String> rows = new ArrayList<>();
