@@ -1479,10 +1479,10 @@ index 0000000..51209ad
 +}  // namespace gfxstream
 diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
 new file mode 100644
-index 0000000..593540c
+index 0000000..a73fa10
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,141 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -1606,6 +1606,10 @@ index 0000000..593540c
 +    std::atomic<uint64_t> postAsyncs{0}, postFinishes{0}, postFinishNs{0};
 +    std::atomic<uint64_t> postWaits{0}, postWaitNs{0}, postWaitMaxNs{0};
 +    std::atomic<uint32_t> postTimeouts{0};
++    // 直接送手机的合成器（direct_present.h）：挑中的那一块手机还没真的用完，显卡要等它的栅栏，几次、一共多久；第四块在不在。
++    // 只有送显的线程写
++    std::atomic<uint64_t> presentStuck{0}, presentStuckNs{0};
++    std::atomic<bool> presentFourth{false};
 +    // 客户机 GPU 拿走过缓冲（拿过一次就一直是真）
 +    std::atomic<bool> guestGpuActive{false};
 +
@@ -2463,16 +2467,19 @@ index c6ef5f7..b143638 100644
      // complete but is currently only returning a future when all CPU work is completed.
 diff --git a/host/gl/direct_present.cpp b/host/gl/direct_present.cpp
 new file mode 100644
-index 0000000..ba94555
+index 0000000..60947c9
 --- /dev/null
 +++ b/host/gl/direct_present.cpp
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,453 @@
 +#include "direct_present.h"
 +
 +#include <GLES2/gl2ext.h>
 +#include <dlfcn.h>
 +#include <fcntl.h>
 +#include <poll.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
 +#include <unistd.h>
 +
 +#include <algorithm>
@@ -2558,7 +2565,27 @@ index 0000000..ba94555
 +    return *a;
 +}
 +
++int64_t nowNs() {
++    timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * 1000000000ll + t.tv_nsec;
++}
++
++// 不等，只看一眼。没有栅栏 = 早就用完了
++bool rang(int fence) {
++    pollfd p = {fence, POLLIN, 0};
++    return fence < 0 || poll(&p, 1, 0) > 0;
++}
++
 +}  // namespace
++
++std::atomic<int>& directPickOld() {
++    static std::atomic<int> old{[] {
++        const char* v = getenv("VMGFX_PICK_OLD");
++        return v && !strcmp(v, "1") ? 1 : 0;
++    }()};
++    return old;
++}
 +
 +DirectTarget& directTarget() {
 +    static DirectTarget t;
@@ -2579,10 +2606,14 @@ index 0000000..ba94555
 +        GLuint tex = 0;
 +        bool busy = false;  // 送出去了，手机还没放开
 +        int fence = -1;     // 放开了，但要等它响了才能画
++        uint64_t freed = 0;  // 第几个放开的，0 = 没用过
 +    };
-+    One one[3];
++    static constexpr int kFirst = 3;  // 一开始就建的；第四块（kFirst 号）要用才建，ahb 是空的就是没有
++    One one[kFirst + 1];
 +    int width = 0, height = 0;
-+    std::mutex lock;  // 管 busy、fence
++    bool noFourth = false;  // 建过，没成
++    uint64_t seq = 0;
++    std::mutex lock;  // 管 busy、fence、freed、seq
 +    std::condition_variable freed;
 +    ~Buffers() {
 +        for (One& o : one)
@@ -2644,19 +2675,41 @@ index 0000000..ba94555
 +        auto& o = d->buffers->one[d->previous];
 +        if (o.fence >= 0) close(o.fence);
 +        o.fence = fence;
++        o.freed = ++d->buffers->seq;
 +        o.busy = false;
 +    }
 +    d->buffers->freed.notify_one();
 +}
 +
++void dropGl(EGLDisplay display, DirectPresent::Buffers::One& o) {
++    if (o.tex) s_gles2.glDeleteTextures(1, &o.tex);
++    if (o.image != EGL_NO_IMAGE_KHR) s_egl.eglDestroyImageKHR(display, o.image);
++    o.tex = 0;
++    o.image = EGL_NO_IMAGE_KHR;
++}
 +void dropGl(EGLDisplay display, DirectPresent::Buffers* b) {
 +    if (!b) return;
-+    for (auto& o : b->one) {
-+        if (o.tex) s_gles2.glDeleteTextures(1, &o.tex);
-+        if (o.image != EGL_NO_IMAGE_KHR) s_egl.eglDestroyImageKHR(display, o.image);
-+        o.tex = 0;
-+        o.image = EGL_NO_IMAGE_KHR;
++    for (auto& o : b->one) dropGl(display, o);
++}
++
++// 建一块。没成返回 false，已经建出来的留给 dropGl
++bool make(EGLDisplay display, DirectPresent::Buffers::One& o, int width, int height, const char** why) {
++    o.ahb = AhbStorage::allocateForDisplay(width, height, why);
++    if (!o.ahb) return false;
++    GLint prevTex = 0;
++    s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
++    s_gles2.glGenTextures(1, &o.tex);
++    s_gles2.glBindTexture(GL_TEXTURE_2D, o.tex);
++    o.image = createAhbImage(display, *o.ahb, GL_RGBA8_OES, why);
++    const bool ok = o.image != EGL_NO_IMAGE_KHR && targetAhbImage(o.tex, o.image, why);
++    if (ok) {
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 +    }
++    s_gles2.glBindTexture(GL_TEXTURE_2D, prevTex);
++    return ok;
 +}
 +
 +}  // namespace
@@ -2693,9 +2746,79 @@ index 0000000..ba94555
 +    }
 +    if (mSpare) api().destroy(mSpare);
 +    dropGl(mDisplay, mBuffers.get());
++    ahbStats().presentFourth = false;
++    countStuck(true);
 +}
 +
 +GLuint DirectPresent::last() const { return mBuffers && mLast >= 0 ? mBuffers->one[mLast].tex : 0; }
++
++void DirectPresent::countStuck(bool over) {
++    if (mStuck < 0) return;
++    int64_t at = fenceTime(mStuck);  // 0 = 还没响，-1 = 它说不出时刻
++    if (!at && !over) return;
++    if (!at) at = nowNs();
++    close(std::exchange(mStuck, -1));
++    if (at > mStuckAt) ahbStats().presentStuckNs += at - mStuckAt;
++}
++
++bool DirectPresent::addFourth() {
++    Buffers& b = *mBuffers;
++    auto& o = b.one[Buffers::kFirst];
++    if (o.ahb || b.noFourth) return false;
++    const char* why = "";
++    if (!make(mDisplay, o, b.width, b.height, &why)) {
++        dropGl(mDisplay, o);
++        o.ahb.reset();
++        b.noFourth = true;
++        GFXSTREAM_WARNING("直接送手机的合成器：第四块缓冲建不出来（%s），照三块用", why);
++        return false;
++    }
++    ahbStats().presentFourth = true;
++    return true;
++}
++
++void DirectPresent::dropFourth() {
++    constexpr int k = Buffers::kFirst;
++    auto& o = mBuffers->one[k];
++    if (!o.ahb || mLast == k || mDrawing == k) return;
++    {
++        std::lock_guard<std::mutex> lock(mBuffers->lock);
++        if (o.busy) return;  // 手机还在看：下一帧再说
++        if (o.fence >= 0) close(std::exchange(o.fence, -1));
++        o.freed = 0;
++    }
++    dropGl(mDisplay, o);
++    o.ahb.reset();
++    ahbStats().presentFourth = false;
++}
++
++bool DirectPresent::pick(int64_t start) {
++    Buffers& b = *mBuffers;
++    const bool old = directPickOld();
++    if (old) dropFourth();
++    // 空着的里面挑一块；ready = 只要栅栏响了的
++    const auto take = [&](bool ready) {
++        for (int i = 0; i < (old ? Buffers::kFirst : Buffers::kFirst + 1); i++) {
++            const auto& o = b.one[i];
++            if (!o.ahb || o.busy || (ready && !rang(o.fence))) continue;
++            if (mDrawing < 0 || o.freed < b.one[mDrawing].freed) mDrawing = i;
++            if (old) break;
++        }
++        return mDrawing >= 0;
++    };
++    {
++        std::lock_guard<std::mutex> lock(b.lock);
++        if (take(!old)) return true;
++    }
++    if (!old && addFourth()) return mDrawing = Buffers::kFirst, true;
++    std::unique_lock<std::mutex> lock(b.lock);
++    if (take(false)) return true;
++    // 都在手机手里：和老路堵在 eglSwapBuffers 里一样，等它放一块
++    const bool got = b.freed.wait_for(lock, kAcquireWait, [&] { return take(false); });
++    if (g_vmgfx_frames) g_vmgfx_frames->waited(VmgfxFrames::kBuffer, nowNs() - start);
++    if (!got) mWhy = "timeout";
++    return got;
++}
 +
 +GLuint DirectPresent::begin(int width, int height) {
 +    if (mWhy) return 0;
@@ -2704,47 +2827,20 @@ index 0000000..ba94555
 +        auto b = std::make_shared<Buffers>();
 +        b->width = width;
 +        b->height = height;
-+        GLint prevTex = 0;
-+        s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-+        for (auto& o : b->one) {
-+            o.ahb = AhbStorage::allocateForDisplay(width, height, &mWhy);
-+            if (!o.ahb) break;
-+            s_gles2.glGenTextures(1, &o.tex);
-+            s_gles2.glBindTexture(GL_TEXTURE_2D, o.tex);
-+            o.image = createAhbImage(mDisplay, *o.ahb, GL_RGBA8_OES, &mWhy);
-+            if (o.image == EGL_NO_IMAGE_KHR || !targetAhbImage(o.tex, o.image, &mWhy)) break;
-+            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-+            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-+            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-+            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-+        }
-+        s_gles2.glBindTexture(GL_TEXTURE_2D, prevTex);
++        for (int i = 0; i < Buffers::kFirst && !mWhy; i++) make(mDisplay, b->one[i], width, height, &mWhy);
 +        if (mWhy) {
 +            dropGl(mDisplay, b.get());
 +            return 0;
 +        }
 +        dropGl(mDisplay, mBuffers.get());
 +        mBuffers = std::move(b);
-+        mLast = -1;
++        mLast = mDrawing = -1;
++        ahbStats().presentFourth = false;
 +    }
++    const int64_t start = nowNs();
 +    if (mDrawing < 0) {
-+        std::unique_lock<std::mutex> lock(mBuffers->lock);
-+        const auto pick = [&] {
-+            for (int i = 0; i < 3; i++)
-+                if (!mBuffers->one[i].busy) return mDrawing = i, true;
-+            return false;
-+        };
-+        // 三块都在手机手里：和老路堵在 eglSwapBuffers 里一样，等它放一块
-+        if (!pick()) {
-+            const auto start = std::chrono::steady_clock::now();
-+            const bool got = mBuffers->freed.wait_for(lock, kAcquireWait, pick);
-+            if (g_vmgfx_frames)
-+                g_vmgfx_frames->waited(VmgfxFrames::kBuffer, std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count());
-+            if (!got) {
-+                mWhy = "timeout";
-+                return 0;
-+            }
-+        }
++        countStuck(false);
++        if (!pick(start)) return 0;
 +    }
 +    auto& o = mBuffers->one[mDrawing];
 +    int fence;
@@ -2752,6 +2848,12 @@ index 0000000..ba94555
 +        std::lock_guard<std::mutex> lock(mBuffers->lock);
 +        fence = o.fence;
 +        o.fence = -1;
++    }
++    if (!rang(fence)) {
++        countStuck(true);
++        ahbStats().presentStuck++;
++        mStuck = fcntl(fence, F_DUPFD_CLOEXEC, 0);
++        mStuckAt = start;
 +    }
 +    if (fence >= 0 && !gpuWaitFence(fence)) {  // gpuWaitFence 成功时 fence 归它
 +        pollfd p = {fence, POLLIN, 0};
@@ -2824,15 +2926,19 @@ index 0000000..ba94555
 +}  // namespace gfxstream
 diff --git a/host/gl/direct_present.h b/host/gl/direct_present.h
 new file mode 100644
-index 0000000..7bfe56a
+index 0000000..b680cb5
 --- /dev/null
 +++ b/host/gl/direct_present.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,94 @@
 +// vmgfx：画面直接送手机的合成器（VMGFX_DIRECT=1，默认关）。
 +//
 +// 老路：合成到客户机的缓冲 → 再画一遍到窗口的 EGL surface → eglSwapBuffers，由窗口的缓冲队列交给手机。
-+// 这里：自己有三块 AHardwareBuffer（不带 CPU 用途，手机才可能给压缩布局），画好一块就用 ASurfaceTransaction
++// 这里：自己有几块 AHardwareBuffer（不带 CPU 用途，手机才可能给压缩布局），画好一块就用 ASurfaceTransaction
 +// 换到窗口底下的一个子图层上，旋转和缩放交给手机的合成器。手机放开一块（带着栅栏）才再拿来画。
++//
++// 用哪一块：手机说「放开了」的时候，它常常还没真的用完，要等栅栏响。挑刚放开的，显卡就卡在那个栅栏上，下一帧跟着等。所以先挑栅栏
++// 已经响了的，几块都行就挑最早放开的；没有一块马上能用，才多建第四块（建不出来就还是三块）。VMGFX_PICK_OLD=1，或者现场改
++// directPickOld()，回到以前的：三块，编号最小的空着就用。
 +// 客户机的合成能直接画进这一块（CompositorGl），省掉「再画一遍」。
 +//
 +// 用不了（安卓 10 以前、没有原生栅栏、建不出来）就是没有这个对象；用着用着出错或者等不到缓冲，broken() 变真，
@@ -2844,6 +2950,7 @@ index 0000000..7bfe56a
 +#include <GLES2/gl2.h>
 +#include <stdint.h>
 +
++#include <atomic>
 +#include <memory>
 +
 +struct ASurfaceTransaction;
@@ -2851,6 +2958,9 @@ index 0000000..7bfe56a
 +namespace gfxstream {
 +namespace host {
 +namespace gl {
++
++// 1 = 挑缓冲用以前的办法。一开始看 VMGFX_PICK_OLD；什么时候改都行，下一帧起算
++std::atomic<int>& directPickOld();
 +
 +class DirectPresent {
 +  public:
@@ -2878,6 +2988,10 @@ index 0000000..7bfe56a
 +
 +  private:
 +    DirectPresent() = default;
++    bool pick(int64_t start);    // 定下 mDrawing。false = 等不到，从此 broken
++    bool addFourth();            // 第四块；建不出来过就不再试，直到换尺寸
++    void dropFourth();           // 手机放开了才真的放掉
++    void countStuck(bool over);  // 上一次卡在栅栏上的那一帧，栅栏响了就记下等了多久；over = 没响也不再等了
 +
 +    EGLDisplay mDisplay = EGL_NO_DISPLAY;
 +    int mWinW = 0, mWinH = 0;
@@ -2889,6 +3003,8 @@ index 0000000..7bfe56a
 +    bool mSet = false;           // 图层的次序、不透明说过了，下面是上一次说的尺寸
 +    int mSetW = 0, mSetH = 0;
 +    const char* mWhy = nullptr;
++    int mStuck = -1;        // 挑中时栅栏还没响的那一块，栅栏另存的一份；只为了记账
++    int64_t mStuckAt = 0;   // 从什么时候开始要它的
 +};
 +
 +// 只在送显线程上用（或者它停着的时候）：这一次合成要不要直接画进 DirectPresent 的缓冲。CompositorGl::compose 看它，画了就把 drawn 置真

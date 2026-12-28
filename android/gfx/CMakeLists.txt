@@ -47,13 +47,23 @@ if(VMGFX_MAIN)
   # 直接送手机的合成器：假的 ASurfaceControl，和真的 X 窗口（Xvfb）里老路画出来的比。没有 X 的开发包就没有这个目标
   find_package(X11)
   if(X11_FOUND)
-    add_executable(present_gl_test EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
-                   ${GFXSTREAM_SRC}/host/render_api.cpp)
-    target_link_libraries(present_gl_test PRIVATE gfxstream_backend_static z ${X11_LIBRARIES} dl)
-    target_include_directories(present_gl_test PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
-      $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
-      $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
-    target_compile_definitions(present_gl_test PRIVATE VMGFX_WINDOW $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+    # 另外两份带检查工具：我们的文件，加上 gfxstream 里送显那两个（自己编一份，排在库的前面）
+    foreach(san "" address,undefined thread)
+      string(REGEX REPLACE "^(.).*" "_\\1san" name "${san}")  # _asan、_tsan
+      set(name present_gl_test${name})
+      add_executable(${name} EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+                     ${GFXSTREAM_SRC}/host/render_api.cpp)
+      target_link_libraries(${name} PRIVATE gfxstream_backend_static z ${X11_LIBRARIES} dl)
+      target_include_directories(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
+        $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
+      target_compile_definitions(${name} PRIVATE VMGFX_WINDOW $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+      if(san)
+        target_sources(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl/direct_present.cpp ${GFXSTREAM_SRC}/host/gl/post_async.cpp)
+        target_compile_options(${name} PRIVATE -g -O1 -fsanitize=${san} -fno-sanitize-recover=all)
+        target_link_options(${name} PRIVATE -fsanitize=${san})
+      endif()
+    endforeach()
   endif()
   # 显示模式表（刷新率）
   add_executable(modes_test EXCLUDE_FROM_ALL test/modes_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp

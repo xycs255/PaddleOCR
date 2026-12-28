@@ -184,10 +184,12 @@ static void memToTex(AHardwareBuffer* b) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, g.format, g.type, px.data());
 }
 
+static std::atomic<int> gDisplays{0}, gFailDisplay{0};  // 要过几次送显用的；接着这么多次不给
 EXPORT int AHardwareBuffer_allocate(const Desc* d, AHardwareBuffer** out) {
     if (failing("alloc") || (failing("big") && d->width > 100)) return -ENOMEM;
     if (d->usage == (1 << 8 | 1 << 9 | 1 << 11)) {  // 送显用的：不带 CPU 用途
-        if (failing("display")) return -ENOMEM;
+        gDisplays++;
+        if (failing("display") || (gFailDisplay > 0 && gFailDisplay-- > 0)) return -ENOMEM;
     } else if (d->usage != (3 | 0x30 | 1 << 8 | 1 << 9)) {
         return -EINVAL;
     }
@@ -566,6 +568,8 @@ EXPORT int fake_rang_at(int64_t t) {  // 有没有一个栅栏正好是这时响
     return std::count(gRings.begin(), gRings.end(), t) > 0;
 }
 EXPORT void fake_fail_dup(int n) { gFailDup = n; }
+EXPORT void fake_fail_display(int n) { gFailDisplay = n; }
+EXPORT int fake_displays() { return gDisplays; }
 // 客户机 GPU 写完了这个 dma-buf（按 inode 认）。慢的显卡在别的线程上往内存里放画面：那时先说再写
 EXPORT int fake_guest_wrote(int fd) {
     struct stat st;

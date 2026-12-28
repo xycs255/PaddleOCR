@@ -1,16 +1,17 @@
 // 云端用的假 ASurfaceControl：手机合成器的样子，够 direct_present.cpp 用。和 fake_ahb.cpp 编在一个库里，顶替 libandroid.so。
 //
-// 一个线程当手机的屏幕：每 4 毫秒一拍，把交上来的事务按顺序生效，等每块缓冲的栅栏，换下来的缓冲再过 2 毫秒才放开
-// （放开的栅栏是个 timerfd），然后回调。放开以前内容变了就是渲染器画早了，记一次违规。
+// 一个线程当手机的屏幕：每 4 毫秒一拍，把交上来的事务按顺序生效，等每块缓冲的栅栏，然后马上回调；换下来的缓冲再过 2 毫秒才真的
+// 用完，那时放开的栅栏才响。用完以前内容变了就是渲染器画早了，记一次违规。fake_sc_phone 改这两个数：真的手机一拍 8.33 毫秒，
+// 回调以后 5 到 6.5 毫秒才用完。
 //
 // 环境变量 FAKE_SC_FAIL：layer（建不出图层）、transaction（第 8 次起建不出事务）、hold（缓冲一直不还）。
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
-#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -65,6 +66,7 @@ static std::set<ASurfaceControl*> gLayers;
 static std::atomic<int> gShown{0}, gEarly{0}, gMade{0}, gLive{0};
 static std::atomic<int> gUnready{0}, gBadFence{0};       // 交来的时候栅栏还没响的、不是能用的 fd 的（被别人关了）
 static std::atomic<int> gGeometry{0}, gLook{0}, gVisible{0};  // 说过几次：位置、层级和不透明、看不看得见
+static std::atomic<int> gBeat{4000}, gFree{2000};        // 微秒：一拍多长，回调以后多久才用完
 static std::vector<uint32_t> gOrder;                     // 每一块生效的画面，按次序
 
 static bool failing(const char* what) {
@@ -78,11 +80,44 @@ static void drop(ASurfaceControl* c) {
     gLive--;
     delete c;
 }
+// 过 us 微秒响的栅栏
+static int ringLater(int us) {
+    struct Bell { std::chrono::steady_clock::time_point at; int fd; };
+    static std::mutex lock;
+    static std::condition_variable more;
+    static std::deque<Bell> bells;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            std::unique_lock<std::mutex> l(lock);
+            for (;;) {
+                more.wait(l, [] { return !bells.empty(); });
+                const Bell b = bells.front();
+                bells.pop_front();
+                l.unlock();
+                std::this_thread::sleep_until(b.at);
+                const uint64_t one = 1;
+                if (write(b.fd, &one, 8) != 8) perror("fake_sc：栅栏");
+                close(b.fd);
+                l.lock();
+            }
+        }).detach();
+    });
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    const auto at = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+    fakeFenceAt(fd, at.time_since_epoch().count());
+    std::lock_guard<std::mutex> l(lock);
+    bells.push_back({at, fcntl(fd, F_DUPFD_CLOEXEC, 0)});
+    more.notify_one();
+    return fd;
+}
 static void screen() {
     struct Old { AHardwareBuffer* b; std::chrono::steady_clock::time_point until; };
     static std::vector<Old> leaving;
+    auto next = std::chrono::steady_clock::now();
     for (;;) {
-        usleep(4000);
+        next = std::max(next + std::chrono::microseconds(gBeat), std::chrono::steady_clock::now());
+        std::this_thread::sleep_until(next);
         for (size_t i = leaving.size(); i--;)
             if (std::chrono::steady_clock::now() >= leaving[i].until) {
                 fakeAhbRef(leaving[i].b, false);
@@ -108,13 +143,10 @@ static void screen() {
                     if (c->buffer == old.first) continue;
                     // 显示着的时候内容不许变；换下来以后，栅栏响以前也不许变（fakeAhbHold）
                     if (fakeAhbPixels(old.first) != old.second) gEarly++;
-                    fakeAhbHold(old.first, 1900);
-                    leaving.push_back({old.first, std::chrono::steady_clock::now() + std::chrono::milliseconds(3)});
+                    fakeAhbHold(old.first, gFree - 100);
+                    leaving.push_back({old.first, std::chrono::steady_clock::now() + std::chrono::microseconds(gFree + 1000)});
                     if (failing("hold")) continue;
-                    int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
-                    const itimerspec it = {{0, 0}, {0, 2000000}};
-                    timerfd_settime(fd, 0, &it, nullptr);
-                    stats.release[c] = fd;
+                    stats.release[c] = ringLater(gFree);
                 }
             }
             if (t.fn && !failing("hold")) t.fn(t.context, &stats);
@@ -242,6 +274,7 @@ EXPORT int fake_sc_screen(void* window, int w, int h, uint32_t* out) {
     }
     return n;
 }
+EXPORT void fake_sc_phone(int beatUs, int freeUs) { gBeat = beatUs, gFree = freeUs; }
 EXPORT int fake_sc_shown() { return gShown; }
 EXPORT int fake_sc_unready() { return gUnready; }
 EXPORT int fake_sc_bad_fence() { return gBadFence; }

@@ -1,4 +1,5 @@
-// 着色器记账：手机驱动编了几个、链接几次、花了多少毫秒，客户机存下来的程序二进制读回来成没成、为什么没成。只记数，不改行为。
+// 着色器记账：手机驱动编了几个、链接几次、花了多少毫秒，客户机存下来的程序二进制读回来成没成、为什么没成。
+// 另外改一样：告诉虚拟机「程序二进制一种格式也没有」（最下面那几句）。别的只记数，不改行为。
 //
 // 挂在翻译层调手机驱动的那张函数表上（GLDispatch，都是静态的函数指针），不用改 gfxstream 的补丁。
 // 编译和链接的时间从调进驱动算到驱动答出状态为止：驱动可以先答应着，等有人问状态才真的编；翻译层编完、链接完马上就问。
@@ -14,11 +15,16 @@
 //   - 安卓 16、17：标记跟着二进制一起存，两样都对。但它给的格式号是自己的 1，而 GL_PROGRAM_BINARY_FORMATS 是直接转手机驱动的答案，
 //     Skia 见 1 不在里面，根本不会来读（驱动的列表里碰巧有 1 除外，下面那一行会写出驱动的列表）。
 //   特性是整个渲染器一份的，同一个 App 进程里前后两台虚拟机的底座可以不同，打开了就可能让安卓 14 的花屏。
+// 所以存了也白存，还倒贴：hwui 看见有格式，就把每个程序取出来、存盘，下次冷启动再送进来，等着听「没成」，然后照样从源码编。
+// 答「0 种」，它改存着色器源码，取、存、送、听那一趟都省了。省的是冷启动里的几十毫秒（按 v170 的日志估的，要看装好以后第二、第三次打开）。
+// 只改这一个答案：应用自己非要取，照样取得到、长度也是真的（安卓 16、17 的客户机驱动取的时候自己要问长度，答 0 就取坏了）。
+// VMGFX_BINFMT=1，或者开了 GlProgramBinaryLinkStatus，照实答。直通时应用用的是手机自己的驱动，不经过这里。
 // 手机驱动更新以后：hwui 拿 GL_VERSION 当缓存的身份，翻译层把手机驱动的版本串放在里面，换了驱动整份作废；驱动自己也会查，不认就答没链接成。
 #pragma once
 
 #include <GLES3/gl3.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
@@ -42,11 +48,15 @@ struct Times {
         n++, bad += !ok, ms += t, max = std::max(max, t);
     }
 };
+struct Who {
+    int compiled = 0;
+    double ms = 0;  // 编译和链接
+};
 struct Counts {
     Times compile, link, load;  // load = glProgramBinary；bad 是驱动不认的，格式就不对的另外算在 format 里
     int format = 0, saves = 0;
     long long saveBytes = 0;
-    std::map<uint64_t, Times> who;  // 哪个用图形的进程（按连上渲染器的先后数，0 = 渲染器自己）：编译和链接
+    std::map<uint64_t, Who> who;  // 哪个用图形的进程（按连上渲染器的先后数，0 = 渲染器自己）
 };
 
 inline double gHeadMs = 60000;  // 测试会改
@@ -55,10 +65,12 @@ inline Counts gCounts;
 inline Clock::time_point gStart = Clock::now();
 inline std::string gHead;       // 连上后头一分钟的那一份：合成器开机时编的都在里面
 inline void (*gSay)(const std::string&) = nullptr;  // 往渲染器日志里写一行；拿着 gLock 叫的
+inline std::string (*gName)(uint64_t) = nullptr;     // 用图形的进程叫什么，不知道是空的；拿着 gLock 叫的
 inline bool gTruth = false;     // 渲染器开了 GlProgramBinaryLinkStatus
 inline std::string gFormats;    // 手机驱动的 GL_PROGRAM_BINARY_FORMATS
 inline std::vector<GLint> gFormatList;
 inline bool gAsked = false;
+inline bool gHide = false;      // 告诉虚拟机一种格式也没有
 
 // 换过以前的函数
 inline decltype(GLDispatch::glCompileShader) rCompile = nullptr;
@@ -68,6 +80,9 @@ inline decltype(GLDispatch::glGetProgramiv) rProgramiv = nullptr;
 inline decltype(GLDispatch::glProgramBinary) rLoad = nullptr;
 inline decltype(GLDispatch::glGetProgramBinary) rSave = nullptr;
 inline decltype(GLDispatch::glGetIntegerv) rIntegerv = nullptr;
+inline decltype(GLDispatch::glGetInteger64v) rInteger64v = nullptr;
+inline decltype(GLDispatch::glGetFloatv) rFloatv = nullptr;
+inline decltype(GLDispatch::glGetBooleanv) rBooleanv = nullptr;
 
 // 这条线程正在等状态的那一个
 struct Pending {
@@ -90,11 +105,15 @@ inline std::string textLocked() {
     std::string s(b, std::min<size_t>(n > 0 ? n : 0, sizeof(b) - 1));
     if (c.load.n + c.format) s += gTruth ? "（照实告诉虚拟机）" : "（没告诉虚拟机成没成，它都当没成，从源码重编）";
     if (gAsked) s += "；手机驱动的格式 " + (gFormats.empty() ? "没有" : gFormats);
-    auto top = std::max_element(c.who.begin(), c.who.end(), [](auto& x, auto& y) { return x.second.ms < y.second.ms; });
-    if (top != c.who.end()) {
-        char who[64] = "渲染器自己";
-        if (top->first) snprintf(who, sizeof(who), "第 %llu 个用图形的进程", (unsigned long long)top->first);
-        snprintf(b, sizeof(b), "；花得最多的是%s：%.0f ms", who, top->second.ms);
+    if (gHide) s += "；告诉虚拟机没有格式";
+    std::vector<std::pair<uint64_t, Who>> by(c.who.begin(), c.who.end());
+    const size_t top = std::min<size_t>(3, by.size());
+    std::partial_sort(by.begin(), by.begin() + top, by.end(), [](auto& x, auto& y) { return x.second.ms > y.second.ms; });
+    for (size_t i = 0; i < top; i++) {
+        const auto& [puid, w] = by[i];
+        std::string who = puid && gName ? gName(puid) : "";
+        if (who.empty()) who = puid ? "第 " + std::to_string(puid) + " 个用图形的进程" : "渲染器自己";
+        snprintf(b, sizeof(b), "%s%s %.0f ms（编 %d 个）", i ? "、" : "；花得最多的：", who.c_str(), w.ms, w.compiled);
         s += b;
     }
     return s;
@@ -114,7 +133,10 @@ inline void spent(Times Counts::*what, Clock::time_point from, bool ok) {
     (gCounts.*what).add(ms, ok);
     if (what == &Counts::load) return;
     const uint64_t puid = gfxstream::host::ctxguard::tPuid;  // 客户机说的，可以乱报：最多记这么多个
-    if (gCounts.who.size() < 4096 || gCounts.who.count(puid)) gCounts.who[puid].add(ms, ok);
+    if (gCounts.who.size() < 4096 || gCounts.who.count(puid)) {
+        Who& w = gCounts.who[puid];
+        w.compiled += what == &Counts::compile, w.ms += ms;
+    }
 }
 
 // 驱动认哪些格式：要有当前上下文，所以等第一次用到才问。只问一次
@@ -185,6 +207,13 @@ inline void GL_APIENTRY save(GLuint program, GLsizei size, GLsizei* length, GLen
     gCounts.saves++, gCounts.saveBytes += got;
 }
 
+// 问有几种格式：0。问是哪几种：一种也没有，不写
+template <class T, void (**real)(GLenum, T*)>
+void GL_APIENTRY formatless(GLenum pname, T* params) {
+    if (pname == GL_NUM_PROGRAM_BINARY_FORMATS) return void(*params = 0);
+    if (pname != GL_PROGRAM_BINARY_FORMATS) (*real)(pname, params);
+}
+
 // 渲染器初始化完、还没有虚拟机的指令时调一次。truth = 开了 GlProgramBinaryLinkStatus
 inline void install(bool truth, void (*say)(const std::string&)) {
     gTruth = truth, gSay = say;
@@ -197,6 +226,13 @@ inline void install(bool truth, void (*say)(const std::string&)) {
     GLDispatch::glLinkProgram = link, GLDispatch::glGetProgramiv = programiv;
     if ((rLoad = GLDispatch::glProgramBinary)) GLDispatch::glProgramBinary = load;
     if ((rSave = GLDispatch::glGetProgramBinary)) GLDispatch::glGetProgramBinary = save;
+    const char* real = getenv("VMGFX_BINFMT");
+    gHide = !truth && !(real && !strcmp(real, "1"));
+    if (!gHide) return;
+    if (rIntegerv) GLDispatch::glGetIntegerv = formatless<GLint, &rIntegerv>;
+    if ((rInteger64v = GLDispatch::glGetInteger64v)) GLDispatch::glGetInteger64v = formatless<GLint64, &rInteger64v>;
+    if ((rFloatv = GLDispatch::glGetFloatv)) GLDispatch::glGetFloatv = formatless<GLfloat, &rFloatv>;
+    if ((rBooleanv = GLDispatch::glGetBooleanv)) GLDispatch::glGetBooleanv = formatless<GLboolean, &rBooleanv>;
 }
 
 // 又连上一台虚拟机

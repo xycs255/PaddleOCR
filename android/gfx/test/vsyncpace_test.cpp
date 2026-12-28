@@ -126,6 +126,29 @@ int main() {
         s.pace.tick(s.deadline, s.period);
         CHECK(s.pace.phase() == after && s.pace.margin() == -1);
     }
+    for (int64_t aim : {1500000, 2000000, 4500000}) {  // 现场改留多少：下一秒就到，改回来也是；量到的余量跟着变
+        Sim s(8333333);
+        for (int i = 0; i < 8; i++) s.second(3000000, 300000, 1);
+        CHECK(s.pace.target() == 3000000);
+        s.pace.aim(aim);
+        CHECK(s.pace.target() == aim);
+        s.second(3000000, 300000, 1);
+        CHECK(llabs(s.slowTenth() - aim) < 400000);
+        for (int i = 0; i < 5; i++) {
+            s.second(3000000, 300000, 1);
+            CHECK(s.jumped <= 200000 && llabs(s.slowTenth() - aim) < 400000);
+        }
+        CHECK(llabs(s.pace.margin() - aim) < 400000);
+        s.pace.aim(3000000), s.second(3000000, 300000, 1);
+        CHECK(llabs(s.slowTenth() - 3000000) < 400000);
+    }
+    {  // 还没量过就改：没有可挪的，照新的去停
+        Sim s(8333333);
+        s.pace.aim(5000000);
+        CHECK(s.pace.tick(s.deadline, s.period) == s.deadline && s.pace.phase() == 0);
+        for (int i = 0; i < 6; i++) s.second(6000000, 300000, 1);
+        CHECK(llabs(s.slowTenth() - 5000000) < 700000);
+    }
     {  // 交出去的时候显卡还没画完：按画完的时刻算
         const int64_t P = 8333333;
         auto run = [&](int64_t gpu, bool late, int64_t lie = 0) {  // 客户机 1.5 毫秒交帧，显卡再画 gpu；返回停稳后画完的离期限还有多久
