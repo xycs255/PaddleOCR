@@ -241,6 +241,84 @@ static void t_mapped(void)
 	kgslpt_proc_put(p);
 }
 
+/* what the host frees when a context has got to a time stamp: counted until it is known to have */
+static void t_later(void)
+{
+	struct list_head a, b;		/* of two open files */
+	struct kgslpt_obj *m;
+	struct kgslpt_proc *p;
+	unsigned int n;
+	u32 i;
+
+	INIT_LIST_HEAD(&a);
+	INIT_LIST_HEAD(&b);
+	as(0);
+	p = kgslpt_proc_get(7);
+	for (i = 1; i <= 6; i++) {
+		kgslpt_mem_reserve(p, 4096);
+		kgslpt_mem_commit(p, i, 4096, NULL);
+	}
+	T(!kgslpt_mem_later_next(p, &a, 0, &n) && !n, "empty");
+	kgslpt_mem_free_later(p, &a, 1, 20, 100);
+	kgslpt_mem_free_later(p, &a, 2, 20, 102);
+	kgslpt_mem_free_later(p, &a, 3, 10, 5);
+	kgslpt_mem_free_later(p, &b, 4, 30, 1);
+	kgslpt_mem_free_later(p, &a, 99, 20, 1);	/* a number there is not */
+	T(used == 6 * 4096 && p->nobj == 6 && p->bytes == used, "%llu %u", used, p->nobj);
+	T(!kgslpt_mem_pin(p, 1), "no new mapping of it");
+	kgslpt_mem_free(p, 1);
+	T(p->nobj == 6, "freed twice");
+	/* each context once, and how much waits for it */
+	T(kgslpt_mem_later_next(p, &a, 0, &n) == 10 && n == 0, "%u", n);
+	T(kgslpt_mem_later_next(p, &a, 10, &n) == 20 && n == 1, "%u", n);
+	T(kgslpt_mem_later_next(p, &a, 20, &n) == 0 && n == 2, "%u", n);
+	kgslpt_mem_retired(p, &a, 20, 99, false);
+	T(p->nobj == 6, "too early");
+	kgslpt_mem_retired(p, &a, 20, 101, false);
+	T(p->nobj == 5 && used == 5 * 4096, "%u", p->nobj);
+	/* the host gives the number again at once: that one is another */
+	kgslpt_mem_reserve(p, 8192);
+	kgslpt_mem_commit(p, 2, 8192, NULL);
+	kgslpt_mem_retired(p, &a, 20, 102, false);
+	T(p->nobj == 5 && used == 4 * 4096 + 8192, "%llu", used);
+	kgslpt_mem_free(p, 2);
+	T(used == 4 * 4096, "%llu", used);
+	/* its context is gone, whatever it had got to; the others' stay */
+	kgslpt_mem_retired(p, &a, 10, 0, true);
+	T(p->nobj == 3 && list_empty(&a) && !list_empty(&b), "%u", p->nobj);
+	/* they go round */
+	kgslpt_mem_free_later(p, &a, 5, 20, 0xfffffff0u);
+	kgslpt_mem_retired(p, &a, 20, 0xffffffefu, false);
+	T(!list_empty(&a), "before");
+	kgslpt_mem_retired(p, &a, 20, 3, false);
+	T(list_empty(&a) && p->nobj == 2, "%u", p->nobj);
+	/* mapped: the memory stays until the unmap, in both orders */
+	m = kgslpt_mem_pin(p, 6);
+	kgslpt_mem_free_later(p, &a, 6, 20, 7);
+	kgslpt_mem_retired(p, &a, 20, 7, false);
+	T(used == 2 * 4096 && p->nobj == 1 && list_empty(&a), "%llu", used);
+	kgslpt_mem_unpin(p, m);
+	T(used == 4096, "%llu", used);
+	kgslpt_mem_reserve(p, 4096);
+	kgslpt_mem_commit(p, 7, 4096, NULL);
+	m = kgslpt_mem_pin(p, 7);
+	kgslpt_mem_free_later(p, &a, 7, 20, 8);
+	kgslpt_mem_unpin(p, m);
+	T(used == 2 * 4096, "%llu", used);
+	/* an import shares what its file was charged with */
+	kgslpt_mem_reserve(p, 0);
+	kgslpt_mem_commit(p, 8, 0, charge_new(12288));
+	kgslpt_mem_free_later(p, &a, 8, 20, 9);
+	T(p->nimport == 1 && used == 5 * 4096, "%llu", used);
+	/* the file is closed: all of its own, and only those */
+	kgslpt_mem_retired(p, &a, 0, 0, true);
+	T(list_empty(&a) && p->nobj == 1 && !p->nimport && used == 4096, "%u", p->nobj);
+	kgslpt_mem_retired(p, &b, 0, 0, true);
+	kgslpt_mem_drop_all(p);
+	T(!used && !p->nobj && !p->bytes, "%llu", used);
+	kgslpt_proc_put(p);
+}
+
 /* random operations against a list */
 static void t_model(unsigned int seed)
 {
@@ -307,7 +385,9 @@ static void *th(void *arg)
 {
 	int me = (uintptr_t)arg, i, k;
 	unsigned int seed = me;
+	struct list_head later;
 
+	INIT_LIST_HEAD(&later);
 	current = &tasks[me % 2];
 	for (i = 0; i < 300; i++) {
 		struct kgslpt_proc *p = kgslpt_proc_get(50 + me % 2);
@@ -334,8 +414,12 @@ static void *th(void *arg)
 					kgslpt_mem_unpin(p, o);
 			}
 			kgslpt_mem_free(p, rand_r(&seed) % 16);
+			kgslpt_mem_free_later(p, &later, rand_r(&seed) % 16, 1 + rand_r(&seed) % 3, k);
+			if (!(rand_r(&seed) % 4))
+				kgslpt_mem_retired(p, &later, 1 + rand_r(&seed) % 3, k - 2, rand_r(&seed) % 2);
 		}
 		mutex_lock(&p->open_lock);
+		kgslpt_mem_retired(p, &later, 0, 0, true);
 		if (!--p->nopen)
 			kgslpt_mem_drop_all(p);
 		mutex_unlock(&p->open_lock);
@@ -353,6 +437,7 @@ int main(void)
 	t_limits();
 	t_objects();
 	t_mapped();
+	t_later();
 	for (i = 1; i <= 3; i++)
 		t_model(i);
 	pids[0].refs = pids[1].refs = 0;
