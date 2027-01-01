@@ -263,7 +263,7 @@ class RomCheckShotTest {
       shot("7-opening")
       // 离开、转屏、切到后台、界面被系统重建：都接着查
       AppState.reset(Route.DevGroup(DevPart.Test))
-      page().let { assertTrue(it, it.contains("正在检查")) }
+      page().let { assertTrue(it, it.contains("正在测试…")) }
       AppState.reset(Route.Library)
       page().let { assertTrue(it, it.contains("正在检查") && !it.contains("刷机包、系统镜像")) }
       shot("7-library", 1100)

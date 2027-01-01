@@ -371,7 +371,7 @@ class VmSetupUiTest {
     show(Route.VmSettings(c.id), Route.VmAdvanced(c.id))
     tap("运行模式")
     assertEquals(Route.AppSettings, AppState.top)
-    has("快速模式", "安全模式")
+    has("运行模式", "快速模式", "安全模式")
   }
 
   // ---------------- 新建 ----------------
@@ -499,12 +499,12 @@ class VmSetupUiTest {
     has("设备信息", "虚拟机设置", "故障排查")
     tap("故障排查")
     assertEquals(Route.Trouble(c.id), AppState.top)
-    has("把日志发给开发者", "会在手机的 Download 里存一份", "看日志", "自检", "开机后可用")
-    tap("看日志")
+    has("分享日志", "同时保存到 Download", "日志", "自检", "需先启动虚拟机")
+    tap("日志")
     assertEquals(Route.Log(c.id), AppState.top)
-    has("复制摘要", "分享完整日志", "Download 里存一份")
+    has("复制摘要", "分享日志", "在 Download 保存一份")
     // 点了马上变灰，写着在做
-    nodes().last { it.config.contains(SemanticsActions.OnClick) && "分享完整日志" in words(it) }.config[SemanticsActions.OnClick].action!!()
+    nodes().last { it.config.contains(SemanticsActions.OnClick) && "分享日志" in words(it) }.config[SemanticsActions.OnClick].action!!()
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
     assertTrue(logBusy)
     idle(1)

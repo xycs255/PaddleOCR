@@ -75,7 +75,7 @@ class MemShotTest {
     assertEquals(9728, VmConfig.load(c.dir).memMb)
     AppState.reset(Route.AppSettings, Route.MoreSettings)
     shot(root, "2-switch", 2400)
-    assertTrue(texts(root), texts(root).contains(MemGive.TITLE))
+    assertTrue(texts(root), texts(root).contains("自动释放内存"))
   }
 
   /** 另一台开着时，可用的内存少是因为它：不叫人去关别的 App */

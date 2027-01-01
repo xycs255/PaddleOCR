@@ -152,7 +152,7 @@ private fun FailedRows(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
   val why = fact.value.why
   GlassGroup {
     if (f.tried != null) GlassRow(
-      stringResource(R.string.phone_adapt), value = if (f.tried.rows.any { it.on || it.state == RomAdapt.State.HINT }) adaptValue(f.tried) else null, tile = Tile(Ic.Flask, TileColor.Teal),
+      stringResource(R.string.system_adapt), value = if (f.tried.rows.any { it.on || it.state == RomAdapt.State.HINT }) adaptValue(f.tried) else null, tile = Tile(Ic.Flask, TileColor.Teal),
       onClick = { AppState.go(Route.Adapt(c.id)) },
     )
     if (rooted) GlassRow(stringResource(R.string.phone_fail_mods), tile = Tile(Ic.Puzzle, TileColor.Green), enabled = why == null, onClick = { safeBootVm(c) })

@@ -748,24 +748,6 @@ fun FilterChipBtn(text: String, selected: Boolean, onClick: () -> Unit, count: I
   }
 }
 
-/** 命令小标签（等宽字，点一下执行 / 追加）；accentPlus = 前面带一个强调色的「+」 */
-@Composable
-fun CommandChip(text: String, onClick: () -> Unit, accentPlus: Boolean = false) {
-  val p = LocalPal.current
-  Box(Modifier.heightIn(min = Dim.Touch).tap(onClick, true, Role.Button), contentAlignment = Alignment.Center) {
-    Row(
-      Modifier.height(if (accentPlus) 36.dp else 32.dp).clip(RoundedCornerShape(18.dp)).background(p.tonal).padding(horizontal = 12.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      if (accentPlus) {
-        CodeText("+", 12, p.violetText, weight = FontWeight.SemiBold)
-        Spacer(Modifier.width(4.dp))
-      }
-      CodeText(text, 12, p.grey, maxLines = 1)
-    }
-  }
-}
-
 // ---------------- 选项卡 ----------------
 
 /** 单选卡片（引擎、要复制哪台）：选中 2 的 violet 边、名字变色、右边打勾；content 放卡片下半部分（比如对比块） */

@@ -434,7 +434,7 @@ private fun PhoneMoreRows(c: VmConfig) {
     GlassRow(stringResource(R.string.phone_settings), tile = Tile(Ic.Gear, TileColor.Grey), onClick = { AppState.go(Route.VmSettings(c.id)) })
     GlassRow(stringResource(R.string.phone_info), value = who, tile = Tile(Ic.Phone, TileColor.Purple), onClick = { AppState.go(Route.DeviceInfo(c.id)) })
     GlassRow(stringResource(R.string.phone_root), value = root?.let { stringResource(it) }, tile = Tile(Ic.Key, TileColor.Green), onClick = { AppState.go(Route.Ksu(c.id)) })
-    if (adapt != null) GlassRow(stringResource(R.string.phone_adapt), value = adapt, tile = Tile(Ic.Flask, TileColor.Teal), onClick = { AppState.go(Route.Adapt(c.id)) })
+    if (adapt != null) GlassRow(stringResource(R.string.system_adapt), value = adapt, tile = Tile(Ic.Flask, TileColor.Teal), onClick = { AppState.go(Route.Adapt(c.id)) })
     GlassRow(stringResource(R.string.phone_trouble), tile = Tile(Ic.Pulse, TileColor.Pink), onClick = { AppState.go(Route.Trouble(c.id)) })
   }
 }

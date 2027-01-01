@@ -692,7 +692,7 @@ class LibraryShotTest {
     vm("主力机", VmConfig.gsi(g.id()))
     AppState.reset(Route.AppSettings, Route.Storage)
     val t = page()
-    has(t, "用了 11.", "你的手机还剩 57.0 GB", "应用和文件 5.3 GB", "Android 17 QPR2 GSI", "重新下载 Android 14 原版", "清理缓存", "删除全部数据")
+    has(t, "11.1", "本机可用 57.0 GB", "虚拟机 5.3 GB", "Android 17 QPR2 GSI", "重新下载系统", "清理缓存", "删除全部数据")
     tap("删除全部数据")
     has(AppState.dialog!!.title, "删除全部数据？")
   }

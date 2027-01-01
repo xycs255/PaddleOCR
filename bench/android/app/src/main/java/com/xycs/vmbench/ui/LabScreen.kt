@@ -1,25 +1,16 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -29,16 +20,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import java.util.Locale
 import kotlinx.coroutines.withContext
 
@@ -53,22 +42,25 @@ private class LabData(val sec: PerfCompare.Rec?, val co: PerfCompare.Rec?, val p
   /** 最近一次测速的记录（三份里最新的那份） */
   val last: PerfCompare.Rec? = listOfNotNull(sec, co, partial).maxByOrNull { it.at }
 
-  /** 最近一次测速的模式名（页面上统一叫「安全模式」「快速模式」） */
-  val lastName: String? get() = when {
+  /** 最近一次测速的模式名 */
+  val lastName: Int? get() = when {
     last == null -> null
-    last === sec -> "安全模式"
-    last === co -> "快速模式"
-    else -> PerfCompare.modeName(last.mode)
+    last === sec -> R.string.setting_mode_safe
+    last === co -> R.string.setting_mode_fast
+    else -> R.string.setting_lab_partial
   }
 }
 
 
 /** 列表里的显示名（照样稿的叫法；键见 PerfCompare.ROWS） */
 private fun rowName(key: String, fallback: String): String = when (key) {
-  "syscall" -> "系统调用"
-  "page_fault" -> "缺页"
-  "fork_exec_wait" -> "fork + exec"
-  "pipe_pingpong" -> "管道往返"
+  "syscall" -> Words.get(R.string.setting_lab_syscall)
+  "clock_gettime" -> Words.get(R.string.setting_lab_clock)
+  "page_fault" -> Words.get(R.string.setting_lab_fault)
+  "mmap_munmap" -> Words.get(R.string.setting_lab_mmap)
+  "fork_exit_wait" -> Words.get(R.string.setting_lab_forkexit)
+  "fork_exec_wait" -> Words.get(R.string.setting_lab_fork)
+  "pipe_pingpong" -> Words.get(R.string.setting_lab_pipe)
   else -> fallback
 }
 
@@ -114,61 +106,48 @@ private fun numIn(ns: Double, u: Int): String {
   return String.format(Locale.ROOT, if (x >= 100) "%.0f" else if (x >= 10) "%.1f" else "%.2f", x)
 }
 
-/** 「宿主 0.21 · 虚拟机 0.24 µs」；两边单位不一样就各写各的单位 */
-private fun fmtPair(host: Double, vm: Double): String {
-  val hu = unitOf(host)
-  val vu = unitOf(vm)
-  return if (hu == vu) "宿主 ${numIn(host, hu)} · 虚拟机 ${numIn(vm, vu)} ${UNITS[hu]}"
-  else "宿主 ${numIn(host, hu)} ${UNITS[hu]} · 虚拟机 ${numIn(vm, vu)} ${UNITS[vu]}"
-}
+/** 一个耗时带单位 */
+private fun fmt(ns: Double) = unitOf(ns).let { numIn(ns, it) + " " + UNITS[it] }
 
 @Composable
 fun LabScreen() {
   var showHistory by remember { mutableStateOf(false) }
   // 两张卡共用一份记录：读 tick 的活放进 derivedStateOf，只有「在测 / 对比表」真变了才重画这一页
   val data = rememberLabData()
-  AppPage(
-    header = { BackHeader("M0 基准", trailing = { CircleIconButton(Ic.History, "测试记录", { showHistory = true }) }) },
-  ) {
+  SubPage(stringResource(R.string.setting_dev_m0), actions = { RoundButton(Ic.History, stringResource(R.string.setting_lab_history), { showHistory = !showHistory }) }) {
     item("speed") { SpeedCard(data) }
+    if (showHistory) item("history") { HistoryCard { showHistory = false } }
     item("results") { ResultsCard(data) }
-    item("cmp") { ListGroup(Modifier.padding(top = 12.dp)) { CompareRow() } }
+    item("cmp") { LiveTick { CompareRow() } }
   }
-  if (showHistory) HistoryDialog { showHistory = false }
 }
 
-// ---------------- 一键测速 ----------------
+// ---------------- 测速 ----------------
 
 @Composable
-private fun SpeedCard(dataState: androidx.compose.runtime.State<LabData?>) {
-  val p = LocalPal.current
+private fun SpeedCard(dataState: State<LabData?>) {
   val data = dataState.value
-  AppCard(padding = androidx.compose.foundation.layout.PaddingValues(20.dp)) {
-    Txt("手机和虚拟机跑同一组测试，给出倍数", Ty.Body)
-    Spacer(Modifier.height(16.dp))
+  GlassCard {
     LiveTick {
       val e = engine
       val busy = e.perfBusy
       val booted = e.booted()
-      PillButton("开始测试", { e.perfRun() }, Modifier.fillMaxWidth(), enabled = booted && !busy, busy = if (busy) "正在测试…" else null)
-      Spacer(Modifier.height(12.dp))
-      // 不用开虚拟机：先量手机基线，之后「开始测试」的摘要里才有 虚拟机/手机 的倍数
-      PillButton("只测手机", { e.perfHostRun() }, Modifier.fillMaxWidth(), PillKind.Secondary, enabled = !busy)
-      Spacer(Modifier.height(12.dp))
-      if (busy) ProgressBar(null, desc = "正在测试") else {
+      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (busy) ProgressBar(null, desc = stringResource(R.string.setting_t_running))
+        // 仅测本机不用开虚拟机：先量本机基线，之后的摘要里才有倍数
+        Two(
+          bigText(), { GlassButton(stringResource(R.string.setting_lab_phone), { e.perfHostRun() }, it, enabled = !busy) },
+          { MainButton(stringResource(R.string.setting_t_start), { e.perfRun() }, it, enabled = booted && !busy, busy = if (busy) stringResource(R.string.setting_t_running) else null) },
+        )
         val last = data?.last
-        val hostRec = data?.host
-        val hostPart = if (hostRec != null && hostRec.at > 0) " · 手机基线 ${relTime(hostRec.at)}" else ""
-        val line = when {
-          data == null -> " "  // 记录还在后台读，先占着一行，别闪出「还没测过」
-          !booted && last != null -> "开机才能测虚拟机 · 上次测试 ${relTime(last.at)} · ${data.lastName}$hostPart"
-          !booted && hostPart.isNotEmpty() -> "开机才能测虚拟机${hostPart}"
-          !booted -> "开机才能测虚拟机；手机基线随时可测（先关掉虚拟机）"
-          last != null -> "上次测试 ${relTime(last.at)} · ${data.lastName}$hostPart"
-          hostPart.isNotEmpty() -> "还没测过虚拟机${hostPart}"
-          else -> "还没测过"
-        }
-        Txt(line, Ty.Small, p.grey)
+        val host = data?.host?.takeIf { it.at > 0 }
+        val line = listOfNotNull(
+          if (booted) null else stringResource(R.string.setting_dev_not_running),
+          // 记录还在后台读的时候什么都不说，别闪出「未测试」
+          if (last != null) stringResource(R.string.setting_lab_last, whenText(last.at), stringResource(data.lastName!!)) else if (data != null && host == null) stringResource(R.string.setting_lab_never) else null,
+          if (host != null) stringResource(R.string.setting_lab_base, whenText(host.at)) else null,
+        )
+        Txt(line.joinToString(" · ").ifEmpty { " " }, Ty.Small, LocalPal.current.grey)
       }
     }
   }
@@ -190,154 +169,94 @@ private fun rememberLabData(): androidx.compose.runtime.State<LabData?> {
 // ---------------- 测试结果 ----------------
 
 @Composable
-private fun ResultsCard(dataState: androidx.compose.runtime.State<LabData?>) {
+private fun ResultsCard(dataState: State<LabData?>) {
   val p = LocalPal.current
   val data = dataState.value
-  var sel by remember { mutableIntStateOf(if (engine.runMode() == 1) 1 else 0) }  // 0 安全模式 / 1 快速模式
-  val safe = sel == 0
+  var sel by remember { mutableIntStateOf(if (engine.runMode() == 1) 0 else 1) }  // 0 快速模式 / 1 安全模式（和设置里的顺序一样）
+  val safe = sel == 1
   val rec = if (safe) data?.sec else data?.co
   val rows = remember(data, sel) { if (data == null) emptyList() else buildRows(rec, safe, if (safe) data.co else data.sec) }
   // 综合倍数 = 各项倍数的几何平均
-  val overall = remember(rows) {
-    if (rows.isEmpty()) null else Math.exp(rows.sumOf { Math.log(it.ratio) } / rows.size)
-  }
-  val otherName = if (safe) "快速模式" else "安全模式"
-  AppCard(modifier = Modifier.padding(top = 12.dp), padding = androidx.compose.foundation.layout.PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 12.dp)) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-      Txt("测试结果", Ty.Section, modifier = Modifier.weight(1f))
-      Column(
-        horizontalAlignment = Alignment.End,
-        modifier = Modifier.semantics(mergeDescendants = true) {
-          contentDescription = "综合倍数 " + (if (overall != null) fmtRatio(overall).removePrefix("×") + " 倍" else "暂无") + "，各项倍数的几何平均"
-        },
-      ) {
-        Txt("综合倍数", Ty.Sub, p.grey)
-        Txt(if (overall != null) fmtRatio(overall) else "—", Ty.HomeName)
+  val overall = remember(rows) { if (rows.isEmpty()) null else Math.exp(rows.sumOf { Math.log(it.ratio) } / rows.size) }
+  val names = listOf(stringResource(R.string.setting_mode_fast), stringResource(R.string.setting_mode_safe))
+  GlassCard(gap = 14.dp) {
+    val say = stringResource(R.string.setting_lab_overall_say, overall?.let { fmtRatio(it).removePrefix("×") } ?: "—")
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Txt(stringResource(R.string.setting_lab_result), Ty.Card, modifier = Modifier.weight(1f))
+      Column(Modifier.clearAndSetSemantics { contentDescription = say }, horizontalAlignment = Alignment.End) {
+        Txt(stringResource(R.string.setting_lab_overall), Ty.Small, p.grey)
+        Txt(if (overall != null) fmtRatio(overall) else "—", Ty.Name)
       }
     }
-    Spacer(Modifier.height(12.dp))
-    SegTabs(listOf("安全模式", "快速模式"), sel, { sel = it })
-    if (!safe && rec != null && rec.cohostSelf == "0") {
-      Spacer(Modifier.height(10.dp))
-      Callout("这次测速程序没跑在同址里，下面的数字多半是安全模式的", Tone.Warn, Ic.Warn, CalloutStyle.Strip)
-    }
-    Spacer(Modifier.height(12.dp))
-    if (data == null) {
-      Spacer(Modifier.height(96.dp))  // 记录还在读，先占个位
-    } else if (rows.isEmpty()) {
-      EmptyResults(otherHasData = (if (safe) data.co else data.sec) != null, safe = safe)
-    } else {
-      Legend()
-      for (r in rows) RatioRow(r, otherName)
+    Seg(names, sel, { sel = it })
+    if (!safe && rec != null && rec.cohostSelf == "0") DotText(stringResource(R.string.setting_lab_self), p.grey)
+    if (data != null && rows.isEmpty()) Txt(stringResource(R.string.setting_lab_none), Ty.Value, p.grey, Modifier.padding(vertical = 8.dp))
+    if (rows.isNotEmpty()) {
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        DotText(stringResource(R.string.setting_lab_host), p.grey)
+        DotText(stringResource(R.string.setting_lab_extra), p.accent)
+      }
+      for (r in rows) RatioRow(r, names[if (safe) 0 else 1])
     }
   }
 }
 
-@Composable
-private fun EmptyResults(otherHasData: Boolean, safe: Boolean) {
-  Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-    Txt(if (otherHasData) "${if (safe) "安全模式" else "快速模式"}还没测过" else "还没有测试数据", Ty.Note)
-    Txt(
-      if (otherHasData) "切到这种运行模式、开机后点上面的「开始测试」，或用下面的「两种模式对比」一次测完两种"
-      else "开机后点上面的「开始测试」：手机和虚拟机各跑一遍，这里就会出现每一项的倍数",
-      Ty.Body, LocalPal.current.grey, Modifier.padding(top = 4.dp),
-    )
-  }
-}
-
-/** 条里两种颜色是什么 */
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun Legend() {
-  val p = LocalPal.current
-  @Composable fun one(text: String, colors: List<Color>) = Row(verticalAlignment = Alignment.CenterVertically) {
-    for (c in colors) {
-      Box(Modifier.size(8.dp).clip(CircleShape).background(c))
-      Spacer(Modifier.width(4.dp))
-    }
-    Txt(text, Ty.Sub, p.grey)
-  }
-  androidx.compose.foundation.layout.FlowRow(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-    one("宿主耗时", listOf(p.grey))
-    one("虚拟机多出的（2 倍以内是绿的）", listOf(p.green, p.ink))
-  }
-}
-
-/** 一项：名字 + 倍数、宿主段 + 虚拟机多出的段、宿主 / 虚拟机耗时 + 另一种模式的倍数 */
+/** 一项：名字 + 倍数、本机段 + 虚拟机多出的段、两边的耗时 + 另一种模式的倍数 */
 @Composable
 private fun RatioRow(r: LabRow, otherName: String) {
   val p = LocalPal.current
-  val col = if (r.ratio <= 2.0) p.green else p.ink
-  Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
-  Column(Modifier.fillMaxWidth().padding(vertical = 10.dp).semantics(mergeDescendants = true) {}) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+  Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       Txt(r.name, Ty.Row, modifier = Modifier.weight(1f))
-      Txt(fmtRatio(r.ratio), Ty.Note, col)
+      Txt(fmtRatio(r.ratio), Ty.Row)
     }
-    Spacer(Modifier.height(4.dp))
-    RatioBar(r.ratio, col)
-    Spacer(Modifier.height(8.dp))
-    Txt(fmtPair(r.host, r.vm), Ty.Sub, p.grey)
-    if (r.other != null) Txt("$otherName ${fmtRatio(r.other)}", Ty.Sub, p.grey)
+    RatioBar(r.ratio)
+    Txt(stringResource(R.string.setting_lab_pair, fmt(r.host), fmt(r.vm)) + if (r.other != null) " · $otherName ${fmtRatio(r.other)}" else "", Ty.Small, p.grey)
   }
 }
 
-/** 条：宿主段占 25%，虚拟机多出来的 = (倍数 - 1) × 25%（最多占满），绿 = 2 倍以内，正文色 = 更慢 */
+/** 条：本机段占 25%，虚拟机多出来的 = (倍数 - 1) × 25%（最多占满） */
 @Composable
-private fun RatioBar(ratio: Double, extraColor: Color) {
+private fun RatioBar(ratio: Double) {
   val p = LocalPal.current
   val frac = ((ratio - 1.0) * 0.25).coerceIn(0.0, 0.73).toFloat()
-  Canvas(Modifier.fillMaxWidth().height(6.dp).semantics { contentDescription = "虚拟机是宿主的 ${fmtRatio(ratio).removePrefix("×")} 倍" }) {
+  val say = stringResource(R.string.setting_lab_bar, fmtRatio(ratio).removePrefix("×"))
+  Canvas(Modifier.fillMaxWidth().height(6.dp).semantics { contentDescription = say }) {
     val r = CornerRadius(size.height / 2)
-    drawRoundRect(p.tonal, size = size, cornerRadius = r)
+    drawRoundRect(p.track, size = size, cornerRadius = r)
     val gap = 2.dp.toPx()
     val hw = size.width * 0.25f
     drawRoundRect(p.grey, Offset.Zero, Size(hw, size.height), r)
     val ew = size.width * frac
-    if (ew > 0f) drawRoundRect(extraColor, Offset(hw + gap, 0f), Size(maxOf(ew, size.height / 2), size.height), r)
+    if (ew > 0f) drawRoundRect(p.accent, Offset(hw + gap, 0f), Size(maxOf(ew, size.height / 2), size.height), r)
   }
 }
 
-// ---------------- 两种模式对比 ----------------
-
-/** 快速、安全各测一遍（「测试」那一页也有） */
+/** 快速、安全各测一遍（「测试」那一组也有） */
 @Composable
 private fun CompareRow() {
-  AppState.tick
   val e = engine
-  ListRow(
-    "两种模式对比", if (e.perfBusy) "测着…" else if (!e.booted()) "开机后才能测：快速、安全各测一遍，约 5 分钟" else e.compareSubtitle(),
-    icon = Ic.Gauge, enabled = e.booted() && !e.perfBusy, chevron = true, divider = false, onClick = { confirmCompare() },
-  )
+  GlassGroup {
+    GlassRow(
+      stringResource(R.string.setting_dev_cmp), sub = stringResource(if (e.perfBusy) R.string.setting_t_running else if (!e.booted()) R.string.setting_dev_not_running else R.string.setting_dev_cmp_sub),
+      enabled = e.booted() && !e.perfBusy, onClick = { confirmCompare() },
+    )
+  }
 }
-
-// ---------------- 测试记录 ----------------
 
 /** 测试记录：最近一次测速的完整表（含两种模式对比），等宽字；表很宽，可以横向滑 */
 @Composable
-private fun HistoryDialog(onDismiss: () -> Unit) {
-  val p = LocalPal.current
-  val text by produceState<String?>(null) {
-    value = withContext(UiIo.dispatcher) {
-      val e = engine
-      e.perfTable ?: e.compareText() ?: "还没有测试记录。\n点「开始测试」，或用「两种模式对比」。"
-    }
-  }
-  val shape = RoundedCornerShape(Dim.RDialog)
-  Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-    Column(
-      Modifier.padding(horizontal = 24.dp).fillMaxWidth().navigationBarsPadding()
-        .clip(shape).background(p.surface).then(if (p.dark) Modifier.border(1.dp, p.line, shape) else Modifier).padding(24.dp),
-    ) {
-      Txt("测试记录", Ty.DialogTitle)
-      Box(Modifier.weight(1f, fill = false).heightIn(max = 460.dp).padding(top = 12.dp).verticalScroll(rememberScrollState())) {
-        RawBox(text ?: "读取中…")
-      }
-      Spacer(Modifier.height(24.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        PillButton("复制", { text?.let { AppState.host.copy(it) } }, Modifier.weight(1f), PillKind.Secondary, enabled = text != null)
-        PillButton("关闭", onDismiss, Modifier.weight(1f), height = Dim.Button)
-      }
-    }
+private fun HistoryCard(onClose: () -> Unit) {
+  val text by produceState<String?>(null) { value = withContext(UiIo.dispatcher) { engine.perfTable ?: engine.compareText() ?: "" } }
+  val t = text
+  GlassCard(gap = 12.dp) {
+    Txt(stringResource(R.string.setting_lab_history), Ty.Card)
+    if (t == null) Txt(stringResource(R.string.setting_log_loading), Ty.Value, LocalPal.current.grey)
+    else if (t.isEmpty()) Txt(stringResource(R.string.setting_lab_no_table), Ty.Value, LocalPal.current.grey)
+    else RawBox(t)
+    Two(
+      bigText(), { GlassButton(stringResource(R.string.base_close), onClose, it) },
+      { GlassButton(stringResource(R.string.setting_t_copy), { t?.let { AppState.host.copy(it) } }, it, enabled = !t.isNullOrEmpty()) },
+    )
   }
 }

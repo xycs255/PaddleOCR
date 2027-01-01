@@ -1,6 +1,6 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.lab.ActionRegistry
 import com.xycs.vmbench.lab.ActionSpec
@@ -32,8 +33,8 @@ fun RemoteLabEntry() {
   val info = LabUi.rememberInfo(watchOnly = true)   // 只旁观：打开「开发与测试」不会把 :lab 拉起来
   val ctl = remember(ctx) { LabUi.control(ctx) }
   val on = info.phase != SessionInfo.Phase.OFF
-  ListRow("远程测试", value = LabText.phase(info.phase), icon = Ic.ExternalLink, chevron = true, divider = on, onClick = { AppState.go(Route.RemoteLab) })
-  if (on) ListRow("立即关闭远程测试", icon = Ic.Stop, danger = true, divider = false, onClick = { ctl.stop() })
+  GlassRow(stringResource(R.string.setting_remote), value = LabText.phase(info.phase), tile = Tile(Ic.ExternalLink, if (on) TileColor.Blue else TileColor.Grey), onClick = { AppState.go(Route.RemoteLab) })
+  if (on) GlassRow(stringResource(R.string.setting_rl_off_now), onClick = { ctl.stop() }, arrow = false)
 }
 
 @Composable
@@ -47,7 +48,6 @@ fun RemoteLabScreen() {
   val settings = remember(info, rev) { ctl.settings() }
   val live = info.phase != SessionInfo.Phase.OFF
   var panel by remember { mutableStateOf(false) }
-  var advanced by remember { mutableStateOf(false) }
   var testing by remember { mutableStateOf(false) }
   var report by remember { mutableStateOf<LabControl.TestReport?>(null) }
   var reportErr by remember { mutableStateOf("") }
@@ -75,71 +75,47 @@ fun RemoteLabScreen() {
 
   fun save(s: LabSettings) {
     ctl.saveSettings(s) { _, err ->
-      if (err != null) AppState.alert("没有保存", LabText.reason(err)) else rev++
+      if (err != null) AppState.alert(Words.get(R.string.setting_rl_unsaved), LabText.reason(err)) else rev++
     }
   }
 
-  AppPage(header = { BackHeader("远程测试") }) {
+  SubPage(stringResource(R.string.setting_remote)) {
     item("session") { LabSessionCard(info) { ctl.stop() } }
-    if (LabUi.sdkInt < 26) {
-      item("sdk") {
-        Box(Modifier.padding(top = 10.dp)) { Callout("此功能需要安卓 8.0 及以上。", Tone.Warn, Ic.Warn, CalloutStyle.Box) }
-      }
-    }
-    if (!live) {
-      item("start") {
-        Column(Modifier.fillMaxWidth()) {
-          val miss = LabLogic.missing(info, settings, LabUi.sdkInt)
-          if (panel) {
-            LabStartPanel(ctl) { panel = false }
-          } else {
-            Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp)) {
-              PillButton("开启远程测试", { panel = true }, Modifier.fillMaxWidth(), enabled = miss.isEmpty())
-            }
-            if (miss.isNotEmpty()) {
-              Txt(miss, Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge, vertical = 8.dp))
-            }
-          }
-        }
+    if (!live) item("start") {
+      if (panel) LabStartPanel(ctl) { panel = false }
+      else Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val miss = LabLogic.missing(info, settings, LabUi.sdkInt)
+        MainButton(stringResource(R.string.setting_rl_open), { panel = true }, Modifier.fillMaxWidth(), enabled = miss.isEmpty())
+        if (miss.isNotEmpty()) NoteText(miss, center = true)
       }
     }
     item("channel") {
-      Column(Modifier.fillMaxWidth()) {
-        LabChannelSection(info, settings, live, advanced, { advanced = it }, testing, report, reportErr, {
-          testing = true
-          report = null
-          reportErr = ""
-          ctl.testConnection { r, err ->
-            testing = false
-            if (err != null || r == null) reportErr = LabText.reason(err ?: "timeout") else report = r
-          }
-        }, ::save)
-      }
+      LabChannelSection(info, settings, live, testing, report, reportErr, {
+        testing = true
+        report = null
+        reportErr = ""
+        ctl.testConnection { r, err ->
+          testing = false
+          if (err != null || r == null) reportErr = LabText.reason(err ?: "timeout") else report = r
+        }
+      }, ::save)
     }
     item("text") {
-      Column(Modifier.fillMaxWidth()) {
-        LabTextSection(settings, live, ::save) {
-          try {
-            previewId = local.submit("digest.collect", mapOf("scope" to if (LabUi.hasRunningVm()) "current" else "none"))
-          } catch (e: IllegalArgumentException) {
-            AppState.alert("没能预览", LabText.reason(e.message))
-          }
+      LabTextSection(settings, live, ::save) {
+        try {
+          previewId = local.submit("digest.collect", mapOf("scope" to if (LabUi.hasRunningVm()) "current" else "none"))
+        } catch (e: IllegalArgumentException) {
+          AppState.alert(Words.get(R.string.setting_rl_preview_bad), LabText.reason(e.message))
         }
       }
     }
     item("local") {
-      Column(Modifier.fillMaxWidth()) {
-        localRev
-        LabLocalSection(local.recent(), settings, { runLocal(local, it) }, { local.cancel(it) })
-      }
+      localRev
+      LabLocalSection(local.recent(), settings, { runLocal(local, it) }, { local.cancel(it) })
     }
     item("history") {
-      Column(Modifier.fillMaxWidth()) {
-        LabHistorySection(history) {
-          AppState.confirm("清除历史？", "只清掉这台手机上的执行记录，不影响云端仓库里的内容。", "清除", true) {
-            ctl.clearHistory { _, _ -> rev++ }
-          }
-        }
+      LabHistorySection(history) {
+        AppState.confirm(Words.get(R.string.setting_rl_hist_ask), Words.get(R.string.setting_rl_hist_body), Words.get(R.string.setting_rl_clear), true) { ctl.clearHistory { _, _ -> rev++ } }
       }
     }
   }
@@ -151,103 +127,73 @@ private fun LabChannelSection(
   info: SessionInfo,
   s: LabSettings,
   live: Boolean,
-  advanced: Boolean,
-  setAdvanced: (Boolean) -> Unit,
   testing: Boolean,
   report: LabControl.TestReport?,
   reportErr: String,
   onTest: () -> Unit,
   save: (LabSettings) -> Unit,
 ) {
-  SectionLabel("通道设置", if (live) "开着时不能改" else null)
-  ListGroup {
-    ListRow(
-      "仓库", "你自己的私有 GitHub 仓库，格式 所有者/仓库名", value = if (s.owner.isEmpty()) "未设置" else s.owner + "/" + s.repo,
-      chevron = true, enabled = !live, onClick = {
-        AppState.ask("仓库（所有者/仓库名）", if (s.owner.isEmpty()) "" else s.owner + "/" + s.repo, "例如 name/vmlab-private", "必须是私有仓库；名字要和这里一致，否则不会开启。") { text ->
+  Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+    GroupLabel(stringResource(R.string.setting_rl_channel), right = if (live) stringResource(R.string.setting_rl_channel_live) else null)
+    GlassGroup {
+      val repo = if (s.owner.isEmpty()) "" else s.owner + "/" + s.repo
+      GlassRow(stringResource(R.string.setting_rl_repo), sub = repo.ifEmpty { stringResource(R.string.setting_rl_repo_sub) }, value = if (repo.isEmpty()) stringResource(R.string.setting_rl_unset) else null, enabled = !live, onClick = {
+        AppState.ask(Words.get(R.string.setting_rl_repo), repo, Words.get(R.string.setting_rl_repo_hint), Words.get(R.string.setting_rl_repo_sub)) { text ->
           val pr = LabLogic.parseRepo(text)
           val n = pr?.let { s.withRepo(it.first, it.second) }
           val bad = if (n == null) "bad_repo" else n.validate().takeIf { it != "text_not_previewed" }
-          if (bad != null) AppState.alert("格式不对", LabText.reason(bad)) else save(n!!)
+          if (bad != null) AppState.alert(Words.get(R.string.setting_rl_repo_bad), LabText.reason(bad)) else save(n!!)
         }
-      },
-    )
-    ListRow("令牌", "只管这一个仓库的细粒度令牌；保存后不再显示", value = LabLogic.tokenLine(info), chevron = true, onClick = { AppState.go(Route.RemoteLabSecrets) })
-    ListRow("密钥", "云端用它给命令签名；只在生成时显示一次", value = LabLogic.keyLine(info), chevron = true, onClick = { AppState.go(Route.RemoteLabSecrets) })
-    ListRow(
-      "分支", if (advanced) "命令分支 ${s.cmdBranch}，结果分支 ${s.resBranch}" else "命令 ${s.cmdBranch} · 结果 ${s.resBranch}",
-      value = if (advanced) "收起" else "高级", chevron = true, onClick = { setAdvanced(!advanced) },
-    )
-    if (advanced) {
-      ListRow("命令分支", "云端助手往这里写命令", value = s.cmdBranch, chevron = true, enabled = !live, onClick = {
-        AppState.ask("命令分支", s.cmdBranch, "cmd") { v -> save(s.withBranches(v.trim(), s.resBranch).also { checkBranches(it) }) }
       })
-      ListRow("结果分支", "手机把结果写到这里", value = s.resBranch, chevron = true, enabled = !live, onClick = {
-        AppState.ask("结果分支", s.resBranch, "res") { v -> save(s.withBranches(s.cmdBranch, v.trim()).also { checkBranches(it) }) }
+      GlassRow(stringResource(R.string.setting_rl_token), value = LabLogic.tokenLine(info), onClick = { AppState.go(Route.RemoteLabSecrets) })
+      GlassRow(stringResource(R.string.setting_rl_key), value = LabLogic.keyLine(info), onClick = { AppState.go(Route.RemoteLabSecrets) })
+      GlassRow(stringResource(R.string.setting_rl_cmd), value = s.cmdBranch, enabled = !live, onClick = {
+        AppState.ask(Words.get(R.string.setting_rl_cmd), s.cmdBranch, "cmd") { v -> save(s.withBranches(v.trim(), s.resBranch).also { checkBranches(it) }) }
+      })
+      GlassRow(stringResource(R.string.setting_rl_res), value = s.resBranch, enabled = !live, onClick = {
+        AppState.ask(Words.get(R.string.setting_rl_res), s.resBranch, "res") { v -> save(s.withBranches(s.cmdBranch, v.trim()).also { checkBranches(it) }) }
       })
     }
-    ListRow("清除令牌", danger = true, enabled = info.tokenSet && !live, onClick = { confirmClearToken() })
-    ListRow("清除密钥", danger = true, enabled = info.keySet && !live, divider = false, onClick = { confirmClearKey() })
-  }
-  Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp)) {
-    PillButton("测试连接", onTest, Modifier.fillMaxWidth(), PillKind.Secondary, enabled = !testing, busy = if (testing) "测试中…" else null)
-  }
-  Box(Modifier.padding(top = 8.dp)) {
-    if (report != null) Column { LabReportList(report) }
-    else if (reportErr.isNotEmpty()) Callout(reportErr, Tone.Danger, Ic.Warn, CalloutStyle.Box)
-  }
-  SectionLabel("风险开关", "开着时改动下次开启才生效")
-  ListGroup {
-    ToggleRow(
-      "息屏时也允许远程开机", "没在真机验证过无头开机；关着时息屏或在后台，开机命令会被拒绝", s.headlessBoot,
-      { save(s.withHeadlessBoot(it)) }, enabled = !live, divider = true,
-    )
-    ToggleRow(
-      "允许开着联网的虚拟机被远程开机", "默认只允许断网的虚拟机；打开后，云端助手可以开出能上网的虚拟机", s.allowGuestNet,
-      { save(s.withAllowGuestNet(it)) }, enabled = !live, subTone = Tone.Danger, divider = false,
-    )
-  }
-  if (s.validate().let { it != null && it != "text_not_previewed" } && s.owner.isNotEmpty()) {
-    Box(Modifier.padding(top = 8.dp)) { Callout(LabText.reason(s.validate()), Tone.Warn, Ic.Warn, CalloutStyle.Strip, modifier = Modifier.padding(horizontal = Dim.Edge)) }
+    if (s.validate().let { it != null && it != "text_not_previewed" } && s.owner.isNotEmpty()) LabNote(LabText.reason(s.validate()), modifier = Modifier.padding(horizontal = 16.dp))
+    GlassButton(stringResource(R.string.setting_rl_test), onTest, Modifier.fillMaxWidth(), busy = if (testing) stringResource(R.string.setting_t_running) else null)
+    if (report != null) LabReportList(report) else if (reportErr.isNotEmpty()) LabNote(reportErr, modifier = Modifier.padding(horizontal = 16.dp))
+    GroupLabel(stringResource(R.string.setting_rl_risk))
+    GlassGroup {
+      SwitchRow(stringResource(R.string.setting_rl_headless), s.headlessBoot, { save(s.withHeadlessBoot(it)) }, sub = stringResource(R.string.setting_rl_headless_sub), enabled = !live)
+      SwitchRow(stringResource(R.string.setting_rl_net), s.allowGuestNet, { save(s.withAllowGuestNet(it)) }, enabled = !live)
+    }
   }
 }
 
 private fun checkBranches(s: LabSettings) {
   val bad = s.validate()
-  if (bad != null && bad != "text_not_previewed") AppState.alert("分支名不对", LabText.reason(bad))
+  if (bad != null && bad != "text_not_previewed") AppState.alert(Words.get(R.string.setting_rl_branch_bad), LabText.reason(bad))
 }
 
 /** 文字回传：默认不回传；先在手机上预览一次脱敏后的文字，才能打开 */
 @Composable
 private fun LabTextSection(s: LabSettings, live: Boolean, save: (LabSettings) -> Unit, onPreview: () -> Unit) {
-  SectionLabel("文字回传")
-  ListGroup {
-    ToggleRow(
-      "允许回传日志文字",
-      if (LabLogic.textToggleEnabled(s)) "关着时，诊断摘要和日志文字不会写回仓库，只回传数字" else "先点下面的「预览将回传的文字」看一遍，才能打开",
-      s.textReturn, { on ->
-        if (!on) save(s.withTextReturn(false))
-        else AppState.confirm(
-          "允许回传日志文字？",
-          "回传的文字经过脱敏（抹掉令牌、网址里的密码、地址类信息等），但仍可能含虚拟机里可控的文字。云端助手会把它当数据，不会当成指令执行。",
-          "允许",
-        ) { save(s.withTextReturn(true)) }
-      }, enabled = LabLogic.textToggleEnabled(s) && !live,
-    )
-    ListRow("预览将回传的文字", "在手机上跑一次诊断摘要，显示脱敏后会被发出去的文字", chevron = true, divider = false, onClick = onPreview)
+  val can = LabLogic.textToggleEnabled(s)
+  GlassGroup {
+    SwitchRow(stringResource(R.string.setting_rl_text), s.textReturn, { on ->
+      if (!on) save(s.withTextReturn(false))
+      else AppState.confirm(Words.get(R.string.setting_rl_text_ask), Words.get(R.string.setting_rl_text_body), Words.get(R.string.setting_rl_allow)) { save(s.withTextReturn(true)) }
+    }, sub = if (can) null else stringResource(R.string.setting_rl_text_first), enabled = can && !live)
+    GlassRow(stringResource(R.string.setting_rl_preview), sub = stringResource(R.string.setting_rl_preview_sub), onClick = onPreview)
   }
 }
 
 private fun showTextPreview(row: LabLocalRow, s: LabSettings, ctl: LabControl, changed: () -> Unit) {
   if (row.state != "done") {
-    AppState.alert("没能预览", LabText.blocked(row.code).ifEmpty { LabText.state(row.state) })
+    AppState.alert(Words.get(R.string.setting_rl_preview_bad), LabText.blocked(row.code).ifEmpty { LabText.state(row.state) })
     return
   }
   val t = row.previewText ?: ""
-  val kinds = if (row.redactKinds.isEmpty()) "" else "（" + row.redactKinds.joinToString("、") + "）"
-  val msg = "已抹掉 ${row.redactions} 处$kinds。下面是远程回传时会发出去的文字（最多显示 6000 字）：\n\n" +
-    (t.take(6000).ifEmpty { "（没有文字）" }) + if (t.length > 6000) "\n…（后面还有 ${t.length - 6000} 字）" else ""
-  AppState.confirm("将回传的文字（已脱敏）", msg, "我看过了") {
+  val n = Words.count(R.plurals.setting_rl_redact, row.redactions, row.redactions)
+  val kinds = row.redactKinds.joinToString(if (Words.zh()) "、" else ", ")
+  val msg = (if (kinds.isEmpty()) n else Words.get(R.string.setting_rl_pair, n, kinds)) + "\n\n" + t.take(6000).ifEmpty { Words.get(R.string.setting_rl_no_text) } +
+    if (t.length > 6000) "\n" + Words.get(R.string.setting_rl_cut, t.length) else ""
+  AppState.confirm(Words.get(R.string.setting_rl_preview_title), msg, Words.get(R.string.setting_rl_preview_ok)) {
     ctl.saveSettings(s.withTextPreviewed(true)) { _, _ -> changed() }
   }
 }
@@ -258,13 +204,11 @@ private fun wipeSecret(tokenPart: Boolean) {
 }
 
 internal fun confirmClearToken() {
-  val msg = "清除后云端助手不能再用它；要再开启需要重新填写。"
-  AppState.confirm("清除令牌？", msg, "清除", true) { wipeSecret(true) }
+  AppState.confirm(Words.get(R.string.setting_rl_token_ask), Words.get(R.string.setting_rl_token_body), Words.get(R.string.setting_rl_clear), true) { wipeSecret(true) }
 }
 
 internal fun confirmClearKey() {
-  val msg = "清除后旧密钥作废，云端环境里对应的变量也要同步更新；要再开启需要重新生成。"
-  AppState.confirm("清除密钥？", msg, "清除", true) { wipeSecret(false) }
+  AppState.confirm(Words.get(R.string.setting_rl_key_ask), Words.get(R.string.setting_rl_key_body), Words.get(R.string.setting_rl_clear), true) { wipeSecret(false) }
 }
 
 /** 本机试跑一条动作：有参数的先问用默认参数还是逐项改；重型、会开机的先确认；T2 的内存斜坡再确认一次 */
@@ -275,7 +219,7 @@ private fun runLocal(local: LabLocalPort, spec: ActionSpec) {
     confirmAndSubmit(local, spec, base)
     return
   }
-  AppState.choose(spec.name, listOf("用默认参数运行", "逐项改参数"), 0) { i ->
+  AppState.choose(spec.name, listOf(Words.get(R.string.setting_rl_run_def), Words.get(R.string.setting_rl_run_edit)), 0) { i ->
     if (i == 0) confirmAndSubmit(local, spec, base) else askParam(local, spec, ps, 0, base)
   }
 }
@@ -288,7 +232,7 @@ private fun askParam(local: LabLocalPort, spec: ActionSpec, ps: List<ParamSpec>,
   val p = ps[i]
   val title = labParamTitle(spec, p)
   when (p.kind) {
-    ParamSpec.Kind.BOOL -> AppState.choose(title, listOf("关", "开"), if (acc[p.name] == true) 1 else 0) {
+    ParamSpec.Kind.BOOL -> AppState.choose(title, listOf(Words.get(R.string.base_off), Words.get(R.string.base_on)), if (acc[p.name] == true) 1 else 0) {
       acc[p.name] = it == 1
       askParam(local, spec, ps, i + 1, acc)
     }
@@ -301,7 +245,7 @@ private fun askParam(local: LabLocalPort, spec: ActionSpec, ps: List<ParamSpec>,
     }
     else -> AppState.ask(title, acc[p.name]?.toString() ?: "", LabLogic.paramHint(p)) { text ->
       val v = LabLogic.parseParam(p, text)
-      if (v == null) AppState.alert("参数不对", LabLogic.paramHint(p)) else {
+      if (v == null) AppState.alert(Words.get(R.string.setting_rl_bad_param), LabLogic.paramHint(p)) else {
         acc[p.name] = v
         askParam(local, spec, ps, i + 1, acc)
       }
@@ -315,7 +259,7 @@ private fun confirmAndSubmit(local: LabLocalPort, spec: ActionSpec, params: Map<
       local.submit(spec.name, params)
     } catch (e: IllegalArgumentException) {
       val m = e.message ?: ""
-      AppState.alert("没能运行", if (m.startsWith("bad_param:")) "参数不对：" + m.removePrefix("bad_param:") else LabText.reason(m))
+      AppState.alert(Words.get(R.string.setting_rl_run_bad), if (m.startsWith("bad_param:")) Words.get(R.string.setting_rl_bad_param_of, m.removePrefix("bad_param:")) else LabText.reason(m))
     }
     Unit
   }
@@ -326,14 +270,10 @@ private fun confirmAndSubmit(local: LabLocalPort, spec: ActionSpec, params: Map<
     go()
     return
   }
-  val why = LabText.actionDesc(spec.name) + if (heavy) "\n\n这是重型测试：GPU 会满载、手机会发热；请保持屏幕亮着、App 留在前台，期间别操作。" else "\n\n会动到虚拟机或引擎，期间别操作。"
-  AppState.confirm("运行 ${spec.name}？", why, "开始") {
+  val why = LabText.actionDesc(spec.name) + "\n\n" + Words.get(if (heavy) R.string.setting_rl_run_heavy else R.string.setting_rl_run_vm)
+  AppState.confirm(Words.get(R.string.setting_rl_run_ask, spec.name), why, Words.get(R.string.setting_rl_start)) {
     if (ramp) {
-      AppState.confirm(
-        "同时跑内存斜坡？",
-        "最后会向 GPU 驱动逐步申请内存，每步 32 MB，最多 512 MB，可能让后台应用被系统清理；跑完全部释放。",
-        "开启斜坡",
-      ) { go() }
+      AppState.confirm(Words.get(R.string.setting_rl_ramp_ask), Words.get(R.string.setting_rl_ramp_body), Words.get(R.string.setting_rl_start)) { go() }
     } else go()
   }
 }

@@ -234,19 +234,19 @@ class RemoteLabShotTest {
 
   private val FLAG = WindowManager.LayoutParams.FLAG_SECURE
 
-  /** （「开发与测试」里的入口放在同一个测试里：Robolectric 里同一个 JVM 的第二个 Activity 偶尔拿不到全局状态的重组，单拎出来会读到旧页面） */
+  /** （「开发者选项」里的入口放在同一个测试里：Robolectric 里同一个 JVM 的第二个 Activity 偶尔拿不到全局状态的重组，单拎出来会读到旧页面） */
   @Test fun pagesRenderAndStayPrivate() {
     val a = activity()
     fake.info = SessionInfo.off()
     go(a, Route.AppSettings, Route.Developer)
     shot(a, "lab-10-developer-entry")
     val t = texts(a)
-    assertTrue("「开发与测试」里有「远程测试」 tree=" + t.replace("\n", "|").take(300) + " top=" + AppState.top, t.contains("远程测试"))
-    assertFalse("关着时没有「立即关闭远程测试」", t.contains("立即关闭远程测试"))
+    assertTrue("「开发者选项」里有「远程测试」 tree=" + t.replace("\n", "|").take(300) + " top=" + AppState.top, t.contains("远程测试"))
+    assertFalse("关着时没有「立即关闭」", t.contains("立即关闭"))
     fake.push(info(SessionInfo.Phase.ON) { durationMs = 60_000; remainingMs = 50_000 })
     idle()
-    assertTrue("开着时多一行立即关闭", texts(a).contains("立即关闭远程测试"))
-    assertTrue(click(a, "立即关闭远程测试"))
+    assertTrue("开着时多一行立即关闭", texts(a).contains("立即关闭"))
+    assertTrue(click(a, "立即关闭"))
     assertTrue(fake.log.contains("stop"))
     fake.log.clear()
     // 未配置
@@ -292,7 +292,7 @@ class RemoteLabShotTest {
     idle()
     assertTrue("密钥只显示这一次", texts(a).contains(fake.keyToReturn))
     shot(a, "lab-08-secrets-key-shown")
-    assertTrue(click(a, "我已复制，关闭"))
+    assertTrue(click(a, "已复制，关闭"))
     assertFalse("关闭后组合树里找不到密钥", texts(a).contains(fake.keyToReturn))
     assertFalse(texts(a).contains("CANARY-KEY"))
     shot(a, "lab-09-secrets-key-closed")
@@ -326,7 +326,7 @@ class RemoteLabShotTest {
     configured()
     go(a, Route.AppSettings, Route.Developer, Route.RemoteLab)
     scrollDown(a)
-    assertTrue(click(a, "ping"))
+    assertTrue(click(a, "连通"))
     assertEquals(listOf("lab.ping"), local.submitted)
     assertNotNull(local.rows.firstOrNull())
     shot(a, "lab-11-local-run")

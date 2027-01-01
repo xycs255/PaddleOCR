@@ -720,6 +720,31 @@ final class DirectMap {
 
   // ---- 界面 ----
 
+  /** 正在准备文件（{@link #percent}） */
+  boolean making() {
+    return working;
+  }
+
+  /** 是连着没开起来自动关掉的 */
+  boolean autoOff() {
+    return mode() == 0 && bad.off() != null;
+  }
+
+  /** 这次打开 App 以来有没做成的（原因在引擎日志里） */
+  synchronized boolean gaveUp() {
+    return !failed.isEmpty();
+  }
+
+  /** 上次开机选了它，没用上 */
+  boolean skipped() {
+    return left != null || with != 0 && refused != null;
+  }
+
+  /** 上次开机用到准备好的文件时，直接映射上的占百分之几；不知道是 -1 */
+  int hitLast() {
+    return with == 0 ? -1 : hit();
+  }
+
   /** 设置里的一句：做好了几个、多大、正在做。要读文件，别在界面线程调 */
   String status() {
     long bytes = 0;

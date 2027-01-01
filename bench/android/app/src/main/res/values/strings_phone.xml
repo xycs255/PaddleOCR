@@ -140,8 +140,8 @@
   <!-- 引擎的几句话（对照表在 ui/Said.kt） -->
   <string name="phone_said_other">Not available right now</string>
   <string name="phone_said_wait_boot">Wait for Android to start</string>
-  <string name="phone_said_closing">Virtual phone is shutting down</string>
-  <string name="phone_said_rebooting">Virtual phone is restarting</string>
+  <string name="phone_said_closing">VM is shutting down</string>
+  <string name="phone_said_rebooting">VM is restarting</string>
   <string name="phone_said_testing">A test is running. Try again when it finishes</string>
   <string name="phone_said_root_busy">A root operation is in progress</string>
   <string name="phone_said_running">Already running</string>
@@ -156,11 +156,11 @@
   <string name="phone_said_probe">GPU check in progress</string>
   <string name="phone_said_probe_stuck">GPU check stopped responding. Restart the app</string>
   <string name="phone_said_no_kernel">This APK doesn’t include the kernel</string>
-  <string name="phone_said_off_first">Turn off the virtual phone first</string>
+  <string name="phone_said_off_first">Turn off the VM first</string>
   <string name="phone_said_preparing">Getting ready to start. Try again later</string>
   <string name="phone_said_job">In progress: %1$s</string>
   <string name="phone_said_space">Not enough space. About %1$s needed</string>
-  <string name="phone_said_stopped">Virtual phone stopped</string>
+  <string name="phone_said_stopped">VM stopped</string>
 
   <!-- 正在做的事 -->
   <string name="phone_job_snap">Creating snapshot</string>
@@ -197,8 +197,8 @@
   <string name="phone_why_kernel">Kernel stopped</string>
   <string name="phone_why_check">System self-test failed</string>
   <string name="phone_why_service">A system service didn’t start</string>
-  <string name="phone_why_no_start">Virtual phone didn’t run</string>
-  <string name="phone_why_asked">Stopped by a program in the virtual phone</string>
+  <string name="phone_why_no_start">VM didn’t run</string>
+  <string name="phone_why_asked">Stopped by a program in the VM</string>
   <string name="phone_why_slow">Took too long to start</string>
   <string name="phone_why_crashed">Something crashed before it stopped</string>
   <string name="phone_why_killed">Closed by this phone’s system</string>
@@ -224,26 +224,26 @@
 
   <!-- 传输的步骤、结果 -->
   <string name="phone_tr_copy">Copying</string>
-  <string name="phone_tr_read">Reading from virtual phone</string>
-  <string name="phone_tr_write">Writing to virtual phone</string>
+  <string name="phone_tr_read">Reading from VM</string>
+  <string name="phone_tr_write">Writing to VM</string>
   <string name="phone_tr_save">Saving to this phone</string>
   <string name="phone_tr_look">Checking package</string>
   <string name="phone_tr_obb">Copying app data</string>
-  <string name="phone_tr_in_dl">In virtual phone’s Download folder</string>
-  <string name="phone_tr_in_dl_as">In virtual phone’s Download folder as “%1$s”</string>
+  <string name="phone_tr_in_dl">In VM’s Download folder</string>
+  <string name="phone_tr_in_dl_as">In VM’s Download folder as “%1$s”</string>
   <string name="phone_tr_on_phone">In Download/%1$s on this phone</string>
   <string name="phone_tr_picked">Saved to the chosen location</string>
   <string name="phone_tr_installed">Installed</string>
   <string name="phone_tr_installed_obb">Installed with app data</string>
   <string name="phone_tr_obb_bad">Installed, but app data wasn’t copied</string>
-  <string name="phone_tr_open">Can’t open the virtual phone’s Download folder</string>
+  <string name="phone_tr_open">Can’t open the VM’s Download folder</string>
   <string name="phone_tr_gone">File no longer exists</string>
-  <string name="phone_tr_vm_full">Not enough space in the virtual phone</string>
+  <string name="phone_tr_vm_full">Not enough space in the VM</string>
   <string name="phone_tr_full">Not enough space on this phone</string>
   <string name="phone_tr_ram">Not enough memory on this phone</string>
   <string name="phone_tr_size">File size doesn’t match</string>
-  <string name="phone_tr_denied">No permission in the virtual phone</string>
-  <string name="phone_tr_io">Read/write error in the virtual phone</string>
+  <string name="phone_tr_denied">No permission in the VM</string>
+  <string name="phone_tr_io">Read/write error in the VM</string>
   <string name="phone_tr_rc">Operation failed (code %1$s)</string>
   <string name="phone_tr_unread">Can’t read this file</string>
   <string name="phone_tr_no_save">Can’t save to this location</string>
@@ -257,7 +257,7 @@
   <string name="phone_ap_clash">Conflicts with an installed app</string>
   <string name="phone_ap_lib">A required system component is missing</string>
   <string name="phone_ap_old">App is too old for this Android version</string>
-  <string name="phone_ap_block">Blocked by the virtual phone</string>
+  <string name="phone_ap_block">Blocked by the VM</string>
   <string name="phone_ap_cert">Missing or damaged signature</string>
   <string name="phone_ap_fail">Couldn’t install</string>
 
@@ -279,7 +279,6 @@
   <string name="phone_files_clip">Files &amp; clipboard</string>
   <string name="phone_info">Device info</string>
   <string name="phone_root">Root</string>
-  <string name="phone_adapt">Automatic changes</string>
   <string name="phone_root_on">Active</string>
   <string name="phone_root_bad">Not loaded</string>
   <string name="phone_root_out">Skipped this time</string>
@@ -305,7 +304,7 @@
   <string name="phone_err_running">System error while running</string>
   <string name="phone_mem_hint">App was closed because memory ran low</string>
   <string name="phone_mem_hint_clean">App was closed by this phone’s cleanup</string>
-  <string name="phone_mem_hint_sub">%1$s · Virtual phone memory %2$s of %3$s</string>
+  <string name="phone_mem_hint_sub">%1$s · VM memory %2$s of %3$s</string>
   <string name="phone_mem_to">Change to %1$s</string>
   <string name="phone_mem_to_auto">Change to automatic (%1$s)</string>
   <string name="phone_mem_done">Memory will be %1$s at next start</string>
@@ -423,7 +422,7 @@
   <string name="phone_snap_restore">Restore</string>
   <string name="phone_snap_off_restore">Turn off and restore</string>
   <string name="phone_snap_export">Export</string>
-  <string name="phone_snap_note">Snapshots are deleted along with the virtual phone or the app. Export a backup to keep them</string>
+  <string name="phone_snap_note">Snapshots are deleted along with the VM or the app. Export a backup to keep them</string>
   <string name="phone_snap_need">About %1$s needed, %2$s available on this phone</string>
   <string name="phone_snap_lack">%1$s more space needed. About %2$s required, %3$s available</string>
   <string name="phone_snap_count">Calculating size</string>
@@ -441,7 +440,7 @@
   <string name="phone_snap_fs1">Last session wasn’t turned off properly</string>
   <string name="phone_snap_fs2">The data disk contains errors, and so will this copy</string>
   <string name="phone_snap_taken">Snapshot created</string>
-  <string name="phone_snap_taken_reopen">Snapshot created. The app will reopen and start the virtual phone</string>
+  <string name="phone_snap_taken_reopen">Snapshot created. The app will reopen and start the VM</string>
   <string name="phone_snap_taken_start">Snapshot created. Starting</string>
   <string name="phone_snap_take_bad">Couldn’t create snapshot</string>
   <string name="phone_snap_restore_ask">Restore “%1$s”?</string>
@@ -457,7 +456,7 @@
   <string name="phone_snap_del_ask">Delete “%1$s”?</string>
   <string name="phone_snap_del_sub">This can’t be undone</string>
   <string name="phone_snap_wait_off">Turning off. Try again when it’s done</string>
-  <string name="phone_snap_not_off">The virtual phone didn’t turn off</string>
+  <string name="phone_snap_not_off">The VM didn’t turn off</string>
   <string name="phone_snap_desc_open">Expanded</string>
   <string name="phone_snap_desc_shut">Collapsed</string>
   <string name="phone_bak_title">Export backup</string>
@@ -477,12 +476,12 @@
 
   <!-- 文件与剪贴板、虚拟机文件 -->
   <string name="phone_send">Send files</string>
-  <string name="phone_send_sub">To the virtual phone’s Download folder</string>
+  <string name="phone_send_sub">To the VM’s Download folder</string>
   <string name="phone_fetch">Get files</string>
   <string name="phone_fetch_sub">To this phone’s Download folder</string>
   <string name="phone_install_sub">APK, APKS, XAPK, APKM</string>
   <string name="phone_copies_note">Files are copied. Later changes aren’t synced</string>
-  <string name="phone_live_first">Start the virtual phone first</string>
+  <string name="phone_live_first">Start the VM first</string>
   <string name="phone_tr_of">%1$d of %2$d · %3$s</string>
   <string name="phone_tr_recent">Recent</string>
   <string name="phone_tr_clear">Clear</string>
@@ -512,11 +511,11 @@
   <string name="phone_clip_bad">Clipboard isn’t available</string>
   <string name="phone_clip_retry">Retry</string>
   <string name="phone_clip_last">%1$s · %2$s</string>
-  <string name="phone_clip_to_vm">Sent to virtual phone, %1$s characters</string>
+  <string name="phone_clip_to_vm">Sent to VM, %1$s characters</string>
   <string name="phone_clip_to_phone">Synced to this phone, %1$s characters</string>
   <string name="phone_clip_long">Too long to sync</string>
   <string name="phone_clip_fail">Couldn’t sync</string>
-  <string name="phone_guest_files">Virtual phone files</string>
+  <string name="phone_guest_files">VM files</string>
   <string name="phone_dir_download">Downloads</string>
   <string name="phone_dir_camera">Camera</string>
   <string name="phone_dir_picture">Pictures</string>
@@ -599,7 +598,7 @@
   <string name="phone_busy_apk">Installing %1$s</string>
   <string name="phone_pip_enter">Open mini window</string>
   <string name="phone_pip_sub">View only. Return to full screen to control</string>
-  <string name="phone_pip_keep">Closing the window doesn’t turn off the virtual phone</string>
+  <string name="phone_pip_keep">Closing the window doesn’t turn off the VM</string>
   <string name="phone_pip_split">To control it alongside other apps, use split screen or your phone’s freeform windows</string>
   <string name="phone_pip_none">Not supported on this phone</string>
   <string name="phone_pip_bad">Couldn’t open. Allow picture-in-picture in app settings</string>
@@ -620,14 +619,14 @@
   <string name="phone_hello_limit_sub">Turn off so the system doesn’t close it in the background</string>
   <string name="phone_hello_limit_off">Turned off</string>
   <string name="phone_hello_go">Settings</string>
-  <string name="phone_hello_create">Create virtual phone</string>
+  <string name="phone_hello_create">Create VM</string>
   <string name="phone_hello_backup">Import backup</string>
   <string name="phone_hello_custom">Customize</string>
 
   <!-- 新建 -->
-  <string name="phone_default_name">Virtual phone</string>
-  <string name="phone_default_first">My virtual phone</string>
-  <string name="phone_new_title">New virtual phone</string>
+  <string name="phone_default_name">VM</string>
+  <string name="phone_default_first">My VM</string>
+  <string name="phone_new_title">New VM</string>
   <string name="phone_new_name">Name</string>
   <string name="phone_new_name_limit">Up to 24 characters</string>
   <string name="phone_new_system">System</string>
@@ -658,10 +657,10 @@
   <string name="phone_new_root_gone">Not included in this version</string>
   <string name="phone_new_model">Model</string>
   <string name="phone_new_net">Internet</string>
-  <string name="phone_new_clone">Copy existing virtual phone</string>
+  <string name="phone_new_clone">Copy existing VM</string>
   <string name="phone_new_clone_off">Don’t copy</string>
   <string name="phone_new_clone_sub">Apps, data and settings are copied</string>
-  <string name="phone_new_clone_gone">The virtual phone to copy was deleted</string>
+  <string name="phone_new_clone_gone">The VM to copy was deleted</string>
   <string name="phone_new_clone_on">Turn off “%1$s” before copying</string>
   <string name="phone_new_copy_name">%1$s copy</string>
   <string name="phone_new_sys_gone">The selected system was deleted</string>
@@ -675,8 +674,8 @@
   <!-- 正在创建 -->
   <string name="phone_make_image">Android 14 system</string>
   <string name="phone_make_get">Download system</string>
-  <string name="phone_make_vm">Create virtual phone</string>
-  <string name="phone_make_copy">Copy virtual phone</string>
+  <string name="phone_make_vm">Create VM</string>
+  <string name="phone_make_copy">Copy VM</string>
   <string name="phone_make_boot">First startup</string>
   <string name="phone_make_have">Installed</string>
   <string name="phone_make_no_need">Not needed</string>
@@ -707,10 +706,10 @@
   <string name="phone_make_copy_bad">Couldn’t copy</string>
   <string name="phone_make_bad_why">Check your storage, then try again</string>
   <string name="phone_make_got">System downloaded</string>
-  <string name="phone_make_got_later">System downloaded. It will be installed after the virtual phone is turned off</string>
+  <string name="phone_make_got_later">System downloaded. It will be installed after the VM is turned off</string>
   <string name="phone_make_replace">Create “%1$s” instead?</string>
   <string name="phone_make_replace_sub">“%1$s” hasn’t been created yet and will be replaced</string>
   <string name="phone_make_replace_yes">Replace</string>
-  <string name="phone_make_src_gone">The virtual phone to copy was deleted. Create it again</string>
+  <string name="phone_make_src_gone">The VM to copy was deleted. Create it again</string>
   <string name="phone_make_sys_gone">The selected system was deleted. Create it again</string>
 </resources>

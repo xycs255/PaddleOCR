@@ -188,7 +188,7 @@ internal const val HEAD = "page-head"
 internal fun SubBar(mid: String?, onBack: () -> Unit, actions: (@Composable RowScope.() -> Unit)? = null) {
   Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = Dim.Edge), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     RoundButton(Ic.Back, stringResource(R.string.base_back), onBack)
-    Txt(mid ?: "", Ty.Bar1, modifier = Modifier.weight(1f), maxLines = 1, align = TextAlign.Center)
+    Txt(mid ?: "", Ty.Bar1, modifier = Modifier.weight(1f), maxLines = if (bigText()) 2 else 1, align = TextAlign.Center)
     if (actions == null) Spacer(Modifier.width(44.dp)) else actions()
   }
 }

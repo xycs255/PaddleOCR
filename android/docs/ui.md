@@ -109,7 +109,7 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 ## 6. 验收一页
 
 - 截图测试（照 `PrivacyTest.look*`）：浅色、深色、320 宽加 1.5 倍字、横屏、英文，自己看图，和样稿对着看。
-- 能点的不小于 44（`KitShotTest` 有现成的量法），图标按钮有读屏说明。
+- 能点的不小于 44（`KitShotTest` 有现成的量法），图标按钮有读屏说明。字没截断、没叠在一起、英文界面里没有中文，`SettingPagesTest.check` 有现成的量法。
 - `robolectric.properties` 里默认是 `zh-rCN`。类或方法上写 `@Config(qualifiers = …)` 时前面要带 `+`（`"+w320dp-h640dp"`），不带就把中文冲掉了。英文写 `"+en"`。
 - 截图是软件画的：没有模糊，底栏是实底，中文字体没有粗体。这几样只能在手机上看。
 

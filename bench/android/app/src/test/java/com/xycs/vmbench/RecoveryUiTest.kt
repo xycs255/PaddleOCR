@@ -131,8 +131,8 @@ class RecoveryUiTest {
     val pages = listOf<Array<Route>>(arrayOf(Route.AppSettings), arrayOf(Route.VmSettings(c.id)))
     for (r in pages) {
       val t = page(*r)
-      assertTrue(t, t.contains("“主力机”将以安全模式开机"))
-      assertFalse(t, t.contains("要等下次开机才生效") || t.contains("现在跑的是") || t.contains(" · 下次开机生效"))
+      assertTrue(t, t.contains(if (r[0] == Route.AppSettings) "暂时使用安全模式" else "“主力机”将以安全模式开机"))
+      assertFalse(t, t.contains("要等下次开机才生效") || t.contains("重启后切换为") || t.contains("现在跑的是") || t.contains(" · 下次开机生效"))
     }
     var t = page(Route.Ksu(c.id))
     assertTrue(t, t.contains("本次未加载") && t.contains("自动恢复未加载 KernelSU") && t.contains("按原来的方式再试"))
@@ -143,7 +143,7 @@ class RecoveryUiTest {
     assertTrue(t, t.contains("下次开机加载 KernelSU"))
     assertFalse(t, t.contains("KernelSU 未生效") || t.contains("按原来的方式再试"))
     t = page(Route.AppSettings)
-    assertTrue(t, t.contains("要等下次开机才生效"))
+    assertTrue(t, t.contains("当前为安全模式，重启后切换为快速模式"))
     // 真的没加载上的，和以前一样
     set("doctor", BootDoctor(null))
     t = page(Route.Ksu(c.id))
@@ -179,7 +179,7 @@ class RecoveryUiTest {
     assertFalse(File(c.dir, SelinuxMode.FILE).exists())
     assertFalse(page(Route.Detail(c.id)).contains("SELinux 已改用宽容模式"))
     t = page(Route.DevGroup(DevPart.Boot))
-    assertTrue(t, t.contains("每台虚拟机自己选严格还是宽容"))
+    assertTrue(t, t.contains("在各虚拟机中设置"))
     ctl.pause().stop().destroy()
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
   }

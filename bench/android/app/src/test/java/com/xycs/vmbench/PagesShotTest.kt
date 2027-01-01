@@ -28,12 +28,11 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowDialog
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Duration
 
-/** 设置、工具面板、日志、M0 基准、开发与测试、传输、说明（v147 样稿 FSettings、FTools，其余没有样稿）。图在 app/build/ui-shots/pages-*.png，宽 390，长页面整页画出来 */
+/** 工具面板、传输、悬浮窗（设置那一块在 SettingPagesTest）。图在 app/build/ui-shots/pages-*.png，宽 390，长页面整页画出来 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
@@ -159,37 +158,8 @@ class PagesShotTest {
   }
 
   private fun pages(tag: String) {
-    go("$tag-settings", Route.AppSettings)
-    has("外观", "跟随手机", "主题色", "虚拟手机开着时", "屏幕常亮", "留在后台", "停用子进程限制", "开机好了通知我", "更多", "存储", "搜设置，比如「120Hz」", "运行方式", "快速模式", "安全模式", "开发与测试", "帮助和关于")
-    shot("$tag-settings-screen", 844)
-    tap("更多")
-    assertEquals(Route.MoreSettings, AppState.top)
-    shot("$tag-more")
-    has("声音", "音量键给虚拟手机", "语言和时区跟随手机", "电量跟随手机", MemGive.TITLE, VmEngine.LEAN_TITLE)
-    go("$tag-about", Route.AppSettings, Route.About)
-    has("使用说明", "版本")
-    go("$tag-help", Route.AppSettings, Route.About, Route.Help)
-    has("用「Root」页或没开起来那一页里的「停用模块再开」")
-    assertFalse("「安全模式」是运行方式的名字", text().contains("安全模式"))
-    go("$tag-developer", Route.AppSettings, Route.Developer)
-    for (p in DevPart.entries) go("$tag-dev-${p.name.lowercase()}", Route.AppSettings, Route.Developer, Route.DevGroup(p))
-    go("$tag-lab", Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Lab)
-    go("$tag-bench", Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Bench)
     go("$tag-transfer-off", Route.Detail(c.id), Route.Transfer(c.id))
     has("发送文件", "取回文件", "安装应用", "已关机", "共享剪贴板")
-    run(4)
-    go("$tag-logs-booting", Route.Detail(c.id), Route.Log(c.id))
-    tap("全部")  // 停在哪个标签是记着的，上一遍停在「历史」
-    set("console", java.io.OutputStreamWriter(java.io.ByteArrayOutputStream()))
-    shot("$tag-logs-screen", 844)
-    has("控制台", "logcat -d", "执行命令")
-    set("console", null)
-    tap("开机步骤")
-    shot("$tag-logs-steps")
-    File(c.logs().apply { mkdirs() }, "digest-20261225-093000.txt").writeText("==开机==\n编的摘要\n")
-    tap("历史")
-    shot("$tag-logs-history")
-    go("$tag-logs-file", Route.Detail(c.id), Route.Log(c.id), Route.LogFile(c.id, File(c.logs(), "digest-20261225-093000.txt").path))
     run()
     c.clipSync = true
     TransferLog.of(c.dir).let { l ->
@@ -198,8 +168,6 @@ class PagesShotTest {
     }
     go("$tag-transfer", Route.Detail(c.id), Route.Transfer(c.id))
     go("$tag-floating", Route.Detail(c.id), Route.Floating(c.id))
-    go("$tag-trouble", Route.Detail(c.id), Route.Trouble(c.id))
-    go("$tag-selfcheck", Route.Detail(c.id), Route.SelfCheck(c.id))
     AppState.reset(Route.Detail(c.id))
     tools(tag, false)
   }
@@ -227,94 +195,6 @@ class PagesShotTest {
     assertEquals(Route.GuestFiles(c.id), AppState.top)
   }
 
-  /** 各种测试页的结果、M0 基准有数据、远程测试 */
-  private fun checks(tag: String) {
-    val ver = a.packageManager.getPackageInfo(a.packageName, 0).versionName ?: ""
-    val now = System.currentTimeMillis()
-    c.logs().mkdirs()
-    // M0 基准：编的数字，两种模式各一份
-    for ((slot, k) in listOf("seccomp" to 9.0, "cohost" to 1.4)) {
-      val r = PerfCompare.Rec().apply { at = now; app = ver; mode = slot; cpus = 6 }
-      PerfCompare.ROWS.forEachIndexed { i, x ->
-        r.host[x[0] as String] = x[2] as Double
-        r.vm[x[0] as String] = (x[2] as Double) * (k + i * 0.3)
-      }
-      store.prefs().edit().putString("perf.$slot", r.toText()).apply()
-    }
-    go("$tag-lab-result", Route.Lab)
-    has("M0 基准", "综合倍数", "系统调用", "宿主耗时", "两种模式对比", "测试记录")
-    tap("快速模式")
-    shot("$tag-lab-result2")
-    // 自检
-    SelfCheck.Report(now, ver, listOf(
-      SelfCheck.Item("shell", "命令通道", SelfCheck.OK, "root 身份，安卓 14，来回 0.4 秒"),
-      SelfCheck.Item("sound", "声音", SelfCheck.FAIL, "虚拟机里放了，手机这边没收到（虚拟机的声音服务没用上这张声卡？）"),
-      SelfCheck.Item("net", "网络", SelfCheck.SKIP, "这台没开网络"),
-    )).save(File(c.logs(), SelfCheck.FILE))
-    go("$tag-check-self", Route.Detail(c.id), Route.SelfCheck(c.id))
-    has("没过 1 项")
-    // 同址逐项
-    CohostCheck.Report(now, ver, "6 核 4096 MB").apply {
-      end = CohostCheck.Report.DONE
-      results.forEachIndexed { i, x ->
-        x.state = CohostCheck.OK
-        x.why = "31 项检查都对"
-        if (CohostCheck.STEPS[i].col != null) x.ns["getpid"] = 95.0 * (i + 1)
-      }
-      get("accelTmpl").run {
-        state = CohostCheck.FAIL
-        why = "同址进程的宿主进程死了（borrower）"
-        lines = mutableListOf("Kernel panic - not syncing: cohost: borrower host pid 24011 is gone under a live task")
-      }
-    }.save(File(c.logs(), CohostCheck.FILE))
-    go("$tag-check-cohost", Route.Developer, Route.CohostCheck(c.id))
-    // 内核能力
-    KernelCheck.Report(now, ver, "安全模式，6 核 4096 MB").let {
-      it.end = KernelCheck.Report.ENDED
-      VmEngine.kernelCheckLog(c).writeText(it.headLine() + "\nKC begin api=0 rows=2\nKC run sys.memfd_ashmem_size\n" +
-        "KC miss fatal sys.memfd_ashmem_size api=36-99 ASHMEM_GET_SIZE errno=25 | libcutils 认不出 memfd，system_server 起不来\n" +
-        "KC run sched.uclamp\nKC miss part sched.uclamp api=31-99 sched_setattr uclamp errno=95 | 按任务调频提示\n" +
-        "KC done api=0 ok=0 fatal=1 part=1 skip=0 stuck=0 ms=1\nvinit: kcheck exit 0\n" + it.tailLine() + "\n")
-    }
-    go("$tag-check-kernel", Route.Developer, Route.KernelCheck(c.id))
-    // 磁盘加密测速
-    DiskCheck.Report(now, ver, "安全模式，6 核 1024 MB").let {
-      it.end = KernelCheck.Report.ENDED
-      VmEngine.diskCheckLog(c).writeText(it.headLine() + "\n" + DiskCheckTest.rows(12, 0.95, 1.16, 0.02) + DiskCheckTest.GOOD + DiskCheckTest.DONE +
-        "DISK-FILE plain ok\nDISK-FILE merged ok\nDISK-FILE enc ok\n" + it.tailLine() + "\n")
-    }
-    go("$tag-check-disk", Route.Developer, Route.DiskCheck(c.id))
-    go("$tag-check-gpu", Route.Developer, Route.GpuCheck(c.id))
-    // 远程测试
-    val fake = FakeLabControl()
-    val local = FakeLocal()
-    LabUi.install({ fake }, { local })
-    fake.settings = com.xycs.vmbench.labapp.LabSettings.defaults().withRepo("someone", "vmlab-private")
-    fun info(ph: com.xycs.vmbench.labapp.SessionInfo.Phase) = com.xycs.vmbench.labapp.SessionInfo.Builder().apply {
-      phase = ph; tokenSet = true; keySet = true; tokenLast4 = "ab12"; kid = "k1"; notificationsOk = true; engineLinked = true
-      durationMs = 1_800_000; remainingMs = 1_680_000; handled = 6; currentAction = "bench.m0"
-    }.build()
-    try {
-      fake.info = info(com.xycs.vmbench.labapp.SessionInfo.Phase.OFF)
-      local.submit("lab.ping", emptyMap())
-      go("$tag-remote", Route.Developer, Route.RemoteLab)
-      tap("开启远程测试")
-      shot("$tag-remote-panel")
-      fake.push(info(com.xycs.vmbench.labapp.SessionInfo.Phase.ON))
-      shot("$tag-remote-on")
-      AppState.reset(Route.Developer)
-      idle()
-      fake.info = info(com.xycs.vmbench.labapp.SessionInfo.Phase.OFF)
-      go("$tag-remote-secrets", Route.Developer, Route.RemoteLab, Route.RemoteLabSecrets)
-    } finally {
-      LabUi.install(null, null)
-      com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn = false
-    }
-  }
-
-  @Test fun lightChecks() = checks("light")
-  @Test @Config(qualifiers = "+night") fun darkChecks() = checks("dark")
-  @Test @Config(fontScale = 1.5f) fun bigChecks() = checks("big")
   @Test fun light() = pages("light")
   @Test @Config(qualifiers = "+night") fun dark() = pages("dark")
   @Test @Config(fontScale = 1.5f) fun big() = pages("big")

@@ -161,6 +161,12 @@ object Ic {
   val Pause = icon(heavy("M9 6v12M15 6v12", 2.6f))
   /** 外观（浅色 / 深色） */
   val Appearance = icon(circle(12f, 12f, 8.5f), solid("M12 3.5a8.5 8.5 0 0 1 0 17z"))
+  /** 后台运行：两张叠着的卡 */
+  val Cards = icon(rect(7.5f, 7.5f, 13f, 13f, 3.5f), "M16.500 3.500h-10a3 3 0 0 0-3 3v10")
+  val Battery = icon(rect(3f, 8f, 16f, 9f, 2.5f), "M21.500 11.500v2M6.500 11v3M10 11v3")
+  val Leaf = icon("M5 19c0-9 5-14 14.500-14C19.500 14 15 19 8 18M5 19l7-7")
+  /** 停用（服务、组件）；停止运行是 Stop */
+  val CircleX = icon(circle(12f, 12f, 8.5f), "M9 9l6 6M15 9l-6 6")
   /** 网络 */
   val Wifi = icon("M3 9.5a13 13 0 0 1 18 0M6.3 13a8.2 8.2 0 0 1 11.4 0M9.5 16.3a3.6 3.6 0 0 1 5 0M12 19.5h.01")
 }

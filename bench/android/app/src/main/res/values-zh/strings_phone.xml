@@ -279,7 +279,6 @@
   <string name="phone_files_clip">文件与剪贴板</string>
   <string name="phone_info">设备信息</string>
   <string name="phone_root">Root</string>
-  <string name="phone_adapt">自动调整</string>
   <string name="phone_root_on">已生效</string>
   <string name="phone_root_bad">未加载</string>
   <string name="phone_root_out">本次未加载</string>

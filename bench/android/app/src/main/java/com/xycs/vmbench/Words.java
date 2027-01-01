@@ -26,12 +26,16 @@ public final class Words {
   private static Context wrapped;
   private static String wrappedTag;
   private static Configuration wrappedOn;
+  /** {@link #both} 用的中文、英文 */
+  private static Resources[] pair;
 
   private Words() {}
 
   /** VmStore 建的时候调；进程里只有一个 App，重复调没关系 */
   static void init(Context c) {
-    app = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+    Context a = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+    if (a != app) pair = null;
+    app = a;
   }
 
   /** 现在的语言的一段文字；没有占位符时不要传 args */
@@ -44,6 +48,24 @@ public final class Words {
   public static String count(int id, int n, Object... args) {
     Resources r = res();
     return r == null ? "" : r.getQuantityString(id, n, args);
+  }
+
+  /** 中文和英文两种写法都要：搜索用，界面是哪种语言都搜得到 */
+  public static String[] both(int id) {
+    Context c = app;
+    if (c == null) return new String[] {"", ""};
+    synchronized (Words.class) {
+      if (pair == null) {
+        pair = new Resources[2];
+        String[] tags = {ZH, EN};
+        for (int i = 0; i < 2; i++) {
+          Configuration k = new Configuration(c.getResources().getConfiguration());
+          k.setLocales(LocaleList.forLanguageTags(tags[i]));
+          pair[i] = c.createConfigurationContext(k).getResources();
+        }
+      }
+      return new String[] {pair[0].getString(id), pair[1].getString(id)};
+    }
   }
 
   private static Resources res() {

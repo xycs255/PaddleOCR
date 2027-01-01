@@ -23,7 +23,7 @@ import java.io.File
 import java.time.Duration
 
 /**
- * 开关点了当场要变。真出过的毛病：开发与测试（那时叫开发者选项）里点了没反应，退出去再进来才显示开着——设置当场就存好了，只是那一行没有重画
+ * 开关点了当场要变。真出过的毛病：开发者选项里点了没反应，退出去再进来才显示开着——设置当场就存好了，只是那一行没有重画
  * （参数没变的组件会被 Compose 跳过）。这里把每一页的开关挨个点两下，看的是界面上的状态，不是存下来的值。
  * 不能在中间调 AppState.refresh()，那样什么都会重画，查不出来。
  */
@@ -74,6 +74,9 @@ class SwitchRedrawTest {
     nodes().filter { it.config.getOrNull(SemanticsProperties.StateDescription) == "已收起" && it.config.contains(SemanticsActions.OnClick) }.forEach(::click0)
   }
 
+  private fun more(s: DevSub) = listOf(Route.AppSettings, Route.Developer, Route.DevMore(s))
+  private val DIRECT = "系统文件直接映射"
+  private val names = listOf("关闭", "仅数据", "数据和程序")
   private fun dev(p: DevPart) = listOf(Route.AppSettings, Route.Developer, Route.DevGroup(p))
 
   private fun nodes(): List<SemanticsNode> {
@@ -128,7 +131,7 @@ class SwitchRedrawTest {
     val bad = ArrayList<String>()
     val pages = listOf(
       listOf<Route>(Route.AppSettings), listOf(Route.AppSettings, Route.MoreSettings),
-      dev(DevPart.Boot), dev(DevPart.Accel), dev(DevPart.Memory), dev(DevPart.Graphics), dev(DevPart.Test),
+      dev(DevPart.Boot), dev(DevPart.Accel), dev(DevPart.Memory), dev(DevPart.Graphics), dev(DevPart.Test), more(DevSub.Cache), more(DevSub.Buffers), more(DevSub.Maker), more(DevSub.Record),
       listOf(Route.Detail(c.id), Route.VmSettings(c.id)),
       listOf(Route.Detail(c.id), Route.Privacy(c.id)), listOf(Route.Detail(c.id), Route.Transfer(c.id)),
       listOf(Route.Detail(c.id), Route.DeviceInfo(c.id)), listOf(Route.NewSystem),
@@ -141,9 +144,9 @@ class SwitchRedrawTest {
       bad += b
     }
     // 表里有几个（现在该显示的），页面上就有几个
-    for (p in DevPart.entries) {
-      val want = DEV.filter { it.part == p }.flatMap { it.rows }.filterIsInstance<DevToggle>().count { it.key != MemFlow.CACHE_PREF && it.key != MemFlow.TRIM_PREF }
-      assertEquals("「${p.title}」的开关", want, count[Route.DevGroup(p)])
+    for ((r, l) in DEV.filter { it.part != null }.groupBy { it.route }) {
+      val want = l.flatMap { it.rows }.filterIsInstance<DevToggle>().count { it.key != MemFlow.CACHE_PREF && it.key != MemFlow.TRIM_PREF }
+      assertEquals("$r 的开关", want, count[r])
     }
     assertTrue("这台的设置的开关没找全", count[Route.VmSettings(c.id)]!! >= 5)
     assertEquals("点了没有当场变：\n" + bad.joinToString("\n"), 0, bad.size)
@@ -153,11 +156,11 @@ class SwitchRedrawTest {
   @Test fun everyValueShowsAtOnce() {
     val bad = ArrayList<String>()
     fun row(title: String) = nodes().last { it.config.contains(SemanticsActions.OnClick) && name(it) == title }
-    for (p in DevPart.entries) {
-      show(*dev(p).toTypedArray())
-      for ((s, e) in DEV.filter { it.part == p }.flatMap { s -> s.rows.map { s to it } }) {
+    for ((r, l) in DEV.filter { it.part != null }.groupBy { it.route }) {
+      show(Route.AppSettings, Route.Developer, r)
+      for (e in l.flatMap { it.rows }) {
         if (e !is DevPick && (e !is DevText || e === BOOT_ARGS)) continue
-        val t = s.name(e)
+        val t = e.title
         click0(row(t))
         val d = AppState.dialog!!
         AppState.dialog = null
@@ -180,7 +183,7 @@ class SwitchRedrawTest {
   /** 「系统文件直接映射」：选了马上变，说明里现在怎样也跟着变；关掉、再打开都一样，不用退出去再进来 */
   @Test fun theMappedFilesRowMovesAtOnce() {
     show(*dev(DevPart.Memory).toTypedArray())
-    fun row() = nodes().last { it.config.contains(SemanticsActions.OnClick) && name(it) == RunMode.DIRECT_TITLE }
+    fun row() = nodes().last { it.config.contains(SemanticsActions.OnClick) && name(it) == DIRECT }
     fun wait(want: String) {
       for (i in 0 until 200) {
         if (words(row()).any { want in it }) return
@@ -189,32 +192,32 @@ class SwitchRedrawTest {
       }
       throw AssertionError("该说「$want」，还是 ${words(row())}")
     }
-    assertTrue(words(row()).toString(), words(row()).any { it == "关" } && words(row()).any { "1.5 GB" in it && "快速模式" in it })
+    assertTrue(words(row()).toString(), words(row()).any { it == "关闭" } && words(row()).any { "1.5 GB" in it && "快速模式" in it })
     for (i in listOf(1, 2, 0, 1, 0)) {
       click0(row())
       val d = AppState.dialog!!
       AppState.dialog = null
-      assertEquals(RunMode.DIRECT_NAME.toList(), d.items)
+      assertEquals(names, d.items)
       d.onPick(i)
       idle(); lay()
-      assertTrue("点了「${RunMode.DIRECT_NAME[i]}」，还是 ${words(row())}", words(row()).any { it == RunMode.DIRECT_NAME[i] })
+      assertTrue("点了「${names[i]}」，还是 ${words(row())}", words(row()).any { it == names[i] })
       assertEquals(i, engine.direct.mode())
-      if (i > 0) wait("没做成：")  // 这里的系统镜像是空文件：为什么没做要写出来
+      if (i > 0) wait("文件准备失败")  // 这里的系统镜像是空文件：没做成要写出来
     }
   }
 
-  /** 关着、以前准备好的还留着：点「删掉」，那一行和说明里的话当场就没了 */
+  /** 关着、以前准备好的还留着：点「删除已准备的文件」，那一行和说明里的话当场就没了 */
   @Test fun deletingTheMappedFilesShowsAtOnce() {
     val f = File(store.image.dir, "direct.bin").apply { writeBytes(ByteArray(3 shl 20)) }
     show(*dev(DevPart.Memory).toTypedArray())
-    fun row() = nodes().lastOrNull { it.config.contains(SemanticsActions.OnClick) && name(it) == "删掉「${RunMode.DIRECT_TITLE}」准备好的文件" }
+    fun row() = nodes().lastOrNull { it.config.contains(SemanticsActions.OnClick) && name(it) == "删除已准备的文件" }
     fun wait(there: Boolean) {
       for (i in 0 until 200) {
         if ((row() != null) == there) return
         Thread.sleep(10)
         idle(); lay()
       }
-      throw AssertionError(if (there) "没有「删掉」那一行" else "删掉了，那一行还在：${words(row()!!)}")
+      throw AssertionError(if (there) "没有「删除」那一行" else "删掉了，那一行还在：${words(row()!!)}")
     }
     wait(true)
     click0(row()!!)
