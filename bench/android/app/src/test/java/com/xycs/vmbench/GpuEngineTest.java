@@ -691,7 +691,7 @@ public class GpuEngineTest {
     BootLoader.cpioEntry(o, "gpu/adreno", 040755, new byte[0]);
     BootLoader.cpioEntry(o, "gpu/adreno/hal.so", 0100644, "OUR-SHIM".getBytes(StandardCharsets.UTF_8));
     BootLoader.cpioEntry(o, "TRAILER!!!", 0, new byte[0]);
-    BootLoader.shimsForTest = o.toByteArray();
+    BootLoader.shimsForTest = o::toByteArray;
     e.setGpuMode(c, GpuPass.ADRENO);
     return d;
   }
@@ -832,6 +832,25 @@ public class GpuEngineTest {
     assertFalse(rd.exists());
     assertNotNull(e.gpuAdrenoFailure(c));
     assertNull(e.gpuFailure(c));
+  }
+
+  /** 看着能用、带进去的时候出了错（读不出来、手机存不下）：照样开得了机，这次用 Turnip，不留厂商的字节 */
+  @Test public void cannotBeCarriedIn() throws Exception {
+    adrenoPhone();
+    java.util.concurrent.Callable<byte[]> good = BootLoader.shimsForTest;
+    int[] n = {0};
+    BootLoader.shimsForTest = () -> {
+      if (n[0]++ == 0) return good.call();
+      throw new java.io.IOException("No space left on device");
+    };
+    kernels("exit 1", UP, "exit 1");
+    boot();
+    assertEquals(1, boots().length);
+    assertEquals("turnip", how(0));
+    assertFalse(boots()[0], boots()[0].contains("kgslpt_profile"));
+    assertTrue(log(), log().contains("驱动用 Turnip（选了手机自带的，但手机的驱动带不进虚拟机：No space left on device）"));
+    assertNull("不是驱动的错，下次还试", e.gpuAdrenoFailure(c));
+    nothingLeft();
   }
 
   /** 手机上没有能用的：开机前就知道，直接用 Turnip，不记成没成 */

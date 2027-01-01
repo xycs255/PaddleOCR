@@ -1228,8 +1228,9 @@ static void gpu_angle(void) {
 // ---- 手机自带的高通驱动（docs/gpu-adreno.md） ----
 // 它有一串依赖的库，客户机的链接器只许从 /vendor/lib64 下面加载，那里又不能凭空多出目录（镜像只读，不给整个 lib64 搭一层）：
 // 挑一个现成的、小的子目录，照原样抄一份再加上我们的，盖回去。包装驱动（gpu/adreno/hal.c 的 DIRS）按同样的次序去找。
+// soundfx 在前：音效是按名字一个个加载的。mediacas 放最后：条件接收服务会把那里每个 .so 都加载一遍来找插件，就把显卡驱动也带进去了（拆过安卓 14 镜像里的程序）。
 // 单独挂一层 tmpfs：initramfs 里的文件没法分别记标签（sel.h）；/debug_ramdisk 不许执行，只借它放一下挂载点。抄完一个删一个，不占两份内存
-static const char *const ADRENO_DIRS[] = {"/vendor/lib64/mediacas", "/vendor/lib64/mediadrm", "/vendor/lib64/soundfx"};
+static const char *const ADRENO_DIRS[] = {"/vendor/lib64/soundfx", "/vendor/lib64/mediadrm", "/vendor/lib64/mediacas"};
 static const char *adreno_dir;       // 盖在哪个上
 static char adreno_so[24][80];       // 我们放进去的文件名：严格模式要给它们记标签
 static int adreno_n;

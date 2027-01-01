@@ -10,6 +10,9 @@
 #define API __attribute__((visibility("default")))
 #ifdef SHELL
 API int SHELL;
+#elif defined(WINDOW) /* libnativewindow.so：说缓冲是什么格式 */
+API void AHardwareBuffer_describe(const void *b, uint32_t *o) { o[0] = 1440, o[1] = 3168, o[3] = *(const uint32_t *)b; }
+API const void *AHardwareBuffer_getNativeHandle(const void *b) { return b; }
 #else
 static int is(const char *n) { const char *e = getenv("AD_FAKE"); return e && !strcmp(e, n); }
 
@@ -107,6 +110,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL image(VkDevice d, const VkImageCreateInfo 
 	*o = (VkImage)1;
 	return VK_SUCCESS;
 }
+static VKAPI_ATTR VkResult VKAPI_CALL ahb(VkDevice d, const void *b, void *o) { (void)d, (void)b, (void)o; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *o) { (void)d, (void)i, (void)a; *o = (VkDeviceMemory)1; return is("import") ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL usage(VkDevice d, VkFormat f, VkImageUsageFlags u, int *o) { (void)d, (void)f, (void)u; *o = 0x10000b00; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL usage4(VkDevice d, const void *i, uint64_t *o) { (void)d, (void)i; *o = 0x0001000010000b00ull; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL release(VkQueue q, uint32_t n, const VkSemaphore *s, VkImage i, int *fd) { (void)q, (void)n, (void)s, (void)i; *fd = -1; return VK_SUCCESS; }
@@ -118,7 +123,7 @@ static const struct { const char *n; PFN_vkVoidFunction f; } fn[] = {
 	F(CreateInstance, create), F(EnumerateInstanceExtensionProperties, exts), F(DestroyInstance, destroy), F(EnumeratePhysicalDevices, phys),
 	F(GetPhysicalDeviceProperties, props), F(GetPhysicalDeviceProperties2KHR, props2), F(GetPhysicalDeviceFeatures2, feats2), F(EnumerateDeviceExtensionProperties, dexts),
 	F(CreateDevice, mkdev), F(DestroyDevice, rmdev), F(GetDeviceProcAddr, gdpa), F(CreateImage, image), F(GetSwapchainGrallocUsageANDROID, usage),
-	F(GetSwapchainGrallocUsage4ANDROID, usage4), F(QueueSignalReleaseImageANDROID, release), F(QueueSubmit, submit),
+	F(GetSwapchainGrallocUsage4ANDROID, usage4), F(QueueSignalReleaseImageANDROID, release), F(QueueSubmit, submit), F(GetAndroidHardwareBufferPropertiesANDROID, ahb), F(AllocateMemory, alloc),
 };
 static PFN_vkVoidFunction find(const char *n)
 {

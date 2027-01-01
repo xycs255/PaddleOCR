@@ -152,8 +152,8 @@ int main(int argc, char **argv) {
     CHECK(slurp(post ? NEWROOT "/postinstall/labels" : NEWROOT "/oem/labels", list + 1, sizeof list - 1) > 0, "没有单子");
     CHECK(has("vendor_configs_file", "/vendor/etc/fstab.ranchu"), "%s", list);
     if (!old) CHECK(has("same_process_hal_file", "/vendor/lib64/hw/vulkan.ranchu.so"), "驱动");
-    if (adreno) CHECK(has("vendor_file", "/vendor/lib64/mediacas") && has("same_process_hal_file", "/vendor/lib64/mediacas/vulkan.adreno.so") && has("same_process_hal_file", "/vendor/lib64/mediacas/libvulkan_vm.so") &&
-                      strstr(list, "s0 /vendor/lib64/mediacas\n") < strstr(list, " /vendor/lib64/mediacas/vulkan.adreno.so\n"), "手机的驱动那个目录：%s", list);
+    if (adreno) CHECK(has("vendor_file", "/vendor/lib64/soundfx") && has("same_process_hal_file", "/vendor/lib64/soundfx/vulkan.adreno.so") && has("same_process_hal_file", "/vendor/lib64/soundfx/libvulkan_vm.so") &&
+                      strstr(list, "s0 /vendor/lib64/soundfx\n") < strstr(list, " /vendor/lib64/soundfx/vulkan.adreno.so\n"), "手机的驱动那个目录：%s", list);
     if (qp) CHECK(has("system_lib_file", "/system/lib64/libcompiler_rt.so") && !strstr(list, "/libqti_performance.so"), "性能库替身的标签");   // 挪过去的那个还在它自己的分区里，标签没变
     if (exists(VIB_RC)) CHECK(has("hal_vibrator_default_exec", VIB_HAL) && has("vendor_configs_file", VIB_RC), "振动服务的标签");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");

@@ -7,7 +7,7 @@
 //   vmadreno: <进程> ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830     只有 surfaceflinger 写
 //   vmadreno: <进程> ok=cxx,gsl,… fail=<步骤> r=<VkResult> why=…            这个进程改用 Turnip 了
 //   vmadreno: <进程> buf 1440x3168 fmt=1 stride=1472                        surfaceflinger 的第一块缓冲
-//   vmadreno: <进程> firstframe                                             surfaceflinger 交出了第一帧
+//   vmadreno: <进程> firstframe                                             surfaceflinger 拿到缓冲以后第一次提交成功
 //   vmadreno: <进程> lost at=QueueSubmit                                    device lost，每个进程一次
 #include <android/log.h>
 #include <dlfcn.h>
@@ -34,9 +34,12 @@
 #endif
 /* vinit 把库放进其中一个（vinit.c 的 ADRENO_DIRS，同样的次序） */
 #ifndef DIRS
-#define DIRS "/vendor/lib64/mediacas", "/vendor/lib64/mediadrm", "/vendor/lib64/soundfx"
+#define DIRS "/vendor/lib64/soundfx", "/vendor/lib64/mediadrm", "/vendor/lib64/mediacas"
 #endif
 #define TURNIP_SO "libvulkan_vm.so"
+#ifndef WINDOW_SO
+#define WINDOW_SO "libnativewindow.so"
+#endif
 #define API_MAX VK_API_VERSION_1_1 /* ANGLE 和 hwui 要的是 1.1；往上就要时间线信号量，kgslpt 还不放行 */
 
 /* ---- 安卓的 hardware.h、hwvulkan.h、vk_android_native_buffer.h 里用到的几样 ---- */
@@ -306,13 +309,72 @@ static VkResult back(VkResult r)
 	return r;
 }
 
+/* 第一块缓冲、第一帧。图形服务那边没有交换链：ANGLE 把每块缓冲当 AHardwareBuffer 导入再提交，所以两条路都要看 */
+static atomic_bool have_buf;
+
+/* r = 驱动的回答，e = mapper.qti.so 的。已经有能用的了、或者只是格式不认（-7），就是「ahb」：只写进摘要，不算它不行 */
+static void buffer(uint32_t w, uint32_t h, int fmt, VkResult r, int e, uint32_t stride)
+{
+	static atomic_flag said_odd = ATOMIC_FLAG_INIT, said_bad = ATOMIC_FLAG_INIT;
+	const bool odd = atomic_load(&have_buf) || e == -7;
+
+	if (!r && !e) {
+		if (is_sf && !atomic_exchange(&have_buf, true))
+			say("buf %ux%u fmt=%d stride=%u", w, h, fmt, stride);
+	} else if (!atomic_flag_test_and_set(odd ? &said_odd : &said_bad)) {
+		say("%s %ux%u r=%d mapper=%d fmt=%d", odd ? "ahb" : "image", w, h, r, e, fmt);
+	}
+}
+
+static void frame(void)
+{
+	static atomic_flag said = ATOMIC_FLAG_INIT;
+
+	if (atomic_load(&have_buf) && !atomic_flag_test_and_set(&said))
+		say("firstframe");
+}
+
+struct ahb { uint32_t width, height, layers, format; uint64_t usage; uint32_t stride, r0; uint64_t r1; }; /* AHardwareBuffer_Desc */
+static void (*ahb_describe)(const struct AHardwareBuffer *, struct ahb *);
+static const void *(*ahb_handle)(const struct AHardwareBuffer *);
+
+/* 不能用 RTLD_DEFAULT 找：链接器只看带 RTLD_GLOBAL 的和我们自己依赖的，两样里都没有它们。驱动本来就要这个库，已经在了 */
+static void ahb_find(void)
+{
+	void *nw = dlopen(WINDOW_SO, RTLD_NOW | RTLD_LOCAL);
+
+	if (!nw)
+		return;
+	ahb_describe = (void (*)(const struct AHardwareBuffer *, struct ahb *))dlsym(nw, "AHardwareBuffer_describe");
+	ahb_handle = (const void *(*)(const struct AHardwareBuffer *))dlsym(nw, "AHardwareBuffer_getNativeHandle");
+}
+
+static struct ahb ahb_desc(const struct AHardwareBuffer *b)
+{
+	static pthread_once_t found = PTHREAD_ONCE_INIT;
+	struct ahb d = { .format = 0 };
+
+	pthread_once(&found, ahb_find);
+	if (ahb_describe)
+		ahb_describe(b, &d);
+	return d;
+}
+
+static void ahb_said(const struct AHardwareBuffer *b, const struct ahb *d, VkResult r)
+{
+	const void *h = ahb_handle ? ahb_handle(b) : NULL;
+	struct vmshim_buf v = { .stride = d->stride };
+	int e = h ? shim_info(h, &v) : 0;
+
+	buffer(d->width, d->height, (int)d->format, r, e, v.stride);
+}
+
 /*
  * 交换链的图片。分配时说的行宽是图片的宽（1440），宿主那块真正的是 1472：驱动拿到的要是真的。
  * 那一节里有运行时才有的句柄，所以一定在可写的内存里，又只有调用的人自己用：改一下，用完改回去。
  */
 HOOK(VkResult, CreateImage)(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *al, VkImage *out)
 {
-	static atomic_flag said = ATOMIC_FLAG_INIT, said_bad = ATOMIC_FLAG_INIT;
 	struct native_buffer *b = NULL;
 	struct vmshim_buf v;
 	int was = 0, e = 0;
@@ -329,32 +391,37 @@ HOOK(VkResult, CreateImage)(VkDevice d, const VkImageCreateInfo *ci, const VkAll
 		b->stride = (int)v.stride;
 	r = REAL(CreateImage)(d, ci, al, out);
 	b->stride = was;
-	if (is_sf && !e && !r && !atomic_flag_test_and_set(&said))
-		say("buf %ux%u fmt=%d stride=%u", ci->extent.width, ci->extent.height, v.format, v.stride);
-	if ((e || r) && !atomic_flag_test_and_set(&said_bad))
-		say("image %ux%u r=%d mapper=%d fmt=%d", ci->extent.width, ci->extent.height, r, e, b->format);
+	buffer(ci->extent.width, ci->extent.height, b->format, r, e, e ? 0 : v.stride);
 	return back(r);
 }
 
-HOOK(VkResult, AllocateMemory)(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *al, VkDeviceMemory *o) { return back(REAL(AllocateMemory)(d, i, al, o)); }
+HOOK(VkResult, AllocateMemory)(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *al, VkDeviceMemory *o)
+{
+	VkResult r = back(REAL(AllocateMemory)(d, i, al, o));
+
+	for (const VkBaseInStructure *s = i->pNext; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID && (r || (is_sf && !atomic_load(&have_buf)))) {
+			const struct AHardwareBuffer *b = ((const VkImportAndroidHardwareBufferInfoANDROID *)s)->buffer;
+			const struct ahb desc = ahb_desc(b);
+
+			ahb_said(b, &desc, r);
+		}
+	return r;
+}
 HOOK(VkResult, BindImageMemory)(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o) { return back(REAL(BindImageMemory)(d, i, m, o)); }
 HOOK(VkResult, BindImageMemory2)(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *i) { return back(REAL(BindImageMemory2)(d, n, i)); }
 HOOK(VkResult, GetMemoryAndroidHardwareBufferANDROID)(VkDevice d, const VkMemoryGetAndroidHardwareBufferInfoANDROID *i, struct AHardwareBuffer **o) { return back(REAL(GetMemoryAndroidHardwareBufferANDROID)(d, i, o)); }
 
 HOOK(VkResult, GetAndroidHardwareBufferPropertiesANDROID)(VkDevice d, const struct AHardwareBuffer *b, VkAndroidHardwareBufferPropertiesANDROID *o)
 {
-	static atomic_flag said = ATOMIC_FLAG_INIT;
-	struct { uint32_t width, height, layers, format; uint64_t usage; uint32_t stride, r0; uint64_t r1; } desc = { .format = 0 };
-	void (*describe)(const struct AHardwareBuffer *, void *) = (void (*)(const struct AHardwareBuffer *, void *))dlsym(RTLD_DEFAULT, "AHardwareBuffer_describe");
+	const struct ahb desc = ahb_desc(b);
 	VkResult r;
 
-	if (describe)
-		describe(b, &desc);
 	if (desc.format == 0x21) /* BLOB */
 		return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 	r = back(REAL(GetAndroidHardwareBufferPropertiesANDROID)(d, b, o));
-	if (r && !atomic_flag_test_and_set(&said))
-		say("ahb %ux%u r=%d fmt=%u", desc.width, desc.height, r, desc.format);
+	if (r)
+		ahb_said(b, &desc, r);
 	return r;
 }
 
@@ -400,15 +467,28 @@ static VkResult watch(const char *at, VkResult r)
 HOOK(VkResult, AcquireImageANDROID)(VkDevice d, VkImage i, int fd, VkSemaphore s, VkFence f) { return watch("AcquireImage", REAL(AcquireImageANDROID)(d, i, fd, s, f)); }
 HOOK(VkResult, QueueSignalReleaseImageANDROID)(VkQueue q, uint32_t n, const VkSemaphore *s, VkImage i, int *fd)
 {
-	static atomic_flag said = ATOMIC_FLAG_INIT;
 	VkResult r = watch("SignalRelease", REAL(QueueSignalReleaseImageANDROID)(q, n, s, i, fd));
 
-	if (!r && is_sf && !atomic_flag_test_and_set(&said))
-		say("firstframe");
+	if (!r)
+		frame();
 	return r;
 }
-HOOK(VkResult, QueueSubmit)(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) { return watch("QueueSubmit", REAL(QueueSubmit)(q, n, s, f)); }
-HOOK(VkResult, QueueSubmit2)(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) { return watch("QueueSubmit2", REAL(QueueSubmit2)(q, n, s, f)); }
+HOOK(VkResult, QueueSubmit)(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) 
+{
+	VkResult r = watch("QueueSubmit", REAL(QueueSubmit)(q, n, s, f));
+
+	if (!r)
+		frame();
+	return r;
+}
+HOOK(VkResult, QueueSubmit2)(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) 
+{
+	VkResult r = watch("QueueSubmit2", REAL(QueueSubmit2)(q, n, s, f));
+
+	if (!r)
+		frame();
+	return r;
+}
 HOOK(VkResult, QueueWaitIdle)(VkQueue q) { return watch("QueueWaitIdle", REAL(QueueWaitIdle)(q)); }
 HOOK(VkResult, DeviceWaitIdle)(VkDevice d) { return watch("DeviceWaitIdle", REAL(DeviceWaitIdle)(d)); }
 HOOK(VkResult, WaitForFences)(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t t) { return watch("WaitForFences", REAL(WaitForFences)(d, n, f, all, t)); }

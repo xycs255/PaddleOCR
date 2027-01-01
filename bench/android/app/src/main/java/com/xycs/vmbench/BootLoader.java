@@ -242,10 +242,15 @@ final class BootLoader {
   }
 
   /** 测试用的小库，代替安装包里那份（它不在仓库里） */
-  static byte[] shimsForTest;
+  static java.util.concurrent.Callable<byte[]> shimsForTest;
 
   static byte[] shims(Context c) throws IOException {
-    return shimsForTest != null ? shimsForTest : readAsset(c, GpuAdreno.SHIMS);
+    if (shimsForTest == null) return readAsset(c, GpuAdreno.SHIMS);
+    try {
+      return shimsForTest.call();
+    } catch (Exception e) {
+      throw new IOException(e.getMessage());
+    }
   }
 
   static byte[] readAsset(Context c, String name) throws IOException {

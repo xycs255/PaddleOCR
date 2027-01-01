@@ -100,6 +100,27 @@ int main(int argc, char **argv)
 	D(GetSwapchainGrallocUsage4ANDROID);
 	D(QueueSubmit);
 	D(QueueSignalReleaseImageANDROID);
+	D(GetAndroidHardwareBufferPropertiesANDROID);
+	uint32_t rgba = 1, blob = 0x21;
+	CK(GetAndroidHardwareBufferPropertiesANDROID(dev, (void *)&rgba, NULL) == 0);
+	CK(GetAndroidHardwareBufferPropertiesANDROID(dev, (void *)&blob, NULL) == (adreno ? VK_ERROR_INVALID_EXTERNAL_HANDLE : 0)); /* 不是图片的那种，高通的不许碰 */
+	/* 图形服务（ANGLE）的路：导入，提交，没有交换链。缓冲和第一帧这时就该说了，要在下面那条路之前 */
+	D(AllocateMemory);
+	VkImportAndroidHardwareBufferInfoANDROID im_b = { .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .buffer = (void *)&rgba };
+	VkMemoryAllocateInfo plain = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO }, ma = plain;
+	VkDeviceMemory mem;
+	const bool good = adreno && is_sf && !getenv("AD_FAKE");
+	size_t at;
+	ma.pNext = &im_b;
+	AllocateMemory(dev, &plain, NULL, &mem);
+	QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
+	at = (size_t)read(log, text, sizeof(text) - 1) + 1 ? strlen(text) : 0;
+	CK(!strstr(text, " buf ") && !strstr(text, "firstframe"));
+	AllocateMemory(dev, &ma, NULL, &mem);
+	QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
+	if (read(log, text + at, sizeof(text) - 1 - at) > 0)
+		at = strlen(text);
+	CK(!good || (strstr(text, "buf 1440x3168 fmt=1 stride=1472") && strstr(text, "firstframe")));
 	struct native_buffer nb = { .sType = ST_NATIVE_BUFFER, .handle = &nb, .stride = 1440, .format = 1 };
 	VkImageCreateInfo mc = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &nb, .extent = { 1440, 3168, 1 } };
 	VkImage im;
@@ -109,7 +130,7 @@ int main(int argc, char **argv)
 	CK(*var(adreno ? "vulkan.adreno.so" : "libvulkan_vm.so", "drv_stride") == (adreno ? 1472 : 1440));
 	CK(GetSwapchainGrallocUsageANDROID(dev, VK_FORMAT_R8G8B8A8_UNORM, 0, &u) == 0 && u == (adreno ? 0xb00 : 0x10000b00));
 	CK(GetSwapchainGrallocUsage4ANDROID(dev, NULL, &u4) == 0 && u4 == (adreno ? 0xb00u : 0x0001000010000b00ull));
-	CK(QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE) == (adreno && getenv("AD_FAKE") ? VK_ERROR_DEVICE_LOST : 0));
+	CK(QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE) == (adreno && getenv("AD_FAKE") && !strcmp(getenv("AD_FAKE"), "lost") ? VK_ERROR_DEVICE_LOST : 0));
 	QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
 	CK(QueueSignalReleaseImageANDROID(NULL, 0, NULL, im, &fd) == 0);
 
@@ -118,8 +139,7 @@ int main(int argc, char **argv)
 	CK(!i || *i == (adreno ? 2 : 0));
 	CK(!k || *k == (adreno ? 1 : 0));
 
-	ssize_t r = read(log, text, sizeof(text) - 1);
-	text[r > 0 ? r : 0] = 0;
+	if (read(log, text + at, sizeof(text) - 1 - at) < 0) { /* 没有新的 */ }
 	for (char *w = strtok(argv[3], "|"); w; w = strtok(NULL, "|"))
 		if (!strstr(text, w))
 			printf("FAIL 日志里没有「%s」：%s\n", w, text), failed = 1;

@@ -2541,8 +2541,19 @@ public final class VmEngine {
         if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note((adaptOf(c).waits(i.act) ? "到桌面以后再做一遍：" : "这次开机") + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
         String buzzFiles = MakerBuzz.line(gsi, rom, RomLog.old(c), this::note);
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()), buzzFiles),
-            identPrepare(c, id, rom != null, gfxSock != null, d));
+        boolean noKsu = d.off.contains(BootDoctor.Remedy.RAMDISK);
+        String romPlan = rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()), buzzFiles);
+        String who = identPrepare(c, id, rom != null, gfxSock != null, d), desc;
+        try {
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who);
+        } catch (IOException | OutOfMemoryError e) {
+          // 手机的驱动三十来 MB：读到一半出错、手机存不下、内存不够，都别连累开机，这次用 Turnip；不是它的错的话，下面照样报出来
+          if (gpuAdreno == null) throw e;
+          initrd.delete();
+          gpuAdreno = null;
+          gpuAdrenoNo = "手机的驱动带不进虚拟机：" + GpuPass.clean(String.valueOf(e.getMessage()));
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who);
+        }
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);

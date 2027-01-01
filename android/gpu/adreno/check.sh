@@ -30,6 +30,7 @@ SF=surfaceflinger
 D="$OUT/d"; mkdir -p "$D"
 gcc "${CF[@]}" -shared -DADRENO -o "$D/vulkan.adreno.so" "$HERE/test/fake-drv.c"
 gcc "${CF[@]}" -shared -o "$D/libvulkan_vm.so" "$HERE/test/fake-drv.c"
+gcc "${CF[@]}" -shared -DWINDOW -o "$D/libnativewindow.so" "$HERE/test/fake-drv.c"
 for n in libvmqcxx libgsl libadreno_utils libllvm-glnext libllvm-qgl libmapperutils vendor.qti.hardware.display.mapperextensions@1.1 vendor.qti.hardware.display.mapper@{2.0,3.0,4.0}; do
   gcc "${CF[@]}" -shared -DSHELL="x$(tr -dc a-z0-9 <<<"$n")" -o "$D/$n.so" "$HERE/test/fake-drv.c"
 done
@@ -46,7 +47,7 @@ mapper() { # <源码目录>
 SEQ=0
 hal() { # <源码目录>：全部场景
   local bad=0
-  gcc "${CF[@]}" "${SAN[@]}" -DKGSL='"kgsl"' -DDIRS='"./no1", ".", "./no2"' -o "$OUT/hal-test" "$1/test/hal-test.c" -ldl -lpthread || return 1
+  gcc "${CF[@]}" "${SAN[@]}" -DKGSL='"kgsl"' -DDIRS='"./no1", ".", "./no2"' -DWINDOW_SO='"./libnativewindow.so"' -o "$OUT/hal-test" "$1/test/hal-test.c" -ldl -lpthread || return 1
   : >"$OUT/hal.txt"
   # <进程名> <注入> <缺哪个文件> <该用谁> <该有的日志> [不该有的]
   one() {
@@ -60,6 +61,7 @@ hal() { # <源码目录>：全部场景
   one $SF "" "" adreno "vmadreno: $SF ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830|buf 1440x3168 fmt=1 stride=1472|firstframe" "fail=|lost"
   one com.app "" "" adreno "" "ok=|buf|firstframe|lost"
   one $SF lost "" adreno "lost at=QueueSubmit" "fail="
+  one $SF import "" adreno "image 1440x3168 r=-1000072003 mapper=0 fmt=1" "fail="
   one com.app instance "" turnip "vmadreno: com.app ok=$all fail=instance r=-3" "ok=all|firstframe"
   one $SF device "" turnip "ok=$all,instance fail=device r=0 why=none" "ok=all|firstframe"
   one $SF name "" turnip "fail=name r=0 why=Null device"
@@ -75,7 +77,7 @@ hal() { # <源码目录>：全部场景
   return $bad
 }
 mapper "$HERE" && ok "mapper-test" || { fail mapper-test; cat "$OUT/mapper.txt" >&2; }
-hal "$HERE" && ok "hal-test：15 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
+hal "$HERE" && ok "hal-test：16 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
 
 # ---------- 故意改坏 ----------
 broken() { # <mapper|hal> <说明> <sed 脚本>
@@ -101,6 +103,8 @@ broken hal "行宽没换成真的" 's/^		b->stride = (int)v.stride;/		;/'
 broken hal "行宽改了不还" 's/^	b->stride = was;/	;/'
 broken hal "时间线信号量没藏" 's/^	return !strcmp(ext, VK_KHR.*/	return ext == NULL;/'
 broken hal "在 zygote 里就决定" 's/zygote() ? TURNIP : UNKNOWN/UNKNOWN/'
+broken hal "图形服务导入的缓冲没看" 's/IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID \&\&/IMPORT_MEMORY_FD_INFO_KHR \&\&/'
+broken hal "在全局里找系统的函数" 's/dlsym(nw, "AHard/dlsym(RTLD_DEFAULT, "AHard/'
 broken hal "device lost 不报" 's/^	lost(at, r);/	(void)at;/'
 
 "$HERE/build.sh" "$OUT/arm64" >"$OUT/build.txt" 2>&1 && ok "交叉编译" || { fail "交叉编译"; cat "$OUT/build.txt" >&2; }
