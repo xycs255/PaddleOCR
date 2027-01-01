@@ -1636,7 +1636,7 @@ KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 
   管理器 App 还是要自己用「导入 APK」装。
 
 管理器的「直接安装」：ksud 判断 GKI 用的是版本号（第三位要大于 5，还要带 `-androidNN`），
-所以内核版本写成 GKI 的格式 `7.2.99-rc4-android14-vm`，直接安装就能用（云端验证过官方和 Nova 两家）。
+所以内核版本写成 GKI 的格式 `7.2.99-rc4-android14`，直接安装就能用（云端验证过官方和 Nova 两家）。
 App 的「一键安装」（在虚拟机里用管理器自带的 ksud `boot-patch -b /dev/block/by-name/init_boot --flash -m <kernelsu.ko>`）也还在。
 
 UI 里的提示（v120）：`RootScreen` 在「管理器已装但 KernelSU 没生效」时出现一条提示，**主推 App 的按钮**（用 App 自带、按家族选好的 kernelsu.ko 跑 ksud `boot-patch`，

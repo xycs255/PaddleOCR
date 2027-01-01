@@ -64,17 +64,18 @@ if [ "${VMAP_STACK:-1}" = 0 ]; then
   sfx="$sfx-novmap"
 fi
 B="${UML_WORK:-$UML/.work}/android-$flavor$sfx"
-# 内核版本号：7.2.99-rc4-android14-vm。
+# 内核版本号：7.2.99-rc4-android14（不带 -vm，用户要的）。
 #   SUBLEVEL 99：KernelSU 的 ksud「直接安装」先查内核是不是 GKI（版本号第三段 > 5，或 5.10+），
 #     7.2.0 过不了；第三段只影响版本号字符串和 LINUX_VERSION_CODE 的最低一档，内核代码不看它。
 #   -android14：管理器按 androidNN-主.次 解析 KMI（得到 android14-7.2），和虚拟机里的安卓版本对应。
 #   LOCALVERSION= 并关掉 LOCALVERSION_AUTO：不带 -gXXXX-dirty（源码树打了补丁总是 dirty）。
-VER=(SUBLEVEL=99 LOCALVERSION=)
+#   KBUILD_BUILD_*：「关于手机」会把编译的用户名和电脑名（以前是 root@vm）接在版本号后面，写成谷歌内核的通用写法。
+VER=(SUBLEVEL=99 LOCALVERSION= KBUILD_BUILD_USER=build-user KBUILD_BUILD_HOST=build-host)
 kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" "${KSUVER[@]}" "$@"; }
 
 kmake defconfig >/dev/null
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" $frags >/dev/null
-"$SRC/scripts/config" --file "$B/.config" -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android14-vm"
+"$SRC/scripts/config" --file "$B/.config" -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android14"
 [ "$flavor" = bionic ] && "$SRC/scripts/config" --file "$B/.config" -e STATIC_LINK
 kmake olddefconfig >/dev/null
 # 少了它，kmalloc_nolock() 每次都返回空，Android 17 的 netd 开机自检过不去，5 秒重启一次（补丁 0119）

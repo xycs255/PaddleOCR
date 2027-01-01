@@ -34,7 +34,7 @@ public class RebootDigestTest {
 
   private void boot() {
     at(0.0, "Address space: host top 0x8000000000, stub at 0x7fffffb000, guest TASK_SIZE 0x7fc0000000");
-    at(0.3, "Linux version 7.2.99-rc4-android14-vm (root@vm)");
+    at(0.3, "Linux version 7.2.99-rc4-android14 (build-user@build-host)");
     at(1.4, "init: Parsing file /system/etc/init/netd.rc...");
   }
 

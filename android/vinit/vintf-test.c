@@ -16,7 +16,7 @@
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 // 让 vinit.c 里的 uname() 报 UML 内核的发行号（测试里可以改），不管跑在哪台主机上
-static const char *fake_release = "7.2.99-rc4-android14-vm";
+static const char *fake_release = "7.2.99-rc4-android14";
 static int fake_uname(struct utsname *u) {
     memset(u, 0, sizeof *u);
     snprintf(u->release, sizeof u->release, "%s", fake_release);
@@ -318,12 +318,12 @@ static void test_matrix(const char *in, const char *outdir) {
 
     // 内核版本字符串
     char v[32];
-    CHECK(kernel_min_ver("7.2.99-rc4-android14-vm", v, sizeof v) && !strcmp(v, "7.2.0"), "v=%s", v);
+    CHECK(kernel_min_ver("7.2.99-rc4-android14", v, sizeof v) && !strcmp(v, "7.2.0"), "v=%s", v);
     CHECK(kernel_min_ver("5.15.41-android13-8-00055-g4f5025129fe8-ab8949913", v, sizeof v) && !strcmp(v, "5.15.0"), "v=%s", v);
     // -mainline：libvintf 不比对内核，补丁自己关掉
-    CHECK(kernel_is_mainline("7.2.99-rc4-android14-vm-mainline") && kernel_is_mainline("6.1.25-android14-11-mainline-x") &&
+    CHECK(kernel_is_mainline("7.2.99-rc4-android14-mainline") && kernel_is_mainline("6.1.25-android14-11-mainline-x") &&
           kernel_is_mainline("6.1.0-mainline"), "mainline 没认出来");
-    CHECK(!kernel_is_mainline("7.2.99-rc4-android14-vm") && !kernel_is_mainline("6.1.0-mainlined") &&
+    CHECK(!kernel_is_mainline("7.2.99-rc4-android14") && !kernel_is_mainline("6.1.0-mainlined") &&
           !kernel_is_mainline("mainline") && !kernel_is_mainline(""), "误认 mainline");
     CHECK(!kernel_min_ver("garbage", v, sizeof v) && !kernel_min_ver("", v, sizeof v) && !kernel_min_ver("7", v, sizeof v), "bad release accepted");
 
@@ -361,11 +361,11 @@ static void test_glue(void) {
         CHECK(vintf_kernel_on() == cl[i].on, "命令行「%s」", cl[i].cmdline);
     }
     CHECK(unlink(CMDLINE_PATH) == 0, "清不掉测试命令行");
-    fake_release = "7.2.99-rc4-android14-vm-mainline";
+    fake_release = "7.2.99-rc4-android14-mainline";
     CHECK(vintf_kernel_on() == 0, "-mainline 应当关");
     fake_release = "6.1.25-android14-11-mainline-abc";
     CHECK(vintf_kernel_on() == 0, "-mainline- 应当关");
-    fake_release = "7.2.99-rc4-android14-vm";
+    fake_release = "7.2.99-rc4-android14";
     CHECK(vintf_kernel_on() == 1, "改回来应当开");
 
     int tl = strip_hals(MAN, "vendor-manifest.xml", "android.hardware.radio", 1);

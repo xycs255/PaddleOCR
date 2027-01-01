@@ -24,7 +24,7 @@ static int dead(void) {
 #define pause() dead()
 static int fake_uname(struct utsname *u) {
     memset(u, 0, sizeof *u);
-    strcpy(u->release, "7.2.99-rc4-android14-vm");
+    strcpy(u->release, "7.2.99-rc4-android14");
     return 0;
 }
 #define uname fake_uname
