@@ -691,9 +691,9 @@ static void pickTune() {
     CHECK(vmgfx_tune("pick_old", 2) == -1 && vmgfx_tune("pick_old", -2) == -1 && vmgfx_tune("pick_old", -1) == 0);
     CHECK(vmgfx_tune("pick_old", 1) == 0 && vmgfx_tune("pick_old", -1) == 1 && vmgfx_tune("pick_old", 0) == 1 && vmgfx_tune("pick_old", -1) == 0);
     const int was = vmgfx_tune("vsync_margin_us", -1);
-    CHECK(was == 3000);
-    for (int bad : {-2, 0, 499, 8001, 1 << 30}) CHECK(vmgfx_tune("vsync_margin_us", bad) == -1);
-    CHECK(vmgfx_tune("vsync_margin_us", 500) == 3000 && vmgfx_tune("vsync_margin_us", 8000) == 500);
+    CHECK(was == 0);  // 自己定
+    for (int bad : {-2, 499, 8001, 1 << 30}) CHECK(vmgfx_tune("vsync_margin_us", bad) == -1);
+    CHECK(vmgfx_tune("vsync_margin_us", 500) == 0 && vmgfx_tune("vsync_margin_us", 8000) == 500);
     CHECK(vmgfx_tune("vsync_margin_us", was) == 8000 && vmgfx_tune("vsync_margin_us", -1) == was);
     CHECK(vmgfx_tune("thread_table", -1) == 1 && vmgfx_tune("thread_table", 2) == -1 && vmgfx_tune("thread_table", 0) == 1);
     CHECK(vmgfx_tune("thread_table", 1) == 0 && vmgfx_tune("thread_table", -1) == 1);

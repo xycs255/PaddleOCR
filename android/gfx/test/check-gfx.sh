@@ -55,15 +55,15 @@ broken() {
 }
 broken 's/mPhase = wrap(mPhase + step/mPhase = wrap(mPhase - step/'   # 往反方向挪
 broken 's/off.size() \/ 10/off.size() \/ 2/g'                         # 只看平均，不看慢的
-broken 's/wrap(late - mTarget, mPeriod)/wrap(mean, mPeriod)/'         # 贴着期限
+broken 's/wrap(late - mTarget, mPeriod)/wrap(late, mPeriod)/'         # 贴着期限
 broken 's/kStep = 200000/kStep = 2000000/'                            # 挪得太猛
-broken 's/< 0.3 \* mPosts.size()/< 0/'                                # 没有规律也挪
+broken 's/tenth(v, 0.3, &late)/tenth(v, 0, \&late)/'                        # 没有规律也挪
 broken 's/mPosts.size() < 20/mPosts.empty()/'                         # 几帧也算
 broken 's/mPhase = found.phase, //'                                  # 换了刷新率不重来
 broken 's/abs(mFar) >= 3/false/'                                      # 差得远也慢慢挪
 broken 's/std::max(mFar, 0) + 1/abs(mFar) + 1/; s/std::min(mFar, 0) - 1/abs(mFar) + 1/'  # 忽左忽右也跳
 broken 's/<= kFar ? 0/<= kFar ? mFar/'                                # 不连着也跳
-broken '/void restart/,/}/s/mPeriod = mHanded = 0;//'                 # 又连上一台不重来
+broken '/void restart/,/}/s/mPeriod = mHanded = mBias = 0;//'         # 又连上一台不重来
 broken 's/void handed(int64_t now) { mHanded = now; }/void handed(int64_t now) { posted(now); }/'  # 没画完就按交出去的时刻算
 broken 's/posted(std::max(at, handed))/posted(at)/'                   # 画完了还没交也算赶上了
 broken 's/handed \&\& std::max(at, handed) > mDeadline - 2000000000/handed/'  # 停了很久以后才知道的也算
@@ -79,7 +79,11 @@ broken '/void restart/,/}/s/mKept.clear();//'                         # 又连�
 broken 's/, mTarget = found.target;/;/'                               # 走开时改过余量，回来不补上差
 broken 's/< kEvery/< 0/'                                              # 按下时多问的那几次也各挪一步
 broken 's/if (!early || mTarget != mAim) mPosts/mPosts/'              # 多问一次就把攒的帧扔了
-echo "  26 种改坏的都看得出来"
+broken 's/(mFixed ? 0 : mBias)/0/'                                    # 手机真正收帧的时刻不用
+broken 's/(mFixed ? 0 : mBias)/mBias/'                                # 指定了余量还看它
+broken 's/std::clamp<int64_t>(best - mTarget, /std::clamp<int64_t>(best - best + kMost - mTarget, /'  # 有漏的就使劲往早了挪
+broken 's/mPeriod = mHanded = mBias = 0;/mPeriod = mHanded = 0;/; s/mBias = found.bias;//'      # 换了刷新率、换了一台还用老的
+echo "  30 种改坏的都看得出来"
 echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
 sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
 for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done

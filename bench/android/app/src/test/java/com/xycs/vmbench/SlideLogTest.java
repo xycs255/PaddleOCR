@@ -14,14 +14,14 @@ import org.junit.Test;
 public class SlideLogTest {
   /** 和 android/gfx/test/slidelog_test.cpp 的 line() 是同一行：改格式两边一起改 */
   static final String LINE = "v=3 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
-      + "miss2=2 want2=60 cover=0 rest=0:0 miss3=2 want3=60 skip=0 late=0.0,0.0 pace=locked,-1500,2900 "
+      + "miss2=2 want2=60 cover=0 rest=0:0 miss3=2 want3=60 skip=0 late=0.0,0.0 pace=locked,-1500,2900,0,0 "
       + "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3:8.0:8.0:1";
 
   /** 同一次滑动，v174 的写法 */
   static final String V2 = LINE.replace("v=3 ", "v=2 ").replace("rest=0:0 miss3=2 want3=60 skip=0 ", "").replace(":8.0:8.0:1", "");
 
   /** 同一次滑动，v173 以前的写法 */
-  static final String OLD = V2.replace("v=2 ", "").replace("lates=1 miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900 ", "late=1 ");
+  static final String OLD = V2.replace("v=2 ", "").replace("lates=1 miss2=2 want2=60 cover=0 late=0.0,0.0 pace=locked,-1500,2900,0,0 ", "late=1 ");
 
   static String line(int n, int want, int miss, String why, double max) {
     int late = 0;
@@ -75,7 +75,7 @@ public class SlideLogTest {
     z.add(LINE.replace("late=0.0,0.0", "late=-").replace("pace=locked,-1500,2900", "pace=free,0,-1"));
     assertTrue(z.timing(), z.timing().equals("说不清的帧按时刻补上再数：该有 60，至少少 2，被盖住 0；跟着手机的 vsync 0/1 次"));
     for (String bad : new String[] {"late=0.0 ", "late=x,1 ", "late= "}) assertNull(bad, SlideLog.parse(LINE.replace("late=0.0,0.0 ", bad)));
-    assertNull(SlideLog.parse(LINE.replace("pace=locked,-1500,2900 ", "pace=locked ")));
+    assertNull(SlideLog.parse(LINE.replace("pace=locked,-1500,2900,0,0 ", "pace=locked ")));
   }
 
   /** v174 魅族 22 的五下，原文（l174） */

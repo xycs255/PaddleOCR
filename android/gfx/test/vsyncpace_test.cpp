@@ -88,6 +88,7 @@ int main() {
     }
     {  // 一会儿快一会儿慢、偶尔慢两秒：不跟着跳
         Sim s(8333333);
+        s.pace.aim(3000000);  // 自己定的话会少留一点：快的那几秒太早，贴着上一次收帧了
         for (int i = 0; i < 6; i++) s.second(3500000, 300000, 1);
         for (int i = 0; i < 30; i++) { s.second(i % 2 ? 5700000 : 1300000, 300000, 1); CHECK(s.jumped <= 200000); }
         for (int i = 0; i < 4; i++) s.second(3500000, 300000, 1);
@@ -311,6 +312,67 @@ int main() {
         CHECK(p.margin() == -1);
         p.handed(t), p.restart(), p.tick(3000000000, P), fill(p, 19), p.drawn(t), p.tick(4000000000, P);
         CHECK(p.margin() == -1);
+    }
+    {  // 余量自己定。target = 0 自己定，不是 0 照它；bias = 手机真正收帧比问来的期限晚多少；说 = 手机说不说
+        const int64_t P = 8333333;
+        struct Got { double miss; int64_t target, low, high, bias; };
+        auto run = [&](int64_t target, auto&& cost, int64_t bias = 0, bool says = true) {
+            vmgfx::VsyncPace p(target);
+            std::mt19937 rng(3);
+            int64_t end = 1000000000000, last = 0, before = 0;
+            Got g{0, 0, INT64_MAX, 0, 0};
+            int all = 0;
+            for (int s = 0; s < 60; s++, end += 120 * P) {
+                const int64_t at = p.tick(end, P);
+                if (s >= 40) g.low = std::min(g.low, p.target()), g.high = std::max(g.high, p.target());
+                for (int i = 0; i < 120; i++) {
+                    const int64_t t = before = std::max(before + 1, at + i * P + (int64_t)(cost(rng) * 1e6));
+                    p.posted(t);
+                    const int64_t n = (t - 1000000000000 - bias + 1000 * P) / P + 1, latch = 1000000000000 + bias + (n - 1000) * P;
+                    if (says) p.latched(latch);
+                    if (s >= 15) all++, g.miss += last && n > last + 1 ? (double)(n - last - 1) : 0;
+                    last = n;
+                }
+            }
+            g.miss *= 100.0 / all, g.target = p.target(), g.bias = p.bias();
+            return g;
+        };
+        auto tidy = [](auto& r) { return 3 + 0.3 * std::normal_distribution<>()(r); };
+        auto tail = [](auto& r) { return 2 + std::gamma_distribution<>(2, 0.75)(r) + (r() % 20 ? 0 : r() % 6000 / 1000.0); };
+        auto wide = [](auto& r) { return 6 + 1.8 * std::normal_distribution<>()(r); };
+        for (int64_t bias : {0, 2000000, -2000000}) {
+            const Got a = run(0, tidy, bias), b = run(0, tail, bias), c = run(0, wide, bias);
+            CHECK(a.miss == 0 && a.low == 3000000 && a.high == 3000000 && a.bias == bias);  // 齐的：不多留
+            CHECK(b.miss < 1.3 && b.low >= 3000000 && b.high <= 4500000 && b.high - b.low <= 1000000);  // 偶尔慢的：多留一点，停得住
+            CHECK(c.miss < 3 && c.low >= 1500000 && c.high <= 3000000 && c.high - c.low <= 1000000);  // 快慢差得多：往早了挪更糟
+        }
+        CHECK(run(0, tail).miss < run(3000000, tail).miss && run(0, wide).miss < run(3000000, wide).miss - 2);
+        CHECK(run(3000000, tidy, 4000000).bias == 4000000 && run(3000000, wide, 2000000).miss > 15);  // 指定了就不看手机说的
+        const Got quiet = run(0, tidy, 2000000, false);  // 手机不说：照问来的期限
+        CHECK(quiet.bias == 0 && quiet.target == 3000000);
+
+        // 换刷新率、又连上一台：各是各的，不带过去
+        vmgfx::VsyncPace p;
+        int64_t end = 1000000000000;
+        auto second = [&](int64_t period, int64_t bias) {
+            p.tick(end, period);
+            for (int i = 0; i < 60; i++) p.posted(end + i * period + p.phase() + 3000000), p.latched(end + i * period + bias);
+            end += 120 * period;
+        };
+        for (int i = 0; i < 5; i++) second(P, 1000000);
+        CHECK(p.bias() == 1000000);
+        second(2 * P, -1500000);
+        CHECK(p.bias() == 0);
+        for (int i = 0; i < 4; i++) second(2 * P, -1500000);
+        CHECK(p.bias() == -1500000);
+        p.tick(end, P);
+        CHECK(p.bias() == 1000000);
+        p.restart(), p.tick(end, P);
+        CHECK(p.bias() == 0 && p.target() == 3000000 && !p.fixed());
+        p.aim(5000000);
+        CHECK(p.fixed() && p.target() == 5000000);
+        p.aim(0);
+        CHECK(!p.fixed() && p.target() == 3000000);
     }
     {  // 说不通的周期、期限：不发，也不记
         vmgfx::VsyncPace p;
