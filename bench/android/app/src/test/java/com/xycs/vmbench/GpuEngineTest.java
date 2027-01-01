@@ -150,6 +150,25 @@ public class GpuEngineTest {
     }
   }
 
+  /** 「分块画」选了关：驱动真的收到 sysmem，别的调试词还在，摘要说得清；调试选项里写了 gmem 的听它的 */
+  @Test public void tilingCanBeTurnedOff() throws Exception {
+    String up = "echo 'vinit: GPU 直通：ok chip=0x44050001 gpu_id=0'; echo '" + BOOT + "'; exit 0";
+    kernelIs(up, up);
+    boot();
+    assertFalse(boots()[0], boots()[0].contains(GpuPass.DEBUG_KEY));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("这次开机分块画：分块（显卡 0x44050001"));
+    c.gpuTileOff = true;
+    c.save();
+    c = VmConfig.load(c.dir);
+    e.setGpuDebug("nobin");
+    boot();
+    assertTrue(boots()[1], Arrays.asList(boots()[1].split(" ")).contains(GpuPass.DEBUG_KEY + "=nobin,sysmem"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("这次开机分块画：不分块（这台的「分块画」选了关"));
+    assertEquals("sysmem", GpuPass.bootDebug("", true));
+    assertEquals("gmem", GpuPass.bootDebug("gmem", true));
+    assertTrue(GpuPass.tiling("", false, 0x43051401).startsWith("由驱动定"));
+  }
+
   /** v169、v170 时存着的 gmem,resolvecntl：升级后原样带给驱动，日志和摘要里说清是什么意思；sysmem 是对照 */
   @Test public void theOldDebugSettingStillWorks() throws Exception {
     kernelIs("echo '" + BOOT + "'; exit 0", "echo '" + BOOT + "'; exit 0");

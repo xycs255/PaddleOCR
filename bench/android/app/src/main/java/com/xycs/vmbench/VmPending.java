@@ -23,9 +23,9 @@ import org.json.JSONObject;
  */
 final class VmPending {
   static final String FILE = "pending.json";
-  static final String CPUS = "cpus", MEM = "memMb", RES = "res", DPI = "dpi", GPU = "gpuMode", SKIA = "gpuSkiaVk", NET = "net", ADB = "adbForward", SELINUX = "selinux";
+  static final String CPUS = "cpus", MEM = "memMb", RES = "res", DPI = "dpi", GPU = "gpuMode", SKIA = "gpuSkiaVk", TILE = "gpuTileOff", NET = "net", ADB = "adbForward", SELINUX = "selinux";
   /** 界面上按这个顺序说 */
-  static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(MEM, CPUS, RES, DPI, GPU, SKIA, NET, ADB, SELINUX));
+  static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(MEM, CPUS, RES, DPI, GPU, SKIA, TILE, NET, ADB, SELINUX));
 
   private final File file;
   private final Map<String, Object> v = new LinkedHashMap<>();
@@ -131,6 +131,7 @@ final class VmPending {
       case DPI: return c.dpi;
       case GPU: return c.gpuMode;
       case SKIA: return c.gpuSkiaVk;
+      case TILE: return c.gpuTileOff;
       case NET: return c.net;
       case ADB: return c.adbForward;
       case SELINUX: return c.selinux;
@@ -147,6 +148,7 @@ final class VmPending {
       case DPI: c.dpi = (Integer) x; break;
       case GPU: c.gpuMode = (String) x; break;
       case SKIA: c.gpuSkiaVk = (Boolean) x; break;
+      case TILE: c.gpuTileOff = (Boolean) x; break;
       case NET: c.net = (Boolean) x; break;
       case ADB: c.adbForward = (Boolean) x; break;
       default: c.selinux = (String) x;

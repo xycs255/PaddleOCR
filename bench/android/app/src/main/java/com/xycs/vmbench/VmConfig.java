@@ -51,6 +51,8 @@ public final class VmConfig implements Cloneable {
   public String gpuMode = GpuPass.STD;
   /** GPU 直通时安卓界面也用 Vulkan 画（不开就是 OpenGL 经 ANGLE 转成 Vulkan） */
   public boolean gpuSkiaVk;
+  /** GPU 直通时不许显卡分块画：给驱动带 sysmem。默认 false = 自动（{@link GpuPass#bootDebug}） */
+  public boolean gpuTileOff;
   /** SELinux：{@link SelinuxMode#PERMISSIVE} 宽容（默认，以前的虚拟机也是）/ {@link SelinuxMode#STRICT} 严格 */
   public String selinux = SelinuxMode.PERMISSIVE;
   /** 隐私权限，默认都关：传感器 {@link DevHub#OFF} / REAL；定位 OFF / REAL / FUZZY / FIXED（lat、lng 是指定的位置） */
@@ -186,6 +188,7 @@ public final class VmConfig implements Cloneable {
       c.refresh = hz >= RefreshRate.BASE && hz <= RefreshRate.MAX ? hz : 0;
       c.gpuMode = GpuPass.mode(o.optString("gpuMode", GpuPass.STD));
       c.gpuSkiaVk = o.optBoolean("gpuSkiaVk", false);
+      c.gpuTileOff = o.optBoolean("gpuTileOff", false);
       c.selinux = SelinuxMode.mode(o.optString("selinux"));
       if (DevHub.REAL.equals(o.optString("sensors"))) c.sensors = DevHub.REAL;
       String cam = o.optString("camera");
@@ -223,7 +226,7 @@ public final class VmConfig implements Cloneable {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
           .put("root", root).put("net", net).put("adbForward", adbForward).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
-          .put("clipSync", clipSync).put("noCapture", noCapture).put("vibrate", vibrate).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk).put("selinux", selinux)
+          .put("clipSync", clipSync).put("noCapture", noCapture).put("vibrate", vibrate).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk).put("gpuTileOff", gpuTileOff).put("selinux", selinux)
           .put("sensors", sensors).put("camera", camera).put("location", location).put("lat", lat).put("lng", lng).put("fuzzSeed", fuzzSeed)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
       if (ident != null) o.put("ident", ident.json());

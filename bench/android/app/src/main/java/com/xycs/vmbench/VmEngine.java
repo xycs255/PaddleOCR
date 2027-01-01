@@ -545,7 +545,7 @@ public final class VmEngine {
       phoneVsync.kick();
       vib.look();
     };
-    VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
+    VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, true);
     VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
@@ -1390,7 +1390,7 @@ public final class VmEngine {
 
   /** 崩溃旁边放这次开机实际用的设置（不是现在选着的） */
   private String crashSettings(VmConfig c) {
-    StringBuilder b = new StringBuilder("运行模式：" + bootModeLabel + "\n图形方式：" + (gpuNow ? "GPU 直通" : "兼容图形") + (bootGpuNote == null ? "" : bootGpuNote)
+    StringBuilder b = new StringBuilder("运行模式：" + bootModeLabel + "\n图形方式：" + (gpuNow ? "GPU 直通" : "兼容图形") + (bootGpuNote == null ? "" : bootGpuNote) + (gpuNow ? "\n分块画：" + gpuTiling() : "")
         + "\n同址加速：" + (bootAccel == null ? "都没开" : bootAccel) + "\n");
     String dn = direct.bootNote();
     if (dn != null) b.append(dn).append('\n');
@@ -3091,7 +3091,9 @@ public final class VmEngine {
     for (String a : bootExtra.split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
     if (!wdGiven) cmd.add("cohost_watchdog=30");
     List<String> opt = new ArrayList<>();
-    if (gpu && !gpuDebug().isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + gpuDebug());
+    // 「分块画」选了关也走它（带 sysmem）。排在最前面：启动参数太长时先放它，那是画面不对时的退路
+    String words = gpu ? GpuPass.bootDebug(gpuDebug(), c.gpuTileOff) : "";
+    if (!words.isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + words);
     if (netSock != null && c.adbForward) opt.add("vm.prop.service.adb.tcp.port=5555");
     // 给合成服务多留一个周期（开发者选项，默认关）。原版和厂商系统都带，厂商系统没开成就先放下（MakerExtras）；自己试、自检、测速、自动恢复和安全模式不带。
     // 「原样再开」那次也不带（它只记在 tried 里）：合成服务要是因为这个中止，自动恢复就只会原样再开一次
@@ -3185,7 +3187,11 @@ public final class VmEngine {
     post(modeLine);
     gpuNow = gpu;
     gpuVm = c.id;
-    bootGpuNote = gpu ? (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + GpuPass.debugShown(gpuDebug()))
+    // 照最终的命令行说：太长没放进去、附加内核参数里自己写了，都和选的不一样
+    gpuWords = "";
+    if (gpu) for (String a : cmd) if (a.startsWith(GpuPass.DEBUG_KEY + "=")) gpuWords = a.substring(GpuPass.DEBUG_KEY.length() + 1);
+    gpuOff = c.gpuTileOff && !GpuPass.saysTiling(gpuDebug()) && gpuWords.equals(words);
+    bootGpuNote = gpu ? (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuOff ? "，分块画 关" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + GpuPass.debugShown(gpuDebug()))
         : gpuWhy != null ? "（选了 GPU 直通，但" + gpuWhy + "）" : "";
     String gpuLine = "图形方式：" + (gpu ? "GPU 直通" : "兼容图形") + bootGpuNote;
     if (c.gpuPass()) {
@@ -5011,6 +5017,10 @@ public final class VmEngine {
   private volatile String gpuFence;
   /** 这次开机走没走直通、是哪台；选了却没走是为什么 */
   private volatile boolean gpuNow;
+  /** 这次开机真带给驱动的调试词；其中的 sysmem 是「分块画」选了关带的；vinit 报的显卡型号，0 = 还没报 */
+  private volatile String gpuWords = "";
+  private volatile boolean gpuOff;
+  private volatile long gpuChip;
   private volatile String gpuVm, gpuWhy;
 
   private File nativeLib(String name) {
@@ -5068,6 +5078,20 @@ public final class VmEngine {
     note(GpuGuard.TAG + "这个系统的合成服务打不上补丁" + gpuFence + "，画面可能闪或缺块");
   }
 
+  /** vinit 报了显卡型号：这就知道这次分不分块了，记一行 */
+  private void gpuChipLine(String line) {
+    long chip = gpuChip != 0 ? 0 : GpuPass.chip(line);
+    if (chip == 0) return;
+    gpuChip = chip;
+    note("分块画：" + gpuTiling());
+    changed();
+  }
+
+  /** 最近一次直通开机分不分块（{@link GpuPass#tiling}） */
+  private String gpuTiling() {
+    return GpuPass.tiling(gpuWords, gpuOff, gpuChip);
+  }
+
   /** 清掉「上次没成」，下次开机再试直通 */
   void gpuTryAgain(VmConfig c) {
     store.prefs().edit().remove(GPU_FAIL + c.id).remove(GPU_SOFT + c.id).apply();
@@ -5108,6 +5132,7 @@ public final class VmEngine {
   private boolean gpuPrepare(VmConfig c, boolean renderer) {
     gpuWhy = null;
     gpuFence = null;
+    gpuChip = 0;
     if (!c.gpuPass() || store.prefs().getBoolean("gpuSelftest", false)) return false;
     gpuWhy = gpuBlockedWhy(c, bootMode, bootExtra);
     if (gpuWhy == null && !renderer) gpuWhy = "渲染器没起来";
@@ -5211,9 +5236,10 @@ public final class VmEngine {
     GpuCheck.Report gl = gpuCheckReport(c, true);
     GpuCheck.Report sp = gpuCheckReport(c, GpuCheck.SPEED);
     if (!c.gpuPass() && n == null && soft == null && r == null && gl == null && sp == null && !(booted && gpuNow)) return null;
-    StringBuilder b = new StringBuilder(GpuPass.SECTION + "\n设置：" + (c.gpuPass() ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") : "兼容图形"));
+    StringBuilder b = new StringBuilder(GpuPass.SECTION + "\n设置：" + (c.gpuPass() ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (c.gpuTileOff ? "，分块画 关" : "") : "兼容图形"));
     if (booted) b.append("；最近一次开机：").append(gpuNow ? "GPU 直通" : "兼容图形" + (gpuWhy != null ? "（" + gpuWhy + "）" : ""));
     b.append('\n');
+    if (booted && gpuNow) b.append("这次开机分块画：").append(gpuTiling()).append("；照型号和选项推的\n");
     if (!gpuDebug().isEmpty()) b.append("驱动调试选项：").append(GpuPass.debugShown(gpuDebug())).append('\n');
     if (n != null) b.append("上次没成（").append(stamp(n.time)).append("）：").append(n.text).append('\n');
     if (soft != null) b.append("没算失败的（").append(stamp(soft.time)).append("）：").append(soft.text).append('\n');
@@ -5507,7 +5533,10 @@ public final class VmEngine {
     String vs = phoneVsync.line(line);
     if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
     if (line.contains(INPUT_AGES)) VmScreen.kernelTakesAges = true;
-    if (gpuNow) gpuFenceLine(line);
+    if (gpuNow) {
+      gpuFenceLine(line);
+      gpuChipLine(line);
+    }
     if (stage >= DONE) probeLine(line);
     // 开到 zygote（/data 早挂好了）以前没有墓碑可看，脚本也不该往里送
     if (stage >= ZYGOTE_STAGE && Tombstones.sign(line)) crashSoon(c, 4000);

@@ -400,18 +400,18 @@ public class RomTrialEngineTest {
     kernel(UP + "fine; " + DESK + SIT);
     trial();
     until("到桌面", () -> boots().length == 1 && e.booted());
-    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1"));
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1") && VmGfx.testEnv.contains("VMGFX_DIRECT=1"));
     e.shutdown();
     off();
     assertTrue("另外两个渲染器的开关默认开", VmGfx.pickFour && VmGfx.binFmtZero);
-    e.store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).putBoolean("pickFour", false).putBoolean("binFmtZero", false).commit();
+    e.store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).putBoolean(VmGfx.DIRECT_PREF, false).putBoolean("pickFour", false).putBoolean("binFmtZero", false).commit();
     open();
     assertFalse(VmGfx.pickFour || VmGfx.binFmtZero);
     VmGfx.testEnv = null;
     kernel(UP + "exit 3");
     e.start(c);
     off();
-    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=0"));
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=0") && VmGfx.testEnv.contains("VMGFX_DIRECT=0"));
   }
 
   /** 「合成多留一个周期」：厂商系统平常开机也真的带上，自己试的那几次不带 */

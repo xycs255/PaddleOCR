@@ -3,7 +3,7 @@
 #   1) kgsl 同步对象（patches/0002、0014 的 tu_kgsl_sync.h）：假 ioctl / poll 跑合并、等待、导出，对结果、fd 不漏不重复关；
 #      一条线程提交一条线程等，用 TSan 看
 #   2) u_gralloc_vm（patches/0001）：假 /dev/vmbuf，合法句柄和各种坏句柄、坏回答
-#   2.5) 补丁 0004、0009、0016、0017：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块写不写那三个寄存器（把那几个函数从源码里剪出来跑）
+#   2.5) 补丁 0004、0009、0016、0017、0018：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块写不写那三个寄存器（把那几个函数从源码里剪出来跑）
 #   3) gpu-hello：在 lavapipe 上真的画、真的核对；再逐个注入错误，看它是不是在该报的那一步报 FAIL（分块渲染的只报情况，不算 FAIL）
 # 都不能代替手机：真的 Adreno、kgsl、gralloc 只有真机有。
 #
@@ -54,12 +54,28 @@ snip() { # <文件> <函数名…>：把这几个函数原样剪出来（返回�
     { split($0, p, "("); if (p[1] in want) { print prev; print; on = 1; got++ } prev = $0 }
     END { exit got != n }' "$f"
 }
-if snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_has_sliced_gmem tu8_emit_resolve_cntl4 tu8_emit_leftover_regs use_sysmem_rendering >"$OUT/gmem-default.inc" &&
+if snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_has_sliced_gmem tu8_gmem_by_default tu8_emit_resolve_cntl4 tu8_emit_leftover_regs use_sysmem_rendering >"$OUT/gmem-default.inc" &&
   { echo '#define BITFIELD64_BIT(b) (1ull << (b))'; sed -n '/^enum tu_debug_flags/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; } >"$OUT/tu_debug.inc" &&
   { echo '#include <stdlib.h>'; sed -n '/^#define TU_RB_POKES/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; sed -n '/^struct tu_rb_poke tu_rb_poke/,/^unsigned tu_rb_poke_count/p' "$M/src/freedreno/vulkan/tu_util.cc"
     snip "$M/src/freedreno/vulkan/tu_util.cc" tu_rb_poke_init; } >"$OUT/rb-poke.inc" &&
   g++ -std=c++20 -g -O1 -Wall -Wextra "${SAN[@]}" -I"$OUT" -o "$OUT/gmem-default-test" "$HERE/test/gmem-default-test.cc" && "$OUT/gmem-default-test"; then ok gmem-default-test
 else fail gmem-default-test; fi
+# 改成按系列放开、交给 autotune 挑、不认 sysmem，它必须报得出来
+badgmem() { # <哪儿改坏了> <sed 的写法>
+  local d="$OUT/badgmem"
+  rm -rf "$d"; mkdir -p "$d"
+  sed "$2" "$OUT/gmem-default.inc" >"$d/gmem-default.inc"
+  ! cmp -s "$OUT/gmem-default.inc" "$d/gmem-default.inc" || { fail "gmem-default-test：找不到要改坏的地方（$1）"; return; }
+  g++ -std=c++20 -w -I"$d" -I"$OUT" -o "$d/t" "$HERE/test/gmem-default-test.cc" || { fail "gmem-default-test：改坏了编不过（$1）"; return; }
+  ! "$d/t" >"$d/out.txt" 2>&1 && grep -q '^不对：' "$d/out.txt" && ok "gmem-default-test：$1，报得出来" || fail "gmem-default-test：$1，没报出来"
+}
+badgmem "按系列放开" 's/chip_id == 0x44050001;/chip_id >> 8 == 0x440500;/'
+badgmem "交给 autotune 挑" '/if (tu8_gmem_by_default(/,/return false;/d; s/^   if (tu8_has_sliced_gmem(cmd->device->physical_device)) {/   if (tu8_has_sliced_gmem(cmd->device->physical_device) \&\& !tu8_gmem_by_default(cmd->device->physical_device)) {/'
+badgmem "不认 sysmem" 's/if (TU_DEBUG(SYSMEM)) {/if (0) {/'
+# App 照芯片编号说这次开机分不分块（GpuPass.TILED）：两边放开的要是同一批
+app="$HERE/../../../bench/android/app/src/main/java/com/xycs/vmbench/GpuPass.java"
+drv="$(snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_gmem_by_default | sed 's|/\*.*\*/||' | grep -oE '0x[0-9a-f]+' | sort)"
+[ -n "$drv" ] && [ "$drv" = "$(sed -n 's/.* TILED = Arrays.asList(\(.*\));.*/\1/p' "$app" | grep -oE '0x[0-9a-f]+' | sort)" ] || fail "补丁 0018：默认分块的芯片和 GpuPass.TILED 写的不一样"
 # 每一块都要经过它：分块的 tu6_emit_tile_select → tu6_emit_bin_size_gmem → tu6_emit_bin_size → tu8_emit_leftover_regs，在读回、画、写回之前
 for p in 'tu6_emit_bin_size tu8_emit_leftover_regs(cs,' 'tu6_emit_bin_size_gmem tu6_emit_bin_size<CHIP>(' 'tu6_emit_tile_select tu6_emit_bin_size_gmem<CHIP>(cmd, cs, tile->gmem_extent, BUFFERS_IN_GMEM' 'tu6_render_tile tu6_emit_tile_select<CHIP>('; do
   snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0009：${p%% *} 里没有 ${p#* }"
@@ -232,7 +248,7 @@ matrix part partstore0 "" 'SKIP info=corrupt .* def=sysmem old=clean full=clean 
 # 不写那个寄存器才画错：不算画错，只在 old= 里说。用户填着 resolvecntl / noresolvecntl 时，两格对照照样是对照
 matrix old oldstore0,fullstore0 "" 'PASS info=clean .* ok=21/21 .* def=sysmem old=store0 full=store0$' env TU_DEBUG=gmem,resolvecntl "${SLOW[@]}"
 matrix old-user oldstore0 "" 'PASS info=clean .* def=sysmem old=store0 full=clean$' env TU_DEBUG=sysmem,noresolvecntl "${SLOW[@]}"
-# 默认就分块的芯片（以后给哪个型号放开了也是这样）：default 那格算数；它画错了，修法还是用更简单的 ui 试
+# 默认就分块的芯片（A830 从补丁 0018 起是这样）：default 那格算数；它画错了，修法还是用更简单的 ui 试
 matrix def-gmem defgmem "" 'PASS info=clean mode=gmem ok=22/22 .* def=clean old=clean full=clean$' "${SLOW[@]}"
 has def-gmem '^GPU tiles.default PASS info=clean bins=1x2 tile=1344x1440 frames=9 '
 matrix def-ui defgmem,uistore0 resolvecntl 'SKIP info=corrupt .* def=corrupt old=store0 full=clean again=corrupt sig=store0 bad=default/ui/part/ubwc fix=resolvecntl/all$' "${SLOW[@]}"

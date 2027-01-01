@@ -562,9 +562,9 @@ final class GpuCheck {
       if (modern() && end.equals(CohostCheck.Report.DONE)) {
         int g = grade();
         return g == FIXED && !passed() ? "点「复制」把结果发给开发者"
-            : g == FIXED ? "下一步可以试分块画：到「开发与测试 → 图形 → 驱动调试选项」里填 gmem，开一台开了 GPU 直通的虚拟机用一阵，看字还花不花。默认不会替你打开；不想试了就清空"
-            : g == UNSURE ? "再做一遍。还是说不准，就点「复制」把结果发给开发者。「驱动调试选项」先别填 gmem"
-            : "点「复制」把结果发给开发者。「驱动调试选项」先别填 gmem；填着的请清空";
+            : g == FIXED ? "不用改什么：这台的「图形 → 分块画」留在「自动」就好，Adreno 830 自动就是分块。用着看到字花、缺块，再把它选成「关」"
+            : g == UNSURE ? "再做一遍。还是说不准，就点「复制」把结果发给开发者。这之前先把「图形 → 分块画」选成「关」，「驱动调试选项」也别填 gmem"
+            : "点「复制」把结果发给开发者。先把「图形 → 分块画」选成「关」，「驱动调试选项」也别填 gmem";
       }
       if (!glyph && passed() && troubled()) return "点「复制」把结果发给开发者。有空再做一遍「" + GLYPH_TITLE + "」，看得更准";
       if (!bad()) return null;

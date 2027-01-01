@@ -379,7 +379,7 @@ public class GpuPassTest {
     GpuCheck.Report r = glyphs(CURE_OK, inVm(CURE_OK));
     assertTrue(r.full(), r.passed() && !r.troubled() && !r.bad() && r.parts[0].state == GpuCheck.OK);
     assertEquals("改好了。手机上和虚拟机里都先故意留下了会画坏的值：没改过的几乎帧帧都坏，改过的一帧没坏。接着照平时的样子画了一两分钟，也没坏", r.summary());
-    assertTrue(r.advice(), r.advice().contains("里填 gmem") && r.advice().contains("默认不会替你打开"));
+    assertTrue(r.advice(), r.advice().contains("留在「自动」就好"));
     // 没写回去的要说，但不影响结论
     String[] stuck = planted(PROOF, CURE_OK[5].substring(17), "GPU tiles.back SKIP info=failed read=none poke=88f0:0");
     r = glyphs(stuck, inVm(CURE_OK));
@@ -418,7 +418,7 @@ public class GpuPassTest {
       GpuCheck.Report r = glyphs(planted(w[0], w[1], "GPU tiles.long SKIP info=hang frames=9 ms=9"), inVm(CURE_OK));
       assertEquals(w[2] + "。虚拟机里改好了：" + HOW + "；接着照平时的样子画，也没坏", r.summary());
       assertTrue(r.full(), !r.passed() && r.bad() && r.parts[0].state == GpuCheck.FAIL && r.parts[1].state == GpuCheck.OK);
-      assertTrue(r.advice(), r.advice().contains("先别填 gmem") && r.advice().contains("发给开发者") && r.advice().startsWith("再做一遍") == w[2].startsWith("这次说不准"));
+      assertTrue(r.advice(), r.advice().contains("「图形 → 分块画」选成「关」") && r.advice().contains("发给开发者") && r.advice().startsWith("再做一遍") == w[2].startsWith("这次说不准"));
       // 字数不够时，这几行也要在
       String s = r.section(GpuCheck.MIN_BUDGET);
       for (String k : new String[] {"plant", "plant.raw", "regs", "long"}) assertTrue(k + "\n" + s, s.contains("手机 GPU tiles." + k + " "));
@@ -597,7 +597,7 @@ public class GpuPassTest {
     // 没画满六轮的说一声
     assertTrue(speed(0, "GPU speed.blur.busy PASS say=slow gain=-12 noise=3 gm=2.24/2.40 sys=2.00/2.10 frames=990/990 over=0/0 rounds=5", "GPU done pass=1 fail=0 skip=0").full().contains("慢 12%（只量够 5 轮，各轮相差 3 个百分点）"));
     // 哪几行作准、模糊那格最吃亏、花不花看另一项，都写在下面；不下「没修好」这种会和那一项打架的结论
-    for (String w : new String[] {"以「不停地画」那几行为准", "最吃亏的情形", "看「字形图三分钟」，它没说改好就别打开分块", "填的词不算在内"}) assertTrue(w, GpuSpeed.NOTE.contains(w));
+    for (String w : new String[] {"以「不停地画」那几行为准", "最吃亏的情形", "看「字形图三分钟」，它没说改好，就把这台的「分块画」选成「关」", "填的词不算在内"}) assertTrue(w, GpuSpeed.NOTE.contains(w));
     assertFalse(GpuSpeed.NOTE.contains("还没证明"));
     // 复制出去的：一句话、几行数、哪些没量，都要有；虚拟机没测就不提那一步
     String s = r.full();
