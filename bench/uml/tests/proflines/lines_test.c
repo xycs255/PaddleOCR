@@ -55,7 +55,7 @@ static __thread struct task me;
 static int um_lock_nap_us = 100;
 static int cohost_prof_on = 1, prof_live;
 /* ---- the counters: each is a different number */
-static struct um_lazy_stats um_lazy; static struct um_sync_stats um_sync_stats; static struct um_flush_stats um_flush_stats;
+static atomic_long_t um_fork_early_pages, um_fork_early_runs; static struct um_lazy_stats um_lazy; static struct um_sync_stats um_sync_stats; static struct um_flush_stats um_flush_stats;
 static atomic_long_t um_tlb_mmaps, um_tlb_mm_drops, um_prof_max[UM_PROF_MAXES];
 static unsigned long um_kvm_shootdowns, cohost_kvm_logged_pages, kvm_logged;
 static struct cohost_kvm_stat cohost_kvm_stat[2];
@@ -120,7 +120,7 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < (int) (sizeof(um_lazy) / sizeof(long)); i++) ((long *) &um_lazy)[i] = NEXT;
 	for (i = 0; i < (int) (sizeof(um_sync_stats) / sizeof(long)); i++) ((long *) &um_sync_stats)[i] = NEXT;
 	for (i = 0; i < (int) (sizeof(um_flush_stats) / sizeof(long)); i++) ((long *) &um_flush_stats)[i] = NEXT;
-	um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT; kvm_logged = NEXT; cohost_kvm_logged_pages = NEXT;
+	um_fork_early_pages.c = NEXT; um_fork_early_runs.c = NEXT; um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT; kvm_logged = NEXT; cohost_kvm_logged_pages = NEXT;
 	for (i = 0; i < 2; i++) for (j = 0; j < KVS_CNTS; j++) cohost_kvm_stat[i].cnt[j] = NEXT;
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
 	for (i = 0; i < UMD_CNTS; i++) um_direct_cnt[i].c = NEXT;
@@ -188,6 +188,10 @@ static void lines(void)
 		char gfx[200]; snprintf(gfx, sizeof(gfx), "; gfx maps %ld pages %ld dirty %ld", v[PROF_GFAS + GF_MAPS], v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]);
 		if (!strstr(t.line[9], PROF_HEAD "faults ") || !strstr(t.line[9], gfx)) die("no \"%s\": %s", gfx, t.line[9]);
 		{ static struct prof_text u; x = v[PROF_GFAS + GF_MAPS]; v[PROF_GFAS + GF_MAPS] = 0; prof_put_more(&u, v, 0); v[PROF_GFAS + GF_MAPS] = x; if (strstr(u.line[0], "gfx")) die("gfx, and there is none: %s", u.line[0]); }
+		/* and at the very end the pages that fork copied ahead; the app reads the kinds before by their three numbers */
+		{ static struct prof_text u; char early[100]; const char *e; snprintf(early, sizeof(early), "; early %ld runs %ld", v[PROF_EARLY_PAGES], v[PROF_EARLY_RUNS]);
+		  if (!(e = strstr(t.line[9], early)) || strcmp(e, early) || v[PROF_EARLY_PAGES] < 123456 || v[PROF_EARLY_RUNS] < 123456) die("no \"%s\" at the end: %s", early, t.line[9]);
+		  x = v[PROF_EARLY_PAGES]; v[PROF_EARLY_PAGES] = 0; prof_put_more(&u, v, 0); v[PROF_EARLY_PAGES] = x; if (strstr(u.line[0], "early")) die("early, and there is none: %s", u.line[0]); }
 		/* at the end of the memory's line: the pools of thread stacks, and what the stalls were for; the app reads what is before */
 		const long *st = &v[PROF_UM_STALLS]; char pool[300]; const char *end;
 		snprintf(pool, sizeof(pool), "; pools entry 188 tls 190 of 256 short %ld stalled %ld; stalled for 2+ %ld 16+ %ld compact %ld", v[PROF_POOL_SHORT], st[UM_STALL_POOL], st[UM_STALL_RUN], st[UM_STALL_BIG], v[PROF_COMPACT_STALLS]);

@@ -498,7 +498,7 @@ static int phys_mapping(unsigned long p, unsigned long long *o) { *o = p; return
 #define lazy_unmaps(o, v) 0
 #define none_run(p, a, e, v) 1
 #define unmap_run(o, p, a, e, s) 1
-#define forget_pte_range(p, a, e, f) do { } while (0)
+#define forget_pte_range(...) do { } while (0)
 static unsigned long mmaps;
 static int t_mmap(struct mm_id *id, unsigned long a, unsigned long len, int prot, int fd, unsigned long long off)
 {
@@ -573,6 +573,7 @@ static void chk_populate(unsigned long a, unsigned long len)
 #define os_populate chk_populate
 static struct { atomic_long_t pauses, capped, rooms, room_tables, kern_retries, kern_drops, kern_fails, kfault_drops; } um_sync_stats;
 static struct { atomic_long_t young, young_sent, spurious, spurious_sent, unmap, unmap_idle; } um_flush_stats;
+#define um_fork_note_cow(m, a) ((void) (a))	/* tests/forkcopy */
 #include "kern.inc"
 /* __um_tlb_sync() 的循环：锁放开又拿回来 */
 static int sync_all(struct mm_struct *mm)

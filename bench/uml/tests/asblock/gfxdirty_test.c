@@ -279,7 +279,7 @@ typedef int pmd_t;
 #define lazy_unmaps(o, v) 0
 #define none_run(p, a, e, v) 1
 #define unmap_run(o, p, a, e, s) 1
-#define forget_pte_range(p, a, e, f) die("forget")
+#define forget_pte_range(...) die("forget")
 #define um_populate_run(...) die("the host is to fill in a buffer")
 #define os_prof_clock() 0ull
 #define os_prof_ns(t) (t)

@@ -17,6 +17,8 @@ MUT = {
  'gfas_silent':    ('prof', '	um_gfas_counts(&v[PROF_GFAS]);\n', '', 'lines'),
  'gfas_order':     ('prof', 'v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]', 'v[PROF_GFAS + GF_MAP_DIRTY], v[PROF_GFAS + GF_MAP_PAGES]', 'lines'),
  'gfas_always':    ('prof', '	if (v[PROF_GFAS + GF_MAPS])\n', '	if (1)\n', 'lines'),
+ 'early_silent':   ('prof', '	v[PROF_EARLY_RUNS] = atomic_long_read(&um_fork_early_runs);\n', '', 'lines'),
+ 'early_always':   ('prof', '	if (v[PROF_EARLY_PAGES])\n', '	if (1)\n', 'lines'),
  'delta':          ('prof', 'i < PROF_CNTS; i++)\n		v[i] -=', 'i < UM_PROF_CNTS; i++)\n		v[i] -=', 'lines'),
  'pool_silent':    ('prof', '	v[PROF_POOL_SHORT] = atomic_long_read(&cohost_pool_short);\n', '	v[PROF_POOL_SHORT] = 0;\n', 'lines'),
  'pool_order':     ('prof', 'entries, tlses, want,', 'tlses, entries, want,', 'lines'),

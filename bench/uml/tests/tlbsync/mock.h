@@ -138,7 +138,7 @@ struct vm_area_struct{struct mm_struct*vm_mm;unsigned long vm_start,vm_end,vm_fl
 #define VM_EXEC 4
 struct mm_struct{pgd_t*pgd;atomic_t mm_users,tlb_flush_pending;spinlock_t page_table_lock;
  pthread_mutex_t mx;pthread_cond_t cv;int rd,wr,ww;
- struct{struct mm_id id;spinlock_t sync_tlb_lock;struct um_sync_ranges sync_ranges;int sync_fine;struct um_sync_range sync_cleared;unsigned long drop_at;int cohost,cohost_home;unsigned int table_moves;}context;};
+ struct{struct mm_id id;spinlock_t sync_tlb_lock;struct um_sync_ranges sync_ranges;int sync_fine;struct um_sync_range sync_cleared;unsigned long drop_at;int cohost,cohost_home;unsigned int table_moves,fork_early;}context;};
 static struct mm_struct init_mm, themm; struct os_cohost_home{int wake;};
 /* one of the kernel's tasks, where a test has them (entry_test.c); else a thread is one */
 struct task_struct{struct mm_struct*mm;int __state,cpu,on_cpu,on_rq;struct{struct{unsigned long mmaps,pages,pop_from,pop_to;int in;}flt;struct task_struct*prev_sched;long switch_buf;struct os_cohost_home*cohost_home;}thread;struct os_cohost_home home;int nr;};
@@ -260,7 +260,7 @@ static void schedule_timeout_uninterruptible(int x){usleep(50);}
 #define do_group_exit(x) die("killed")
 struct cohost_test_ops{void(*user_exit)(void);}; static struct cohost_test_ops*cohost_test_ops; static int cohost_svc_on;
 #define interrupt_end() do{}while(0)
-static atomic_t cohost_stat_refaults;
+static atomic_t cohost_stat_refaults; static atomic_long_t um_fork_early_runs;
 struct mmu_gather{struct mm_struct*mm;unsigned long start,end;int fullmm,need_flush_all;};
 void um_tlb_mark_sync(struct mm_struct*,unsigned long,unsigned long);
 int um_tlb_sync(struct mm_struct*); int um_tlb_sync_back(struct mm_struct*); bool um_tlb_flush_nested(struct mm_struct*);
@@ -293,6 +293,12 @@ static pte_t*pte_offset_map_lock(struct mm_struct*mm,pmd_t*pmd,unsigned long a,s
 #define pte_unmap_unlock(p,l) spin_unlock(l)
 void um_cohost_flush_range(struct mm_struct*,unsigned long,unsigned long);
 #include "flush.inc"
+#ifdef OLD_MPROT
+static int um_mprot_keep;
+#define ptep_modify_prot_start(v,a,p) ptep_get_and_clear((v)->vm_mm,a,p)
+#define ptep_modify_prot_commit(v,a,p,o,n) set_pte_at((v)->vm_mm,a,p,n)
+#define pte_needs_flush(o,n) true
+#endif
 static __thread int kern_sync_depth;
 static int os_kern_sync_depth(int d){return kern_sync_depth+=d;}
 #define um_in_devwin(a,b) 0

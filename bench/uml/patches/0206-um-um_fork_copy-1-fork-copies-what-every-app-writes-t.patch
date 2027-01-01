@@ -1,0 +1,820 @@
+Subject: [PATCH] um: um_fork_copy=1 -- fork copies what every app writes to at once
+
+An app takes some 650 copy-on-write faults in its first two seconds, and none fewer than 560, on
+the zygote's pages: relocated data, the runtime's, the first pages of the heap. Co-hosted each is a
+host signal, a page, a copy, and an mmap(). Page and copy are needed in any case. So let fork make
+them, in blocks of up to 32 pages, and let the child's first sync map them, neighbours with one
+mmap().
+
+Which: what two of the first three apps (never system_server, nor a child that is gone, or execs,
+within its two seconds) have in common. Each notes the addresses of its faults; the zygote's next
+fork after that makes the list, and it stays. At most 1024 pages.
+
+How: copy_pte_range() gets the pages before it takes the locks and gives them to copy_present_page(),
+which is there for pinned pages: the child's copy is exclusive, writable and dirty, and the
+zygote's PTE is left alone, so that its own next write does not fault either. Only for a zygote
+with a single thread, which is how it forks, or the child could see half of what another thread
+writes. With no memory for the taking (the blocks kept for interrupts are not), below the low
+watermarks, or a memory cgroup that is full, the page is shared as ever. That never fails a fork.
+
+um_cohost_lazy_start() leaves the marks of these pages, which are the young ones, and makes ranges
+of them, so the sync that follows finds them, and nothing else.
+
+It also fixes a return in copy_pte_range() that would have lost the pages.
+
+The estimate is 400 to 500 faults less for each app and some 5 ms, more when the phone is busy; and
+0.2 MB for pages an app does not write to after all. The copies are charged to the zygote's memory
+cgroup, as the early ones were before. "cohost: profile faults" ends with "; early N runs M": pages
+copied ahead, and the pieces they were mapped in; "cow" should be down by about N. 0, the default, is
+the old way. To switch it on it has to be there when the zygote starts; off, at any time.
+
+bench/uml/tests/forkcopy runs both files as they are; tests/tlbsync has the first sync between
+reclaim and other processes. Only built, no phone has run it yet.
+
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index 60e31b0..781685f 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -13,6 +13,8 @@
+ #include <asm/sync_ranges.h>
+ 
+ struct cohost_svc_mm;
++struct um_zygote;
++struct um_fork_kid;
+ 
+ typedef struct mm_context {
+ 	struct mm_id id;
+@@ -74,6 +76,14 @@ typedef struct mm_context {
+ 	 * counted with its page_table_lock held. See pte_still(), skas/uaccess.c.
+ 	 */
+ 	unsigned int table_moves;
++	/*
++	 * um_fork_copy=1, kernel/fork_copy.c: the zygote's list, and its child's
++	 * part in it. fork_early: pages that fork copied for this mm, until its
++	 * first sync has mapped them, see um_cohost_lazy_start().
++	 */
++	struct um_zygote *zygote;
++	struct um_fork_kid *fork_kid;
++	unsigned int fork_early;
+ } mm_context_t;
+ 
+ #define INIT_MM_CONTEXT(mm)						\
+diff --git a/arch/um/include/asm/mmu_context.h b/arch/um/include/asm/mmu_context.h
+index 14731fe..f3385a2 100644
+--- a/arch/um/include/asm/mmu_context.h
++++ b/arch/um/include/asm/mmu_context.h
+@@ -45,9 +45,14 @@ static inline void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ /* cohost_svc=: a fork child shares its parent's trampolines (kernel/cohost_svc.c) */
+ extern int cohost_svc_dup(struct mm_struct *oldmm, struct mm_struct *mm);
+ 
++/* um_fork_copy=: what a zygote's new child is asked (kernel/fork_copy.c) */
++extern void um_fork_copy_dup(struct mm_struct *oldmm, struct mm_struct *mm);
++
+ /* instead of asm-generic/mm_hooks.h, whose other two these are */
+ static inline int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
+ {
++	if (unlikely(oldmm->context.zygote))
++		um_fork_copy_dup(oldmm, mm);
+ 	return unlikely(oldmm->context.svc) ? cohost_svc_dup(oldmm, mm) : 0;
+ }
+ 
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+index f2c7c09..7727a70 100644
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -66,6 +66,9 @@ extern void um_populate_run(unsigned long addr, unsigned long end, unsigned long
+ 			    unsigned long to);
+ extern void um_block_show(struct seq_file *m, const char *prefix);
+ 
++/* less is free than the low watermarks ask for: kernel/trap.c */
++extern bool um_free_is_low(void);
++
+ /* um_host_huge=1: kernel/host_huge.c */
+ extern void um_host_huge_show(struct seq_file *m, const char *prefix);
+ 
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 749744d..342c4cc 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -20,7 +20,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+ obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o \
+-	maps_count.o launch_stat.o
++	maps_count.o launch_stat.o fork_copy.o
+ 
+ obj-$(CONFIG_UML_DIRECT) += direct.o
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index b099189..1995db4 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -42,6 +42,7 @@
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
++#include <linux/um_fork_copy.h>
+ #include <linux/um_stalls.h>
+ #include <linux/kallsyms.h>
+ #include <linux/cpumask.h>
+@@ -939,6 +940,7 @@ static void cohost_exec_flush(struct uml_pt_regs *r)
+ 
+ 	atomic_inc(&cohost_stat_execs);
+ 	um_launch_exec();
++	um_fork_copy_exec();
+ 	pr_info_ratelimited("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
+ 			    task_pid_nr(current), current->comm, os_cohost_host_pid());
+ 	os_cohost_unmap_guest();
+@@ -1215,6 +1217,8 @@ int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+ 		um_direct_exec_fault(current->mm, addr);
+ 	err = cohost_exec_fault_do(addr, ip, is_write);
+ 	t->in = 0;
++	if (t->kind == UM_FLT_COW)
++		um_fork_note_cow(current->mm, addr);
+ 	um_fault_account(t0, mmaps, pages);
+ 	return err;
+ }
+@@ -1395,6 +1399,7 @@ static int cohost_child_main(void *p)
+ 		current->thread.cohost_pending = 0;
+ 		atomic_inc(&cohost_stat_execs);
+ 		um_launch_exec();
++		um_fork_copy_exec();
+ 		/* once per program cohost= switched: never dropped */
+ 		pr_info("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
+ 			task_pid_nr(current), current->comm, os_cohost_host_pid());
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index c227adf..9346223 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -73,6 +73,7 @@
+ #include <linux/sort.h>
+ #include <linux/spinlock.h>
+ #include <linux/swap.h>
++#include <linux/um_fork_copy.h>
+ #include <linux/um_stalls.h>
+ #include <linux/vmalloc.h>
+ #include <linux/vmstat.h>
+@@ -1372,6 +1373,7 @@ enum {
+ 	PROF_FLT = UM_PROF_CNTS,	/* of each kind: faults, host mmap()s, pages */
+ 	PROF_FLT_END = PROF_FLT + 3 * UM_FLT_KINDS - 1,
+ 	PROF_MMAPS, PROF_LAZY, PROF_AROUND_MMAPS, PROF_AROUND_PAGES,
++	PROF_EARLY_PAGES, PROF_EARLY_RUNS,	/* um_fork_copy */
+ 	PROF_SHOOTDOWNS, PROF_PAUSES, PROF_CAPPED,
+ 	PROF_YOUNG, PROF_YOUNG_SENT, PROF_SPURIOUS, PROF_SPURIOUS_SENT,
+ 	PROF_FOREIGN, PROF_FOREIGN_IDLE,
+@@ -1421,6 +1423,8 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_LAZY] = atomic_long_read(&um_lazy.fast);
+ 	v[PROF_AROUND_MMAPS] = atomic_long_read(&um_lazy.around_mmaps);
+ 	v[PROF_AROUND_PAGES] = atomic_long_read(&um_lazy.around_pages);
++	v[PROF_EARLY_PAGES] = atomic_long_read(&um_fork_early_pages);
++	v[PROF_EARLY_RUNS] = atomic_long_read(&um_fork_early_runs);
+ 	v[PROF_SHOOTDOWNS] = READ_ONCE(um_kvm_shootdowns);
+ 	v[PROF_PAUSES] = atomic_long_read(&s->pauses);
+ 	v[PROF_CAPPED] = atomic_long_read(&s->capped);
+@@ -1675,6 +1679,9 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 	if (v[PROF_GFAS + GF_MAPS])
+ 		prof_item(t, "; gfx maps %ld pages %ld dirty %ld", v[PROF_GFAS + GF_MAPS],
+ 			  v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]);
++	/* um_fork_copy: pages that forks copied ahead, no "cow" any more, and the runs they were mapped in */
++	if (v[PROF_EARLY_PAGES])
++		prof_item(t, "; early %ld runs %ld", v[PROF_EARLY_PAGES], v[PROF_EARLY_RUNS]);
+ #ifdef CONFIG_UML_DIRECT
+ 	/* um_direct: PTEs/faults; what went the old way, and why; how long faults slept for the disk */
+ 	if (um_direct_mode) {
+diff --git a/arch/um/kernel/fork_copy.c b/arch/um/kernel/fork_copy.c
+new file mode 100644
+index 0000000..31a39f9
+--- /dev/null
++++ b/arch/um/kernel/fork_copy.c
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_fork_copy=1 (kernel command line, or /sys/module/kernel/parameters at run
++ * time; 0, off, by default): what every app writes to at once is its own from
++ * fork on.
++ *
++ * An app is a fork child of the zygote's, and in its first two seconds it
++ * takes a write fault on each of some 650 of the zygote's pages, never less
++ * than 560 on the phone this was made for: relocated data of libraries, the
++ * runtime's own, the heap's first pages. Here such a fault is a host signal, a
++ * page, a copy, and an mmap(). The page and the copy are needed anyway. So fork
++ * does both for the pages it knows of, with memory in one piece, and the
++ * child's first sync maps them, next to each other with one mmap().
++ *
++ * Which pages. The zygote never changes its address space once it forks apps,
++ * and its children have the same one. So the first three apps say it: each
++ * keeps the addresses of its copy-on-write faults for two seconds, and what at
++ * least two of them had is the list, for good. A child that is gone before, or
++ * execs, or hardly faults, is no app and does not count; nor does the first
++ * child, system_server. Until there is a list, all is as without this.
++ *
++ * Which fork. A zygote's with one thread, as it always has when it forks: fork
++ * copies a page while the parent could write to it, and with other threads the
++ * child might see half of what one of them did. Android ends its own first.
++ *
++ * It is the copy that fork makes of a pinned page, copy_present_page(): never
++ * write-protected in the parent, never shared. If there is no memory for the
++ * taking -- no reclaim, no reserves, and not below the low watermarks -- or the
++ * memory cgroup is at its limit, the page is shared as ever, and the fork never
++ * fails for it. The charge goes to the zygote's cgroup, as for any page that is
++ * copied before the child has a cgroup of its own.
++ *
++ * The cost: a page of the list that this app does not write to. At most
++ * FORK_LIST pages in all, 4 MiB.
++ */
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
++#include <linux/sched.h>
++#include <linux/jiffies.h>
++#include <linux/refcount.h>
++#include <linux/memcontrol.h>
++#include <linux/moduleparam.h>
++#include <linux/um_fork_copy.h>
++#include <asm/um_fault.h>
++#include <os.h>
++
++int um_fork_copy;
++core_param(um_fork_copy, um_fork_copy, int, 0644);
++
++atomic_long_t um_fork_early_pages, um_fork_early_runs;
++
++#define FORK_KIDS	3
++#define FORK_KIDS_SAME	2
++#define FORK_KID_TIME	(2 * HZ)
++#define FORK_KID_FEW	64		/* faults: less, and it is no app */
++#define FORK_LIST	1024U		/* pages, of a child's faults and of the list */
++#define FORK_BATCH	32U
++
++struct um_fork_kid {
++	refcount_t ref;			/* the child's mm, and the zygote's */
++	bool gone;			/* its mm went before the time was over */
++	unsigned long until;
++	atomic_t n;
++	unsigned long vpn[FORK_LIST];
++};
++
++struct um_zygote {
++	int forks;
++	struct um_fork_kid *kid[FORK_KIDS];
++	unsigned int nr;		/* the list, sorted; once it is there it stays as it is */
++	unsigned long *vpn;
++};
++
++static void kid_put(struct um_fork_kid *k)
++{
++	if (k && refcount_dec_and_test(&k->ref))
++		kfree(k);
++}
++
++/* in its borrower, after an exec of whatever kind, with the new mm */
++void um_fork_copy_exec(void)
++{
++	struct mm_struct *mm = current->mm;
++
++	if (READ_ONCE(um_fork_copy) > 0 && !mm->context.zygote &&
++	    !strncmp(current->comm, "app_process", 11))
++		mm->context.zygote = kzalloc(sizeof(struct um_zygote), GFP_KERNEL);
++}
++
++/* destroy_context(): nobody uses the mm any more */
++void um_fork_copy_free(struct mm_struct *mm)
++{
++	struct um_zygote *z = mm->context.zygote;
++	struct um_fork_kid *k = mm->context.fork_kid;
++	int i;
++
++	if (k) {
++		if (time_before(jiffies, k->until))
++			WRITE_ONCE(k->gone, true);
++		kid_put(k);
++		mm->context.fork_kid = NULL;
++	}
++	if (z) {
++		for (i = 0; i < FORK_KIDS; i++)
++			kid_put(z->kid[i]);
++		kfree(z->vpn);
++		kfree(z);
++		mm->context.zygote = NULL;
++	}
++}
++
++/* a copy-on-write fault of the guest's */
++void um_fork_note_cow(struct mm_struct *mm, unsigned long addr)
++{
++	struct um_fork_kid *k = mm->context.fork_kid;
++	unsigned int i;
++
++	if (likely(!k) || !time_before(jiffies, k->until) || atomic_read(&k->n) >= FORK_LIST)
++		return;
++	i = atomic_inc_return(&k->n) - 1;
++	if (i < FORK_LIST)
++		WRITE_ONCE(k->vpn[i], addr >> PAGE_SHIFT);
++}
++
++static int cmp_vpn(const void *a, const void *b)
++{
++	unsigned long x = *(const unsigned long *) a, y = *(const unsigned long *) b;
++
++	return x < y ? -1 : x > y;
++}
++
++/*
++ * All the children are there: what enough of them had. One of their threads may
++ * still be writing its last address down. Then that is lost, or there twice;
++ * any address will do here, see um_fork_batch_more().
++ */
++static void fork_list_make(struct um_zygote *z)
++{
++	unsigned long *all = kmalloc_array(FORK_KIDS * FORK_LIST, sizeof(*all), GFP_KERNEL);
++	unsigned int i, j, k, n, same, nr = 0;
++
++	if (!all)
++		return;		/* the next fork tries again */
++	for (i = n = 0; i < FORK_KIDS; i++) {
++		unsigned long *vpn = z->kid[i]->vpn;
++
++		k = min_t(unsigned int, atomic_read(&z->kid[i]->n), FORK_LIST);
++		sort(vpn, k, sizeof(*vpn), cmp_vpn, NULL);
++		for (j = 0; j < k; j++)
++			if (vpn[j] && (!j || vpn[j] != vpn[j - 1]))
++				all[n++] = vpn[j];
++	}
++	sort(all, n, sizeof(*all), cmp_vpn, NULL);
++	for (i = 0; i < n && nr < FORK_LIST; i += same) {
++		for (same = 1; i + same < n && all[i + same] == all[i]; same++)
++			;
++		if (same >= FORK_KIDS_SAME)
++			all[nr++] = all[i];		/* nr <= i */
++	}
++	if (nr)
++		z->vpn = kmemdup_array(all, nr, sizeof(*all), GFP_KERNEL);
++	kfree(all);
++	if (nr && !z->vpn)
++		return;		/* as above */
++	z->nr = nr;
++	/* they have been heard; if they had nothing in common, the next three are asked */
++	for (i = 0; i < FORK_KIDS; i++) {
++		kid_put(z->kid[i]);
++		z->kid[i] = NULL;
++	}
++}
++
++/*
++ * arch_dup_mmap(): the zygote has a new child, with the write lock of the
++ * zygote's mmap lock. First what the earlier ones have to say, for the next
++ * fork, then, if that is not all yet, this one may be the next to tell.
++ */
++void um_fork_copy_dup(struct mm_struct *oldmm, struct mm_struct *mm)
++{
++	struct um_zygote *z = oldmm->context.zygote;
++	struct um_fork_kid *k;
++	int i, ready = 0, want = -1;
++
++	if (READ_ONCE(um_fork_copy) <= 0 || z->vpn || !z->forks++)
++		return;
++	for (i = 0; i < FORK_KIDS; i++) {
++		k = z->kid[i];
++		if (k && !READ_ONCE(k->gone)) {
++			if (time_before(jiffies, k->until))
++				continue;
++			if (atomic_read(&k->n) >= FORK_KID_FEW) {
++				ready++;
++				continue;
++			}
++		}
++		kid_put(k);
++		z->kid[i] = NULL;
++		want = i;
++	}
++	if (ready == FORK_KIDS)
++		fork_list_make(z);
++	if (want < 0)
++		return;
++	k = kzalloc(sizeof(*k), GFP_KERNEL);
++	if (!k)
++		return;
++	refcount_set(&k->ref, 2);
++	k->until = jiffies + FORK_KID_TIME;
++	z->kid[want] = k;
++	mm->context.fork_kid = k;
++}
++
++/* the address to ask at next: of the next page, or if there is none left, where more are wanted */
++static void batch_next(struct um_fork_batch *b)
++{
++	b->next = b->i < b->left ? b->vpn[b->i] << PAGE_SHIFT : ULONG_MAX;
++}
++
++/* pages in one piece, as many of the n as there are for the taking, without the page table locks */
++static unsigned int batch_alloc(struct um_fork_batch *b, struct mm_struct *mm, unsigned int n)
++{
++	/* NOMEMALLOC: or what may not sleep gets the blocks that are kept for interrupts */
++	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOWARN | __GFP_NOMEMALLOC;
++	struct page *page;
++	unsigned int i, got;
++	int order;
++
++	for (order = order_base_2(n); order >= 0; order--) {
++		page = alloc_pages(gfp, order);
++		if (page)
++			break;
++	}
++	if (order < 0)
++		return 0;
++	split_page(page, order);
++	n = min(n, 1U << order);
++	for (got = 0; got < n; got++)
++		if (mem_cgroup_charge(page_folio(page + got), mm, gfp))
++			break;
++	for (i = got; i < 1U << order; i++)
++		__free_page(page + i);
++	if (got > 1)
++		os_populate((unsigned long) page_address(page), got * PAGE_SIZE);
++	b->page = page;
++	return got;
++}
++
++/*
++ * copy_pte_range() is at addr, without the locks. If it has used up what it
++ * had: pages for the next addresses of the list before end. When this returns,
++ * b->next is not before addr, and if it is addr, there is a page for it.
++ */
++void um_fork_batch_more(struct um_fork_batch *b, struct vm_area_struct *dst,
++			struct vm_area_struct *src, unsigned long addr, unsigned long end)
++{
++	struct mm_struct *mm = src->vm_mm;
++	struct um_zygote *z = mm->context.zygote;
++	unsigned int lo = 0, hi = z->nr, mid;
++
++	if (b->off || b->i < b->n)
++		return;
++	b->next = ULONG_MAX;
++	b->n = b->i = b->left = 0;
++	b->off = true;		/* for the rest of this table, if anything is missing */
++	if (!z->vpn || READ_ONCE(um_fork_copy) <= 0 || !dst->vm_mm->context.cohost ||
++	    !is_cow_mapping(src->vm_flags) || !dst->anon_vma || atomic_read(&mm->mm_users) != 1)
++		return;
++	while (lo < hi) {
++		mid = (lo + hi) / 2;
++		if (z->vpn[mid] < addr >> PAGE_SHIFT)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	for (hi = lo; hi < z->nr && z->vpn[hi] < end >> PAGE_SHIFT; hi++)
++		;
++	if (lo == hi || um_free_is_low())
++		return;
++	b->n = batch_alloc(b, mm, min(hi - lo, FORK_BATCH));
++	if (!b->n)
++		return;
++	b->vpn = z->vpn + lo;
++	b->left = hi - lo;
++	b->off = false;
++	batch_next(b);
++}
++
++/*
++ * copy_pte_range() is at addr, b->next or behind it, with the locks. The page
++ * for addr, which is the caller's then, or NULL. If b->next is not behind addr
++ * after that, um_fork_batch_more() is needed first.
++ */
++struct folio *um_fork_batch_take(struct um_fork_batch *b, unsigned long addr)
++{
++	struct folio *folio = NULL;
++
++	/* what was passed has no PTE in the zygote now, or is not for us */
++	while (b->i < b->n && b->vpn[b->i] < addr >> PAGE_SHIFT)
++		folio_put(page_folio(b->page + b->i++));
++	if (b->i < b->n && b->vpn[b->i] == addr >> PAGE_SHIFT)
++		folio = page_folio(b->page + b->i++);
++	batch_next(b);
++	return folio;
++}
++
++void um_fork_batch_end(struct um_fork_batch *b)
++{
++	while (b->i < b->n)
++		folio_put(page_folio(b->page + b->i++));
++}
+diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
+index 77e45a6..b3fba7c 100644
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -7,6 +7,7 @@
+ #include <linux/mm.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
++#include <linux/um_fork_copy.h>
+ 
+ #include <shared/irq_kern.h>
+ #include <asm/pgalloc.h>
+@@ -75,6 +76,9 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
+ 	mm->context.cohost = current->mm && current->mm->context.cohost;
+ 	mm->context.cohost_home = 0;	/* not the parent's: set by its own first sync */
+ 	mm->context.svc = NULL;		/* nor this: arch_dup_mmap() */
++	mm->context.zygote = NULL;	/* nor these */
++	mm->context.fork_kid = NULL;
++	mm->context.fork_early = 0;
+ 	/* a fork marks all it copies; the parent's ranges mean nothing here */
+ 	mm->context.sync_ranges.nr = 0;
+ 	mm->context.sync_cleared.to = 0;
+@@ -224,6 +228,8 @@ void destroy_context(struct mm_struct *mm)
+ 
+ 	if (unlikely(mmu->svc))
+ 		cohost_svc_free(mm);
++	if (unlikely(mmu->zygote || mmu->fork_kid))
++		um_fork_copy_free(mm);
+ 
+ 	/*
+ 	 * If init_new_context wasn't called, this will be
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 8371588..8a7316c 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -10,6 +10,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sizes.h>
++#include <linux/um_fork_copy.h>
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/mmu_context.h>
+@@ -37,6 +38,7 @@ struct vm_ops {
+ 	int keep;		/* a host call that failed leaves its mark for another try */
+ 	int err;		/* init_mm with keep: the first of those, see sync_failed() */
+ 	long *forget;		/* only clear the marks, and count the present PTEs here */
++	struct mm_struct *early;	/* but not of the pages that fork copied: um_fork_copy */
+ 	unsigned long walked, acted;	/* PTEs looked at, and those there was something to do for */
+ 
+ 	/* um_sync_break, see sync_due() */
+@@ -767,13 +769,32 @@ static unsigned int none_run(pte_t *pte, unsigned long addr, unsigned long end,
+ /*
+  * um_cohost_lazy_start(): the marks go, and nothing is done in the host.
+  * Relaxed: the page table lock orders this against every other writer.
++ *
++ * early, um_fork_copy: a page that fork has copied for the child already is to
++ * be mapped, by the sync that comes next. It is young. All that fork shares is
++ * old, and if something has made a page young since, it is wanted as well.
+  */
+ static void forget_pte_range(pte_t *pte, unsigned long addr, unsigned long end,
+-			     long *present)
++			     long *present, struct mm_struct *early)
+ {
++	unsigned long from = 0;
++
+ 	for (; addr < end; pte++, addr += PAGE_SIZE) {
+ 		pte_t val = READ_ONCE(*pte);
+ 
++		if (early) {
++			bool keep = pte_needsync(val) && pte_present(val) && pte_young(val);
++
++			if (keep && !from) {
++				from = addr;
++				atomic_long_inc(&um_fork_early_runs);
++			} else if (!keep && from) {
++				um_sync_ranges_add(&early->context.sync_ranges, from, addr);
++				from = 0;
++			}
++			if (keep)
++				continue;
++		}
+ 		if (!pte_needsync(val))
+ 			continue;
+ 		cmpxchg_relaxed(&pte_val(*pte), pte_val(val),
+@@ -781,6 +802,8 @@ static void forget_pte_range(pte_t *pte, unsigned long addr, unsigned long end,
+ 		if (pte_present(val))
+ 			(*present)++;
+ 	}
++	if (from)
++		um_sync_ranges_add(&early->context.sync_ranges, from, end);
+ }
+ 
+ /*
+@@ -851,7 +874,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 
+ 	pte = pte_offset_kernel(pmd, addr);
+ 	if (unlikely(ops->forget)) {
+-		forget_pte_range(pte, addr, end, ops->forget);
++		forget_pte_range(pte, addr, end, ops->forget, ops->early);
+ 		return 0;
+ 	}
+ 	ops->walked += (end - addr) >> PAGE_SHIFT;
+@@ -1709,13 +1732,18 @@ static int forget_unmap(struct mm_id *mm_idp, unsigned long virt, unsigned long
+  * so before us found no home and sent no shootdown, and there was nothing to
+  * shoot down; one that comes after us finds the home that is set here, before
+  * the lock is dropped, and marks what it changes for a later sync.
++ *
++ * um_fork_copy: the pages that fork copied for this child keep their marks, and
++ * have ranges. The caller's sync maps them like any others, in runs, and since
++ * the kernel has written them just now, the host fills in its page tables too.
+  */
+ bool um_cohost_lazy_start(struct mm_struct *mm)
+ {
+ 	unsigned long addr = 0, next, flags;
+ 	long present = 0;
+ 	struct vm_ops ops = { .mm_idp = &mm->context.id, .unmap = forget_unmap,
+-			      .user = mm, .forget = &present };
++			      .user = mm, .forget = &present,
++			      .early = mm->context.fork_early ? mm : NULL };
+ 	int me = os_cohost_host_pid();
+ 	pgd_t *pgd;
+ 
+@@ -1729,6 +1757,8 @@ bool um_cohost_lazy_start(struct mm_struct *mm)
+ 	flags = user_ptl_lock(mm);
+ 	scoped_guard(spinlock, &mm->context.sync_tlb_lock) {
+ 		WRITE_ONCE(mm->context.cohost_home, me);
++		mm->context.sync_cleared.to = 0;
++		smp_store_release(&mm->context.sync_ranges.nr, 0);
+ 		pgd = pgd_offset(mm, addr);
+ 		do {
+ 			next = pgd_addr_end(addr, TASK_SIZE);
+@@ -1738,10 +1768,13 @@ bool um_cohost_lazy_start(struct mm_struct *mm)
+ 			} else
+ 				update_p4d_range(pgd, addr, next, &ops);
+ 		} while (pgd++, addr = next, addr < TASK_SIZE);
+-		mm->context.sync_cleared.to = 0;
+-		smp_store_release(&mm->context.sync_ranges.nr, 0);
+ 	}
+ 	spin_unlock_irqrestore(&mm->page_table_lock, flags);
++	if (ops.early) {
++		mm->context.fork_early = 0;
++		current->thread.flt.pop_from = 0;	/* um_block_sync() */
++		current->thread.flt.pop_to = TASK_SIZE;
++	}
+ 	atomic_long_inc(&um_lazy.children);
+ 	atomic_long_add(present, &um_lazy.skipped);
+ 	return true;
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 19dfb6a..94a95ce 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -233,7 +233,8 @@ static struct um_stream um_stream_of(struct mm_struct *mm)
+ 	return (struct um_stream) { &mm->context.prefault_next, &mm->context.prefault_level, false };
+ }
+ 
+-static bool um_free_is_low(void)
++/* also for kernel/fork_copy.c */
++bool um_free_is_low(void)
+ {
+ 	unsigned long low = 0;
+ 	struct zone *zone;
+diff --git a/include/linux/um_fork_copy.h b/include/linux/um_fork_copy.h
+new file mode 100644
+index 0000000..60a5b08
+--- /dev/null
++++ b/include/linux/um_fork_copy.h
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * um_fork_copy=1: a zygote's child gets the pages that every app writes to at
++ * once as its own, already at fork. arch/um/kernel/fork_copy.c says how.
++ */
++#ifndef _LINUX_UM_FORK_COPY_H
++#define _LINUX_UM_FORK_COPY_H
++
++#include <linux/mm_types.h>
++#include <linux/limits.h>
++
++/* copy_pte_range(): pages for the next addresses of the zygote's list, in order */
++struct um_fork_batch {
++	unsigned long next;		/* the address to ask at, ULONG_MAX: no more */
++#ifdef CONFIG_UML
++	const unsigned long *vpn;	/* of page[0], page[1] ... */
++	unsigned int left;		/* from vpn on in the list, in this table */
++	unsigned int n, i;		/* pages in it, and how many of them are gone */
++	struct page *page;
++	bool off;
++#endif
++};
++
++#define UM_FORK_BATCH_INIT	{ .next = ULONG_MAX }
++
++#ifdef CONFIG_UML
++
++extern int um_fork_copy;
++extern atomic_long_t um_fork_early_pages, um_fork_early_runs;
++
++extern void um_fork_batch_more(struct um_fork_batch *b, struct vm_area_struct *dst,
++			       struct vm_area_struct *src, unsigned long addr, unsigned long end);
++extern struct folio *um_fork_batch_take(struct um_fork_batch *b, unsigned long addr);
++extern void um_fork_batch_end(struct um_fork_batch *b);
++
++/* without the page table locks */
++static inline void um_fork_batch_fill(struct um_fork_batch *b, struct vm_area_struct *dst,
++				      struct vm_area_struct *src, unsigned long addr,
++				      unsigned long end)
++{
++	if (unlikely(src->vm_mm->context.zygote))
++		um_fork_batch_more(b, dst, src, addr, end);
++}
++
++static inline void um_fork_copied(struct mm_struct *mm)
++{
++	mm->context.fork_early++;
++	atomic_long_inc(&um_fork_early_pages);
++}
++
++extern void um_fork_copy_exec(void);
++extern void um_fork_copy_dup(struct mm_struct *oldmm, struct mm_struct *mm);
++extern void um_fork_copy_free(struct mm_struct *mm);
++extern void um_fork_note_cow(struct mm_struct *mm, unsigned long addr);
++
++#else
++
++static inline void um_fork_batch_fill(struct um_fork_batch *b, struct vm_area_struct *dst,
++				      struct vm_area_struct *src, unsigned long addr,
++				      unsigned long end)
++{
++}
++
++static inline struct folio *um_fork_batch_take(struct um_fork_batch *b, unsigned long addr)
++{
++	return NULL;
++}
++
++static inline void um_fork_batch_end(struct um_fork_batch *b)
++{
++}
++
++static inline void um_fork_copied(struct mm_struct *mm)
++{
++}
++
++#endif
++#endif
+diff --git a/mm/memory.c b/mm/memory.c
+index e3c34bc..1f99ca9 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -42,6 +42,7 @@
+ #include <linux/kernel_stat.h>
+ #include <linux/mm.h>
+ #include <linux/um_direct.h>
++#include <linux/um_fork_copy.h>
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/numa_balancing.h>
+@@ -1239,10 +1240,12 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	int rss[NR_MM_COUNTERS];
+ 	softleaf_t entry = softleaf_mk_none();
+ 	struct folio *prealloc = NULL;
++	struct um_fork_batch early = UM_FORK_BATCH_INIT;
+ 	int nr;
+ 
+ again:
+ 	progress = 0;
++	um_fork_batch_fill(&early, dst_vma, src_vma, addr, end);
+ 	init_rss_vec(rss);
+ 
+ 	/*
+@@ -1323,8 +1326,26 @@ again:
+ 			progress++;
+ 			continue;
+ 		}
++		if (unlikely(addr >= early.next)) {
++			/* um_fork_copy: the child will write to it at once */
++			struct folio *own = um_fork_batch_take(&early, addr);
++			struct page *page;
++
++			if (own) {
++				page = vm_normal_page(src_vma, addr, ptent);
++				if (page && !copy_present_page(dst_vma, src_vma, dst_pte, src_pte,
++							       addr, rss, &own, page)) {
++					um_fork_copied(dst_mm);
++					progress += 8;
++					continue;
++				}
++				folio_put(own);		/* shared, as ever */
++			} else if (addr >= early.next) {
++				break;			/* for more pages, without the locks */
++			}
++		}
+ 		/* copy_present_ptes() will clear `*prealloc' if consumed */
+-		max_nr = (end - addr) / PAGE_SIZE;
++		max_nr = (min(end, early.next) - addr) / PAGE_SIZE;
+ 		ret = copy_present_ptes(dst_vma, src_vma, dst_pte, src_pte,
+ 					ptent, addr, max_nr, rss, &prealloc);
+ 		/*
+@@ -1366,8 +1387,10 @@ again:
+ 		goto out;
+ 	} else if (ret ==  -EAGAIN) {
+ 		prealloc = folio_prealloc(src_mm, src_vma, addr, false);
+-		if (!prealloc)
+-			return -ENOMEM;
++		if (!prealloc) {
++			ret = -ENOMEM;
++			goto out;
++		}
+ 	} else if (ret < 0) {
+ 		VM_WARN_ON_ONCE(1);
+ 	}
+@@ -1380,6 +1403,7 @@ again:
+ out:
+ 	if (unlikely(prealloc))
+ 		folio_put(prealloc);
++	um_fork_batch_end(&early);
+ 	return ret;
+ }
+ 
