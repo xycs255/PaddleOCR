@@ -8,6 +8,8 @@
 // 没人指定 target 时它自己定（v177，choose）。两头都会漏：晚了赶不上这一次收帧；太早了有的帧赶上的是上一次收帧，和前一帧挤在一起，
 // 后面空一次。120 Hz 一个周期只有 8.3 毫秒，快慢帧之间就占去 3 到 6 毫秒，余量不是越多越好。所以拿最近几秒滑动里每一帧真正的时刻，
 // 算「收帧早一点、晚一点各会漏几次」，挑漏得最少的。这和现在的相位无关，不会自己追自己。
+// 帧上写明了哪次刷新上屏时（frameslot.h，ahead）没有「太早」这回事：不挑了，固定多留 4 毫秒。图层由渲染器一次画完时（early）每帧又早
+// 两三毫秒，也记在余量里，不然下面会把客户机调晚，把它吃掉。这时余量可以超过一个周期：相位本来就是绕圈的，哪一次刷新由 frameslot.h 认。
 // 期限是 App 问来的，手机真正收帧的时刻（latched）知道了就以它为准。
 // 手机停着时会自己降刷新率，一碰又升回去（v174 的真机日志：94 下滑动里 8 下正赶上相位被清零，漏得多得多）。所以每种刷新率量好的相位
 // 都留着，回来时接着用；只在换虚拟机时忘掉。
@@ -51,6 +53,8 @@ class VsyncPace {
     void restart() {
         mKept.clear();
         mPeriod = mHanded = mBias = 0;
+        mAhead = mEarly = mLoose = false;
+        mGift = -1;
         if (!mFixed) mTarget = mAim = kUsual;
         forget(), mRecent.clear();
     }
@@ -73,6 +77,11 @@ class VsyncPace {
         }
         mPeriod = period;
         mDeadline = deadline;
+        if (!mFixed && mAhead) {
+            const int64_t gift = mEarly ? kEarly : 0;
+            if (mGift >= 0) mTarget += gift - mGift;  // 帧变早、变晚了那么多，客户机的相位不动
+            mGift = gift, mAim = kUsual + kMore + gift;
+        } else mGift = -1;
         // 手指按下时会多问几次：没攒够一秒的帧先不算，免得一秒里挪好几步
         const bool early = !turned && deadline >= mMeasured && deadline - mMeasured < kEvery;
         mMargin = -1;
@@ -98,6 +107,16 @@ class VsyncPace {
         mRecent.clear();
     }
 
+    // 帧上写明了哪次刷新上屏没有。下一次 tick 起，写明了就多留一些，不写了就回到平常的
+    void ahead(bool on) {
+        if (mAhead && !on && !mFixed) mAim = kUsual;
+        mAhead = on;
+    }
+    // 图层由渲染器一次画完：客户机少画一遍，帧早了两三毫秒
+    void early(bool on) { mEarly = on; }
+    // 相位量好了（头几次都是一步到位），帧也都跟着手机的节奏
+    bool settled() const { return mPeriod && mSettled && !mLoose; }
+
     int64_t phase() const { return mPhase; }
     // 上一次 tick 量到的「最慢那一成帧」的余量；没量到是 -1
     int64_t margin() const { return mMargin; }
@@ -121,12 +140,13 @@ class VsyncPace {
     struct Kept {
         int64_t period, phase, target, bias;
         int settled;
+        int64_t gift;
         std::vector<Past> recent;  // 滑一两秒就停、一停就降刷新率：不留着的话永远攒不够
     };
     static bool near(int64_t a, int64_t b) { return llabs(a - b) <= b / 50; }
     // 换到另一种刷新率：先找它以前量好的，再把现在这种存起来（没量过的不存）。新的放最前面，放不下就去掉最久没用的
     void turn(int64_t period) {
-        Kept found{0, 0, mFixed ? mTarget : kUsual, 0, 0, {}};
+        Kept found{0, 0, mFixed ? mTarget : kUsual, 0, 0, -1, {}};
         for (auto it = mKept.begin(); it != mKept.end(); ++it)
             if (near(period, it->period)) {
                 found = *it;
@@ -137,13 +157,15 @@ class VsyncPace {
         mTurn = found.settled ? kKnown : kFresh;
         mPhase = found.phase, mSettled = found.settled, mTarget = found.target;  // tick() 接着把目标的差补上
         mBias = found.bias;
+        mGift = found.gift;
         mRecent = std::move(found.recent);
-        if (!mFixed) mAim = mTarget;  // 自己定的，每种刷新率各是各的
+        if (!mFixed) mAim = found.gift < 0 ? mTarget : kUsual;  // 自己定的，每种刷新率各是各的
+        mLoose = false;
         mFar = 0;
     }
     void keep() {
         if (!mPeriod || !mSettled) return;
-        mKept.insert(mKept.begin(), {mPeriod, mPhase, mTarget, mBias, mSettled, std::move(mRecent)});
+        mKept.insert(mKept.begin(), {mPeriod, mPhase, mTarget, mBias, mSettled, mGift, std::move(mRecent)});
         if (mKept.size() > kKept) mKept.pop_back();
         mSettled = 0, mRecent.clear();
     }
@@ -173,8 +195,10 @@ class VsyncPace {
         v.clear();
         for (int64_t t : mPosts) v.push_back(wrap(edge - t, mPeriod));
         int64_t late;
-        if (!tenth(v, 0.3, &late)) return;
+        mLoose = !tenth(v, 0.3, &late);
+        if (mLoose) return;
         mMargin = ((late % mPeriod) + mPeriod) % mPeriod;
+        while (mAhead && mTarget - mMargin > mPeriod / 2) mMargin += mPeriod;  // 离目标最近的那个
         if (!mFixed) {
             for (size_t i = 0; i < mPosts.size(); i++) mRecent.push_back({wrap(mDeadline - mPosts[i] + mPhase, mPeriod), i ? mPosts[i] - mPosts[i - 1] : 0});
             if (mRecent.size() > kRecent) mRecent.erase(mRecent.begin(), mRecent.end() - kRecent);
@@ -187,7 +211,7 @@ class VsyncPace {
         else if (abs(mFar) >= 3) mFar = 0, mRecent.clear();
         else step = std::clamp<int64_t>(step, -kStep, kStep);
         mPhase = wrap(mPhase + step, mPeriod);
-        if (!mFixed && mSettled >= 3 && mRecent.size() >= 200) choose();
+        if (!mFixed && !mAhead && mSettled >= 3 && mRecent.size() >= 200) choose();
     }
 
     // 余量留多少漏得最少。漏得明显少的，一次最多走半毫秒过去；不差什么就慢慢回到平常的
@@ -223,9 +247,13 @@ class VsyncPace {
     static constexpr int64_t kEvery = 900000000;  // 至少隔这么久才量一次；App 平时每秒报一次
     static constexpr size_t kKept = 4;
     static constexpr int64_t kUsual = 3000000, kLeast = 1500000, kMost = 6000000;  // 自己定时：平常的、最少、最多
+    static constexpr int64_t kMore = 4000000;  // 写明哪次刷新上屏时再多留这么多
+    static constexpr int64_t kEarly = 2500000;
     static constexpr size_t kRecent = 720;  // 120 Hz 的六秒
     int64_t mTarget, mAim;
     bool mFixed;                 // target 是别人指定的
+    bool mAhead = false, mEarly = false, mLoose = false;  // 写明哪次刷新上屏；图层由渲染器画；上一次量的时候帧太散，没跟着手机
+    int64_t mGift = -1;          // mTarget 里为 mEarly 多留的，-1 = 没写明哪次刷新上屏
     int64_t mBias = 0;
     int64_t mPeriod = 0, mDeadline = 0, mPhase = 0, mMargin = -1;
     int64_t mHanded = 0;  // 交出去了、还没画完的那一帧，0 = 没有

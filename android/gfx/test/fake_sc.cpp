@@ -56,6 +56,7 @@ struct ASurfaceTransaction {
     std::vector<ASurfaceControl*> held;
     Callback fn = nullptr;
     void* context = nullptr;
+    int64_t desired = 0;  // 写明的上屏时刻：到点才生效，后面的排着等
 };
 
 static std::mutex gLock;
@@ -126,7 +127,8 @@ static void screen() {
         std::deque<ASurfaceTransaction> now;
         {
             std::lock_guard<std::mutex> l(gLock);
-            now.swap(gQueue);
+            const int64_t at = std::chrono::steady_clock::now().time_since_epoch().count();
+            while (!gQueue.empty() && gQueue.front().desired <= at) now.push_back(std::move(gQueue.front())), gQueue.pop_front();
             gBusy = !now.empty();
         }
         const int64_t beat = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -231,6 +233,7 @@ EXPORT void ASurfaceTransaction_setBuffer(ASurfaceTransaction* t, ASurfaceContro
         gShown++;
     });
 }
+EXPORT void ASurfaceTransaction_setDesiredPresentTime(ASurfaceTransaction* t, int64_t ns) { t->desired = ns; }
 EXPORT void ASurfaceTransaction_setOnComplete(ASurfaceTransaction* t, void* context, Callback fn) { t->context = context, t->fn = fn; }
 EXPORT int ASurfaceTransactionStats_getPreviousReleaseFenceFd(ASurfaceTransactionStats* s, ASurfaceControl* c) {
     auto it = s->release.find(c);

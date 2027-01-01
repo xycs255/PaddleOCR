@@ -535,8 +535,8 @@ public final class VmEngine {
       }
 
       @Override
-      public void vsync(long deadline, long period) {
-        VmGfx.phoneVsync(deadline, period);
+      public void vsync(long deadline, long period, long lead) {
+        VmGfx.phoneVsync(deadline, period, lead);
       }
     });
     vib = new VibHub(new PhoneVibrator(c));
@@ -551,6 +551,7 @@ public final class VmEngine {
     VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
     VmGfx.postAsync = store.prefs().getBoolean(VmGfx.POST_ASYNC_PREF, true);
     VmGfx.pickFour = store.prefs().getBoolean(VmGfx.PICK_FOUR_PREF, true);
+    VmGfx.presentAt = store.prefs().getBoolean(VmGfx.PRESENT_AT_PREF, true);
     VmGfx.binFmtZero = store.prefs().getBoolean(VmGfx.BIN_FMT_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override

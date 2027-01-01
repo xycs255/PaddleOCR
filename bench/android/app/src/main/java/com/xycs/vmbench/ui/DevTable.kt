@@ -222,6 +222,9 @@ internal val DEV: List<DevSection> = listOf(
     toggle(CtxRelief.PREF, "图形上下文快用完时请后台应用放掉", true, "崩溃 opengl 32 闪退", trial = true) { "手机给每个 App 的个数有限，虚拟机里所有应用一起用。快满时请后台应用放掉，实在不够就结束几个缓存着的。关掉的话，应用开多了，新开的可能闪退。重开 App 后生效" },
     toggle(VmGfx.DIRECT_PREF, "直接送手机的合成器", true, "延迟 拷贝 帧", trial = true) { "每帧少拷贝一次。要安卓 10 以上，出了错会自动退回原来的办法。重开 App 后生效" },
     toggle(VmGfx.POST_ASYNC_PREF, "直接送时不等显卡画完", true, "延迟 卡顿 帧 gpu 直通 撕裂 花屏", trial = true) { "要开着上面那个，只管 GPU 直通的画面：交给手机时不再等显卡画完，等不到会自动退回。画面撕裂、花屏就关掉。重开 App 后生效" },
+    toggle(VmGfx.PRESENT_AT_PREF, "画面早一点交，到点再换", true, "滑动 卡顿 掉帧 漏帧 延迟 跟手 余量 惯性 presentat", trial = true) {
+      "每一帧早画好约 4 毫秒，并写明哪一次刷新才换上去，偶尔画晚一点也不会卡一下。代价：手指动了以后，画面会晚大约 4 毫秒才跟上；松手后的惯性滑动里最多晚一次刷新多一点。玩很讲究跟手的游戏觉得慢，就关掉。要开着「" + PhoneVsync.TITLE + "」和「直接送手机的合成器」，手机要安卓 13 以上，最多多占两屏大小的内存。没在手机上试过，重开 App 后生效"
+    },
     toggle(VmGfx.PICK_FOUR_PREF, "送显多备一块缓冲", true, "直接送 等缓冲 掉帧 卡顿 第四块", trial = true) { "要开着「直接送手机的合成器」：先挑手机真的用完了的缓冲，不够就再多备一块，多占一屏大小的内存。关掉就和以前一样只有三块。重开 App 后生效" },
     toggle(VmGfx.BIN_FMT_PREF, "应用别白存着色器", true, "gpu 程序 二进制 缓存 冷启动 打开应用 卡顿 opengl 转发", trial = true) { "只管不用 GPU 直通的画面。应用会把编好的 GPU 程序存起来，可手机收不回去，每次还是重编。开着时告诉应用不用存，第二次以后打开可能快一点；第一次不会变快。画面不对就关掉，重开 App 后生效" },
     toggle(GuestRefresh.PIN_PREF, GuestRefresh.PIN_TITLE, true, "一加 oppo realme 120hz 高刷 帧率 卡顿", trial = true) {

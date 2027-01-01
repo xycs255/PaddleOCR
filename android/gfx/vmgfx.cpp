@@ -52,6 +52,7 @@
 
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/host/features.h"
+#include "gfxstream/host/hwc2.h"
 #include "gfxstream/host/vmgfx_ctx.h"
 #include "vmgfx_opnames.h"
 #include "render-utils/RenderChannel.h"
@@ -73,6 +74,7 @@
 #include "vmgfx.h"
 #include "vmshader.h"
 #include "slidelog.h"
+#include "frameslot.h"
 #include "vsyncpace.h"
 
 namespace gfxstream {
@@ -560,9 +562,11 @@ vmgfx::VsyncPace& pace() {
 }
 // 滑动时逐帧记录（docs/refresh-rate.md §7）。没在滑动时每一帧只多几次加锁
 vmgfx::SlideLog gSlides;
+std::atomic<int> gLayered{0};  // 上一次报 vsync 以后，图层由渲染器一次画完的帧比客户机自己画好的多几帧
 const gfxstream::host::VmgfxFrames kSlideHooks = {
     [](const void* what, size_t bytes) {
         const int64_t now = (int64_t)nowNs();
+        gLayered += bytes >= 2 * sizeof(gfxstream::host::ComposeLayer) ? 1 : -1;
         uint32_t h = 2166136261u;
         if (gSlides.recording(now))
             for (size_t i = 0; i < bytes; i++) h = (h ^ static_cast<const uint8_t*>(what)[i]) * 16777619u;
@@ -578,15 +582,40 @@ const gfxstream::host::VmgfxFrames kSlideHooks = {
 };
 std::atomic<int> gThreadTable{1};  // 取统计时要不要顺便记一张线程表（vmgfx_tune 的 thread_table）
 std::atomic<int64_t> gTouchAt{INT64_MIN / 2};  // 上一次往虚拟机送触摸、按键的时刻
+std::atomic<int64_t> gUpAt{INT64_MIN / 2}, gKeyAt{INT64_MIN / 2};  // 上一次松手、按键（不是触摸）的时刻
+std::atomic<bool> gFinger{false};                                   // 手指按着
+// 写明哪次刷新上屏（frameslot.h）：只有直接送手机的合成器、跟着手机的 vsync、余量自己定时才写。都拿着 gPaceLock
+vmgfx::FrameSlot gSlot;
+bool gSlotAsked = false, gSlotUsed = false;  // 正在交的这一帧、上一帧走的是不是能写的那条路
+const gfxstream::host::VmgfxWhen kSlotHooks = {
+    []() -> int64_t {
+        const int64_t now = (int64_t)nowNs();
+        using Slot = vmgfx::FrameSlot;
+        // 惯性滑动最多攒 3 秒；按键、手柄要跟手，和手指按着一样
+        const auto mode = gFinger || now - gKeyAt < 1000000000 ? Slot::kTight : now - gUpAt < 3000000000 ? Slot::kGrow : Slot::kKeep;
+        std::lock_guard<std::mutex> lock(gPaceLock);
+        gSlotAsked = true;
+        return gSlot.ask(now, mode);
+    },
+    [](int64_t want, int64_t latch) {
+        bool stop;
+        {
+            std::lock_guard<std::mutex> lock(gPaceLock);
+            stop = gSlot.took(want, latch);
+        }
+        if (stop) logf("画面写明哪次刷新上屏：手机没照着收，这次开机不写了，余量回到平常的");
+    },
+};
 int gVsyncTold = 0;  // 这台虚拟机连上以后「跟着手机的 vsync」说过几次。拿着 gPaceLock
 int gVsyncTurns = 0;  // 手机的刷新率换过几次，头 kVsyncTurns 次各写一行。拿着 gPaceLock
 constexpr int kVsyncTurns = 20;
 void framePosted(bool late) {
     const int64_t now = (int64_t)nowNs();
     gSlides.handed(now);
+    std::lock_guard<std::mutex> lock(gPaceLock);
+    gSlotUsed = gSlotAsked, gSlotAsked = false;
     // 相位只照手指在动的那些帧学。开机动画走的不是应用那条路，照它学的差了半个周期（v177 的真机日志）
     if (now - gTouchAt > vmgfx::SlideLog::kAfter) return;
-    std::lock_guard<std::mutex> lock(gPaceLock);
     if (late) pace().handed(now);
     else pace().posted(now);
 }
@@ -1689,6 +1718,8 @@ void serve(int fd) {
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
         pace().restart();
+        gSlot.restart();
+        gFinger = false;
         gVsyncTold = gVsyncTurns = 0;
     }
     gSlides.reset();
@@ -1862,6 +1893,7 @@ bool initRenderer(int width, int height) {
     };
     gfxstream::host::g_vmgfx_drawn = frameDrawn;
     gfxstream::host::g_vmgfx_frames = &kSlideHooks;
+    if (const char* v = getenv("VMGFX_PRESENT_AT"); !v || strcmp(v, "0")) gfxstream::host::g_vmgfx_when = &kSlotHooks;
     gfxstream::host::ctxguard::gReport = ctxEvent;
     gfxstream::host::ctxguard::gNeed = ctxNeed;
     if (!gfxstream::host::ctxguard::on()) logf("图形上下文的失败不重试、不上报（VMGFX_CTX_GUARD=0）");
@@ -1986,6 +2018,8 @@ extern "C" int vmgfx_input(const void* events, int count) {
     int64_t at = ns;
     for (int i = 0; i < count; i++) {
         if (ev[i].type != kInputAge) {
+            if (ev[i].type == 1 && ev[i].code != 0x14a) gKeyAt = ns;  // 0x14a 是 BTN_TOUCH
+            else if (ev[i].type == 1 && gFinger.exchange(ev[i].value != 0) && !ev[i].value) gUpAt = ns;
             gSlides.input(at, ev[i].type, ev[i].code, ev[i].value);
             continue;
         }
@@ -1996,7 +2030,7 @@ extern "C" int vmgfx_input(const void* events, int count) {
     return gConn->send(0, kInput, ev, (size_t)count * 8) ? 0 : -1;
 }
 
-extern "C" int vmgfx_vsync(long long deadline, long long period) {
+extern "C" int vmgfx_vsync(long long deadline, long long period, long long lead) {
     VsyncMsg m{};
     long long phase, margin, was, from, target, bias;
     bool say, known;
@@ -2004,7 +2038,12 @@ extern "C" int vmgfx_vsync(long long deadline, long long period) {
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
         was = pace().period(), from = pace().phase();
+        const bool ahead = gSlotUsed && lead > 0 && !gSlot.broken() && !pace().fixed();
+        pace().ahead(ahead);
+        // 一秒里没几帧的不算，照原来的
+        if (const int more = gLayered.exchange(0); abs(more) >= 10) pace().early(more > 0);
         m.when = pace().tick(deadline, period);
+        gSlot.grid((int64_t)nowNs(), deadline, period, lead, pace().bias(), pace().target(), m.when && ahead && pace().settled());
         phase = pace().phase();
         known = pace().turned() == vmgfx::VsyncPace::kKnown;
         if (m.when && was && pace().turned() != vmgfx::VsyncPace::kSame && gVsyncTurns < kVsyncTurns) turns = ++gVsyncTurns;

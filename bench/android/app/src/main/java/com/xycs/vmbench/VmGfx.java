@@ -60,7 +60,7 @@ final class VmGfx {
   private static native String nativeShaderStats();
 
   // 跟着手机的 vsync、直接送显时截图（v161）。同样可能没有
-  private static native int nativeVsync(long deadline, long period);
+  private static native int nativeVsync(long deadline, long period, long lead);
 
   private static native int nativePaintWindow();
   /** 老的库没有这两个 */
@@ -133,9 +133,9 @@ final class VmGfx {
       CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024, CAP_TUNE = 2048;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard",
-      POST_ASYNC_PREF = "postAsync", PICK_FOUR_PREF = "pickFour", BIN_FMT_PREF = "binFmtZero";
+      POST_ASYNC_PREF = "postAsync", PICK_FOUR_PREF = "pickFour", PRESENT_AT_PREF = "presentAt", BIN_FMT_PREF = "binFmtZero";
   /** 直接送手机的合成器（默认开）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）、直接送时先挑手机真的用完了的缓冲、不够再多建一块（默认开）、告诉虚拟机没有程序二进制格式（默认开，只有转发的应用用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct = true, oneGo, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, binFmtZero = true;
+  static volatile boolean direct = true, oneGo, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, presentAt = true, binFmtZero = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 
@@ -267,6 +267,7 @@ final class VmGfx {
     m.put("VMGFX_CTX_SAVE", ctxSave ? "1" : "0");
     m.put("VMGFX_POST_ASYNC", postAsync ? "1" : "0");
     m.put("VMGFX_PICK_OLD", pickFour ? "0" : "1");
+    m.put("VMGFX_PRESENT_AT", presentAt ? "1" : "0");
     m.put("VMGFX_BINFMT", binFmtZero ? "0" : "1");
     return m;
   }
@@ -325,7 +326,7 @@ final class VmGfx {
     }
   }
 
-  private static final java.util.regex.Pattern PRESENT = java.util.regex.Pattern.compile("present_stuck=(\\d+) present_stuck_ms=(\\d+) present_fourth=([01]) present_direct=(\\d+)");
+  private static final java.util.regex.Pattern PRESENT = java.util.regex.Pattern.compile("present_stuck=(\\d+) present_stuck_ms=(\\d+) present_fourth=([01]) present_direct=(\\d+)(?: present_at=(\\d+))?");
 
   /** 诊断摘要的「直接送显」一节：等缓冲等了多少。不管直通还是转发都有；没开、老的渲染器库是空串 */
   static String presentSection() {
@@ -336,7 +337,7 @@ final class VmGfx {
     java.util.regex.Matcher m = PRESENT.matcher(stats);
     if (!m.find()) return "";
     if (m.group(4).equals("0")) return "==直接送显==\n开关开着，但 App 起来以后还没有一帧这样送成，画面都画在窗口上（原因看日志里「直接送手机的合成器」那行）\n";
-    return "==直接送显==\n这样送成了 " + m.group(4) + " 帧。挑中的缓冲手机还没用完 " + m.group(1) + " 次，一共等了 " + m.group(2) + " 毫秒，第四块缓冲" + (m.group(3).equals("1") ? "在" : "不在") + "（App 起来以后的总数；没走成、退回画窗口的不算）\n";
+    return "==直接送显==\n这样送成了 " + m.group(4) + " 帧" + (m.group(5) == null ? "" : "，写明哪次刷新上屏的 " + m.group(5) + " 帧") + "。挑中的缓冲手机还没用完 " + m.group(1) + " 次，一共等了 " + m.group(2) + " 毫秒，第四块缓冲" + (m.group(3).equals("1") ? "在" : "不在") + "（App 起来以后的总数；没走成、退回画窗口的不算）\n";
   }
 
   /** 画面缓冲更新的统计（从虚拟机上次连上渲染器起），一行；没有是空串 */
@@ -496,11 +497,11 @@ final class VmGfx {
     }
   }
 
-  /** 手机的节奏：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒 */
-  static void phoneVsync(long deadline, long period) {
+  /** 手机的节奏，意思见 {@link PhoneVsync.Got} */
+  static void phoneVsync(long deadline, long period, long lead) {
     if (fake != null || !canVsync()) return;
     try {
-      nativeVsync(deadline, period);
+      nativeVsync(deadline, period, lead);
     } catch (UnsatisfiedLinkError ignored) {
     }
   }

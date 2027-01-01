@@ -85,6 +85,8 @@ broken 's/std::clamp<int64_t>(best - mTarget, /std::clamp<int64_t>(best - best +
 broken 's/mPeriod = mHanded = mBias = 0;/mPeriod = mHanded = 0;/; s/mBias = found.bias;//'      # 换了刷新率、换了一台还用老的
 broken 's/mRecent = std::move(found.recent);/mRecent.clear();/'           # 一降刷新率就把攒的扔了
 echo "  31 种改坏的都看得出来"
+echo "== 写明哪次刷新上屏：不卡住、不盖掉、不越攒越多"
+g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$HERE/frameslot_test.cpp" -o "$T/fs" && "$T/fs"
 echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
 sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
 for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done
@@ -243,9 +245,9 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   worse display_gl.cpp 's/noteHandedOver(start, fence >= 0)/noteHandedOver(start)/'                               # 没画完当画完了
   MODE=pick
   worse direct_present.cpp 's/(ready \&\& !rang(o.fence))/false/'              # 刚放开、还没用完的也挑
-  worse direct_present.cpp 's/if (!old \&\& addFourth())/if (false)/'          # 不建第四块
-  worse direct_present.cpp 's/b.noFourth = true;//'                            # 建不出来每帧都再试
-  worse direct_present.cpp 's/if (old) dropFourth();//'                        # 改回以前的，第四块还占着
+  worse direct_present.cpp 's/if (!old \&\& addMore())/if (false)/'          # 不建第四块
+  worse direct_present.cpp 's/b.noMore = true;//'                            # 建不出来每帧都再试
+  worse direct_present.cpp 's/if (old) dropMore();//'                        # 改回以前的，第四块还占着
   worse direct_present.cpp 's/close(std::exchange(mStuck, -1));/mStuck = -1;/' # 记账用的栅栏不关
   worse direct_present.cpp 's/ahbStats().presentDirect++;//'                   # 送成了不记
   unset MODE

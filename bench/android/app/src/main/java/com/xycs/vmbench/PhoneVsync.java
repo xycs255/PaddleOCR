@@ -23,9 +23,9 @@ final class PhoneVsync {
   static final long AGAIN_MS = 100;
   static final int AGAIN = 5;
 
-  /** 问到的节奏交到这：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒 */
+  /** 问到的节奏交到这：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒；lead 是那次刷新上屏比最晚交帧晚多少，0 = 手机没说 */
   interface Got {
-    void vsync(long deadline, long period);
+    void vsync(long deadline, long period, long lead);
   }
 
   /** 手机的屏幕。都在 {@link #handler} 的线程里叫 */
@@ -44,7 +44,7 @@ final class PhoneVsync {
     /** 画面正接着；没人看的时候不用问 */
     boolean shown();
 
-    void vsync(long deadline, long period);
+    void vsync(long deadline, long period, long lead);
   }
 
   private final Screen screen;
@@ -138,13 +138,13 @@ final class PhoneVsync {
       askedAt = SystemClock.uptimeMillis();
       next(EVERY_MS);
     }
-    screen.ask((deadline, period) -> {
+    screen.ask((deadline, period, lead) -> {
       long says = screen.says();
       synchronized (this) {
         if (th == null) return;
         heard(period, says);
       }
-      out.vsync(deadline, period);
+      out.vsync(deadline, period, lead);
     });
   }
 
@@ -181,7 +181,7 @@ final class PhoneVsync {
         if (d == null || p == 0) return;
         Choreographer c = Choreographer.getInstance();
         if (Build.VERSION.SDK_INT >= 33) Tiramisu.ask(c, p, g);
-        else c.postFrameCallback(t -> g.vsync(deadline(t, d.getAppVsyncOffsetNanos(), d.getPresentationDeadlineNanos(), p), p));
+        else c.postFrameCallback(t -> g.vsync(deadline(t, d.getAppVsyncOffsetNanos(), d.getPresentationDeadlineNanos(), p), p, 0));  // 安卓 13 以前上屏的时刻是猜的，差一次刷新就会一直慢一拍：不说
       }
     };
   }
@@ -193,7 +193,9 @@ final class PhoneVsync {
         Choreographer.FrameTimeline[] t = f.getFrameTimelines();
         long[] at = new long[t.length];
         for (int i = 0; i < at.length; i++) at[i] = t[i].getExpectedPresentationTimeNanos();
-        g.vsync(f.getPreferredFrameTimeline().getDeadlineNanos(), period(at, fallback));
+        Choreographer.FrameTimeline best = f.getPreferredFrameTimeline();
+        long lead = best.getExpectedPresentationTimeNanos() - best.getDeadlineNanos();
+        g.vsync(best.getDeadlineNanos(), period(at, fallback), lead);
       });
     }
   }

@@ -38,6 +38,7 @@
 #include "../vmgfx.h"
 #include "fake_egl.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
+#include "gfxstream/host/dma_device.h"
 #include "gfxstream/host/hwc2.h"
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -698,6 +699,29 @@ static void pickTune() {
     CHECK(vmgfx_tune("thread_table", -1) == 1 && vmgfx_tune("thread_table", 2) == -1 && vmgfx_tune("thread_table", 0) == 1);
     CHECK(vmgfx_tune("thread_table", 1) == 0 && vmgfx_tune("thread_table", -1) == 1);
 }
+// 帧上写明哪次刷新上屏：手机留着不收的时候，画的不能是它手里的（fake_sc_early），一幅不少、次序不乱，会建第五块，不卡
+static std::atomic<int> gAsks{0}, gTook{0};
+static void timed(int frames) {
+    static const VmgfxWhen hooks = {
+        []() -> int64_t {
+            timespec t;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            const int n = gAsks++;
+            return n % 40 == 39 ? 0 : t.tv_sec * 1000000000ll + t.tv_nsec + n * 7919123ll % (2 * kBeat * 1000);  // 最多留两拍；有的不写
+        },
+        [](int64_t want, int64_t latch) { gTook += latch >= want; },
+    };
+    const VmgfxWhen* was = g_vmgfx_when;
+    g_vmgfx_when = &hooks;
+    const int before = displays();
+    const int64_t t = nowMs();
+    paced(frames, "写明上屏的时刻");
+    CHECK(gAsks == frames && nowMs() - t < frames * 40 + 2000);
+    CHECK(displays() == before + 1);  // 第五块
+    g_vmgfx_when = was;
+    asyncOrder();
+    CHECK(gTook >= frames * 9 / 10);
+}
 static void pick() {
     const bool quick = getenv("QUICK");  // 带检查工具的慢，不看等了几次
     const int frames = quick ? 200 : 1000, times = quick ? 40 : 200;
@@ -722,6 +746,7 @@ static void pick() {
     if (!quick) CHECK(again <= 5);
     CHECK(fourth("又改回新的，再走走") && same() == shown);
     asyncOrder();
+    timed(frames);
 
     // 来回改、换尺寸、断开窗口、重画：不卡死，不漏
     const uint32_t small = num(call(OP_rcCreateColorBufferDMA, {W / 2, H / 2, 0x1908, 0}, 4));

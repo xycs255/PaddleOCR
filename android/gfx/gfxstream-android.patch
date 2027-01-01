@@ -13,10 +13,10 @@ index 639baeb..ac582a5 100644
      # Use X11 version of EGL platform specific definitions.
      add_compile_definitions(USE_X11)
 diff --git a/host/common/dma_device.cpp b/host/common/dma_device.cpp
-index ccab982..1b1b667 100644
+index ccab982..ab3c762 100644
 --- a/host/common/dma_device.cpp
 +++ b/host/common/dma_device.cpp
-@@ -24,10 +24,18 @@ static void* DefaultGfxstreamGetHostAddr(uint64_t) {
+@@ -24,10 +24,19 @@ static void* DefaultGfxstreamGetHostAddr(uint64_t) {
  
  static void DefaultGfxstreamDmaUnlock(uint64_t) { }
  
@@ -32,11 +32,12 @@ index ccab982..1b1b667 100644
 +void (*g_vmgfx_posted)(bool late) = nullptr;
 +void (*g_vmgfx_drawn)(int64_t at) = nullptr;
 +const VmgfxFrames* g_vmgfx_frames = nullptr;
++const VmgfxWhen* g_vmgfx_when = nullptr;
  
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t f) {
      g_gfxstream_dma_get_host_addr = f;
 diff --git a/host/common/include/gfxstream/host/dma_device.h b/host/common/include/gfxstream/host/dma_device.h
-index 3b0a5ef..78940fb 100644
+index 3b0a5ef..6378f20 100644
 --- a/host/common/include/gfxstream/host/dma_device.h
 +++ b/host/common/include/gfxstream/host/dma_device.h
 @@ -14,6 +14,9 @@
@@ -49,7 +50,7 @@ index 3b0a5ef..78940fb 100644
  #include "render-utils/dma_device.h"
  
  namespace gfxstream {
-@@ -25,5 +28,41 @@ extern gfxstream_dma_unlock_t g_gfxstream_dma_unlock;
+@@ -25,5 +28,50 @@ extern gfxstream_dma_unlock_t g_gfxstream_dma_unlock;
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t);
  void set_gfxstream_dma_unlock(gfxstream_dma_unlock_t);
  
@@ -84,6 +85,15 @@ index 3b0a5ef..78940fb 100644
 +    void (*waited)(Wait what, int64_t ns);
 +};
 +extern const VmgfxFrames* g_vmgfx_frames;
++
++// vmgfx：直接送手机的合成器时，帧上写明哪次刷新上屏（android/gfx/frameslot.h），空 = 不写
++struct VmgfxWhen {
++    // 正要交一帧（送显线程上）：填给 ASurfaceTransaction_setDesiredPresentTime 的时刻，0 = 不填
++    int64_t (*ask)();
++    // 填了 want 的那一帧，手机是 latch 收下的（手机的回调线程上）
++    void (*took)(int64_t want, int64_t latch);
++};
++extern const VmgfxWhen* g_vmgfx_when;
 +
 +// vmgfx：核少的机器上渲染线程一次只跑一个。跑着的这个要等客户机时先让开（false），等完再排队（true）：
 +// 不然别的线程都不动，它们的指令堆满，收数据的线程也停下，等的东西就来不了。在 render_thread.cpp 里
@@ -1479,10 +1489,10 @@ index 0000000..51209ad
 +}  // namespace gfxstream
 diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
 new file mode 100644
-index 0000000..a73fa10
+index 0000000..2bd8dbd
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,143 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -1611,6 +1621,7 @@ index 0000000..a73fa10
 +    std::atomic<uint64_t> presentStuck{0}, presentStuckNs{0};
 +    std::atomic<bool> presentFourth{false};
 +    std::atomic<uint64_t> presentDirect{0};  // 真的这样送出去的几帧：开关开着，也可能没走成、退回画窗口
++    std::atomic<uint64_t> presentAt{0};      // 其中写明了哪次刷新上屏的
 +    // 客户机 GPU 拿走过缓冲（拿过一次就一直是真）
 +    std::atomic<bool> guestGpuActive{false};
 +
@@ -2468,10 +2479,10 @@ index c6ef5f7..b143638 100644
      // complete but is currently only returning a future when all CPU work is completed.
 diff --git a/host/gl/direct_present.cpp b/host/gl/direct_present.cpp
 new file mode 100644
-index 0000000..60947c9
+index 0000000..7f240e4
 --- /dev/null
 +++ b/host/gl/direct_present.cpp
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,472 @@
 +#include "direct_present.h"
 +
 +#include <GLES2/gl2ext.h>
@@ -2529,9 +2540,10 @@ index 0000000..60947c9
 +    void (*setOnComplete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*)) = nullptr;
 +    int (*previousReleaseFence)(ASurfaceTransactionStats*, ASurfaceControl*) = nullptr;
 +    bool ok = false;
-+    // 只给滑动时的记录用，没有也行
++    // 没有也行：记滑动、写明哪次刷新上屏用
 +    int64_t (*latchTime)(ASurfaceTransactionStats*) = nullptr;
 +    int (*presentFence)(ASurfaceTransactionStats*) = nullptr;
++    void (*setDesiredPresentTime)(ASurfaceTransaction*, int64_t) = nullptr;
 +
 +    Api() {
 +        void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
@@ -2557,6 +2569,7 @@ index 0000000..60947c9
 +        const bool all = ok;
 +        get(latchTime, "ASurfaceTransactionStats_getLatchTime");
 +        get(presentFence, "ASurfaceTransactionStats_getPresentFenceFd");
++        get(setDesiredPresentTime, "ASurfaceTransaction_setDesiredPresentTime");
 +        ok = all;
 +    }
 +};
@@ -2609,10 +2622,10 @@ index 0000000..60947c9
 +        int fence = -1;     // 放开了，但要等它响了才能画
 +        uint64_t freed = 0;  // 第几个放开的，0 = 没用过
 +    };
-+    static constexpr int kFirst = 3;  // 一开始就建的；第四块（kFirst 号）要用才建，ahb 是空的就是没有
-+    One one[kFirst + 1];
++    static constexpr int kFirst = 3, kMost = 5;  // 一开始就建的；后两块要用才建，ahb 是空的就是没有
++    One one[kMost];
 +    int width = 0, height = 0;
-+    bool noFourth = false;  // 建过，没成
++    bool noMore = false;  // 建过，没成
 +    uint64_t seq = 0;
 +    std::mutex lock;  // 管 busy、fence、freed、seq
 +    std::condition_variable freed;
@@ -2631,6 +2644,7 @@ index 0000000..60947c9
 +    int previous;  // 被这一次换下来的那一块；-1 = 没有（第一次，或者是换尺寸以前的）
 +    uint64_t frame = 0;  // 不是 0：手机说了它后来怎样，要告诉 g_vmgfx_frames->shown
 +    int gpu = -1;        // 它画完的栅栏，另存的一份
++    int64_t want = 0;    // 写明的时刻，0 = 没写
 +};
 +
 +// 上屏的栅栏回调时多半还没响：留到后面几帧回调时再看
@@ -2666,6 +2680,7 @@ index 0000000..60947c9
 +void onComplete(void* context, ASurfaceTransactionStats* stats) {
 +    std::unique_ptr<Done> d(static_cast<Done*>(context));
 +    noteShown(*d, stats);
++    if (d->want && api().latchTime) g_vmgfx_when->took(d->want, api().latchTime(stats));
 +    const int fence = api().previousReleaseFence(stats, d->layer->control);
 +    if (d->previous < 0) {
 +        if (fence >= 0) close(fence);
@@ -2762,44 +2777,54 @@ index 0000000..60947c9
 +    if (at > mStuckAt) ahbStats().presentStuckNs += at - mStuckAt;
 +}
 +
-+bool DirectPresent::addFourth() {
++bool DirectPresent::addMore() {
 +    Buffers& b = *mBuffers;
-+    auto& o = b.one[Buffers::kFirst];
-+    if (o.ahb || b.noFourth) return false;
++    int k = Buffers::kFirst;
++    const int most = mTimed ? Buffers::kMost : Buffers::kFirst + 1;
++    while (k < most && b.one[k].ahb) k++;
++    if (k == most || b.noMore) return false;
++    auto& o = b.one[k];
 +    const char* why = "";
 +    if (!make(mDisplay, o, b.width, b.height, &why)) {
 +        dropGl(mDisplay, o);
 +        o.ahb.reset();
-+        b.noFourth = true;
-+        GFXSTREAM_WARNING("直接送手机的合成器：第四块缓冲建不出来（%s），照三块用", why);
++        b.noMore = true;
++        const bool fourth = k == Buffers::kFirst;
++        GFXSTREAM_WARNING("直接送手机的合成器：第%s块缓冲建不出来（%s），照%s块用", fourth ? "四" : "五", why, fourth ? "三" : "四");
 +        return false;
 +    }
 +    ahbStats().presentFourth = true;
++    mDrawing = k;
 +    return true;
 +}
 +
-+void DirectPresent::dropFourth() {
-+    constexpr int k = Buffers::kFirst;
-+    auto& o = mBuffers->one[k];
-+    if (!o.ahb || mLast == k || mDrawing == k) return;
-+    {
-+        std::lock_guard<std::mutex> lock(mBuffers->lock);
-+        if (o.busy) return;  // 手机还在看：下一帧再说
-+        if (o.fence >= 0) close(std::exchange(o.fence, -1));
-+        o.freed = 0;
++void DirectPresent::dropMore() {
++    bool left = false;
++    for (int k = Buffers::kFirst; k < Buffers::kMost; k++) {
++        auto& o = mBuffers->one[k];
++        if (!o.ahb) continue;
++        {
++            std::lock_guard<std::mutex> lock(mBuffers->lock);
++            if (o.busy || mLast == k || mDrawing == k) {  // 手机还在看：下一帧再说
++                left = true;
++                continue;
++            }
++            if (o.fence >= 0) close(std::exchange(o.fence, -1));
++            o.freed = 0;
++        }
++        dropGl(mDisplay, o);
++        o.ahb.reset();
 +    }
-+    dropGl(mDisplay, o);
-+    o.ahb.reset();
-+    ahbStats().presentFourth = false;
++    ahbStats().presentFourth = left;
 +}
 +
 +bool DirectPresent::pick(int64_t start) {
 +    Buffers& b = *mBuffers;
 +    const bool old = directPickOld();
-+    if (old) dropFourth();
++    if (old) dropMore();
 +    // 空着的里面挑一块；ready = 只要栅栏响了的
 +    const auto take = [&](bool ready) {
-+        for (int i = 0; i < (old ? Buffers::kFirst : Buffers::kFirst + 1); i++) {
++        for (int i = 0; i < (old ? Buffers::kFirst : Buffers::kMost); i++) {
 +            const auto& o = b.one[i];
 +            if (!o.ahb || o.busy || (ready && !rang(o.fence))) continue;
 +            if (mDrawing < 0 || o.freed < b.one[mDrawing].freed) mDrawing = i;
@@ -2811,7 +2836,7 @@ index 0000000..60947c9
 +        std::lock_guard<std::mutex> lock(b.lock);
 +        if (take(!old)) return true;
 +    }
-+    if (!old && addFourth()) return mDrawing = Buffers::kFirst, true;
++    if (!old && addMore()) return true;
 +    std::unique_lock<std::mutex> lock(b.lock);
 +    if (take(false)) return true;
 +    // 都在手机手里：和老路堵在 eglSwapBuffers 里一样，等它放一块
@@ -2901,7 +2926,11 @@ index 0000000..60947c9
 +        std::lock_guard<std::mutex> lock(mBuffers->lock);
 +        mBuffers->one[mDrawing].busy = true;
 +    }
-+    api().setOnComplete(t, new Done{mLayer, mBuffers, mLast, frame, gpuDone}, onComplete);
++    // 该上的那次刷新以前别收：早到的帧就不会和前一帧挤在一起。时刻一过它就和没写一样
++    const int64_t want = g_vmgfx_when && api().setDesiredPresentTime ? g_vmgfx_when->ask() : 0;
++    mTimed = want > 0;
++    if (mTimed) api().setDesiredPresentTime(t, want), ahbStats().presentAt++;
++    api().setOnComplete(t, new Done{mLayer, mBuffers, mLast, frame, gpuDone, want}, onComplete);
 +    api().apply(t);
 +    api().destroy(t);
 +    ahbStats().presentDirect++;
@@ -2928,10 +2957,10 @@ index 0000000..60947c9
 +}  // namespace gfxstream
 diff --git a/host/gl/direct_present.h b/host/gl/direct_present.h
 new file mode 100644
-index 0000000..b680cb5
+index 0000000..6201a65
 --- /dev/null
 +++ b/host/gl/direct_present.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,96 @@
 +// vmgfx：画面直接送手机的合成器（VMGFX_DIRECT=1，默认关）。
 +//
 +// 老路：合成到客户机的缓冲 → 再画一遍到窗口的 EGL surface → eglSwapBuffers，由窗口的缓冲队列交给手机。
@@ -2941,6 +2970,7 @@ index 0000000..b680cb5
 +// 用哪一块：手机说「放开了」的时候，它常常还没真的用完，要等栅栏响。挑刚放开的，显卡就卡在那个栅栏上，下一帧跟着等。所以先挑栅栏
 +// 已经响了的，几块都行就挑最早放开的；没有一块马上能用，才多建第四块（建不出来就还是三块）。VMGFX_PICK_OLD=1，或者现场改
 +// directPickOld()，回到以前的：三块，编号最小的空着就用。
++// 帧上写明了哪次刷新上屏时（g_vmgfx_when），画好的帧要在手机手里多等一会儿，四块都没用完就再建第五块。
 +// 客户机的合成能直接画进这一块（CompositorGl），省掉「再画一遍」。
 +//
 +// 用不了（安卓 10 以前、没有原生栅栏、建不出来）就是没有这个对象；用着用着出错或者等不到缓冲，broken() 变真，
@@ -2991,8 +3021,8 @@ index 0000000..b680cb5
 +  private:
 +    DirectPresent() = default;
 +    bool pick(int64_t start);    // 定下 mDrawing。false = 等不到，从此 broken
-+    bool addFourth();            // 第四块；建不出来过就不再试，直到换尺寸
-+    void dropFourth();           // 手机放开了才真的放掉
++    bool addMore();              // 第四块、第五块；建不出来过就不再试，直到换尺寸
++    void dropMore();             // 手机放开了才真的放掉
 +    void countStuck(bool over);  // 上一次卡在栅栏上的那一帧，栅栏响了就记下等了多久；over = 没响也不再等了
 +
 +    EGLDisplay mDisplay = EGL_NO_DISPLAY;
@@ -3002,6 +3032,7 @@ index 0000000..b680cb5
 +    std::shared_ptr<Buffers> mBuffers;
 +    int mDrawing = -1, mLast = -1;  // mBuffers 里的下标
 +    bool mHidden = false;
++    bool mTimed = false;         // 上一帧写明了哪次刷新上屏
 +    bool mSet = false;           // 图层的次序、不透明说过了，下面是上一次说的尺寸
 +    int mSetW = 0, mSetH = 0;
 +    const char* mWhy = nullptr;

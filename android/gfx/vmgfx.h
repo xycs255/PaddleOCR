@@ -84,9 +84,9 @@ int vmgfx_input(const void* events, int count);
 // 送一次触摸，等到客户机的下一帧合成好、交给手机：纳秒；画面没静够 quietMs 是 -1，没连上 -2，timeoutMs 内没有新画面 -3。同时只能有一个在等
 long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs);
 // 手机屏幕的节奏（docs/refresh-rate.md「跟着手机的 vsync」）：deadline 是赶上某一次刷新最晚要交帧的时刻，period 是周期，都是
-// CLOCK_MONOTONIC 纳秒。画面显示着时每秒左右报一次，刷新率变了马上报；5 秒不报，虚拟机就退回自己的定时器。
+// CLOCK_MONOTONIC 纳秒；lead 是那次刷新的预计上屏时刻比 deadline 晚多少，0 = 不知道（帧上就不写哪次刷新上屏）。画面显示着时每秒左右报一次，刷新率变了马上报；5 秒不报，虚拟机就退回自己的定时器。
 // 虚拟机没连上、周期不合理返回 -1
-int vmgfx_vsync(long long deadline, long long period);
+int vmgfx_vsync(long long deadline, long long period, long long lead);
 // 滑动时逐帧记录（slidelog.h，docs/refresh-rate.md §7）：手指按着和松手后 1 秒里，每一帧在各段的时刻记在固定大小的环里。
 // on：1 = 记，0 = 不记（一开始是这样），-1 = 不改。phone_mhz 是手机屏幕现在的刷新率（毫赫），guest_hz 是客户机的，0 = 不知道。
 // 每次按下以前说一次；按着的时候手机换了刷新率，再说一次
