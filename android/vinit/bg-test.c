@@ -41,8 +41,23 @@ static int top(const char *name, const char *cmd, int share, const char *fg) {
     return !ok;
 }
 
+// 画面线程：写不写、写成什么样。n 个核，want = 该写
+static int fifo(const char *cmd, int n, int want) {
+    char src[128];
+    put("cmdline", cmd);
+    cpus = n; mounts = 0;
+    unlink("root/debug_ramdisk/init-fifo.rc");
+    fifo_ui();
+    snprintf(src, sizeof src, NEWROOT "%s", init_rc());
+    slurp(src, was, sizeof was);
+    int got = slurp("root/debug_ramdisk/init-fifo.rc", now, sizeof now) > 0;
+    int ok = want ? got && mounts == 1 && !strncmp(now, was, strlen(was)) && rc_has(now + strlen(was), "on init", "setprop sys.use_fifo_ui 1") : !got && !mounts;
+    printf("  %s 画面线程 %s，%d 核\n", ok ? "ok  " : "FAIL", cmd, n);
+    return !ok;
+}
+
 static int tops(int y, int f) {
-    int bad = 0;
+    int bad = fifo("a=1 um_fifo_ui=1", 8, 1) + fifo("um_fifo_ui=1", 4, 1) + fifo("um_fifo_ui=1", 3, 0) + fifo("um_fifo_ui=0", 8, 0) + fifo("a=1", 8, 0);
     static const int N[] = { 3, 4, 5, 6, 10 };
     static const char *const FG[] = { "", "0-2", "0-3", "0-4", "0-7" };
     for (int i = 0; i < 5; i++) {

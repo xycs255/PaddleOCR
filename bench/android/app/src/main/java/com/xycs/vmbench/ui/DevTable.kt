@@ -159,8 +159,8 @@ internal val DEV: List<DevSection> = listOf(
     toggle(CommonTune.PREF, CommonTune.TITLE, true, "原版 gsi 卡顿 java 堆 内存 后台 commontune", trial = true, put = { engine.tune.set(it) }) { engine.tune.desc() },
     DevPick(MakerBoost.PREF, MakerBoost.TITLE, "一加 oppo realme 卡顿 新加速 压缩内存 zram", MakerBoost.NAME, { engine.boost.level() }, { engine.boost.set(it) }, { engine.boost.desc() }, choices = { MakerBoost.choices() }),
     toggle(MakerBoost.STOCK_PREF, MakerBoost.STOCK_TITLE, false, "原版 gsi 压缩内存 zram stockboost", trial = true, put = { engine.boost.setStock(it) }) { engine.boost.stockDesc() },
-    toggle(VmEngine.TOP_SHARE_PREF, VmEngine.TOP_SHARE_TITLE, true, "卡顿 滑动 topshare cpu.shares 抢核 后台 调度 时钟 um_sched_clock um_wake_heavy", trial = true, put = { makerSwitch(VmEngine.TOP_SHARE_PREF, it) }) {
-      "处理器不够用时（刚到桌面那半分钟最明显），正在用的应用先用，后台的排后面，但不会停；四分之一的核不给后台应用和大部分系统服务用。觉得更卡就关掉。只在同址模式里带。下次开机生效" + engine.extras.note()
+    toggle(VmEngine.TOP_SHARE_PREF, VmEngine.TOP_SHARE_TITLE, true, "卡顿 滑动 topshare cpu.shares 抢核 后台 调度 时钟 um_sched_clock um_wake_heavy um_fifo_ui 实时 主线程", trial = true, put = { makerSwitch(VmEngine.TOP_SHARE_PREF, it) }) {
+      "处理器不够用时（刚到桌面那半分钟最明显），正在用的应用先用，后台的排后面，但不会停；四分之一的核不给后台应用、大部分系统服务和 KernelSU 模块的脚本用。觉得更卡、点了没反应就关掉。只在同址模式里带。下次开机生效" + engine.extras.note()
     },
   )),
   DevSection(DevPart.Accel, "each", null, listOf(

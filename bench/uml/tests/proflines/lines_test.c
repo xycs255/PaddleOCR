@@ -258,9 +258,9 @@ static void sched(void)
 
 	for (i = 0; i < 9; i++) if (prof_hist(run_us, r[i].ns) != r[i].b) die("%llu ns are in %d", r[i].ns, prof_hist(run_us, r[i].ns));
 	if (prof_hist(hand_us, 9999) != 0 || prof_hist(hand_us, 10000) != 1 || prof_hist(hand_us, 1000000) != 4) die("hands");
-	for (k = 0; k < 2; k++) for (i = 0; i < PROF_HIST; i++) { b[k].hand_hist[i] = 100 + i; b[k].run_hist[0][i] = 200 + i; b[k].run_hist[1][i] = 300 + i; b[k].run_ns[0] = 5500000; b[k].run_ns[1] = 7500000; }
+	for (k = 0; k < 2; k++) for (i = 0; i < PROF_HIST; i++) { b[k].hand_hist[i] = 100 + i; b[k].run_hist[0][i] = 200 + i; b[k].run_hist[1][i] = 300 + i; b[k].run_ns[0] = 5500000; b[k].run_ns[1] = 7500000; b[k].run_ui = 12; }
 	prof_put_sched(&t, b); printf("%s\n", t.line[0]);
-	sprintf(want, "cohost: profile sched handed over in us <10 200 <50 202 <200 204 <1000 206 more 208; ready until run, us <50 400 <200 402 <1000 404 <5000 406 more 408 ms 11; the same, real-time <50 600 <200 602 <1000 604 <5000 606 more 608 ms 15");
+	sprintf(want, "cohost: profile sched handed over in us <10 200 <50 202 <200 204 <1000 206 more 208; ready until run, us <50 400 <200 402 <1000 404 <5000 406 more 408 ms 11; the same, real-time <50 600 <200 602 <1000 604 <5000 606 more 608 ms 15 ui 24");
 	if (strcmp(t.line[0], want)) die("the line");
 	puts("ok: sched");
 }

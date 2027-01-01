@@ -64,6 +64,6 @@ W('prof.inc', cut('prof', '#define PROF_ROOMS', '/*\n * ---- the report'), cut('
   cut('prof', 'static void prof_begin(', 'static int prof_rank_key('), cut('prof', 'enum {\n	PROF_FLT', 'static void prof_cnt_read(long *v)'),
   cut('prof', 'static unsigned long prof_ms(', '/*\n * cohost_pin, also -1:'),
   cut('prof', '/* less than so many us', '/* one CPU, one interval'), cut('prof', 'static int prof_hist(', '/* The new holder'),
-  '''struct prof_cpu { u32 hand_hist[PROF_HIST], run_hist[2][PROF_HIST]; u64 run_ns[2]; };''', cut('prof', '/* how many hand-overs', '/*\n * The interval in buffer buf'))
+  '''struct prof_cpu { u32 hand_hist[PROF_HIST], run_hist[2][PROF_HIST]; u64 run_ns[2]; u32 run_ui; };''', cut('prof', '/* how many hand-overs', '/*\n * The interval in buffer buf'))
 W('maps.inc', cut('mem', 'int os_each_mapping(', 'void __init check_tmpexec'), bare(F['maps']))
 if not M: W('muts', *('%s %s' % (m, MUT[m][3]) for m in MUT)); open(O + '/muts', 'a').write('\n')

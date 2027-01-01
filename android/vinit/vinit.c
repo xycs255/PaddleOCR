@@ -1858,6 +1858,22 @@ static void top_share(void) {
     if (w) append_file(init_rc(), "init-top.rc", add, w);
 }
 
+// 画面线程不排队：um_fifo_ui=1，App 的「应用优先用核」带，内核也认同一个参数（补丁 0210）。
+// 安卓自带这个开关，只是没打开：sys.use_fifo_ui=1 时，system_server 把正在用的应用的主线程和 RenderThread 设成实时线程
+// （SCHED_FIFO 1，低于合成服务的 2），离开前台再改回来。安卓 10–17 都有，只在 system_server 起来时读一次，所以写在 on init。
+// 认不出这个开关的系统什么也不会发生；设成了没有，看「cohost: profile sched」行末的 ui，是这些线程一共跑了多少次。
+// 不到 4 个核不做：两条画面线程都在忙时别的就没有核了，只剩内核给普通线程留的一成。
+// 同一个参数还管一样：开机完成时，kernelsu.ko 把模块的脚本和 ksud 挪进后台组（kernel/ksu/uml*.patch 的 boot_event.c），不占上面 top_share 留的核
+static void fifo_ui(void) {
+    static const char RC[] = "\non init\n    setprop sys.use_fifo_ui 1\n";
+    char v[8] = "";
+    int nc = ROM_NCPU;
+    if (!cmdline_get("um_fifo_ui", v, sizeof v) || strcmp(v, "1")) return;
+    if (nc < 4) { say("fifo ui=0（%d 个核）", nc); return; }
+    append_file(init_rc(), "init-fifo.rc", RC, sizeof RC - 1);
+    say("fifo ui=1");
+}
+
 // 分区和 /debug_ramdisk 都挂好以后，把要改的文件换成 tmpfs 里的副本（镜像不改）。离线测试 old-test.sh 直接调它
 static void setup_root(int turnip) {
     static char props[256 * 1024];
@@ -1988,6 +2004,7 @@ static void setup_root(int turnip) {
     }
     bg_half();
     top_share();
+    fifo_ui();
 }
 
 #include "sel.h"   // SELinux 严格模式 vm.selinux=strict
