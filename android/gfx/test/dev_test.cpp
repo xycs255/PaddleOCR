@@ -30,6 +30,8 @@ static int gLast;
 static void heard(int id, int what, const char* text) {
     std::lock_guard<std::mutex> l(gLock);
     if (what == VMGFX_DEV_OPEN) gLast = id;
+    // App 就是这样：传感器一连上马上给两个初值。它们不许抢在 list-sensors 的回答前面
+    if (what == VMGFX_DEV_OPEN && !strcmp(text, "sensors")) vmgfx_dev_send(id, "proximity:1", 11);
     gHeard += std::string(what == VMGFX_DEV_OPEN ? "+" : what == VMGFX_DEV_CLOSE ? "-" : "") + text + " ";
 }
 static std::string take() {
@@ -202,7 +204,8 @@ int main() {
         g.open(10, "sensors");
         g.vs(10, 5, "000clist-se");  // 一句话分两次到
         g.vs(10, 5, "nsors0010time:12345678901000dset-delay:2000012set:acceleration:1");
-        CHECK(g.read(1000) == "10=000297 ");
+        const std::string first = g.read(1000);
+        CHECK(first == "10=000297 10=000bproximity:1 " || (fprintf(stderr, "%s\n", first.c_str()), false));
         const std::string s = take();
         CHECK(s == "+sensors set-delay:200 set:acceleration:1 " || (fprintf(stderr, "%s\n", s.c_str()), false));
         const int sens = gLast;
