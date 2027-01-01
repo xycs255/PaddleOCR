@@ -225,7 +225,7 @@ v175 的老结果（`tiles.flip`、`tiles.leave`、`tiles.probe.*`、`cr=`、`ca
 
 ## 多片的 A8xx 什么时候可以默认分块
 
-现在只放开了 `0x44050001`（Adreno 830，补丁 0018）。再加就在 `tu8_gmem_by_default()` 里按 `chip_id`（虚拟机日志里 `vinit: GPU 直通：ok chip=…` 那个数）一次只加一个，不按系列，App 的 `GpuPass.TILED` 一起改。先在那台手机上看过：
+现在只放开了 `0x44050001`（Adreno 830，补丁 0018）。再加就在 `tu8_gmem_by_default()` 里按 `chip_id`（虚拟机日志里 `vinit: GPU 直通：ok chip=…` 那个数）一次只加一个，不按系列。先在那台手机上看过：
 
 1. 「字形图三分钟」说「改好了」。`tiles.gmem`、`tiles.matrix` 是 clean 只是门槛：A830 错位的那一版也是 clean。
 2. 填 `gmem` 用真的界面开机，滑动、开应用、看字：没有错位、花字，没有显卡报错（`kgslpt: hosterr`、`kgslpt: lost`）。错位和花字要人看，日志里看不出。

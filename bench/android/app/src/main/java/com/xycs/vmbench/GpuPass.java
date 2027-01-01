@@ -5,7 +5,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -55,9 +54,6 @@ final class GpuPass {
     return t.matches("[a-z0-9_,]{0,80}") ? t : null;
   }
 
-  /** 驱动留空时就分块画的显卡（kgsl 的 chip_id），和驱动补丁 0018 的 tu8_gmem_by_default 是同一批，turnip/check.sh 会对一遍。0x44050001 = Adreno 830 */
-  static final List<Long> TILED = Arrays.asList(0x44050001L);
-
   /** 调试选项里自己写了分不分块：那就听它的，这台的「分块画」不算 */
   static boolean saysTiling(String debug) {
     return !Collections.disjoint(Arrays.asList(debug.split(",")), Arrays.asList("gmem", "sysmem"));
@@ -68,30 +64,9 @@ final class GpuPass {
     return !tileOff || saysTiling(debug) ? debug : debug.isEmpty() ? "sysmem" : debug + ",sysmem";
   }
 
-  private static final Pattern CHIP = Pattern.compile("vinit: GPU 直通：ok chip=0x([0-9a-fA-F]{1,8})\\b");
-
-  /** vinit 试探显卡时报的型号（vinit.c 的 gpu_probe）；不是那一行返回 0 */
-  static long chip(String line) {
-    Matcher m = CHIP.matcher(line);
-    return m.find() ? Long.parseLong(m.group(1), 16) : 0;
-  }
-
-  /**
-   * 这次开机分不分块。照带给驱动的词和显卡型号推的（驱动的规矩见补丁 0018），没有去看显卡真的怎么画。
-   * words = 真带进去的词；off = 其中的 sysmem 是「分块画」选了关带的；chip = 0 是虚拟机还没报
-   */
-  static String tiling(String words, boolean off, long chip) {
-    List<String> w = Arrays.asList(words.split(","));
-    if (w.contains("sysmem")) return "不分块（" + (off ? "这台的「分块画」选了关" : "调试选项里写了 sysmem") + "）";
-    if (w.contains("gmem")) return "分块（调试选项里写了 gmem）";
-    if (chip == 0) return "还不知道（虚拟机没有报显卡型号）";
-    String id = String.format(Locale.ROOT, "0x%x", chip);
-    return TILED.contains(chip) ? "分块（显卡 " + id + "，默认就分块）" : "由驱动定（显卡 " + id + "，没有改成默认分块）";
-  }
-
   /**
    * 填的词里和分块渲染（驱动补丁 0004、0008、0009，android/gpu/turnip/README.md）有关的，和看着有用、其实只给自测用的 a2djunk（补丁 0011），说清是什么意思；没有是空串。只说明，不改填的字。
-   * 这里不知道是哪种显卡，所以不写「和默认一样」：Adreno 830 默认分块（{@link #TILED}），别的多片的 A8xx 默认不分，740、750 默认由驱动自己挑
+   * 这里不知道是哪种显卡，所以不写「和默认一样」：Adreno 830 默认分块（补丁 0018），别的多片的 A8xx 默认不分，740、750 默认由驱动自己挑
    */
   static String debugNote(String s) {
     List<String> w = Arrays.asList(s.split(","));

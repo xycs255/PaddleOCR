@@ -254,7 +254,7 @@
 - **画面卡顿（#82）**：说好要做的 gfxinfo / SurfaceFlinger 帧统计还没做。
 - **GPU 直通（v134 起，Turnip 路线）能开进安卓了**：v135 在主力机上 2026-12-24 开了四次，都到桌面（第一次 13.1 秒）。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`。
   - **分块渲染（GMEM）：只有 A830（`chip_id` 0x44050001）默认开**（v177，补丁 0018，没在手机上跑过），别的多片 A8xx 默认直接画到内存（补丁 0004，**不能去掉**，v136 在 A830 上错位过）。退回：这台的「分块画」选「关」，或调试选项填 `sysmem`。真界面只在 v176 填 `gmem`、界面用 Vulkan 时看过 146 秒，OpenGL 界面没看过。
-    - 别的型号要默认分块，先照 `android/gpu/turnip/README.md` 最后一节在那台手机上看过，一次只加一个 `chip_id`，`GpuPass.TILED` 一起改（`check.sh` 会对）。`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：错位从来没重现过，也不画字。
+    - 别的型号要默认分块，先照 `android/gpu/turnip/README.md` 最后一节在那台手机上看过，一次只加一个 `chip_id`。`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：错位从来没重现过，也不画字。
     - 画字和透明层的是 `tiles.texels`（v173，`gpu-hello/texels.h`，App 里另有「字形图三分钟」，v175 以前叫「字形图五分钟」）。v174 当场查出来的是真的写错了，照日志重算，坏的正好是清屏以后没画到过的 32x8 小块（字形图一个像素不差），留着上一帧的内容。**全对只能说「这样用没坏」**，不能写成花字修好了。说「哪个词有用」先看 `again=`：不是 `corrupt` 就说明不了什么；再看 `tiles.retry.*` 画够 `need=` 没有（`too_short` 不算）。
     - **原因在手机上查到了**（v175 的「字形图五分钟」）：坏帧里 `RB_RESOLVE_CNTL_4`（0x88f0）都是 1，好帧都是 0，故意写 1 就帧帧坏；上游从来不写它，1 是别的程序留下的。v175 猜的 0x8816（补丁 0016）不是原因，写 1 留着只为值固定。补丁 0017（v176，手机上验过：故意留 1，不带它 296 帧坏 290，带着 462 帧坏 0）分块时每块开头和写回之前各写一次 0，`nocntl4` 不写；直接画到内存时不执行。写回只有 `tu6_emit_gmem_stores` 一条路，升级 Mesa 时要重新核对。
     - 「字形图三分钟」（`--glyph-only`，`tx_plan`）专门查 0017 有没有用：`plant.raw` 是故意弄坏的，坏了是应该的。要 `fix=cntl4 proof=planted` 才算改好，`healed`、`harmless`、`mixed` 都不算；`other=gap` 是写回之前那点空当没挡住，算没改好；别的不是 `none` 就是还有别的原因。旁边留 1 的那个要不停地画：显卡空约 300 微秒就断电，留的 1 会丢。判定在 `plant_of`、`other_of`，改了要跑 `gpu-hello/test/texels-test.c`（`check.sh` 里有）。别的型号没有这样的结果以前，别写「修好了」。

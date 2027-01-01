@@ -72,10 +72,6 @@ badgmem() { # <哪儿改坏了> <sed 的写法>
 badgmem "按系列放开" 's/chip_id == 0x44050001;/chip_id >> 8 == 0x440500;/'
 badgmem "交给 autotune 挑" '/if (tu8_gmem_by_default(/,/return false;/d; s/^   if (tu8_has_sliced_gmem(cmd->device->physical_device)) {/   if (tu8_has_sliced_gmem(cmd->device->physical_device) \&\& !tu8_gmem_by_default(cmd->device->physical_device)) {/'
 badgmem "不认 sysmem" 's/if (TU_DEBUG(SYSMEM)) {/if (0) {/'
-# App 照芯片编号说这次开机分不分块（GpuPass.TILED）：两边放开的要是同一批
-app="$HERE/../../../bench/android/app/src/main/java/com/xycs/vmbench/GpuPass.java"
-drv="$(snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_gmem_by_default | sed 's|/\*.*\*/||' | grep -oE '0x[0-9a-f]+' | sort)"
-[ -n "$drv" ] && [ "$drv" = "$(sed -n 's/.* TILED = Arrays.asList(\(.*\));.*/\1/p' "$app" | grep -oE '0x[0-9a-f]+' | sort)" ] || fail "补丁 0018：默认分块的芯片和 GpuPass.TILED 写的不一样"
 # 每一块都要经过它：分块的 tu6_emit_tile_select → tu6_emit_bin_size_gmem → tu6_emit_bin_size → tu8_emit_leftover_regs，在读回、画、写回之前
 for p in 'tu6_emit_bin_size tu8_emit_leftover_regs(cs,' 'tu6_emit_bin_size_gmem tu6_emit_bin_size<CHIP>(' 'tu6_emit_tile_select tu6_emit_bin_size_gmem<CHIP>(cmd, cs, tile->gmem_extent, BUFFERS_IN_GMEM' 'tu6_render_tile tu6_emit_tile_select<CHIP>('; do
   snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0009：${p%% *} 里没有 ${p#* }"

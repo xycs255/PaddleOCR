@@ -6,7 +6,7 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * 「分块快不快」：同样的画面，显卡分块画（gmem）和不分块、直接画到内存（sysmem）各要多久。只量快慢，不改任何设置；哪种显卡默认分块见 {@link GpuPass#TILED}。
+ * 「分块快不快」：同样的画面，显卡分块画（gmem）和不分块、直接画到内存（sysmem）各要多久。只量快慢，不改任何设置；哪种显卡默认分块见驱动补丁 0018。
  *
  * <p>流程和「GPU 直通测试」同一套（{@link GpuCheck}，kind = SPEED），只有手机上那一步：虚拟机里画的也是这块 GPU，再量一遍要改 init、多开一次机，没做。
  * 量和下结论都在 gpu-hello（speed.h）里；这里只把它的话翻成人话。
