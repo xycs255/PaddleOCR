@@ -439,7 +439,7 @@ public final class LogDigestTest {
     "syscall_p1 cohost lost 0 early 0",
     "PERF cpu_loop 0.62 ns/op",
     "PERF syscall 52000 ns",
-    "PERF-ENV kernel 7.2.99-rc4-android14-vm #47 SMP PREEMPT",
+    "PERF-ENV kernel 7.2.99-rc4-android14 #47 SMP PREEMPT",
     "PERF-ENV cohost 1",
     "PERF-CH syscall 14 0 20",
     "手机：PERF syscall 120 ns",
@@ -492,7 +492,7 @@ public final class LogDigestTest {
     l.add("运行模式：安全模式（seccomp），4 核");
     l.add("附加内核参数：（无）");
     l.add("启动：mem=2048M ncpus=4 initrd=/x seccomp=on");
-    l.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    l.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     l.add("[   0.0] Userspace mode: SECCOMP");
     l.add("[   0.1] Kernel command line: mem=2048M ncpus=4 root=/dev/ubda");
     l.add("[  10.0] init: starting service 'zygote'...");
@@ -501,7 +501,7 @@ public final class LogDigestTest {
     l.add("运行模式：同址模式（cohost=all），4 核");
     l.add("附加内核参数：（无）；运行模式补的：kimage=shared cohost_layout=1 cohost=all");
     l.add("启动：mem=2048M ncpus=4 initrd=/x seccomp=on kimage=shared cohost_layout=1 cohost=all");
-    l.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    l.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     l.add("[   0.0] Userspace mode: COHOST");
     l.add("[   0.1] Kernel command line: mem=2048M ncpus=4 root=/dev/ubda kimage=shared cohost=all");
     l.add("[   0.2] cohost: policy all");
@@ -1196,7 +1196,7 @@ public final class LogDigestTest {
         "12-12 10:00:00.000 1 1 W VintfObject: VintfObject.verifyWithoutAvb() returns 1: No kernel entry found for kernel version 7.2.99",
         "12-12 10:00:00.000 1 1 E Build: Vendor interface is incompatible, error=1");
     ok(!sc.feed("[  12.3] init: 夹进来的内核行"), "现场进行中夹进来的内核行不收（留给普通日志）");
-    feedAll(sc, "==现场:meta==", "7.2.99-rc4-android14-vm", "ro.build.type=userdebug", "ro.treble.enabled=true");
+    feedAll(sc, "==现场:meta==", "7.2.99-rc4-android14", "ro.build.type=userdebug", "ro.treble.enabled=true");
     feedAll(sc, "==现场:focus==", "  mCurrentFocus=Window{1 u0 Android System}");
     feedAll(sc, "==现场:crashcount==", "crash缓冲行数=0 Process行数=0", "main: ring buffer is 1 MiB (1048576 B)");
     ok(sc.feed("==现场结束==") && sc.endSeq() == 1 && sc.endTag().isEmpty() && !sc.running(), "自动诊断结束标记，没有「手动」标签");
@@ -1599,7 +1599,7 @@ public final class LogDigestTest {
     ok(LogDigest.crashLevel("E/AndroidRuntime: epoll failed") == 0 && LogDigest.crashLevel("adbd: ppoll failed") == 0
         && LogDigest.crashLevel("pollOnce: poll failed: Interrupted") == 0, "epoll / ppoll / 普通 poll failed 不误报（只认 RuntimeException: poll failed）");
     List<String> l = new ArrayList<>();
-    l.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    l.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     l.add("[  10.0] init: starting service 'zygote'...");
     l.add("[  11.0] back to user space now");
     l.add(w);
@@ -1614,7 +1614,7 @@ public final class LogDigestTest {
     ok(!badEv && cr.contains("共 2 个事件"), "普通 to user space 不成事件（上下文里出现不算）：\n" + cr);
     // 自动诊断命令的回显（grep -E "…poll failed…"）不算线索
     List<String> e = new ArrayList<>();
-    e.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    e.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     e.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
     e.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5");
     String de = LogDigest.digest(e, DEVICE, ERR);
@@ -1642,7 +1642,7 @@ public final class LogDigestTest {
         "分辨率这类「数×数」的行不当测速噪声（倍数行要求「名字 手机 虚拟机 ×倍数」）");
     ok(LogDigest.crashLevel("F libc: Fatal signal 11 (SIGSEGV) in vmperf ×3.0") == 2, "测速程序自己段错误仍是明确的崩溃线索（和已有的规则一致）");
     List<String> l = new ArrayList<>();
-    l.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    l.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     l.add("[ 100.0] init: sys.boot_completed=1");
     l.add("[ 160.0] init: real final line");
     for (String n : rows) l.add(n);
@@ -1661,7 +1661,7 @@ public final class LogDigestTest {
   static void bpfLoad() {
     // 安卓 16 失败（v120 的手机日志形状）：JIT 检查失败 → sleep 20 秒 → return 38 → reboot_on_failure
     List<String> a = new ArrayList<>();
-    a.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    a.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     a.add("[   0.0] Kernel command line: mem=3000M ubd0r=/x/system.img selinux_permissive=1 seccomp=on");
     a.add("[   7.7] init: processing action (load-bpf-programs) from (/system/etc/init/hw/init.rc:1137)");
     a.add("[   7.7] init: starting service 'bpfloader'...");
@@ -1754,7 +1754,7 @@ public final class LogDigestTest {
     ok(sec(LogDigest.digest(j, DEVICE, ERR), "bpf 加载").contains("um_bpf_jited_len=0（补丁 0074 的开关被关了）"), "0074 开关被关要标出来");
     // 日志里什么都没有
     List<String> z = new ArrayList<>();
-    z.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    z.add("[   0.0] Linux version 7.2.99-rc4-android14 (b@c) #47 SMP");
     z.add("[   1.0] init: starting service 'zygote'...");
     ok(sec(LogDigest.digest(z, DEVICE, ERR), "bpf 加载").contains("日志里没有 bpfloader / NetBpfLoad / sys.powerctl 的行"), "没有相关行：一行说明");
     // v121 审查修复 1：正常关机时别的服务（vold）的 reboot_on_failure 不是 bpfloader 重启（真实日志里 5/5 是这样）

@@ -519,7 +519,7 @@ public class CrashLoopTest {
   @Test public void theDigestCountsToo() {
     List<String> log = new ArrayList<>();
     for (int boot = 0; boot < 2; boot++) {
-      log.add("[   0.3] Linux version 7.2.99 (root@vm)");
+      log.add("[   0.3] Linux version 7.2.99 (build-user@build-host)");
       for (int i = 0; i < (boot == 0 ? 5 : 2); i++) {
         log.add(String.format(Locale.ROOT, "[%6.1f] init: Service 'zygote' (pid %d) received SIGKILL", 17.8 + 12 * i, 500 + i));
         log.add(String.format(Locale.ROOT, "[%6.1f] init: Sending SIGKILL to service 'zygote' (pid %d) process group...", 17.8 + 12 * i, 500 + i));
