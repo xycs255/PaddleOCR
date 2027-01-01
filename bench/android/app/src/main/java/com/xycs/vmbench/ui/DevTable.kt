@@ -160,7 +160,7 @@ internal val DEV: List<DevSection> = listOf(
     DevPick(MakerBoost.PREF, MakerBoost.TITLE, "一加 oppo realme 卡顿 新加速 压缩内存 zram", MakerBoost.NAME, { engine.boost.level() }, { engine.boost.set(it) }, { engine.boost.desc() }, choices = { MakerBoost.choices() }),
     toggle(MakerBoost.STOCK_PREF, MakerBoost.STOCK_TITLE, false, "原版 gsi 压缩内存 zram stockboost", trial = true, put = { engine.boost.setStock(it) }) { engine.boost.stockDesc() },
     toggle(VmEngine.TOP_SHARE_PREF, VmEngine.TOP_SHARE_TITLE, true, "卡顿 滑动 topshare cpu.shares 抢核 后台 调度 时钟 um_sched_clock um_wake_heavy", trial = true, put = { makerSwitch(VmEngine.TOP_SHARE_PREF, it) }) {
-      "处理器不够用时（刚到桌面那半分钟最明显），正在用的应用先用，后台的排后面，但不会停；四分之一的核只给正在用的应用和画面。觉得更卡就关掉。只在同址模式里带。下次开机生效" + engine.extras.note()
+      "处理器不够用时（刚到桌面那半分钟最明显），正在用的应用先用，后台的排后面，但不会停；四分之一的核不给后台应用和大部分系统服务用。觉得更卡就关掉。只在同址模式里带。下次开机生效" + engine.extras.note()
     },
   )),
   DevSection(DevPart.Accel, "each", null, listOf(

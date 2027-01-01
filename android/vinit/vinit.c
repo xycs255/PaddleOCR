@@ -1829,7 +1829,7 @@ static int rc_any_has(const char *key, char *who, size_t sz) {
 // 排队等核时，正在用的应用（top-app 组）先排上：vm.topshare=<份额>，2048–8192，App 的「应用优先用核」带 4096（默认开），和内核的 um_wake_heavy、um_sched_clock 一起。两样：
 // 一、份额。init.rc 建了这些组，都没写份额，全是 1024。只动这一组：Flyme 自己会改 background 的。写在 on boot：组在 on init 里才建。
 //     有哪个 rc 碰这个文件（写它，或者改属主留给开机后的服务写）就不加，免得和它抢。
-// 二、给它留核。foreground 组只用前四分之三的核（8 个里 6 个），剩下的只有正在用的应用、画面合成、系统服务的动画线程和内核自己能用。
+// 二、给它留核。foreground 组只用前四分之三的核（8 个里 6 个），剩下的别的应用和系统服务的大部分不占；看得见的其他窗口、相机、system-background 和内核仍能用。
 //     光收 background（bg_half、rom_bg）不够：系统服务、谷歌服务、刚启动还没报到的应用都在 foreground，刚到桌面时还是 8 个核全满。真手机由 vendor 的脚本收，我们没有那个 vendor。
 //     不碰 system-background，合成服务的主线程在里面。写在开机完成以后：开机那段还没有正在用的应用，不拖它。
 // 原版、厂商系统都走。安卓 10、11 没有第一样的组，只做第二样。没在手机上跑过，见 README 的 v177、v178

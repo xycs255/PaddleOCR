@@ -577,12 +577,15 @@ const gfxstream::host::VmgfxFrames kSlideHooks = {
     [](gfxstream::host::VmgfxFrames::Wait what, int64_t ns) { gSlides.waited(what == gfxstream::host::VmgfxFrames::kGpu, ns); },
 };
 std::atomic<int> gThreadTable{1};  // 取统计时要不要顺便记一张线程表（vmgfx_tune 的 thread_table）
+std::atomic<int64_t> gTouchAt{INT64_MIN / 2};  // 上一次往虚拟机送触摸、按键的时刻
 int gVsyncTold = 0;  // 这台虚拟机连上以后「跟着手机的 vsync」说过几次。拿着 gPaceLock
 int gVsyncTurns = 0;  // 手机的刷新率换过几次，头 kVsyncTurns 次各写一行。拿着 gPaceLock
 constexpr int kVsyncTurns = 20;
 void framePosted(bool late) {
     const int64_t now = (int64_t)nowNs();
     gSlides.handed(now);
+    // 相位只照手指在动的那些帧学。开机动画走的不是应用那条路，照它学的差了半个周期（v177 的真机日志）
+    if (now - gTouchAt > vmgfx::SlideLog::kAfter) return;
     std::lock_guard<std::mutex> lock(gPaceLock);
     if (late) pace().handed(now);
     else pace().posted(now);
@@ -1970,6 +1973,7 @@ extern "C" int vmgfx_input(const void* events, int count) {
     if (!gConn) return -1;  // 虚拟机还没连上
     // 时刻换成「多久以前」要在送出去的前一刻做：前面等锁、排队的时间也算进去
     const int64_t ns = (int64_t)nowNs();
+    gTouchAt = ns;
     const uint32_t now = (uint32_t)(ns / 1000);
     int64_t at = ns;
     for (int i = 0; i < count; i++) {
