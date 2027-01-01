@@ -117,8 +117,8 @@ public class SelfCheckTest {
     k.fake("getprop", "case $1 in '') cat " + k.base + "/props 2>/dev/null;; *release) echo 14;; *boot_completed) echo 1;; *sdk) echo 34;; *abilist) echo arm64-v8a;; esac");
     k.fake("pidof", "[ \"$1\" = \"$(cat " + k.base + "/gone 2>/dev/null)\" ] && exit 1; echo 1");
     k.fake("df", "echo 'Filesystem 1K-blocks Used Available Use% Mounted'; echo '/dev/block/dm-3 9000000 1000000 8000000 12% /data'");
-    // 真的 getevent 等到有按键才退出；这里等 pressBack 写下 key 文件
-    k.fake("getevent", "echo 'add device 1: /dev/input/event0'; while [ ! -f " + k.base + "/key ]; do sleep 0.05; done; cat " + k.base + "/key");
+    // 真的 getevent 等到有按键才退出；这里等 pressBack 写下 key 文件（等到有内容：文件刚建好、字还没写进去时就读，会读成空的）
+    k.fake("getevent", "echo 'add device 1: /dev/input/event0'; while [ ! -s " + k.base + "/key ]; do sleep 0.05; done; cat " + k.base + "/key");
     k.fake("cmd", "echo \"cmd $*\" >>" + k.calls);
     k.fake("input", "echo \"input $*\" >>" + k.calls);
     k.fake("ping", "echo 'PING a.example (1.2.3.4) 56(84) bytes of data.'");
