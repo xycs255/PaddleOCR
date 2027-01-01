@@ -253,17 +253,43 @@ public class BootDoctorTest {
     assertTrue("程序自己要的重启照样跟着", d.next(v(Kind.ASKED, ""), false, true, ALL, LATE).again);
   }
 
-  /** 厂商系统：也不换方式、不说下次换，停掉的也一样 */
+  /** 厂商系统：也不换方式、不说下次换，停掉的也一样。这里不带直通 */
   @Test public void aTrialBootIsNotRecovered() {
     BootDoctor d = new BootDoctor(null);
     d.trial = true;
-    BootDoctor.Plan p = d.next(v(Kind.PANIC, ""), false, false, ALL, LATE);
+    Set<Remedy> on = EnumSet.copyOf(ALL);
+    on.remove(Remedy.GPU);
+    BootDoctor.Plan p = d.next(v(Kind.PANIC, ""), false, false, on, LATE);
     assertFalse(p.again);
     assertNull(p.remedy);
     assertTrue(p.text, p.text.contains("厂商的系统还在试"));
-    assertNull(d.stalled(v(Kind.STALLED, ""), ALL, LATE));
+    assertNull(d.stalled(v(Kind.STALLED, ""), on, LATE));
     assertEquals(NONE, d.off);
     assertFalse(d.gpuFirst(v(Kind.LOOP, "")));
+  }
+
+  /** 厂商系统带着 GPU 直通没开成：换兼容图形再开，只这一次；用户停掉的，下次先换它。看得出和图形无关的、测试开的不换 */
+  @Test public void aTrialBootDropsGpuPassOnce() {
+    BootDoctor d = new BootDoctor(null);
+    d.trial = true;
+    BootDoctor.Plan p = d.next(v(Kind.PANIC, ""), false, false, ALL, LATE);
+    assertTrue(p.again);
+    assertEquals(Remedy.GPU, p.remedy);
+    assertEquals(EnumSet.of(Remedy.GPU), d.off);
+    p = d.next(v(Kind.PANIC, ""), false, false, ALL, LATE);
+    assertFalse(p.again);
+    assertTrue(p.text, p.text.contains("试过兼容图形，还是不行。厂商的系统还在试"));
+    d = new BootDoctor(null);
+    d.trial = true;
+    assertEquals(Remedy.GPU, d.stalled(v(Kind.STALLED, ""), ALL, LATE));
+    for (Kind k : new Kind[] {Kind.DATA_ERROR, Kind.WIPE_REQUEST, Kind.HOST_KILLED}) {
+      d = new BootDoctor(null);
+      d.trial = true;
+      assertFalse(k.name(), d.next(v(k, ""), false, false, ALL, LATE).again);
+    }
+    d = new BootDoctor(null);
+    d.trial = d.measured = true;
+    assertFalse(d.next(v(Kind.PANIC, ""), false, false, ALL, LATE).again);
   }
 
   /** 开了很久没动静、用户停掉的：不自动开，只定下次先换哪一样；接着又停，再换下一样 */

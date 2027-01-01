@@ -102,6 +102,15 @@ final class BootVerdict {
     return loops.looping();
   }
 
+  /** 图形服务退了这么多次还没取到崩在哪儿，就不等了 */
+  private static final int BLIND = 6;
+
+  /** 反复崩溃，而且是图形的东西：崩在图形的库里；或者退的就是图形服务自己，等了几次也没取到记录 */
+  synchronized boolean graphicsLoop() {
+    if (!loops.looping()) return false;
+    return blame.where == CrashBlame.Where.GRAPHICS || !blame.known() && loops.count() >= BLIND && GpuGuard.GFX.matcher(loops.service()).matches();
+  }
+
   /** 崩在哪儿；还不知道是 {@link CrashBlame#NONE} */
   synchronized CrashBlame blame() {
     return blame;

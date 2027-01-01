@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.After;
 import org.junit.Before;
@@ -161,6 +162,94 @@ public class RomTrialEngineTest {
 
   private String log() throws Exception {
     return new String(Files.readAllBytes(new File(c.logs(), "last.log").toPath()), StandardCharsets.UTF_8);
+  }
+
+  // ---- GPU 直通 ----
+
+  /** 选了直通、快速模式，驱动在 */
+  private void gpuOn() throws Exception {
+    StoreFixture.put(new File(lib, GpuPass.DRIVER), "DRIVER".getBytes(StandardCharsets.UTF_8));
+    e.setRunMode(1);
+    e.setGpuMode(c, GpuPass.TURNIP);
+    c.gpuSkiaVk = true;
+    c.save();
+  }
+
+  private boolean turnip(int n) throws Exception {
+    return boots()[n].contains(" vm.gpu=turnip");
+  }
+
+  /** 选了直通的厂商系统真的走直通：参数、驱动都带上；安全模式、「自己试」还是兼容图形 */
+  @Test public void gpuPassIsReallyUsed() throws Exception {
+    gpuOn();
+    kernel(UP + "fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面", e::booted);
+    for (String a : new String[] {"kgslpt=1", "vm.gpu=turnip", "androidboot.hardwareegl=angle", "androidboot.debug.hwui.renderer=skiavk"}) assertTrue(a, Arrays.asList(boots()[0].split(" ")).contains(a));
+    assertTrue(new String(Files.readAllBytes(new File(lib, "rd1").toPath()), StandardCharsets.ISO_8859_1).contains("gpu/libvulkan_vm.so\0"));
+    assertTrue(e.gpuPassNow(c));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("最近一次开机：GPU 直通") && !d.contains("厂商系统先只用"));
+    e.shutdown();
+    off();
+    assertNull(e.gpuFailure(c));
+    e.setRunMode(0);
+    assertEquals(GpuPass.NO_COHOST, e.gpuBlockedWhy(c));
+    e.start(c);
+    until("安全模式", e::booted);
+    assertFalse(turnip(1));
+  }
+
+  /** 虚拟机说走不通、没到桌面就停了：换兼容图形再开，只一次，原因写进摘要，以后也用兼容图形；兼容图形也不行就停下 */
+  @Test public void gpuPassFallsBackOnce() throws Exception {
+    gpuOn();
+    for (String how : new String[] {"echo 'vinit: VMGPU FAIL noangle x'; echo 'reboot: Power down'; exit 0", "exit 3", "exit 99"}) {
+      e.gpuTryAgain(c);
+      kernel("case \"$*\" in *vm.gpu=turnip*) " + how + ";; esac; " + UP + "fine; " + DESK + SIT);
+      e.start(c);
+      until("换了就到：" + how, () -> boots().length == 2 && e.booted());
+      assertTrue(how, turnip(0) && !turnip(1));
+      assertTrue(how, e.extras.allowed());
+      String d = e.digestNow(c), why = e.gpuFailure(c).text;
+      assertTrue(d, d.contains("最近一次开机：兼容图形（上次没成：" + why));
+      e.shutdown();
+      off();
+      e.start(c);
+      until("记着", () -> boots().length == 3 && e.booted());
+      assertFalse(turnip(2));
+      e.shutdown();
+      off();
+    }
+    e.gpuTryAgain(c);
+    kernel("exit 3");
+    e.start(c);
+    off();
+    assertEquals("直通一次、兼容图形一次", 2, boots().length);
+    assertTrue(turnip(0) && !turnip(1));
+    assertEquals(VmEngine.ERR, e.level);
+  }
+
+  /** 到了桌面以后图形服务反复崩：App 自己重启一次，换成兼容图形 */
+  @Test public void gpuPassKeepsDyingOnTheDesktop() throws Exception {
+    gpuOn();
+    kernel(UP + "fine; " + DESK + "case \"$*\" in *vm.gpu=turnip*) sleep 0.3; for i in 1 2 3; do echo \"init: Service 'surfaceflinger' (pid 2$i) received signal 6\"; done;; esac; " + SIT);
+    e.start(c);
+    until("换成兼容图形", () -> boots().length == 2 && e.booted());
+    assertTrue(turnip(0) && !turnip(1));
+    assertTrue(e.gpuFailure(c).text, e.gpuFailure(c).text.startsWith("到了桌面以后，图形服务 surfaceflinger 在 5 分钟里自己退出了 3 次"));
+    pass(60_000);
+    assertEquals("不再重启", 2, boots().length);
+  }
+
+  /** 「自己试」时先用兼容图形，试的是系统里的程序 */
+  @Test public void theTrialUsesPlainGraphics() throws Exception {
+    gpuOn();
+    kernel(UP + "if [ $n = 1 ]; then crash; exit 3; fi; fine; " + DESK + SIT);
+    trial();
+    until("第二次到桌面", () -> boots().length == 2 && e.booted());
+    assertFalse(turnip(0) || turnip(1));
+    assertEquals("01", stopped());
+    assertNull(e.gpuFailure(c));
   }
 
   // ---- 从头到尾 ----

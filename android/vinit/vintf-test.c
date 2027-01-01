@@ -781,6 +781,41 @@ static void test_gpu(void) {
     CHECK(!strcmp(d, "ranchu"), "镜像本身被改了");
     free(d);
 
+    // ANGLE：安卓 15 起的加载器只在 system 里找它。system 里有、或者系统是 14，什么都不动；没有就用 vendor 那份顶上 emulation 的名字；vendor 也没有要说清楚
+    static const char RC[] = NEWROOT "/vendor/etc/init/hw/init.ranchu.rc", PROP[] = NEWROOT "/system/build.prop", SYS[] = NEWROOT "/system/lib64/libEGL_angle.so";
+    static const char *const EGL[] = {"libEGL", "libGLESv1_CM", "libGLESv2"};
+    static const char WANT[] = "on early-init\n    setprop ro.hardware.egl ${ro.boot.hardwareegl:-emulation}\n    setprop debug.hwui.renderer x\n";
+    char from[128], to[128];
+    mkdir(NEWROOT "/system/lib64", 0755); mkdir(NEWROOT "/vendor/lib64/egl", 0755); mkdir(NEWROOT "/vendor/etc/init", 0755); mkdir(NEWROOT "/vendor/etc/init/hw", 0755);
+    int had = !rename(RC, NEWROOT "/vendor/etc/init/hw/rc.away"), hadp = !rename(PROP, NEWROOT "/system/prop.away");
+    put(RC, WANT);
+    for (int i = 0; i < 3; i++) {
+        snprintf(from, sizeof from, NEWROOT "/vendor/lib64/egl/%s_angle.so", EGL[i]); put(from, EGL[i]);
+        snprintf(to, sizeof to, NEWROOT "/vendor/lib64/egl/%s_emulation.so", EGL[i]); put(to, "emu");
+    }
+    for (int k = 0; k < 4; k++) {  // 14 没有；16 有；16 没有；16 没有、vendor 缺一个
+        put(PROP, k ? "ro.build.version.sdk=36\n" : "ro.build.version.sdk=34\n");
+        if (k == 1) put(SYS, "sys"); else unlink(SYS);
+        if (k == 3) unlink(from);
+        int r = gpu_run(do_install, out, sizeof out);
+        CHECK(k == 3 ? r == 77 && strstr(out, "VMGPU FAIL noangle /vendor/lib64/egl/libGLESv2_angle.so") : r == 0, "%d：%s", k, out);
+        u = slurp_root("/vendor/etc/init/hw/init.ranchu.rc");
+        CHECK(!strcmp(u, k == 2 ? "on early-init\n    setprop ro.hardware.egl emulation\n    setprop debug.hwui.renderer x\n" : WANT), "%d：%s", k, u);
+        free(u);
+        for (int i = 0; i < 3; i++) {
+            snprintf(to, sizeof to, "/vendor/lib64/egl/%s_emulation.so", EGL[i]);
+            d = slurp_root(to);
+            if (k < 3) CHECK(!strcmp(d, k == 2 ? EGL[i] : "emu"), "%d：%s 是 %s", k, to, d);
+            free(d);
+            snprintf(to, sizeof to, NEWROOT "/vendor/lib64/egl/%s_emulation.so", EGL[i]);
+            umount2(to, MNT_DETACH);
+        }
+        umount2(RC, MNT_DETACH); umount2(HAL, MNT_DETACH); umount2(UE, MNT_DETACH);
+    }
+    unlink(RC); unlink(PROP);
+    if (had) CHECK(!rename(NEWROOT "/vendor/etc/init/hw/rc.away", RC), "放回去");
+    if (hadp) CHECK(!rename(NEWROOT "/system/prop.away", PROP), "放回去");
+
     // 自检：没要就不跑；1 接着开机；only 关机，每一处不成都说原因、照样走到关机，不会停住
     put(CMDLINE_PATH, "vm.gpu=turnip");
     CHECK(gpu_run(do_selftest, out, sizeof out) == 0 && !strcmp(out, "继续\n"), "%s", out);

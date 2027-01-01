@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
@@ -29,6 +30,7 @@ internal fun GpuModeCards(c: VmConfig) {
   val now = e.gpuPassNow(c)
   val fail = e.gpuFailure(c)
   val why = rememberOff<String?>(null, c.id, on, AppState.tick) { e.gpuBlockedWhy(c.after()) }
+  val maker = remember(c.id, c.system) { store.isMaker(c) }
   // 打开前要拿来提醒的：最近一次测试
   val last by produceState<GpuCheck.Report?>(null, c.id, e.gpuCheckBusy, e.gpuCheckSeq) { value = withContext(UiIo.dispatcher) { VmEngine.gpuCheckReport(c) } }
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -39,6 +41,7 @@ internal fun GpuModeCards(c: VmConfig) {
     )
     Txt(
       if (on) "虚拟机里直接用手机的 GPU 画，不再一条条转发。只支持高通 Adreno，在骁龙 8 至尊版的手机上开到过桌面，别的手机没试过。没开成会自动改回兼容图形；你自己中途停掉的不算。" +
+        (if (maker) "厂商系统也能用，还没在手机上开过；没开成、或者到了桌面以后反复崩，会自动换回兼容图形再开一次。" else "") +
         if (now) "现在开着的就是直通。" else ""
       else "画面转给手机的 GPU 来画。直通是虚拟机直接用 GPU，只支持高通 Adreno，要配快速模式。",
       Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),

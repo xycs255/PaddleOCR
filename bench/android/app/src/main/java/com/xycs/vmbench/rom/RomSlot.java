@@ -683,7 +683,8 @@ public final class RomSlot {
       "ro.kernel.watermark_scale_factor=100",
       // 不进谷歌的开机向导（没有网络走不完）；厂商自己的向导由启动参数跳过
       "ro.setupwizard.mode=DISABLED",
-      // 厂商按名单让桌面、SystemUI 走 Vulkan，不看 debug.hwui.renderer；兼容图形没有 Vulkan，一用就崩
+      // 厂商按名单让桌面、SystemUI 走 Vulkan；兼容图形没有 Vulkan，一用就崩。GPU 直通时不用改这几条：厂商的 libhwui（16.0.10 拆过）先看
+      // debug.hwui.renderer，是 skiavk 就全走 Vulkan，不问名单；那一条由底座的 init.ranchu.rc 照启动参数写，晚于这里，盖得掉。画面合成两边都走 OpenGL
       "ro.oplus.display.enable_skiavk=false", "ro.hwui.use_vulkan=false", "debug.renderengine.backend=skiaglthreaded", "debug.sf.enable_hwc_vds=false",
       // 厂商给日志限了流，查问题时要全的
       "ro.logd.flowctrl.on=0", "persist.logd.flowctrl.on=0", "ro.logd.log.load.on=0", "persist.logd.log.load.on=0", "ro.logd.size=4M"};

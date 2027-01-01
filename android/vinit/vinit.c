@@ -1019,6 +1019,7 @@ static const char *detect_fs(const char *dev) {
 //   nodriver initramfs 里没有驱动    nokgsl / novmbuf 内核没给设备（参数没带上、内核太旧）
 //   open / getprop  打不开手机 GPU、读不到型号    vmbuf 渲染器的缓冲服务没回话
 //   timeout / probe 试探程序卡住、异常退出        nohal / install 镜像里没有 vulkan.ranchu.so、盖不上去
+//   noangle 系统和 vendor 里都没有 ANGLE，没有东西能把 OpenGL 翻成 Vulkan
 
 static const char GPU_HAL[] = "/vendor/lib64/hw/vulkan.ranchu.so";
 
@@ -1190,6 +1191,27 @@ static int gpu_turnip_check(void) {
     return 1;
 }
 
+// 直通时 OpenGL 靠 ANGLE 翻成 Vulkan，由 androidboot.hardwareegl=angle 点名。安卓 15 起的加载器点到 angle 只去 /system/lib64 找（拆过一加
+// 16.0.10 的 libEGL.so，原版也是），不再看 vendor；找不到，每个要画图的进程都会中止。一加的系统里有，别家的不一定带。
+// 没有就用 vendor 自己那份：点名改回 emulation，把它绑到 emulation 的文件上，老办法加载，什么系统都认。
+// 14 的加载器本来就看 vendor，不用管
+static void gpu_angle(void) {
+    static const char *const LIB[] = {"libEGL", "libGLESv1_CM", "libGLESv2"};
+    static char buf[256 * 1024];
+    int sdk = slurp(NEWROOT "/system/build.prop", buf, sizeof buf) > 0 ? prop_int(buf, "ro.build.version.sdk") : 0;
+    if (sdk < 35 || access(NEWROOT "/system/lib64/libEGL_angle.so", F_OK) == 0) return;
+    for (size_t i = 0; i < sizeof LIB / sizeof *LIB; i++) {
+        char from[160], to[160];
+        snprintf(from, sizeof from, NEWROOT "/vendor/lib64/egl/%s_angle.so", LIB[i]);
+        snprintf(to, sizeof to, NEWROOT "/vendor/lib64/egl/%s_emulation.so", LIB[i]);
+        if (access(from, F_OK) < 0) gpu_fail("noangle", from + strlen(NEWROOT));
+        if (mount(from, to, NULL, MS_BIND, NULL) < 0) gpu_fail("noangle", to + strlen(NEWROOT));
+    }
+    if (!replace_in_rc("/vendor/etc/init/hw/init.ranchu.rc", "init.ranchu-egl.rc", "${ro.boot.hardwareegl:-emulation}", "emulation"))
+        gpu_fail("noangle", "init.ranchu.rc");
+    say("GPU 直通：系统里没有 ANGLE，用 vendor 的那份");
+}
+
 // 分区和新根的 /dev 都好了以后：放设备节点、让 ueventd 别改掉权限、把驱动盖上去
 static void gpu_turnip_install(void) {
     // ueventd 冷启动会把每个设备重设一遍权限，没写规则的杂项设备是 0600，应用就打不开了；同名的规则以后读到的为准，vendor 的这份排在 system 后面
@@ -1207,6 +1229,7 @@ static void gpu_turnip_install(void) {
     chmod(GPU_DIR "/libvulkan_vm.so", 0644);
     if (mount(GPU_DIR "/libvulkan_vm.so", dst, NULL, MS_BIND, NULL) < 0) gpu_fail("install", strerror(errno));
     say("GPU 直通：Turnip 盖到 %s", GPU_HAL);
+    gpu_angle();
 }
 
 // 把 /proc 里的一个计数文件逐行打出来，App 收进测试结果

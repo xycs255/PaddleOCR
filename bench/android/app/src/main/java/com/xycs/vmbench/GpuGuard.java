@@ -8,6 +8,8 @@ import java.util.regex.Pattern;
  * GPU 直通开机的看护（android/docs/gpu-turnip.md §7）：没到桌面，或者图形服务在开完机之前崩了两次，就记下原因，这台下次开机自动用
  * 兼容图形，直到用户清掉。用户自己停的不算。
  *
+ * <p>到了桌面以后还看着：图形服务、系统界面反复崩（{@link #LATE}），也记下原因，换兼容图形再开。
+ *
  * <p>和 {@link CohostGuard} 一样只有纯逻辑，一次直通开机一个对象，最多记一次。兼容图形的开机没有这个对象，所以不会来回重启。
  */
 final class GpuGuard {
@@ -23,13 +25,27 @@ final class GpuGuard {
 
   /** vinit 在挂分区之前发现走不通：打这一行然后关机（vinit.c 的 gpu_fail） */
   private static final Pattern GUEST = Pattern.compile("^vinit: VMGPU FAIL (\\S+) ?(.*)$");
-  private static final Pattern GFX = Pattern.compile("surfaceflinger|vendor\\.hwcomposer.*");
+  static final Pattern GFX = Pattern.compile("surfaceflinger|vendor\\.hwcomposer.*");
+  /** init 说的致命信号：安卓 14 写数字，17 写名字 */
+  private static final Pattern CRASH = Pattern.compile("4|5|6|7|8|11|31|SIG(?:ILL|TRAP|ABRT|BUS|FPE|SEGV|SYS)");
+  /** 没了它们桌面就用不了的程序；用户自己装的应用崩了不怪直通 */
+  private static final Pattern UI = Pattern.compile("system_server|com\\.android\\.systemui|[\\w.]*\\.launcher\\w*");
+
+  /** 到桌面以后，{@link #LATE_MS} 里图形服务、系统界面崩这么多次，就不是碰巧：记下原因，换兼容图形再开 */
+  static final int LATE = 3;
+  static final long LATE_MS = 300_000;
 
   private boolean done, retry;
   private int deaths;
+  private final java.util.ArrayDeque<Double> late = new java.util.ArrayDeque<>();
   /** init 主动杀的（「服务名 pid」）：hwcomposer 崩一次，init 会连带重启 surfaceflinger，那不是又崩了一次 */
   private final HashSet<String> killed = new HashSet<>();
   private String why;
+
+  private int fail(String w, boolean again) {
+    if (why == null) retry = again;
+    return fail(w);
+  }
 
   private int fail(String w) {
     if (why != null) return NONE;
@@ -37,14 +53,13 @@ final class GpuGuard {
     return FAIL;
   }
 
-  /** 控制台的一行。asked = 用户正在关机 / 重启 */
-  synchronized int line(String raw, boolean asked) {
-    if (done || asked || why != null) return NONE;
-    if (raw.contains("VMGPU FAIL ")) {
+  /** 控制台的一行。sec = 虚拟机开机第几秒，asked = 用户正在关机 / 重启 */
+  synchronized int line(String raw, double sec, boolean asked) {
+    if (asked || why != null) return NONE;
+    if (!done && raw.contains("VMGPU FAIL ")) {
       Matcher m = GUEST.matcher(CohostCheck.strip(raw));
       if (!m.find()) return NONE;
-      retry = true;
-      return fail(reason(m.group(1), m.group(2)));
+      return fail(reason(m.group(1), m.group(2)), true);
     }
     if (raw.contains("Sending ")) {
       Matcher m = LogDigest.Loops.KILL.matcher(raw);
@@ -53,13 +68,38 @@ final class GpuGuard {
     }
     if (!raw.contains("Service '")) return NONE;
     Matcher m = LogDigest.Reboots.ENDED.matcher(raw);
-    if (m.find() && GFX.matcher(m.group(1)).matches() && !killed.remove(m.group(1) + " " + m.group(2)) && ++deaths >= DEATHS)
+    if (!m.find() || !GFX.matcher(m.group(1)).matches() || killed.remove(m.group(1) + " " + m.group(2))) return NONE;
+    if (done) {  // 到了桌面，被谁停掉的（killall、软重启）不算，只数自己崩的
+      if (m.group(4) == null || !CRASH.matcher(m.group(4)).matches()) return NONE;
+      late.addLast(sec);
+      while (sec - late.peekFirst() > LATE_MS / 1000.0) late.removeFirst();
+      return late.size() < LATE ? NONE : fail("到了桌面以后，图形服务 " + m.group(1) + " 在 " + LATE_MS / 60_000 + " 分钟里自己退出了 " + late.size() + " 次", true);
+    }
+    if (++deaths >= DEATHS)
       return fail("图形服务在开机途中连着退出了 " + DEATHS + " 次");
     return NONE;
   }
 
   synchronized void booted() {
     done = true;
+  }
+
+  /** 到了桌面以后取到的崩溃记录。desk = 到桌面时虚拟机开机第几秒。系统界面的画图线程反复崩，图形服务自己不会退出，只有这里看得到 */
+  synchronized int crashes(Tombstones.Found f, long desk) {
+    if (!done || why != null || f == null) return NONE;
+    java.util.List<Tombstones.Crash> l = new java.util.ArrayList<>(f.crashes);
+    l.addAll(f.older);
+    long newest = 0;
+    int n = 0;
+    String who = "";
+    for (Tombstones.Crash c : l) {  // 新的在前
+      if (c.at - f.boot < desk || !UI.matcher(c.process).matches() || !CrashBlame.graphics(c)) continue;
+      if (n++ == 0) newest = c.at;
+      else if (newest - c.at > LATE_MS / 1000) break;
+      if (who.isEmpty()) who = c.process;
+      if (n >= LATE) return fail("到了桌面以后，" + LogDigest.cut(who, 60) + " 这些系统界面的程序在 " + LATE_MS / 60_000 + " 分钟里有 " + n + " 次停在画图的库里", true);
+    }
+    return NONE;
   }
 
   synchronized int slow() {
@@ -94,7 +134,7 @@ final class GpuGuard {
     return why;
   }
 
-  /** 是虚拟机自己说走不通、关的机：App 马上用兼容图形再开一次。别的情况等用户自己开 */
+  /** 虚拟机自己说走不通、关的机，或者到了桌面以后反复崩：App 马上用兼容图形再开一次。别的情况看 {@link BootDoctor} */
   synchronized boolean retry() {
     return retry;
   }
@@ -116,6 +156,7 @@ final class GpuGuard {
       case "timeout": t = "试探 GPU 时一直没有结果"; break;
       case "probe": t = "试探 GPU 的程序中途退出了"; break;
       case "nohal": t = "这个系统里没有要换掉的 Vulkan 驱动"; break;
+      case "noangle": t = "这个系统里没有把 OpenGL 翻成 Vulkan 的库（ANGLE）"; break;
       case "install": t = "驱动放不进系统"; break;
       default: t = "虚拟机里走不通";
     }
