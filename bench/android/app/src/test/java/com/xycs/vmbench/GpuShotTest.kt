@@ -189,7 +189,7 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8c-glyph-ok")
-    assertTrue(texts(root), texts(root).contains("改好了。手机上和虚拟机里都先故意留下了会画坏的值") && texts(root).contains("里填 gmem"))
+    assertTrue(texts(root), texts(root).contains("改好了。手机上和虚拟机里都先故意留下了会画坏的值") && texts(root).contains("分块画」留在「自动」"))
     // 分块快不快：只有手机上那一步
     val s = GpuCheck.Report(System.currentTimeMillis(), r.app, "没开虚拟机", GpuCheck.SPEED)
     s.end = CohostCheck.Report.DONE
