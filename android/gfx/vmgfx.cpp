@@ -1324,14 +1324,14 @@ class QemudPipe : public Pipe {
         if (mService != "gps" && !mCamera && mService != "vmvib" && !((mService == "sensors" || mService == "vmsens") && gDevMask.load())) return;
         std::lock_guard<std::recursive_mutex> lock(gDevLock);
         gDevs[mDev = gDevNext++] = this;
-        tell(VMGFX_DEV_OPEN, mService);
+        if (mService != "sensors") opened();
     }
     ~QemudPipe() override {
         if (!mDev) return;
         std::lock_guard<std::recursive_mutex> lock(gDevLock);
         gDevs.erase(mDev);
         if (mCamera) camForget(mDev, true);
-        tell(VMGFX_DEV_CLOSE, mService);
+        if (mTold) tell(VMGFX_DEV_CLOSE, mService);
     }
     // App 给的一条数据。gps 是一行行的 NMEA，不带长度
     bool push(const std::string& msg) {
@@ -1365,6 +1365,9 @@ class QemudPipe : public Pipe {
         auto fn = gDevFn.load();
         if (fn && mDev) fn(mDev, what, text.c_str());
     }
+    void opened() {
+        if (!std::exchange(mTold, true)) tell(VMGFX_DEV_OPEN, mService);
+    }
     void reply(const std::string& msg) {
         char hdr[9];  // 相机的长度是 8 位，答的话以 NUL 结尾，也算在长度里
         snprintf(hdr, sizeof(hdr), mCamera ? "%08zx" : "%04zx", msg.size() + mCamera);
@@ -1380,8 +1383,12 @@ class QemudPipe : public Pipe {
             else reply("ko:off");
         } else if (mService == "sensors") {
             // 有哪些传感器（位掩码，十进制），驱动只在开机时问一次。0 = 一个都没有，驱动也能正常起来
-            if (msg == "list-sensors") reply(std::to_string(gDevMask.load()));
-            else if (msg.compare(0, 4, "set:") == 0 || msg.compare(0, 10, "set-delay:") == 0) tell(VMGFX_DEV_MSG, msg);
+            // App 一听说它连上就会送读数，所以等它开口、先答完再说：驱动把连上以后的第一句当成 list-sensors 的回答，不是数字就中止，
+            // 过 5 秒才重来，系统服务一直等它（v177 的真机日志里一次开机中止了两回）
+            const bool list = msg == "list-sensors";
+            if (list) reply(std::to_string(gDevMask.load()));
+            opened();
+            if (!list && (msg.compare(0, 4, "set:") == 0 || msg.compare(0, 10, "set-delay:") == 0)) tell(VMGFX_DEV_MSG, msg);
             return;  // time:… 不用管，都不用回
         } else if (mService == "vmsens") {  // android/vinit/vmsens.c：哪个传感器真的有 App 在用
             tell(VMGFX_DEV_MSG, msg);
@@ -1401,6 +1408,7 @@ class QemudPipe : public Pipe {
     const bool mCamera;  // 「camera」问有哪些，「camera:name=…」是打开的一个
     const int mConn = gConnGen;
     int mDev = 0;
+    bool mTold = false;  // 跟 App 说过连上了
     std::atomic<uint32_t> mNewest{0};
 };
 
