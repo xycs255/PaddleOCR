@@ -96,7 +96,7 @@ fi
 # 栅栏那几条还要看它们靠的前提：跳到哪、调的是不是 sync_wait、编码器里那个偏移是不是 rcGetFBParam 而且真的等回话
 if [ -s "$T/out/hwc3.both" ]; then
     echo "== 改 hwc3：反汇编打好的副本"
-    grep -q '^    hwc_patch(turnip);' "$HERE/vinit.c" || { echo "失败 开机时没有按 GPU 直通打 hwc3 的补丁"; exit 1; }
+    grep -q '^    hwc_patch(gpu != GPU_NONE);' "$HERE/vinit.c" || { echo "失败 开机时没有按 GPU 直通打 hwc3 的补丁"; exit 1; }
     # 亮度那组看 rom_on：开机时它是不是先定好的，由 rom-test.sh 查
     NDK="${NDK:-$(ls -d "${ANDROID_HOME:-/opt/android-sdk}"/ndk/* 2>/dev/null | tail -1)}"
     OBJDUMP="${OBJDUMP:-$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump}"
@@ -172,7 +172,7 @@ PY
     fi
 fi
 
-# GPU 直通靠镜像里的这些东西（vinit.c 的 gpu_hello / gpu_turnip_install、App 传的 androidboot.*）；驱动编出来了就顺便查它要的库齐不齐
+# GPU 直通靠镜像里的这些东西（vinit.c 的 gpu_hello / gpu_install、App 传的 androidboot.*）；驱动编出来了就顺便查它要的库齐不齐
 echo "== GPU 直通：镜像里要有的东西"
 python3 -I - "$IMG" "${TURNIP:-$HERE/../.work/turnip}" "$T/gpu-libs" <<'PY'
 import os, re, subprocess, sys

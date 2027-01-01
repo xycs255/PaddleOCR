@@ -683,8 +683,9 @@ static int gpu_run(void (*fn)(void), char *out, size_t cap) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
 }
 
-static void do_check(void) { printf("ret=%d\n", gpu_turnip_check()); }
-static void do_install(void) { gpu_turnip_install(); }
+static void do_check(void) { printf("ret=%d\n", gpu_check()); }
+static void do_install(void) { gpu_install(GPU_TURNIP); }
+static void do_adreno(void) { gpu_install(GPU_ADRENO); }
 static void do_selftest(void) { gpu_selftest(); printf("继续\n"); }
 static void do_kcheck(void) { kernel_check(); printf("继续\n"); }
 
@@ -717,7 +718,7 @@ static void test_run_limited(void) {
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 127, "st=%#x", st);
 }
 
-// gpu_turnip_check / gpu_turnip_install / gpu_selftest：每一种不通都要说对代码并且「关机」，通的要把驱动、节点、规则都放好
+// gpu_check / gpu_install / gpu_selftest：每一种不通都要说对代码并且「关机」，通的要把驱动、节点、规则都放好
 static void test_gpu(void) {
     static char out[8192];
     static const char DRV[] = GPU_DIR "/libvulkan_vm.so", HAL[] = NEWROOT "/vendor/lib64/hw/vulkan.ranchu.so", UE[] = NEWROOT "/vendor/etc/ueventd.rc";
@@ -780,6 +781,49 @@ static void test_gpu(void) {
     d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
     CHECK(!strcmp(d, "ranchu"), "镜像本身被改了");
     free(d);
+
+    // 手机自带的驱动：缺库要说缺哪个；目录照原样抄一份再加上我们的，盖回去，别的挂载和镜像都不动；Turnip 也在旁边
+#define ADIR NEWROOT "/vendor/lib64/mediadrm"
+    static const char *const LIBS[] = {"vulkan.ranchu.so", "mapper.qti.so", "vulkan.adreno.so", "libgsl.so", "vendor.qti.hardware.display.mapperextensions@1.1.so"};
+    char lib[200];
+    put(CMDLINE_PATH, "vm.gpu=adreno");
+    CHECK(FAILS("alib") && strstr(out, "vulkan.ranchu.so"), "%s", out);
+    mkdir(ADRENO_SRC, 0755);
+    for (int i = 0; i < 5; i++) {
+        snprintf(lib, sizeof lib, ADRENO_SRC "/%s", LIBS[i]);
+        if (i == 3) CHECK(FAILS("alib") && strstr(out, "libgsl.so"), "%s", out);
+        put(lib, LIBS[i]);
+    }
+    CHECK(gpu_run(do_check, out, sizeof out) == 0 && strstr(out, "ret=2\n"), "%s", out);
+    mkdir(NEWROOT "/debug_ramdisk", 0755);
+    CHECK(gpu_run(do_adreno, out, sizeof out) == 77 && strstr(out, "VMGPU FAIL adir none"), "%s", out);
+    umount2(UE, MNT_DETACH);
+    mkdir(ADIR, 0755); mkdir(ADIR "/sub", 0755); put(ADIR "/libdrmclearkeyplugin.so", "clearkey");
+    CHECK(gpu_run(do_adreno, out, sizeof out) == 0 && strstr(out, "放在 /vendor/lib64/mediadrm（6 个文件）") && strstr(out, "包装驱动盖到 /vendor/lib64/hw/vulkan.ranchu.so"), "%s", out);
+    d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
+    CHECK(!strcmp(d, "vulkan.ranchu.so"), "%s", d);
+    free(d);
+    d = slurp_root("/vendor/lib64/mediadrm/libdrmclearkeyplugin.so");
+    CHECK(!strcmp(d, "clearkey"), "原来就有的没抄过来：%s", d);
+    free(d);
+    d = slurp_root("/vendor/lib64/mediadrm/libvulkan_vm.so");
+    CHECK(!strcmp(d, "turnip"), "Turnip 没在旁边：%s", d);
+    free(d);
+    for (int i = 0; i < 5; i++) {
+        snprintf(lib, sizeof lib, "/vendor/lib64/mediadrm/%s", LIBS[i]);
+        d = slurp_root(lib);
+        CHECK(!strcmp(d, LIBS[i]), "%s：%s", lib, d);
+        free(d);
+        snprintf(lib, sizeof lib, ADRENO_SRC "/%s", LIBS[i]);
+        CHECK(access(lib, F_OK) < 0, "原来那份没删，占两份内存：%s", lib);
+    }
+    struct statvfs vfs;
+    CHECK(!statvfs(ADIR, &vfs) && !(vfs.f_flag & ST_NOEXEC), "不许执行的话驱动映射不了");
+    CHECK(access(NEWROOT "/debug_ramdisk/adreno", F_OK) < 0, "借用的挂载点没收");
+    umount2(HAL, MNT_DETACH); umount2(UE, MNT_DETACH); umount2(ADIR, MNT_DETACH);
+    CHECK(access(ADIR "/vulkan.adreno.so", F_OK) < 0 && !access(ADIR "/libdrmclearkeyplugin.so", F_OK), "镜像本身被改了");
+    unlink(ADIR "/libdrmclearkeyplugin.so"); rmdir(ADIR "/sub"); rmdir(ADIR);
+    put(DRV, "turnip");
 
     // ANGLE：安卓 15 起的加载器只在 system 里找它。system 里有、或者系统是 14，什么都不动；没有就用 vendor 那份顶上 emulation 的名字；vendor 也没有要说清楚
     static const char RC[] = NEWROOT "/vendor/etc/init/hw/init.ranchu.rc", PROP[] = NEWROOT "/system/build.prop", SYS[] = NEWROOT "/system/lib64/libEGL_angle.so";

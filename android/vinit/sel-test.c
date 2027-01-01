@@ -117,7 +117,8 @@ int main(int argc, char **argv) {
     int old = slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0 && old_api_of(prop_sdk(props)) > 0;   // 老系统没有 GPU 直通
     int post = exists("/postinstall");   // 安卓 10 没有
     if (!post) umount2(NEWROOT "/oem", MNT_DETACH);
-    setup_root(!old);
+    const int adreno = !old && !std;   // 两种直通各走一遍
+    setup_root(old ? GPU_NONE : adreno ? GPU_ADRENO : GPU_TURNIP);
     if (post) CHECK(mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
     if (post) {   // 改 ro.soc.model 的那几条：宽容时和以前一个字不差，严格时换个写得了属性的域
         static struct rom_line soc = { .verb = "prop", .w = { "ro.soc.model=vsoc_arm64" } };
@@ -151,6 +152,8 @@ int main(int argc, char **argv) {
     CHECK(slurp(post ? NEWROOT "/postinstall/labels" : NEWROOT "/oem/labels", list + 1, sizeof list - 1) > 0, "没有单子");
     CHECK(has("vendor_configs_file", "/vendor/etc/fstab.ranchu"), "%s", list);
     if (!old) CHECK(has("same_process_hal_file", "/vendor/lib64/hw/vulkan.ranchu.so"), "驱动");
+    if (adreno) CHECK(has("vendor_file", "/vendor/lib64/mediacas") && has("same_process_hal_file", "/vendor/lib64/mediacas/vulkan.adreno.so") && has("same_process_hal_file", "/vendor/lib64/mediacas/libvulkan_vm.so") &&
+                      strstr(list, "s0 /vendor/lib64/mediacas\n") < strstr(list, " /vendor/lib64/mediacas/vulkan.adreno.so\n"), "手机的驱动那个目录：%s", list);
     if (qp) CHECK(has("system_lib_file", "/system/lib64/libcompiler_rt.so") && !strstr(list, "/libqti_performance.so"), "性能库替身的标签");   // 挪过去的那个还在它自己的分区里，标签没变
     if (exists(VIB_RC)) CHECK(has("hal_vibrator_default_exec", VIB_HAL) && has("vendor_configs_file", VIB_RC), "振动服务的标签");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");

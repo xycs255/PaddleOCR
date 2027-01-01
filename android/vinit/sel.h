@@ -166,6 +166,15 @@ static void sel_covers(void) {
     }
 }
 
+// 手机自带的驱动那个目录：上面按它盖住的目录整个记成了 vendor_file，每个进程都要加载的这几个不是
+static void sel_adreno(void) {
+    char p[160];
+    for (int i = 0; i < adreno_n; i++) {
+        snprintf(p, sizeof p, "%s/%s", adreno_dir, adreno_so[i]);
+        sel_put(SEL_T("same_process_hal_file"), p);
+    }
+}
+
 static void sel_nodes(void) {
     char p[320];
     struct stat st;
@@ -330,6 +339,7 @@ static void sel_setup(char *const *names, int n) {
     sel_out = fopen(p, "we");
     if (!sel_out) sel_fail("list");
     sel_covers();
+    sel_adreno();
     sel_nodes();
     sel_overlays();
     snprintf(p, sizeof p, "%s/vmsel", sel_home_dir);
