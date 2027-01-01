@@ -404,11 +404,11 @@ class JourneyTest {
     val vm = store.create("主力")
     running(vm, false)
     var n = VmService.running(app)
-    assertEquals("「主力」开机中", title(n))
+    assertEquals("“主力”正在开机", title(n))
     assertEquals(listOf("关机"), n.actions.map { it.title })
     running(vm, true)
     n = VmService.running(app)
-    assertEquals(listOf("进入画面", "关机"), n.actions.map { it.title })
+    assertEquals(listOf("打开画面", "关机"), n.actions.map { it.title })
     val go = shadowOf(n.contentIntent).savedIntent
     assertEquals("screen", go.getStringExtra("open"))
     AppState.reset()
@@ -433,7 +433,7 @@ class JourneyTest {
     s.onStartCommand(i, 0, 2)
     assertFalse(p.killed)
     val n = VmService.running(app)
-    assertEquals("「a」正在关机", title(n))
+    assertEquals("“a”正在关机", title(n))
     assertTrue(n.actions == null || n.actions.isEmpty())
   }
 
@@ -445,7 +445,7 @@ class JourneyTest {
     engine.dlTotal = 100
     assertEquals("正在下载系统 30%", title(VmService.running(app)))
     engine.dlWhat = "拆包"
-    assertEquals("正在拆包系统镜像 30%", title(VmService.running(app)))
+    assertEquals("正在解压系统 30%", title(VmService.running(app)))
   }
 
   // ---- 音量键 ----

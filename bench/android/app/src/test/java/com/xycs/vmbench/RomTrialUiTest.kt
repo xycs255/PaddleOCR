@@ -217,9 +217,9 @@ class RomTrialUiTest {
     assertTrue("屏幕一直亮着", ctl.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
     shot("1-first")
     val n = note()
-    has(n.str(Notification.EXTRA_TITLE), "「一加」正在自己试")
-    assertEquals("第 1 次，最多 3 次 · 已用 0 分钟", n.str(Notification.EXTRA_TEXT))
-    assertEquals(listOf("停下"), n.actions.map { it.title.toString() })
+    has(n.str(Notification.EXTRA_TITLE), "“一加”正在自动适配")
+    assertEquals("第 1 次，最多 3 次 · 0 分钟", n.str(Notification.EXTRA_TEXT))
+    assertEquals(listOf("停止"), n.actions.map { it.title.toString() })
 
     pass(250_000)  // 四分钟没动静：算没成
     until { boots == 2 && engine.booted() }
@@ -243,7 +243,7 @@ class RomTrialUiTest {
     ctl.newIntent(android.content.Intent(ctl.get(), VmActivity::class.java).putExtra("open", "screen"))
     assertEquals("旧通知也进不去，到这台的页面看进度", Route.Detail(c.id), AppState.top)
     assertEquals("正在自己试，试完才能进画面", engine.slideTest.cannot())
-    has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在「", "这次：先不启动「DemoService」")
+    has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在“", "本次：禁止启动“DemoService”")
     t = page(Route.Home)
     has(t, "正在自动尝试", "查看进度")
     not(t, "打开")

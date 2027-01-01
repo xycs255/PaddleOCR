@@ -188,7 +188,7 @@ class GsiShotTest {
     assertTrue(engine.gsi.active)
     // 通知、重开 App 的说明都知道它在下
     val n = VmService.running(RuntimeEnvironment.getApplication())
-    assertEquals("正在下载「Android 14 QPR1 GSI」 0%", n.extras.getCharSequence(android.app.Notification.EXTRA_TITLE).toString())
+    assertEquals("正在下载“Android 14 QPR1 GSI” 0%", n.extras.getCharSequence(android.app.Notification.EXTRA_TITLE).toString())
     assertFalse(relaunchBlocked())
     assertTrue(relaunchNote().isNotEmpty())
   }

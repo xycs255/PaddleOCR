@@ -250,7 +250,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     engine.phoneClip.focus(hasFocus && !lab)
   }
 
-  override fun onToast(msg: String) = toast(msg)
+  override fun onToast(msg: String) = toast(Say.of(msg))
 
   override fun onResult(title: String, text: String) {
     AppState.dialog = DialogSpec(title, text, "复制", cancel = "关闭", onConfirm = { copy(text) })
