@@ -197,7 +197,7 @@ int main() {
         CHECK(take() == "+gps ");
     }
     CHECK(take() == "-gps ");  // 虚拟机没了
-    CHECK(vmgfx_vsync(77000000000, 8333333) == -1);
+    CHECK(vmgfx_vsync(77000000000, 8333333, 0) == -1);
     vmgfx_dev_sensors(97);
     {
         Guest g(sock);
@@ -270,13 +270,13 @@ int main() {
         CHECK(vmgfx_input(touch, 0) == -1 && vmgfx_input(touch, 513) == -1);
         // 手机的 vsync：时刻、周期照内核的 struct gfpipe_vsync 排；说不通的不发
         CHECK((vmgfx_caps() & 192) == 192);
-        CHECK(vmgfx_vsync(77000000000, 8333333) == 0 && vmgfx_vsync(77000000000, 0) == -1 && vmgfx_vsync(0, 8333333) == -1);
+        CHECK(vmgfx_vsync(77000000000, 8333333, 0) == 0 && vmgfx_vsync(77000000000, 0, 0) == -1 && vmgfx_vsync(0, 8333333, 0) == -1);
         g.vsync.clear(), g.read();
         struct { int64_t when; uint32_t period, pad; } vs = {};
         CHECK(g.vsync.size() == 16 && sizeof(vs) == 16);
         if (g.vsync.size() == 16) memcpy(&vs, g.vsync.data(), 16);
         CHECK(vs.when == 77000000000 && vs.period == 8333333 && vs.pad == 0);
-        for (long long p : {8333333, 16666667, 8333333}) CHECK(vmgfx_vsync(78000000000, p) == 0);  // 换刷新率：各写一行日志
+        for (long long p : {8333333, 16666667, 8333333}) CHECK(vmgfx_vsync(78000000000, p, 0) == 0);  // 换刷新率：各写一行日志
         // goldfish pipe 那条路（安卓 11）
         g.msg(7, kOpen);
         g.msg(7, kData, "pipe:qemud:sensors" + std::string(1, '\0'));

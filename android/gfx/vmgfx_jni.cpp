@@ -161,8 +161,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_xycs_vmbench_VmGfx_inputProbeNative(
     return toEvents(env, events, count, buf) ? vmgfx_input_probe(buf, count, quietMs, timeoutMs) : -2;
 }
 
-extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeVsync(JNIEnv*, jclass, jlong deadline, jlong period) {
-    return vmgfx_vsync(deadline, period);
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeVsync(JNIEnv*, jclass, jlong deadline, jlong period, jlong lead) {
+    return vmgfx_vsync(deadline, period, lead);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeSlideOn(JNIEnv*, jclass, jint on, jint phone, jint guest) {

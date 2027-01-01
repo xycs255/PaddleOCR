@@ -26,13 +26,13 @@ public class PhoneVsyncTest {
   private volatile PhoneVsync.Got late;
   private final PhoneVsync v = new PhoneVsync(g -> {
     late = g;
-    g.vsync(asked.incrementAndGet(), 8_333_333);
+    g.vsync(asked.incrementAndGet(), 8_333_333, 1);
   }, new PhoneVsync.Out() {
     @Override public boolean shown() {
       return shown;
     }
 
-    @Override public void vsync(long deadline, long period) {
+    @Override public void vsync(long deadline, long period, long lead) {
       told.add(deadline);
     }
   });
@@ -91,7 +91,7 @@ public class PhoneVsyncTest {
     @Override public void ask(PhoneVsync.Got g) {
       Long p = next.poll();
       at.add(android.os.SystemClock.uptimeMillis());
-      g.vsync(1, p == null ? always : p);
+      g.vsync(1, p == null ? always : p, 1);
     }
 
     @Override public long says() {
@@ -102,7 +102,7 @@ public class PhoneVsyncTest {
       return shown;
     }
 
-    @Override public void vsync(long deadline, long period) {
+    @Override public void vsync(long deadline, long period, long lead) {
       heard.add(period);
     }
   }
@@ -213,7 +213,7 @@ public class PhoneVsyncTest {
     pass(100);
     v.stop();
     int n = told.size();
-    late.vsync(99, 99);  // 停的时候正等着 vsync 的那一次
+    late.vsync(99, 99, 1);  // 停的时候正等着 vsync 的那一次
     v.kick();
     pass(2500);
     assertEquals(n, told.size());
@@ -231,7 +231,7 @@ public class PhoneVsyncTest {
         }
       }
 
-      @Override public void vsync(long deadline, long period) {}
+      @Override public void vsync(long deadline, long period, long lead) {}
     });
     Thread t = new Thread(() -> {
       synchronized (gfx) {  // VmGfx.setSurface：拿着自己的锁叫 kick
