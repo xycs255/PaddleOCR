@@ -554,7 +554,7 @@ vmgfx::VsyncPace& pace() {
     static vmgfx::VsyncPace p([] {
         const char* v = getenv("VMGFX_VSYNC_MARGIN_US");
         const int us = v ? atoi(v) : 0;
-        return us >= 500 && us <= 8000 ? us * 1000ll : 3000000ll;
+        return us >= 500 && us <= 8000 ? us * 1000ll : 0;  // 0 = 自己定
     }());
     return p;
 }
@@ -569,7 +569,11 @@ const gfxstream::host::VmgfxFrames kSlideHooks = {
         gSlides.begin(now, h);
     },
     [] { return gSlides.handing((int64_t)nowNs()); },
-    [](uint64_t frame, int64_t gpu, int64_t latch, int64_t present) { gSlides.shown(frame, gpu, latch, present); },
+    [](uint64_t frame, int64_t gpu, int64_t latch, int64_t present) {
+        gSlides.shown(frame, gpu, latch, present);
+        std::lock_guard<std::mutex> lock(gPaceLock);
+        pace().latched(latch);
+    },
     [](gfxstream::host::VmgfxFrames::Wait what, int64_t ns) { gSlides.waited(what == gfxstream::host::VmgfxFrames::kGpu, ns); },
 };
 std::atomic<int> gThreadTable{1};  // 取统计时要不要顺便记一张线程表（vmgfx_tune 的 thread_table）
@@ -1982,7 +1986,7 @@ extern "C" int vmgfx_input(const void* events, int count) {
 
 extern "C" int vmgfx_vsync(long long deadline, long long period) {
     VsyncMsg m{};
-    long long phase, margin, was, from;
+    long long phase, margin, was, from, target, bias;
     bool say, known;
     int turns = 0;  // 不是 0：手机换了刷新率，是第几次
     {
@@ -1992,7 +1996,7 @@ extern "C" int vmgfx_vsync(long long deadline, long long period) {
         phase = pace().phase();
         known = pace().turned() == vmgfx::VsyncPace::kKnown;
         if (m.when && was && pace().turned() != vmgfx::VsyncPace::kSame && gVsyncTurns < kVsyncTurns) turns = ++gVsyncTurns;
-        margin = pace().margin();
+        margin = pace().margin(), target = pace().target(), bias = pace().bias();
         say = m.when && margin >= 0 && (gVsyncTold++ < 8 || gVsyncTold % 60 == 0);
     }
     if (!m.when) return -1;
@@ -2001,7 +2005,7 @@ extern "C" int vmgfx_vsync(long long deadline, long long period) {
         std::lock_guard<std::mutex> lock(gConnLock);
         if (!gConn || !gConn->send(0, kVsync, &m, sizeof(m))) return -1;
     }
-    gSlides.pace((int64_t)nowNs(), phase, margin);
+    gSlides.pace((int64_t)nowNs(), phase, margin, target, bias);
     if (turns)
         logf("手机的刷新周期换了：%.2f → %.2f ms，相位 %+.1f → %+.1f ms（%s）%s", was / 1e6, period / 1e6, from / 1e6, phase / 1e6,
              known ? "接着用上次量好的" : "从头量", turns == kVsyncTurns ? "；换得太勤，以后不再写" : "");
@@ -2163,9 +2167,9 @@ extern "C" int vmgfx_tune(const char* key, int value) {
         auto& old = gfxstream::host::gl::directPickOld();
         was = value < 0 ? old.load() : old.exchange(value);
     } else if (!strcmp(key, "vsync_margin_us")) {
-        if (value >= 0 && (value < 500 || value > 8000)) return -1;
+        if (value > 0 && (value < 500 || value > 8000)) return -1;
         std::lock_guard<std::mutex> lock(gPaceLock);
-        was = (int)(pace().target() / 1000);
+        was = pace().fixed() ? (int)(pace().target() / 1000) : 0;
         if (value >= 0) pace().aim(value * 1000ll);
     } else if (!strcmp(key, "thread_table")) {
         if (value > 1) return -1;

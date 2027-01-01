@@ -275,7 +275,7 @@ static void behind() {
     // 手机不说上屏的时刻就没有这一项
     m.tells = false;
     r = m.run();
-    CHECK(!r.lates && slideLine(1, m.s, r).find(" late=- pace=free,0,-1 ") != std::string::npos);
+    CHECK(!r.lates && slideLine(1, m.s, r).find(" late=- pace=free,0,-1,0,0 ") != std::string::npos);
 }
 
 static void still() {
@@ -559,19 +559,19 @@ static void paced() {
         d.swipe(20, 10), d.t += 1400 * MS;
         return d.drain();
     };
-    CHECK(go().find(" pace=free,0,-1 ") != std::string::npos);
-    d.g->pace(d.t, 1500000, 2800000);
-    CHECK(go().find(" pace=locked,1500,2800 ") != std::string::npos);
+    CHECK(go().find(" pace=free,0,-1,0,0 ") != std::string::npos);
+    d.g->pace(d.t, 1500000, 2800000, 3250000, -400000);
+    CHECK(go().find(" pace=locked,1500,2800,3250,-400 ") != std::string::npos);
     d.g->pace(d.t, -700000, -1);  // 这一秒没量到：余量还是上次的
-    CHECK(go().find(" pace=locked,-700,2800 ") != std::string::npos);
+    CHECK(go().find(" pace=locked,-700,2800,0,0 ") != std::string::npos);
     d.t += 6000 * MS;             // 好一会儿没说了：客户机用回自己的定时器
-    CHECK(go().find(" pace=free,0,-1 ") != std::string::npos);
+    CHECK(go().find(" pace=free,0,-1,0,0 ") != std::string::npos);
     d.touch(0, 20000), d.g->pace(d.t, 300000, 3100000);  // 滑着的时候说的
     for (int i = 1; i < 20; i++) d.t += F, d.touch(1, 20000 - i * 400), d.frame();
     d.touch(2, 0), d.t += 1400 * MS;
-    CHECK(d.drain().find(" pace=locked,300,3100 ") != std::string::npos);
+    CHECK(d.drain().find(" pace=locked,300,3100,0,0 ") != std::string::npos);
     d.g->pace(d.t, 1500000, 2800000), d.g->reset(), d.g->timer(60);  // 又一台虚拟机
-    CHECK(go().find(" pace=free,0,-1 ") != std::string::npos);
+    CHECK(go().find(" pace=free,0,-1,0,0 ") != std::string::npos);
 }
 
 // 等的时间记到正在画的那一帧头上；不在画的时候（重画、停着换窗口）不记
@@ -600,7 +600,7 @@ static void line() {
     const std::string l = slideLine(3, m.s, r);
     const std::string want =
         "v=3 n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 lates=1 "
-        "miss2=2 want2=60 cover=0 rest=0:0 miss3=2 want3=60 skip=0 late=0.0,0.0 pace=locked,-1500,2900 "
+        "miss2=2 want2=60 cover=0 rest=0:0 miss3=2 want3=60 skip=0 late=0.0,0.0 pace=locked,-1500,2900,0,0 "
         "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3:8.0:8.0:1";
     if (l != want) fprintf(stderr, "%s\n", l.c_str());
     CHECK(l == want);

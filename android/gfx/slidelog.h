@@ -41,6 +41,7 @@ struct Slide {
     // 跟着手机的 vsync 没有；客户机的 vsync 挪了多少、最慢那一成的帧离期限还有多久（vsyncpace.h，微秒）。余量 -1 = 没量到
     bool locked = false;
     int phase = 0, margin = -1;
+    int target = 0, bias = 0;  // 那时要留多少余量；手机真正收帧比问来的期限晚多少（微秒）
 };
 
 // 迟到的一帧怪哪一段
@@ -312,16 +313,17 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
 // v=2（v174）：late 从「迟到的几次」改成「画完比期限晚多少毫秒：中位,九成」，原来那个数改叫 lates；多了 miss2、want2、cover、pace。
 // v=3（v175）：多了 rest=几处:几次、miss3、want3、skip；bad 从 5 条加到 8 条，每条末尾多三个数（SlideReport::Bad 的 fresh、before、flushes）。
 // 别的字段算法没动，前后版本能比
+// v177：pace 末尾多两个数，那时要留的余量、收帧比期限晚多少（微秒）。App 只认前三个，不用跟着改
 inline std::string slideLine(int n, const Slide& s, const SlideReport& r) {
     char b[800], late[40] = "-";
     if (r.lates) snprintf(late, sizeof late, "%.1f,%.1f", r.late50, r.late90);
     snprintf(b, sizeof b,
              "v=3 n=%d ms=%lld hold=%lld real=%d want=%d got=%d miss=%d drop=%d same=%d crowd=%d idle=%d pause=%d:%lld unk=%d cut=%d lates=%d "
-             "miss2=%d want2=%d cover=%d rest=%d:%d miss3=%d want3=%d skip=%d late=%s pace=%s,%d,%d "
+             "miss2=%d want2=%d cover=%d rest=%d:%d miss3=%d want3=%d skip=%d late=%s pace=%s,%d,%d,%d,%d "
              "gap=%.1f/%.1f/%.1f/%.1f first=%.0f come=%.1f see=%d%d hz=%d/%d/%d/%d part=%.1f/%.1f,%.1f/%.1f,%.1f/%.1f why=",
              n, (long long)r.ms, (long long)r.hold, r.real, r.want, r.got, r.miss, r.drop, r.same, r.crowd, r.idle, r.pause,
              (long long)r.pauseMax, r.unknown, r.cut, r.late, r.miss2, r.want2, r.cover, r.rests, r.rested,
-             r.miss - r.rested, r.want - r.rested, r.skip, late, s.locked ? "locked" : "free", s.phase, s.margin, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
+             r.miss - r.rested, r.want - r.rested, r.skip, late, s.locked ? "locked" : "free", s.phase, s.margin, s.target, s.bias, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
              (s.phone0 + 500) / 1000, (s.phone1 + 500) / 1000, s.timer, r.part[0].p50, r.part[0].p90, r.part[1].p50, r.part[1].p90, r.part[2].p50,
              r.part[2].p90);
     std::string o = b;
@@ -357,9 +359,9 @@ class SlideLog {
     }
     void timer(int hz) { mTimer = hz; }
     // 手机的 vsync 告诉客户机了，大约一秒一次（vsyncpace.h，纳秒）。margin 小于 0 = 这一秒没量到
-    void pace(int64_t now, int64_t phase, int64_t margin) {
+    void pace(int64_t now, int64_t phase, int64_t margin, int64_t target = 0, int64_t bias = 0) {
         std::lock_guard<std::mutex> lock(mLock);
-        mPaceAt = now, mPhase = (int)(phase / 1000);
+        mPaceAt = now, mPhase = (int)(phase / 1000), mTarget = (int)(target / 1000), mBias = (int)(bias / 1000);
         if (margin >= 0) mMargin = (int)(margin / 1000);
         if (mSlide && recording(now)) paced();
     }
@@ -371,7 +373,7 @@ class SlideLog {
         mComeR = mComeW = 0;
         mFlush = {}, mLastCome = 0;
         mSlot = mKey = 0, mTimer = 60;
-        mPaceAt = 0, mPhase = 0, mMargin = -1;
+        mPaceAt = 0, mPhase = mTarget = mBias = 0, mMargin = -1;
     }
 
     // 送进虚拟机的一个触摸事件（evdev 的三个数）。at = 这一帧手指真正动的时刻
@@ -498,7 +500,7 @@ class SlideLog {
         mSlide = false, mOpen = false;
         mUntil = 0;
     }
-    void paced() { slide().locked = true, slide().phase = mPhase, slide().margin = mMargin; }
+    void paced() { slide().locked = true, slide().phase = mPhase, slide().margin = mMargin, slide().target = mTarget, slide().bias = mBias; }
     void down(int64_t at) {
         if (mSlide && !slide().up) return;
         if (mSlide && slide().end > at) slide().end = at;  // 上一次还没滑完又按下了
@@ -539,7 +541,7 @@ class SlideLog {
     Flush mFlush;
     int64_t mLastCome = 0;
     int64_t mPaceAt = 0;
-    int mPhase = 0, mMargin = -1;
+    int mPhase = 0, mMargin = -1, mTarget = 0, mBias = 0;
     Come mCome[kComes] = {};
     uint32_t mComeR = 0, mComeW = 0, mFrames = 0, mMoves_ = 0, mSlides = 0, mRead = 0;
     SlideFrame mFrame[kFrames];

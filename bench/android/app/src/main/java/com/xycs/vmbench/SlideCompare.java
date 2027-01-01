@@ -61,8 +61,8 @@ final class SlideCompare {
       new String[] {"以前的", "新的"}, new int[] {1, 0}, "新的本来就是默认的。以前的更好，就关掉开发者选项「送显多备一块缓冲」", "");
   static final Item PIN = new Item("pin", "虚拟机的核固定在手机的核上", "1 是换线程时留在原来的核上，2 是一直固定着，会用上大核，更费电", "cohost_pin", "/sys/module/kernel/parameters/cohost_pin",
       new String[] {"1", "2"}, new int[] {1, 2}, "启动参数里写 cohost_pin=1 或 cohost_pin=2", "内核里没有它");
-  static final Item MARGIN = new Item("margin", "给手机合成留的时间", "每次刷新提前几毫秒交给手机。留多了不容易错过，但虚拟机画画的时间就少了", "vsync_margin_us", null,
-      new String[] {"3 毫秒", "5 毫秒"}, new int[] {3000, 5000}, "现在没有开关，默认 3 毫秒；5 毫秒真的更好，把结果发来再改", "");
+  static final Item MARGIN = new Item("margin", "给手机合成留的时间", "每次刷新提前几毫秒交给手机。「自动」按手机真正收画面的时刻和最近几秒的快慢自己定，留太多也会错过", "vsync_margin_us", null,
+      new String[] {"固定 3 毫秒", "自动"}, new int[] {3000, 0}, "自动本来就是默认的；固定 3 毫秒真的更好，把结果发来再改", "");
   static final Item SHARE = new Item("share", "应用优先用核", "核不够用时，正在用的应用多分一点。画面合成和系统服务会相对变慢，所以也可能更卡", "cpu.shares", "/dev/cpuctl/top-app/cpu.shares",
       new String[] {"1024", "4096"}, new int[] {1024, 4096}, "4096 是开发者选项「应用优先用核」；1024 是系统本来的，不用动", "虚拟机里没有这个文件。安卓 10、11 没有给正在用的应用单独分组，别的系统可能放在别处");
   static final List<Item> ITEMS = Collections.unmodifiableList(Arrays.asList(PICK, SHARE, PIN, MARGIN));

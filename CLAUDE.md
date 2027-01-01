@@ -181,7 +181,7 @@
   - `rest`（松手后空了一大段、应用一帧没交）分不清是停下了还是应用卡住了（空档里没交帧、画面却变了的不算 `rest`，那是合成晚了）：头一个数和「顺不顺」照旧把它算成漏，不许只报扣掉以后的小数。`skip` 只是疑似合成服务在等显卡。
   - 行尾的 `flt=`、`avail=` 是 `SlideWatch` 接上的，不是渲染器给的；读盘缺页的数统一用 `PhoneMem.majflt`。
   - 渲染器统计取一次清零一次。`SlideWatch` 滑完自己取的走 `VmGfx.slideStats()`（用 `vmgfx_tune` 的 `thread_table` 关掉线程表），别处一律走 `VmGfx.stats()`，它会记下时刻，5 分钟内 `SlideWatch` 不去取。`vmgfx_stats` 里「往返」那几段改了写法，`SlideWatch.statsLine` 一起改。
-- **跟着手机的 vsync**（`vsyncAlign`，默认关；`vsyncpace.h`、`PhoneVsync.java`）：v175 起每种刷新率量好的相位都留着（没在手机上跑过），连同当时的余量目标一起记，取出来要补上差；换虚拟机必须清掉。改了跑 `android/gfx/test/check-gfx.sh`，里面有一串故意改坏的，和 `PhoneVsyncTest`。
+- **跟着手机的 vsync**（`vsyncAlign`，默认关；`vsyncpace.h`、`PhoneVsync.java`）：v175 起每种刷新率量好的相位都留着（没在手机上跑过），连同当时的余量目标一起记，取出来要补上差；换虚拟机必须清掉。v177 起余量自己定（没在手机上跑过）：**余量不是越多越好**，120 Hz 上太早了会赶上上一次收帧，一样漏；`vsync_margin_us` 写了数就固定，0 = 自动。改了跑 `android/gfx/test/check-gfx.sh`，里面有一串故意改坏的，和 `PhoneVsyncTest`。
 - **比一比**（v174，`SlideCompare.java`，流程在 `SlideTest.compareRun`，没在手机上跑过）：滑动测试里把一个设置按旧、新、新、旧来回换。怎么结束都要换回原来的值；碰巧多大用打乱标签算，只在同一个位置的滑动之间打乱。它不改默认值。加一项就在 `ITEMS` 里加一行，前提是这个值随时能改、能读回来、换回去不留痕迹；值读得回来不等于起了作用，看得出的写进 `SlideCompare.unused`（现在有缓冲挑法、固定核两项，认 `present_direct=` 和 `/proc/cohost` 的 `pin mode` 行，改了那两行要一起改）。到桌面三分钟内不让比；同一次开机用 `VmEngine.thisBoot()` 认，`startedAt` 在虚拟机里点重启时不变。日志里「滑动比一比：」开头的一行就是结果。
 - **应用优先用核**（v174，默认关，没在手机上跑过）：vinit 的 `top_share`，`vm.topshare=4096`，在 `on boot` 写 top-app 的 `cpu.shares`；`init.rc` 没建这一组（安卓 10、11）、有别的 rc 写它的就跳过。改了跑 `android/vinit/bg-test.sh`。
 - **「这次带不带某样功能」只问 `VmEngine.everyday()`**（不是自己试、实验室、对比第二次、自检）。`BootDoctor.noRetry()`（以前叫 `once()`）只回答没开成要不要自动再开，对厂商系统一直是真的，拿它当条件，厂商系统就永远带不上：震动、vsync、bpf JIT、虚拟电池都这么漏过。
