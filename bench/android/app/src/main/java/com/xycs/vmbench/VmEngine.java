@@ -2939,10 +2939,12 @@ public final class VmEngine {
 
   /**
    * 正在用的应用先排上核，默认开。vinit 给 top-app 四倍的份额，开机完成后再留四分之一的核不给别的应用和系统服务用；内核让份额大的一醒就能接手，不等别人那一片跑完（补丁 0204）；
-   * 一片是 2.8 毫秒，调度时钟原来 4 毫秒才走一格，要换成准的（补丁 0200）。核没排满时谁也不让谁
+   * 一片是 2.8 毫秒，调度时钟原来 4 毫秒才走一格，要换成准的（补丁 0200）。核没排满时谁也不让谁。
+   * um_fifo_ui（补丁 0210）：正在用的应用的主线程和画图线程成了实时线程，完全不排队；上面几样还管着它别的线程，和不认这个开关的系统。
+   * 同一个参数还让 KernelSU 模块的脚本在开机完成时进后台组，不占留出来的核；没装 KernelSU 的没有这一样
    */
   static final String TOP_SHARE_PREF = "topShare", TOP_SHARE_TITLE = "应用优先用核", TOP_SHARE_ARG = "vm.topshare";
-  static final List<String> TOP_SHARE_ARGS = Arrays.asList(TOP_SHARE_ARG + "=4096", "um_wake_heavy=1", "um_sched_clock=1");
+  static final List<String> TOP_SHARE_ARGS = Arrays.asList(TOP_SHARE_ARG + "=4096", "um_wake_heavy=1", "um_sched_clock=1", "um_fifo_ui=1");
 
   /** 「这次带没带」那一行（{@link Carried}）。cmd 是最后的命令行，看它有没有；没有的说为什么 */
   private String carried(VmConfig c, boolean maker, boolean selftest, boolean gfx, int accels, String noBuzz, List<String> cmd) {

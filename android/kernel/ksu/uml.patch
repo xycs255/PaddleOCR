@@ -520,6 +520,95 @@ diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
      pr_info("watching %s\n", wd->path);
      return 0;
  }
+diff -ruN a/runtime/boot_event.c b/runtime/boot_event.c
+--- a/runtime/boot_event.c
++++ b/runtime/boot_event.c
+@@ -65,10 +65,85 @@
+     ksu_module_mounted = true;
+ }
+ 
++#ifdef CONFIG_UML
++#include <linux/cgroup.h>
++#include <linux/sched/signal.h>
++#include "infra/symbol_resolver.h"
++#include "selinux/selinux.h"
++
++/*
++ * 到桌面以后，模块的脚本和 ksud 让路（um_fifo_ui=1，App 的「应用优先用核」）：init 起的 ksud 在根组，它起的脚本也在，
++ * 能用全部的核，每个进程还各算一份，正好占掉 vinit 给正在用的应用留的那几个。
++ * 放在「开机完成」这一刻：post-fs-data、services 照旧用全部的核，开机要等的不变慢。ksud 先挪自己，boot-completed 的脚本
++ * 一生下来就在后台组；services 阶段起的、还在等开机完成的脚本一起挪，以后它们起的都跟着。
++ * 只挪还在根组的脚本：脚本早先起的常驻程序应用启动时要等它回话，别处 su 出来的跟着自己的应用，都不动。
++ */
++static int ksu_um_scripts(pid_t *pid, int max)
++{
++    struct task_struct *p;
++    int n = 0;
++
++    rcu_read_lock();
++    for_each_process(p) {
++        char comm[TASK_COMM_LEN];
++        size_t len;
++
++        if (n == max)
++            break;
++        if ((p->flags & (PF_KTHREAD | PF_EXITING)) || !is_task_ksu_domain(__task_cred(p)) ||
++            task_css(p, cpuset_cgrp_id) != task_css(&init_task, cpuset_cgrp_id))
++            continue;
++        strscpy(comm, p->comm, sizeof(comm));
++        len = strlen(comm);
++        if (!strcmp(comm, "busybox") || !strcmp(comm, "sh") || (len > 3 && !strcmp(comm + len - 3, ".sh")))
++            pid[n++] = task_tgid_vnr(p);
++    }
++    rcu_read_unlock();
++    return n;
++}
++
++static void ksu_um_to_background(pid_t pid)
++{
++    /* cpuset 放后面：在不在根组看的是它。没有这一组的系统，打不开就算了 */
++    static const char *const procs[] = { "/dev/cpuctl/background/cgroup.procs", "/dev/cpuset/background/cgroup.procs" };
++    char buf[16];
++    int i, len = scnprintf(buf, sizeof(buf), "%d\n", pid);
++
++    for (i = 0; i < ARRAY_SIZE(procs); i++) {
++        struct file *f = filp_open(procs[i], O_WRONLY | O_CLOEXEC, 0);
++        loff_t pos = 0;
++
++        if (IS_ERR(f))
++            continue;
++        kernel_write(f, buf, len, &pos);
++        filp_close(f, NULL);
++    }
++}
++
++static void ksu_um_scripts_yield(void)
++{
++    const int *on = (const int *)find_kernel_symbol_exact("um_fifo_ui");
++    pid_t pid[32];
++    int i, n, pass, moved = 0;
++
++    if (!on || !READ_ONCE(*on))
++        return;
++    ksu_um_to_background(task_tgid_vnr(current));
++    /* 脚本正好在这时候生孩子，孩子会漏掉：再看一遍 */
++    for (pass = 0; pass < 3 && (n = ksu_um_scripts(pid, ARRAY_SIZE(pid))) > 0; pass++, moved += n)
++        for (i = 0; i < n; i++)
++            ksu_um_to_background(pid[i]);
++    pr_info("module scripts to background: %d\n", moved);
++}
++#endif
++
+ void on_boot_completed(void)
+ {
+     ksu_boot_completed = true;
+     pr_info("on_boot_completed!\n");
+     track_throne(true);
+     ksu_selinux_hide_drop_backup_if_unused();
++#ifdef CONFIG_UML
++    ksu_um_scripts_yield();
++#endif
+ }
 diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
 --- a/runtime/ksud_integration.c
 +++ b/runtime/ksud_integration.c

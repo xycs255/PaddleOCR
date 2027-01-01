@@ -1149,9 +1149,9 @@ public class RomTrialEngineTest {
     return new String(Files.readAllBytes(new File(lib, name).toPath()), StandardCharsets.UTF_8).trim();
   }
 
-  /** 「应用优先用核」的三个参数：默认带，关掉就都不带；安全模式、自己试、自动恢复不带；厂商系统头一次没开成就放下，用户再动才重新试 */
+  /** 「应用优先用核」的四个参数：默认带，关掉就都不带；安全模式、自己试、自动恢复不带；厂商系统头一次没开成就放下，用户再动才重新试 */
   @Test public void theForegroundFirstArguments() throws Exception {
-    String three = " vm.topshare=4096 um_wake_heavy=1 um_sched_clock=1 ";
+    String three = " vm.topshare=4096 um_wake_heavy=1 um_sched_clock=1 um_fifo_ui=1 ";
     kernel(UP + "exit 3");
     e.store.prefs().edit().putInt("runMode", 1).putBoolean("topShare", false).commit();
     inUse();

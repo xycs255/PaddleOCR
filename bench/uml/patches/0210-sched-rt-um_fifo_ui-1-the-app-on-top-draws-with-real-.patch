@@ -1,0 +1,196 @@
+Subject: [PATCH] sched/rt: um_fifo_ui=1 -- the app on top draws with real-time threads
+
+Android can make the main thread and the RenderThread of the app on top SCHED_FIFO. It
+is in system_server from Android 10 to 17 and off (sys.use_fifo_ui); vinit sets it when
+the command line has um_fifo_ui=1. They then no longer wait behind anybody for a CPU: in
+the log of v178, from 20 to 30 s, 11% of the normal threads and 0.4% of the real-time
+ones had to wait for over a millisecond after a wake-up.
+
+An app runs for much longer at a time than what this class is made for, a second when it
+starts, so three things go with it:
+
+- A real-time thread that wakes up takes an idle CPU, if there is one. Upstream it goes
+  to the one it was on last and throws out the normal task there, which then waits while
+  other CPUs have nothing to do. And binder.wake_here counts for them as well.
+- The fair server gives normal tasks 3 ms in 30 and no longer 50 in 1000. It is what
+  keeps the guest alive when such a thread never stops (this kernel has no RT throttling
+  but it). A kworker that is tied to that CPU would wait for 950 ms, and with it the end
+  of a read, dm-verity, the writeback of everybody. It costs the real-time thread nothing
+  as long as the others get their 3 ms, which they do between two frames.
+- binder: a call of theirs carries nice -10. Android gave them that (the boost for the
+  app on top) and leaves it out when they are SCHED_FIFO; the thread in system_server
+  that works for them would fall back to nice 0.
+
+"cohost: profile sched" ends with "ui N": how often SCHED_FIFO 1 threads of user space
+got a CPU. 0: this system has no such switch.
+
+The KernelSU module reads um_fifo_ui as well: with it, the scripts of its modules go to the
+background group when the boot is complete.
+
+Off by default, the App sets it. Only built, no phone has run it yet.
+
+diff --git a/include/linux/sched/rt.h b/include/linux/sched/rt.h
+--- a/include/linux/sched/rt.h
++++ b/include/linux/sched/rt.h
+@@ -72,6 +72,9 @@
+ # define rt_mutex_adjust_pi(p)		do { } while (0)
+ #endif
+ 
++/* um_fifo_ui=1: the main thread and the RenderThread of the app on top are SCHED_FIFO, see kernel/sched/rt.c */
++extern int um_fifo_ui;
++
+ extern void normalize_rt_tasks(void);
+ 
+ 
+diff --git a/kernel/sched/rt.c b/kernel/sched/rt.c
+--- a/kernel/sched/rt.c
++++ b/kernel/sched/rt.c
+@@ -1500,6 +1500,35 @@
+ 
+ static int find_lowest_rq(struct task_struct *task);
+ 
++/*
++ * um_fifo_ui=1: Android makes the main thread and the RenderThread of the app on
++ * top SCHED_FIFO (sys.use_fifo_ui, vinit sets it). Two long-running threads of an
++ * app are not what this class is made for; what else has to change for them:
++ *  - here: an idle CPU, if there is one, before somebody else's. Upstream goes to
++ *    the last one and throws out a normal task, whatever the others do;
++ *  - sched_init_dl_servers(): who is tied to their CPU (kworkers: the end of a
++ *    read, dm-verity) waits for 27 ms at most and not for 950;
++ *  - binder: who works for them counts for what it did when they had nice -10.
++ */
++int um_fifo_ui __read_mostly;
++core_param(um_fifo_ui, um_fifo_ui, int, 0444);
++
++static int rt_idle_cpu(struct task_struct *p, int cpu, int flags)
++{
++	int i;
++
++	/* binder.wake_here: the one that wakes us has nothing left to do but to sleep */
++	if (flags & WF_CURRENT_CPU) {
++		i = smp_processor_id();
++		if (cpumask_test_cpu(i, p->cpus_ptr) && cpu_active(i))
++			return i;
++	}
++	for_each_cpu_wrap(i, p->cpus_ptr, cpu)
++		if (cpu_active(i) && available_idle_cpu(i))
++			return i;
++	return -1;
++}
++
+ static int
+ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
+ {
+@@ -1511,6 +1540,13 @@
+ 	if (!(flags & (WF_TTWU | WF_FORK)))
+ 		goto out;
+ 
++	if (um_fifo_ui) {
++		int idle = rt_idle_cpu(p, cpu, flags);
++
++		if (idle >= 0)
++			return idle;
++	}
++
+ 	rq = cpu_rq(cpu);
+ 
+ 	rcu_read_lock();
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1845,8 +1845,9 @@
+ 	struct sched_dl_entity *dl_se;
+ 
+ 	for_each_online_cpu(cpu) {
+-		u64 runtime =  50 * NSEC_PER_MSEC;
+-		u64 period = 1000 * NSEC_PER_MSEC;
++		/* um_fifo_ui: a frame or three, not a second. See kernel/sched/rt.c */
++		u64 runtime = (um_fifo_ui ? 3 : 50) * NSEC_PER_MSEC;
++		u64 period = (um_fifo_ui ? 30 : 1000) * NSEC_PER_MSEC;
+ 
+ 		rq = cpu_rq(cpu);
+ 
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -56,6 +56,7 @@
+ #include <linux/rbtree.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/rt.h>
+ #include <linux/sched/stat.h>
+ #include <linux/seq_file.h>
+ #include <linux/string.h>
+@@ -699,6 +700,18 @@
+ 	binder_wakeup_thread_ilocked(proc, thread, /* sync = */false);
+ }
+ 
++/*
++ * The nice value a call carries to the one that answers it. With um_fifo_ui the
++ * threads that draw the app on top are SCHED_FIFO and no longer nice -10
++ * (THREAD_PRIORITY_TOP_APP_BOOST); what they wait for should not lose that.
++ */
++static long binder_call_nice(void)
++{
++	long nice = task_nice(current);
++
++	return um_fifo_ui && rt_task(current) ? min(nice, -10L) : nice;
++}
++
+ static void binder_set_nice(long nice)
+ {
+ 	long min_nice;
+@@ -3158,7 +3171,7 @@
+ 	t->sender_euid = current_euid();
+ 	t->code = tr->code;
+ 	t->flags = tr->flags;
+-	t->priority = task_nice(current);
++	t->priority = binder_call_nice();
+ 	t->work.type = BINDER_WORK_TRANSACTION;
+ 	t->is_async = !reply && (tr->flags & TF_ONE_WAY);
+ 	t->is_reply = reply;
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -154,6 +154,7 @@
+ 	u64 idle_ticks, hand_ticks;	/* of os_prof_clock() */
+ 	u32 hand_hist[PROF_HIST];	/* handed over in, see hand_us */
+ 	u32 run_hist[2][PROF_HIST];	/* ready until on a CPU, see run_us; [1]: real-time tasks */
++	u32 run_ui;			/* of these, FIFO 1 with an mm: um_fifo_ui */
+ 	u64 run_ns[2];
+ 	u32 added, cut;		/* samples made up for waits, and too many to be */
+ 	u32 lost_fn, lost_page, lost_proc;	/* no room for it (the class has it) */
+@@ -776,6 +777,8 @@
+ 		return;
+ 	c->run_hist[rt][prof_hist(run_us, ns)]++;
+ 	c->run_ns[rt] += ns;
++	if (rt && to->rt_priority == 1 && to->mm)
++		c->run_ui++;
+ 	um_launch_add(to->mm, UM_LCH_WAITS, 1);
+ 	um_launch_add(to->mm, UM_LCH_WAIT_NS, ns);
+ #endif
+@@ -1827,7 +1830,7 @@
+ static void prof_put_sched(struct prof_text *t, const struct prof_cpu *b)
+ {
+ 	static const char *const class[] = { "; ready until run, us", "; the same, real-time" };
+-	unsigned long n[3][PROF_HIST] = { };
++	unsigned long n[3][PROF_HIST] = { }, ui = 0;
+ 	u64 ns[2] = { };
+ 	int cpu, i, k;
+ 
+@@ -1839,6 +1842,7 @@
+ 		}
+ 		ns[0] += b[cpu].run_ns[0];
+ 		ns[1] += b[cpu].run_ns[1];
++		ui += b[cpu].run_ui;
+ 	}
+ 	prof_section(t, "sched", 1);
+ 	for (k = 0; k < 3; k++) {
+@@ -1851,6 +1855,7 @@
+ 		if (k)
+ 			prof_item(t, " ms %llu", div_u64(ns[k - 1], NSEC_PER_MSEC));
+ 	}
++	prof_item(t, " ui %lu", ui);	/* 0: nobody made the app on top SCHED_FIFO */
+ }
+ 
+ /*
