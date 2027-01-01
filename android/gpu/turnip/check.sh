@@ -77,10 +77,13 @@ badgmem "写回之前漏写 0x8816" '/^tu8_emit_resolve_regs/,/^}/{/0x8816/s/^.*
 badgmem "填了 sysmem 抢占回来还写" 's/!TU_DEBUG(SYSMEM) &&/true \&\&/'
 badgmem "没放开的型号抢占回来也写" 's/(tu8_gmem_by_default(phys_dev) || TU_DEBUG(GMEM))/true/'
 # 补丁 0019：三处都真的接上了（命令缓冲开头、两种 amble），计时用的那段里也有
-for p in 'tu_init_hw tu8_emit_resolve_regs(cs);' 'tu_init_hw &dev->resolve_amble_entry;' 'tu_emit_bin_preamble tu8_emit_resolve_regs(cs);' 'tu_init_bin_preamble device->resolve_amble_entry = tu_cs_end_sub_stream('; do
+for p in 'tu_init_hw tu8_emit_resolve_regs(cs);' 'tu_init_hw &dev->resolve_amble_entry);' 'tu_emit_bin_preamble tu8_emit_resolve_regs(cs);' 'tu_init_bin_preamble device->resolve_amble_entry = tu_cs_end_sub_stream('; do
   snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0019：${p%% *} 里没有 ${p#* }"
 done
 [ "$(snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu_init_bin_preamble | grep -cF 'tu8_emit_resolve_amble(&preamble_cs);')" = 2 ] || fail "补丁 0019：两种 amble 里应该都写"
+# 抢占回来跑的那段，地址记在环上，kgsl 不清：设了就要在命令缓冲末尾拿掉，不然会留给同一个环上的下一个程序。只给 BR，末尾才拿得干净
+snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu_EndCommandBuffer | awk '/tu8_set_preamble_amble\(&cmd_buffer->cs, NULL\);/ { w = NR } /tu_cs_end\(&cmd_buffer->cs\);/ { e = NR } END { exit !(w && e && w < e) }' || fail "补丁 0019：命令缓冲末尾没有拿掉抢占回来跑的那段"
+snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu_init_hw | awk '/tu8_set_preamble_amble\(cs, NULL\);/ { z = NR } /CP_COND_REG_EXEC_0_BR\);/ { b = NR } /tu8_set_preamble_amble\(cs, track_preempt_latency/ { s = NR } END { exit !(z && z < b && b < s) }' || fail "补丁 0019：抢占回来跑的那段应该先清掉、只给 BR"
 # 每一块都要经过它：分块的 tu6_emit_tile_select → tu6_emit_bin_size_gmem → tu6_emit_bin_size → tu8_emit_leftover_regs，在读回、画、写回之前
 for p in 'tu6_emit_bin_size tu8_emit_leftover_regs(cs,' 'tu6_emit_bin_size_gmem tu6_emit_bin_size<CHIP>(' 'tu6_emit_tile_select tu6_emit_bin_size_gmem<CHIP>(cmd, cs, tile->gmem_extent, BUFFERS_IN_GMEM' 'tu6_render_tile tu6_emit_tile_select<CHIP>('; do
   snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0009：${p%% *} 里没有 ${p#* }"

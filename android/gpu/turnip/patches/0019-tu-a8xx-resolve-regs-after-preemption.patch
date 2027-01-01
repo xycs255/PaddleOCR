@@ -30,6 +30,13 @@ everything else stays as it was. The last one is for all sliced parts, like the
 writes it joins. When preemption is being timed (TU_AUTOTUNE
 preempt_optimize), our writes go in front of what that puts in the amble.
 
+The CP keeps the PREAMBLE amble in the record of the ringbuffer. kgsl has one
+record for each ringbuffer, not for each context, and never resets the amble. Set
+and left there, the next program on that ringbuffer would run our address in its
+own address space after a preemption, and we would run it after the device was
+destroyed and the buffer freed. So only BR gets it, and every primary command
+buffer that sets it takes it away at its end.
+
   noresume         what it was before this patch
 
 noresolvecntl, nocrcntl, nocntl4 and resolvefull mean what they meant, in all
@@ -101,7 +108,7 @@ patch itself.
     if (CHIP == A6XX) {
        tu_cs_emit_pkt7(cs, CP_MEM_TO_REG, 3);
        tu_cs_emit(cs, CP_MEM_TO_REG_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
-@@ -2508,11 +2546,24 @@
+@@ -2508,11 +2546,40 @@
     }
  }
  
@@ -118,6 +125,22 @@ patch itself.
 +   tu_cond_exec_end(cs);
 +}
 +
++/* Which amble the CP runs when it comes back; none without an entry.
++ *
++ * The CP keeps this in the record of the ringbuffer, and kgsl does not reset it
++ * when another context runs on the same one. So every command buffer that sets
++ * it has to clear it at its end: the next program would run our address in its
++ * own address space, and we would run it after the buffer was freed.
++ */
++static void
++tu8_set_preamble_amble(struct tu_cs *cs, const struct tu_cs_entry *entry)
++{
++   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++   tu_cs_emit_qw(cs, entry ? entry->bo->iova + entry->offset : 0);
++   tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(entry ? entry->size / sizeof(uint32_t) : 0) |
++                     CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
++}
++
  VkResult
  tu_init_bin_preamble(struct tu_device *device)
  {
@@ -127,7 +150,7 @@ patch itself.
     if (result != VK_SUCCESS)
        return vk_startup_errorf(device->instance, result, "bin restore");
  
-@@ -2540,12 +2591,30 @@
+@@ -2540,12 +2607,30 @@
        device->switch_away_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
     }
  
@@ -159,7 +182,7 @@ patch itself.
        device->autotune->emit_switch_back_amble(&preamble_cs);
        device->switch_back_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
     }
-@@ -2611,6 +2680,12 @@
+@@ -2611,6 +2696,12 @@
     tu6_init_static_regs<CHIP>(cmd->device, cs);
     tu_init_hw_rp<CHIP>(cs);
  
@@ -172,23 +195,37 @@ patch itself.
     emit_rb_ccu_cntl<CHIP>(cs, cmd->device, false);
     emit_vpc_attr_buf<CHIP>(cs, cmd->device, false);
     cmd->state.ccu_state = TU_CMD_CCU_SYSMEM;
-@@ -2675,10 +2750,13 @@
+@@ -2675,7 +2766,17 @@
                              (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING));
     }
  
 -   if (dev->switch_back_amble_entry.size > 0 && track_preempt_latency) {
-+   const struct tu_cs_entry *switch_back =
-+      track_preempt_latency && dev->switch_back_amble_entry.size > 0
-+         ? &dev->switch_back_amble_entry : &dev->resolve_amble_entry;
-+   if (switch_back->size > 0) {
++   if (dev->resolve_amble_entry.size > 0) {
++      /* Nothing on BV, and only BR gets it: the end of the command buffer runs
++       * on BR and could not take it away from BV.
++       */
++      tu8_set_preamble_amble(cs, NULL);
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
++                             CP_COND_REG_EXEC_0_BR);
++      tu8_set_preamble_amble(cs, track_preempt_latency && dev->switch_back_amble_entry.size > 0
++                                    ? &dev->switch_back_amble_entry : &dev->resolve_amble_entry);
++      tu_cond_exec_end(cs);
++   } else if (dev->switch_back_amble_entry.size > 0 && track_preempt_latency) {
        tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
--      tu_cs_emit_qw(cs, dev->switch_back_amble_entry.bo->iova + dev->switch_back_amble_entry.offset);
--      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->switch_back_amble_entry.size / sizeof(uint32_t)) |
-+      tu_cs_emit_qw(cs, switch_back->bo->iova + switch_back->offset);
-+      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(switch_back->size / sizeof(uint32_t)) |
-                         CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
-    } else {
-       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+       tu_cs_emit_qw(cs, dev->switch_back_amble_entry.bo->iova + dev->switch_back_amble_entry.offset);
+       tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->switch_back_amble_entry.size / sizeof(uint32_t)) |
+@@ -5627,6 +5728,11 @@
+    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
+       tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_IDLE);
+ 
++   /* Nothing of ours may be left for whoever runs next on this ringbuffer. */
++   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++       cmd_buffer->device->resolve_amble_entry.size > 0)
++      tu8_set_preamble_amble(&cmd_buffer->cs, NULL);
++
+    tu_cs_end(&cmd_buffer->cs);
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
 @@ -438,6 +438,9 @@
