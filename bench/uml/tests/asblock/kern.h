@@ -107,3 +107,10 @@ static int fails;
 #define CHECK(c) ((c) ? (void)0 : (void)(__atomic_add_fetch(&fails, 1, __ATOMIC_SEQ_CST), fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c)))
 /* the host's vsync clock has a test of its own, ../gfvsync */
 static inline void gf_vsync_host(const struct gfpipe_vsync *v) { (void)v; }
+/* and so have the video decoders, ../gfmedia */
+#ifndef GF_MEDIA
+struct gf_as_file;
+struct goldfish_address_space_ping;
+static inline int gf_media_rx(u32 id, u32 len) { (void)id, (void)len; return 0; }
+static inline void gf_media_close(struct gf_as_file *f) { (void)f; }
+#endif
