@@ -43,8 +43,8 @@ PROBE="${PROBE:-k1}" FAM="${FAM:-official}"
 COHOST="${COHOST:-all}" NCPUS="${NCPUS:-3}" WAIT_MAX="${WAIT_MAX:-900}" SETTLE="${SETTLE:-10}"
 KIT=$(realpath -m "${KIT:-$W/ksu-testkit}")
 case "$FAM" in
-  official) KV=32680 PKG=me.weishu.kernelsu ;;
-  nova) KV=30000 PKG=com.sukisu.nova ;;
+  official) KV=32767 PKG=me.weishu.kernelsu ;;
+  nova) KV=35000 PKG=com.sukisu.nova ;;
   *) echo "FAM=official|nova"; exit 1 ;;
 esac
 [ -d "$KIT/share" ] || { echo "没有 $KIT/share：先跑 kernel/ksu/make-testkit.sh"; exit 1; }
