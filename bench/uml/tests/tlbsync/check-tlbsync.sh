@@ -1,7 +1,7 @@
 #!/bin/bash
 # check-tlbsync.sh - host unit test of how a co-hosted mm's pages get into its host process and out again, cloud only:
 #   um_sync_break, cohost_drop_part, cohost_kern_retry, cohost_shoot_skip, cohost_young_flush,
-#   cohost_spurious_flush.
+#   cohost_spurious_flush, um_mprot_keep.
 # The kernel's own code is cut out as it is (cut.py) and runs around
 #   sync_test.c   threads that map, unmap, protect, reclaim and fault in one mm, with a host that is a table: budgets of
 #                 1, 2, 3 host calls per lock, a host that refuses, all the ways a page could stay mapped

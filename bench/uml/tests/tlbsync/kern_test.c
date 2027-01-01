@@ -410,6 +410,36 @@ static void flags(void)
 		if (um_tlb_sync(mm) || compare(mm, a, 1, 2) != 1) die("not mapped in the end");
 		if (k != 2) *(volatile char *)a = 1;	/* writable, or this is the end */
 	}
+#ifndef OLD_MPROT
+	/* um_mprot_keep: 0: as it was; 1: as it was, still marked; 2: writable; 3: writable, with a shadow; 4: read-only; 5: the switch is off */
+	for (k = 0; k < 6; k++) {
+		static const char *const n[] = { "mprotect() of nothing", "mprotect() of nothing, marked", "mprotect() to writable",
+			"mprotect() of a shadow to writable", "mprotect() to read-only", "um_mprot_keep=0" };
+		unsigned long from = k == 4 || k == 5 ? pte_val(scattered(5)) : ro | _PAGE_DIRTY;
+		pgprot_t to = k == 2 || k == 3 || k == 5 ? PAGE_SHARED : PAGE_READONLY;
+		pte_t old, new;
+		long un;
+
+		what = n[k];
+		um_mprot_keep = k != 5;
+		set_pte_at(mm, a, p, __pte(from));
+		if (um_tlb_sync(mm) || compare(mm, a, 1, 2) != 1) die("test: setup");
+		if (k == 1) set_pte_at(mm, a, p, __pte(from));
+		shadow_ = k == 3 ? DATA : 0;
+		un = nunmap;
+		old = ptep_modify_prot_start(&v, a, p);
+		if (k != 5 && !pte_same(old, *p)) die("cleared");
+		new = pte_modify(old, to);
+		ptep_modify_prot_commit(&v, a, p, old, new);
+		if (pte_needs_flush(old, new)) flush_tlb_page(&v, a);
+		if (nunmap - un != (k > 2)) die(k > 2 ? "no flush" : "a flush");
+		if (!pte_same(*p, new) || !!pte_needsync(*p) != (k > 0)) die("not the PTE it should be");
+		if (k && !um_sync_ranges_cover(&mm->context.sync_ranges, a)) die("no sync will see to it");
+		shadow_ = 0;
+		if (um_tlb_sync(mm) || compare(mm, a, 1, 2) != 1) die("not mapped in the end");
+		if (pte_write(new)) *(volatile char *)a = 1;
+	}
+#endif
 	for (k = 0; k < 2; k++) {
 		long un = nunmap;
 

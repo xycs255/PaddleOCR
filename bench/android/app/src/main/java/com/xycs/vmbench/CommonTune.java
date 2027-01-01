@@ -8,7 +8,8 @@ import java.util.List;
 
 /**
  * 通用加速：厂商系统里早就一直带着、在手机上跑稳了的几样，v170 起原版安卓和 GSI 用同址模式开时也带（默认开，可以关）。
- * 五个内核参数（{@link RunMode#TUNE_ARGS}）、早一点回收内存、后台应用只用一半的核、按虚拟机内存放大 Java 堆。
+ * v179 加的 um_mprot_keep、um_fork_copy 是例外：哪种系统都还没在手机上带着跑过。
+ * 七个内核参数（{@link RunMode#TUNE_ARGS} 和 {@link RunMode#TUNE_PARK}）、早一点回收内存、后台应用只用一半的核、按虚拟机内存放大 Java 堆。
  *
  * <p>厂商系统不归这里管：它有自己的一份（RunMode.injectTune、RomSlot.PROPS、rom.h 的 rom_bg），数一个没动，关掉这个开关也照带。
  * 安全模式一个字都不加，命令行和 v169 一样。两种模式对比、实验室开的同址模式都带着它：对比的第一次就是平常开的那次，

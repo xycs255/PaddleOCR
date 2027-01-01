@@ -1,0 +1,143 @@
+Subject: [PATCH] um: um_mprot_keep=1 -- an mprotect() that takes no right away unmaps nothing
+
+Co-hosted, a page the guest loses costs a munmap() and then an mmap() for each run of pages it
+touches again. mprotect() did that for its whole range, whatever it changed: each PTE was cleared
+and set again, with a mark, and the range was flushed. If it stays as it was, or becomes writable
+where it was not, that is for nothing.
+
+The dynamic linker does it to its own tables of libraries, writable and read-only again, at each
+dlopen() and dlclose(), and in an app most of those pages are still the zygote's: shared, so not
+writable in the PTE before, during and after.
+
+With um_mprot_keep=1:
+ - start does not clear the PTE. Nobody but the holder of the page table lock writes it, and there
+   are no bits that hardware sets.
+ - commit leaves a PTE that stays the same alone, with its mark if it has one.
+ - pte_needs_flush(), which the generic code asks already, says no if the page is the same and
+   nothing is lost of present, writable, young and dirty. A PTE with more rights is marked as
+   before, and the sync on the way back to the guest maps it anew. A sibling that is faster faults,
+   as it does after cohost_spurious_flush=0.
+ - only a page with a shadow (cohost_svc=) that becomes writable is flushed all the same: it is not
+   the page that is mapped.
+
+What loses rights, or is another page, is flushed as ever. 0, the default, is the old way, and it
+can be switched at run time; the app passes 1 together with its other switches for this mode.
+
+bench/uml/tests/tlbsync has threads that mprotect() at random between faults, reclaim and munmap(),
+with what the generic code makes of a batch, and the mappings themselves in "flags". How often apps
+do it is not known: an estimate is 1 to 4 ms of host calls for an app that starts. Only built, no
+phone has run it yet.
+
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 2032cc4..6914a81 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -418,6 +418,35 @@ extern void um_flush_spurious_fault(struct vm_area_struct *vma,
+ struct mm_struct;
+ extern pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr);
+ 
++/*
++ * um_mprot_keep=1: an mprotect() that changes nothing in a PTE leaves it, its
++ * mark and the page's mapping alone; kernel/tlb.c. So it is not cleared first:
++ * nobody but the holder of the page table lock writes a user PTE here, there
++ * are no bits the hardware sets. pte_needs_flush() is in asm/tlbflush.h.
++ */
++#define __HAVE_ARCH_PTEP_MODIFY_PROT_TRANSACTION
++extern int um_mprot_keep;
++extern void um_prot_unshadow(struct vm_area_struct *vma, unsigned long address, pte_t pte);
++
++static inline pte_t ptep_modify_prot_start(struct vm_area_struct *vma,
++					   unsigned long addr, pte_t *ptep)
++{
++	if (READ_ONCE(um_mprot_keep) && vma->vm_mm->context.cohost)
++		return READ_ONCE(*ptep);
++	return ptep_get_and_clear(vma->vm_mm, addr, ptep);
++}
++
++static inline void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned long addr,
++					   pte_t *ptep, pte_t old_pte, pte_t pte)
++{
++	/* not old_pte: for a batch that has the young and dirty bits of all of it */
++	if (pte_same(READ_ONCE(*ptep), pte))
++		return;
++	set_ptes(vma->vm_mm, addr, ptep, pte, 1);
++	if (pte_write(pte) && !pte_write(old_pte))
++		um_prot_unshadow(vma, addr, pte);
++}
++
+ /* um_mremap_lazy=, kernel/tlb.c: how mm/mremap.c moves page tables */
+ #define arch_move_begin(vma, old, new, len)	um_move_begin(vma, new, len)
+ #define arch_move_set_ptes(how, mm, addr, ptep, pte, nr) \
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index c405705..17431a6 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -109,6 +109,21 @@ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 		um_cohost_flush_range(vma->vm_mm, start, end);
+ }
+ 
++/*
++ * um_mprot_keep=1: does this change of a present PTE need a flush? Only if it
++ * is another page now, or if something is gone of what the host's mapping was
++ * made from, see pte_host_prot(); PROT_NONE has no _PAGE_PRESENT. kernel/tlb.c
++ * says why not otherwise.
++ */
++static inline bool pte_needs_flush(pte_t old, pte_t new)
++{
++	unsigned long was = pte_val(old), now = pte_val(new);
++
++	return !READ_ONCE(um_mprot_keep) || ((was ^ now) & PAGE_MASK) ||
++	       (was & ~now & (_PAGE_PRESENT | _PAGE_RW | _PAGE_ACCESSED | _PAGE_DIRTY));
++}
++#define pte_needs_flush pte_needs_flush
++
+ extern void um_flush_tlb_kernel_range(unsigned long start, unsigned long end);
+ extern unsigned long um_kvm_shootdowns, um_kvm_shot_borrower;
+ 
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 1261e9f..184393a 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -2612,3 +2612,42 @@ void um_flush_spurious_fault(struct vm_area_struct *vma, unsigned long address,
+ 	}
+ 	flush_tlb_page(vma, address);
+ }
++
++/*
++ * um_mprot_keep=1 (kernel command line, or /sys/module/kernel/parameters at run
++ * time; 0, off, by default): an mprotect() that takes no right away unmaps
++ * nothing.
++ *
++ * The generic code clears each PTE, sets it again, and flushes the range, even
++ * if it is what it was. With a sibling thread in the process that is a munmap()
++ * of all of it, and a mark on each PTE, so an mmap() for each run of pages. The
++ * dynamic linker does that to its own tables twice for each dlopen(): writable,
++ * and read-only again. In an app most of these pages are still the zygote's,
++ * and not writable either way until they are copied.
++ *
++ *  - The PTE is the same, but for the mark: nothing is done. What the host maps
++ *    was right for it, or the mark is there and so is its range. The whole PTE
++ *    is compared, not what the host would make of it.
++ *  - It is the same page with more rights: the PTE is marked, and nothing is
++ *    flushed. That is ptep_set_access_flags() without its flush, the reasons
++ *    are at cohost_spurious_flush: what is mapped is no more than the new PTE
++ *    allows, this thread's sync maps the page anew before it is back in the
++ *    guest, and a sibling that wants more before that faults. If somebody else
++ *    has taken rights away before and has not flushed yet, his flush still
++ *    comes: what makes a PTE narrower never leaves that to the next one.
++ *  - Fewer rights, or another page: as ever. So is the order that writers in the
++ *    kernel rely on, a flush between the PTE and the read of its page.
++ *
++ * And as there, "the same page" is not true for code with a shadow
++ * (cohost_svc=) that can be written from now on: um_prot_unshadow().
++ */
++int um_mprot_keep;
++core_param(um_mprot_keep, um_mprot_keep, int, 0644);
++
++/* this PTE became writable, and its page is to be mapped itself, not its shadow. With the lock. */
++void um_prot_unshadow(struct vm_area_struct *vma, unsigned long address, pte_t pte)
++{
++	if (vma->vm_mm->context.cohost &&
++	    cohost_svc_phys(vma->vm_mm, address & PAGE_MASK, pte_val(pte) & PAGE_MASK))
++		flush_tlb_page(vma, address);
++}

@@ -512,7 +512,7 @@ public class RomImportTest {
     e.start(c);
     until(() -> read("in").contains("romlog.sh log"));
     List<String> cmd = Arrays.asList(read("boots").trim().split(" "));
-    assertTrue(cmd.toString(), cmd.contains("um_lock_nap_us=0") && !cmd.contains("um_lock_nap_us=100") && cmd.containsAll(Arrays.asList("cohost=all", "cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_stream_task=1")) && cmd.contains("vm.rom.bg=0"));
+    assertTrue(cmd.toString(), cmd.contains("um_lock_nap_us=0") && !cmd.contains("um_lock_nap_us=100") && cmd.containsAll(Arrays.asList("cohost=all", "cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=1")) && cmd.contains("vm.rom.bg=0"));
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
     byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, new String(rd, StandardCharsets.ISO_8859_1).indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
     assertEquals(s.rom().plan(false), new String(plan, StandardCharsets.UTF_8));

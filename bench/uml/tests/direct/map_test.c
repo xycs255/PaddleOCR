@@ -37,7 +37,7 @@ static void um_tlb_mark_sync(struct mm_struct *mm, unsigned long a, unsigned lon
 #define GPAGES (TABLES * 512)
 typedef struct { pte_t *t; } pmd_t; typedef pte_t *pgtable_t; typedef int spinlock_t;
 struct mm_id { int x; };
-struct mm_struct { struct { int cohost, svc; unsigned table_moves; struct mm_id id; } context; spinlock_t page_table_lock; pmd_t pmd[TABLES]; int mmap_lock; };
+struct mm_struct { struct { int cohost, svc; unsigned table_moves; struct mm_id id; int sync_ranges; } context; spinlock_t page_table_lock; pmd_t pmd[TABLES]; int mmap_lock; };
 struct inode { long size; struct address_space *i_mapping; u32 crc; }; struct file { struct inode *inode; struct address_space *f_mapping; int ref; };
 struct address_space { int file; struct page **pg; int n; };
 struct vm_operations_struct;
@@ -258,6 +258,15 @@ static struct { atomic_long_t unmap_saved, fails; } um_lazy; static atomic_long_
 #define um_populate_run(...) ((void) 0)
 #define cohost_svc_phys(mm, a, p) 0UL
 static int cohost_map(struct mm_id *id, unsigned long a, unsigned long len, int prot, int fd, unsigned long long off);
+/* um_fork_copy 关着：tests/forkcopy 管 */
+#define um_sync_ranges_add(...) 0
+static atomic_long_t um_fork_early_runs;
+struct um_fork_batch { unsigned long next; };
+#define UM_FORK_BATCH_INIT { ULONG_MAX }
+#define um_fork_batch_fill(...) ((void) 0)
+#define um_fork_batch_take(...) NULL
+#define um_fork_batch_end(b) ((void) 0)
+#define um_fork_copied(m) ((void) 0)
 #include "tlb.inc"
 #define um_prof_add(a, b) ((void) 0)
 #define schedule_timeout_killable(x) ((void) 0)

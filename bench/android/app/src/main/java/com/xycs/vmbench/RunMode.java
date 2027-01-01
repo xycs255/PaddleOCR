@@ -81,9 +81,10 @@ final class RunMode {
 
   /**
    * 同址模式里开机都带的内核参数（v160 起厂商系统，治桌面卡顿；v170 起原版也带，见 {@link CommonTune}）：踢映射时跳过没在跑这个进程的核；多余的缺页不再踢一遍；自旋锁等久了睡一会，
-   * 把手机的核让出去；连续写按线程认。不认识它们的内核当没看见。附加内核参数里写了同名的以它为准。
+   * 把手机的核让出去；连续写按线程认；改权限没收走什么就不拆映射；应用一启动必写的页，fork 时就抄好（后两样 v179，没在手机上跑过）。
+   * 不认识它们的内核当没看见。附加内核参数里写了同名的以它为准。
    */
-  static final List<String> TUNE_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1");
+  static final List<String> TUNE_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=1");
   /**
    * 交接时不原地空转（v162，厂商系统；v170 起原版也是，自己打开了「少睡多等」的原版不换）。一加 13 上的探针：换一次人平均 60 → 26.7 微秒，最慢的百分之一 371 → 84。
    * 比「少睡多等」里的 cohost_park_us=150 优先，它的另外两样（um_idle_poll_us、cohost_prewake）照带；附加内核参数里写了的还是听它的。

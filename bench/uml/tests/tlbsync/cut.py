@@ -60,6 +60,16 @@ MUT={ # name: (text, from, to)
  'move_no_look':    ('UA',' &&\n	       READ_ONCE(mm->context.table_moves) == moves;',';'),
  'move_old_flush':  ('MR','	flush_tlb_range(vma, pmc->old_addr, pmc->old_addr + PMD_SIZE);\n',''),
  'move_alone':      ('t','READ_ONCE(cohost_around) < 2 || ',''),
+ # um_mprot_keep
+ 'keep_write_stays': ('TF','(_PAGE_PRESENT | _PAGE_RW | _PAGE_ACCESSED','(_PAGE_PRESENT | _PAGE_ACCESSED'),
+ 'keep_none_stays': ('TF','(_PAGE_PRESENT | _PAGE_RW | _PAGE_ACCESSED','(_PAGE_RW | _PAGE_ACCESSED'),
+ 'early_no_range':  ('t','				um_sync_ranges_add(&early->context.sync_ranges, from, addr);\n				from = 0;','				from = 0;'),
+ 'early_range_late': ('t','		} while (pgd++, addr = next, addr < TASK_SIZE);\n	}\n	spin_unlock_irqrestore(&mm->page_table_lock, flags);\n	if (ops.early)','		} while (pgd++, addr = next, addr < TASK_SIZE);\n		mm->context.sync_ranges.nr = 0;\n	}\n	spin_unlock_irqrestore(&mm->page_table_lock, flags);\n	if (ops.early)'),
+ 'flags_keep_unmarked': ('P','	if (pte_same(READ_ONCE(*ptep), pte))\n		return;\n','	if (pte_same(READ_ONCE(*ptep), pte)) {\n		*ptep = pte;\n		return;\n	}\n'),
+ 'keep_no_mark':    ('P','	if (pte_same(READ_ONCE(*ptep), pte))\n		return;\n	set_ptes(vma->vm_mm, addr, ptep, pte, 1);','	*ptep = pte;'),
+ 'flags_keep_shadow': ('P','		um_prot_unshadow(vma, addr, pte);\n','		;\n'),
+ 'flags_keep_same': ('P','	if (pte_same(READ_ONCE(*ptep), pte))\n		return;\n',''),
+ 'flags_keep_flush': ('TF','	return !READ_ONCE(um_mprot_keep) ||','	return 1 ||'),
  # sync_test
  'no_pause':        ('t','	ops->resume = next;\n	return true;','	return false;'),
  'cleared_dropped': ('t','um_sync_ranges_add(&mm->context.sync_ranges, c->from, c->to)','0'),
@@ -83,12 +93,16 @@ if M and M!='few' and MUT[M][0] not in ('TF','MC','PR','MR'):
 # a place to stop a sync between its look at an entry and what it makes of it: ./t det
 t,nh=re.subn(r'(\t\tret = sync_table_mark\([^;]*, (\w+_SIZE)[^;]*;\n)',r'\1\t\thook(addr, \2);\n',t); assert nh==3
 def cut(s,a,b): i=s.index(a); return s[i:s.index(b,i)]
+# 0205, um_mprot_keep. A tree without it has the generic ones
+KEEP='extern int um_mprot_keep;' in P
 o=[re.sub(r'#include.*','',cut(P,'#define _PAGE_PRESENT','#if CONFIG_PGTABLE_LEVELS')),
  cut(P,'#define _PAGE_TABLE','#define _PAGE_CHG_MASK'), cut(P,'#define pte_clear(','#define pmd_pfn'),
  cut(P,'#define pte_present','#define PFN_PTE_SHIFT'),
  cut(P,'static inline void um_tlb_mark_cleared','#define __HAVE_ARCH_PTE_SAME'),
  cut(P,'static inline int pte_same','#define __virt_to_page'), cut(P,'#define __swp_type(x)','#endif'),
  cut(P,'static inline void set_ptes','/*\n * cohost_sync=1: a present PTE'), cut(P,'static inline void um_move_set_ptes(','\n}\n')+'\n}\n',
+ cut(P,'#define _PAGE_CHG_MASK','#define __PAGE_KERNEL_EXEC'), cut(P,'#define PAGE_NONE','#define PAGE_KERNEL\t'), cut(P,'static inline pte_t pte_modify(','\n}\n')+'\n}\n',
+ cut(P,'extern int um_mprot_keep;','/* um_mremap_lazy=') if KEEP else '#define OLD_MPROT',
  cut(L4,'#define pud_none','#define pud_page('),
  cut(A,'#define pmd_populate(','/*\n * Allocate and free')]
 open(O+'/hdr.inc','w').write('\n'.join(o))

@@ -189,7 +189,7 @@ public class RecoveryEngineTest {
     return java.util.Arrays.asList(b.trim().split(" "));
   }
 
-  /** 五个内核参数、内存水位、后台一半的核都带着 */
+  /** 七个内核参数、内存水位、后台一半的核都带着 */
   private static boolean tuned(String b) {
     return words(b).containsAll(RunMode.TUNE_ARGS) && words(b).containsAll(java.util.Arrays.asList(RunMode.TUNE_PARK, CommonTune.WATERMARK, CommonTune.BG));
   }

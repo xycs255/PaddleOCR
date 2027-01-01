@@ -95,11 +95,18 @@ static void op_munmap(void){int k=ends?rnd(NT):1+rnd(NT-2);struct gather g;opnam
  if(pm&&alone){pud_t*pu=pud_offset(p4d_offset(pgd_offset(mm,tbase[k]),tbase[k]),tbase[k]);g.tb[g.nt++]=pud_val(*pu)&PAGE_MASK;pud_clear(pu);jitter();g_note(&g,tbase[k],PAGE_SIZE);
   if(al4){p4d_t*p4=p4d_offset(pgd_offset(mm,tbase[k]),tbase[k]);g.tb[g.nt++]=p4d_val(*p4)&PAGE_MASK;p4d_clear(p4);jitter();}}
  g_finish(&g);gone(k,tbase[k],tbase[k]+PMD_SIZE);mmap_read_unlock(mm);}
-static void op_protect(void){int k=rnd(NT);unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE,e=min(a+(1+rnd(40))*PAGE_SIZE,tbase[k]+PMD_SIZE),s;struct gather g;opname="mprotect";
+/* change_present_ptes(): read-only, writable, PROT_NONE, or what it is. In a batch the old one has the young and dirty bits of all */
+static void op_protect(void){int k=rnd(NT),how=rnd(4);unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE,e=min(a+(1+rnd(40))*PAGE_SIZE,tbase[k]+PMD_SIZE),s;struct gather g;struct vm_area_struct vv={mm};opname="mprotect";
  mmap_write_lock(mm);pmd_t*pm=pmdp(a);spinlock_t*l;pte_t*p;g_open(&g);
- if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)){pte_t v=ptep_get_and_clear(mm,s,p);set_pte_at(mm,s,p,pte_wrprotect(v));g_note(&g,s,PAGE_SIZE);}pte_unmap_unlock(p,l);}
+ if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)){pte_t v=ptep_modify_prot_start(&vv,s,p),n;
+   if(!rnd(8))v=pte_mkyoung(rnd(2)?v:pte_mkdirty(v));
+   n=pte_modify(v,how==3&&pte_read(v)?pte_write(v)?PAGE_SHARED:PAGE_READONLY:how==1?PAGE_SHARED:how==2?PAGE_NONE:PAGE_READONLY);
+   ptep_modify_prot_commit(&vv,s,p,v,n);if(pte_needs_flush(v,n))g_note(&g,s,PAGE_SIZE);}
+  pte_unmap_unlock(p,l);}
  g_finish(&g);
- if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)&&(host[k*512+pte_index(s)]&UM_PROT_WRITE)&&!lone())die("still writable after mprotect");pte_unmap_unlock(p,l);}
+ if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)&&!lone()){unsigned long h=host[k*512+pte_index(s)];
+   if((h&UM_PROT_WRITE)&&!pte_write(*p))die("still writable after mprotect");if(h&&!pte_read(*p))die("still mapped after mprotect(PROT_NONE)");}
+  pte_unmap_unlock(p,l);}
  mmap_write_unlock(mm);}
 static void op_fork(void){opname="fork";mmap_write_lock(mm);flush_tlb_mm(mm);mmap_write_unlock(mm);}
 /* reclaim: ptep_clear_flush(), a swap entry, the page is freed; a few pages next to each other, under one lock */
@@ -120,6 +127,7 @@ static bool resolve(int k,unsigned long a,int w){spinlock_t*l=&mm->page_table_lo
    if(!pte_same(*p,v)){spin_unlock(l);mmap_read_unlock(mm);__sync_fetch_and_add(&nswapretry,1);return true;}
    swap_put(a,v);v=*p;nswapin++;}
   if(!pte_present(v)){d=dalloc();dp[d].birth=seq();set_pte_at(mm,a,p,__pte(DATA+d*PAGE_SIZE|PG|(w?_PAGE_RW|_PAGE_DIRTY:rnd(2)?_PAGE_RW:0)));d=-1;}
+  else if(!pte_read(v))set_pte_at(mm,a,p,pte_modify(v,PAGE_SHARED)); /* as do_numa_page(): nobody in the test wants the signal */
   else if(w&&!pte_write(v)){d=dnr(v);int n=dalloc();ptep_get_and_clear(mm,a,p);flush_tlb_range(&vv,a,a+PAGE_SIZE);dp[n].birth=seq();set_pte_at(mm,a,p,__pte(DATA+n*PAGE_SIZE|PG|_PAGE_RW|_PAGE_DIRTY));}
   else{pte_t n=pte_mkyoung(v);if(w)n=pte_mkdirty(n);if((pte_val(n)^pte_val(v))&~_PAGE_NEEDSYNC){set_pte_at(mm,a,p,n);um_flush_spurious_fault(&vv,a,p);}else if(w&&!rnd(4))um_flush_spurious_fault(&vv,a,p);} /* ptep_set_access_flags(), fix_spurious_fault() */
   if(!rnd(8)&&a+PAGE_SIZE<tbase[k]+PMD_SIZE&&pte_none(p[1])){int d2=dalloc();dp[d2].birth=seq();set_pte_at(mm,a+PAGE_SIZE,p+1,__pte(DATA+d2*PAGE_SIZE|PG));}
@@ -154,7 +162,11 @@ static void op_check(int quiet){opname=quiet?"check at rest":"check";unsigned lo
  }spin_unlock_irqrestore(&mm->page_table_lock,f);}
 /* thread 0 of a new process: nothing is mapped, whatever the PTEs say (cohost_lazy=1), or all is marked */
 static int fresh,started;
-static void first_sync(void){opname="first sync";if(fresh==1){mmap_write_lock(mm);if(!um_cohost_lazy_start(mm))die("no lazy start");mmap_write_unlock(mm);}
+static void first_sync(void){opname="first sync";if(fresh==1){mmap_write_lock(mm);
+  /* um_fork_copy: what fork shares is old, what it copied is young and dirty; all of it is marked */
+  if(rnd(3)){spin_lock(&mm->page_table_lock);mm->context.fork_early=1;for(int k=0;k<NT;k++){pmd_t*pm=pmdp(tbase[k]);if(pm&&pmd_present(*pm))for(int j=0;j<512;j++){unsigned long a=tbase[k]+j*PAGE_SIZE;pte_t*p=pte_offset_kernel(pm,a);
+    if(pte_present(*p))set_pte_at(mm,a,p,rnd(2)?pte_mkold(pte_wrprotect(*p)):pte_mkyoung(pte_mkdirty(*p)));}}spin_unlock(&mm->page_table_lock);}
+  if(!um_cohost_lazy_start(mm)||mm->context.fork_early)die("no lazy start");mmap_write_unlock(mm);if(rnd(2))while(um_tlb_sync(mm));}
  else{mmap_write_lock(mm);flush_tlb_mm(mm);mmap_write_unlock(mm);while(um_tlb_sync(mm));}__atomic_store_n(&started,1,__ATOMIC_SEQ_CST);}
 static int toggle;static int nround; static pthread_barrier_t bar;
 static void*worker(void*x){tid=(long)x;rngs=nround*7919+tid*104729+12345;for(int i=0;i<20;i++)rnd(2);me_.mm=mm;my_pid=tid==NTH-1?9:tid==NTH-2?2:1;if(my_pid!=1)me_.mm=0;
@@ -214,7 +226,7 @@ int main(int c,char**v){det=c>1&&!strcmp(v[1],"det");single=c>4?atoi(v[4]):0;dou
  if(det){for(int i=0;i<30;i++)det_run(i%3);puts("ok: det");return 0;}
  for(;;nround++){pthread_t th[NTH];clock_gettime(CLOCK_MONOTONIC,&t);if(t.tv_sec-t0.tv_sec+(t.tv_nsec-t0.tv_nsec)/1e9>secs)break;
   static const int fm[]={0,0,400,60},fu[]={0,0,0,40};int q=nround%8;fail_map=fm[q%4];fail_unmap=fu[q%4];um_tlb_batch=q>>1&1;cohost_lazy=nround%3==0;
-  static const int ar[]={0,0,4,32,1};cohost_around=ar[nround%5];cohost_svc_on=nround%7>3;
+  static const int ar[]={0,0,4,32,1};cohost_around=ar[nround%5];cohost_svc_on=nround%7>3;um_mprot_keep=nround%5!=2;
   /* mostly few host calls per lock, and at times room is all there is after an error */
   static const int bk[]={64,1,2,3,0,1,7};um_sync_break=bk[(nround/3)%7];cohost_drop_part=nround%6!=5&&nround%8!=3;cohost_young_flush=nround&1;um_lock_nap_us=nround%5<3?100:0;cohost_spurious_flush=nround%3==1;um_sync_stats.capped.c=0;hold_calls=0;
   /* a new process takes the mm over */
@@ -224,7 +236,7 @@ int main(int c,char**v){det=c>1&&!strcmp(v[1],"det");single=c>4?atoi(v[4]):0;dou
   fail_map=fail_unmap=0;if(um_tlb_sync(mm))die("sync at rest");op_check(1);treclaim();}
  printf("ok: mode %d, %d rounds, %ld ops, %ld foreign; checks with the mode on %ld; set: %ld merges\n"
   "  syncs %ld empty %ld skipped %ld ranges %ld merged %ld walked %ld acted %ld; nested %ld all %ld; mmap %ld munmap %ld drops %ld mm_drops %ld refaults %d ptl waits %ld, done by another %ld\n"
-  "  swap: out %ld in %ld, again %ld\n  lazy starts %ld, around: pages %ld own mmaps %ld; pauses %ld rooms %ld tables %ld\n",
+  "  swap: out %ld in %ld, again %ld\n  lazy starts %ld, with copied pages %ld runs, around: pages %ld own mmaps %ld; pauses %ld rooms %ld tables %ld\n",
   mode,nround,nops[1],nops[0],nfine,full,prof[UM_SYNCS],prof[UM_SYNCS_EMPTY],prof[UM_SYNC_SKIPS],prof[UM_SYNC_RANGE_CNT],prof[UM_SYNC_MERGES],prof[UM_SYNC_WALKED],prof[UM_SYNC_ACTED],
-  prof[UM_FLUSH_NESTED],prof[UM_FLUSH_NESTED_ALL],nmmap,nmunmap,ndropped,um_tlb_mm_drops.c,cohost_stat_refaults.c,prof[UM_PTL_WAITS],prof[UM_PTL_SKIPS],nswapout,nswapin,nswapretry,um_lazy.children.c,um_lazy.around_pages.c,um_lazy.around_mmaps.c,um_sync_stats.pauses.c,um_sync_stats.rooms.c,um_sync_stats.room_tables.c);
+  prof[UM_FLUSH_NESTED],prof[UM_FLUSH_NESTED_ALL],nmmap,nmunmap,ndropped,um_tlb_mm_drops.c,cohost_stat_refaults.c,prof[UM_PTL_WAITS],prof[UM_PTL_SKIPS],nswapout,nswapin,nswapretry,um_lazy.children.c,um_fork_early_runs.c,um_lazy.around_pages.c,um_lazy.around_mmaps.c,um_sync_stats.pauses.c,um_sync_stats.rooms.c,um_sync_stats.room_tables.c);
  return 0;}
