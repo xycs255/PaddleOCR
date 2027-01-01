@@ -148,6 +148,8 @@ object Ic {
   /** 使用说明 */
   val Help = icon(circle(12f, 12f, 8.5f), "M9.7 9.7a2.4 2.4 0 1 1 3.5 2.1c-.8.5-1.2 1-1.2 1.9M12 16.5h.01")
   val Play = icon("M8 5l11 7-11 7z")
+  /** 暂停下载 */
+  val Pause = icon(heavy("M9 6v12M15 6v12", 2.6f))
   /** 外观（浅色 / 深色） */
   val Appearance = icon(circle(12f, 12f, 8.5f), solid("M12 3.5a8.5 8.5 0 0 1 0 17z"))
   /** 网络 */

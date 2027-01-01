@@ -29,13 +29,23 @@ sealed interface Route {
   data class Detail(override val id: String) : VmRoute
   data class Screen(override val id: String) : VmRoute
   data class VmSettings(override val id: String) : VmRoute
+  /** 虚拟机设置 › 备份与重置 */
+  data class VmBackup(override val id: String) : VmRoute
+  /** 虚拟机设置 › 高级 */
+  data class VmAdvanced(override val id: String) : VmRoute
+  /** 虚拟机设置 → Wi-Fi */
+  data class VmWifi(override val id: String) : VmRoute
   /** 手机信息：型号、序列号、网卡地址…… */
   data class DeviceInfo(override val id: String) : VmRoute
+  /** 设备信息 › 其他参数 */
+  data class DeviceMore(override val id: String) : VmRoute
   /** 隐私权限：传感器、定位…… */
   data class Privacy(override val id: String) : VmRoute
   /** 使用记录：位置、相机、传感器用过几次 */
   data class Usage(override val id: String) : VmRoute
   data class Ksu(override val id: String) : VmRoute
+  /** Root › 手动安装 */
+  data class KsuManual(override val id: String) : VmRoute
   data class Snapshots(override val id: String) : VmRoute
   /** 厂商系统：App 自己改的地方，每处一个开关 */
   data class Adapt(override val id: String) : VmRoute
@@ -63,6 +73,8 @@ sealed interface Route {
   data object DownloadSystem : Route
   /** 清单里一份系统的说明，id 是 GsiCatalog 的 */
   data class SystemInfo(val id: String) : Route
+  /** 已安装的系统，id 是 VmConfig.STOCK 或者导入系统的编号；原版还没下载时是它的下载页 */
+  data class SystemHere(val id: String) : Route
   data object ImportBackup : Route
   data object Storage : Route
   data object Developer : Route

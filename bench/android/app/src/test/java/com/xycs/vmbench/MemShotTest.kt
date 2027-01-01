@@ -71,6 +71,7 @@ class MemShotTest {
     val c = store.create("主力机").apply { memMb = 9728; save() }
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "1-too-big", 3600)
+    assertTrue(texts(root), texts(root).contains("可能因本机内存不足被关闭 · 建议不超过 6.5 GB"))
     assertEquals(9728, VmConfig.load(c.dir).memMb)
     AppState.reset(Route.AppSettings, Route.MoreSettings)
     shot(root, "2-switch", 2400)
@@ -84,14 +85,13 @@ class MemShotTest {
     val b = store.create("另一台").apply { memMb = 4096; save() }
     AppState.reset(Route.Detail(b.id), Route.VmSettings(b.id))
     shot(root, "3-none-runs", 3600)
-    assertTrue(texts(root), texts(root).contains("先关掉一些别的 App"))
+    assertTrue(texts(root), texts(root).contains("超过本机当前可用内存"))
     engine.current = a
     val vm = VmEngine::class.java.getDeclaredField("vm").apply { isAccessible = true }
     vm.set(engine, ProcessBuilder("sleep", "60").start())
     try {
       shot(root, "4-other-runs", 3600)
-      assertTrue(texts(root), texts(root).contains("用到才真正占用"))
-      assertFalse(texts(root), texts(root).contains("别的 App，或者"))
+      assertFalse(texts(root), texts(root).contains("超过本机当前可用内存"))
     } finally {
       (vm.get(engine) as Process).destroy()
       vm.set(engine, null)
@@ -123,7 +123,7 @@ class MemShotTest {
     store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, 9728, 15234).toText()).commit()
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "9-settings", 3600)
-    click(root, "4.5 GB，推荐")  // 刷新率、显示大小也有「自动」
+    click(root, "自动")  // 第一个是内存的
     assertEquals(0, VmConfig.load(c.dir).memMb)
     assertFalse(store.prefs().contains(MemHint.PREF + c.id))
   }
@@ -153,7 +153,7 @@ class MemShotTest {
     val c = store.create("主力机")
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "5-small-phone", 3600)
-    assertTrue(texts(root), texts(root).contains("这台手机内存偏小，开着虚拟手机时少开别的 App"))
+    assertTrue(texts(root), texts(root).contains("可能因本机内存不足被关闭"))
     assertFalse(texts(root), texts(root).contains("建议"))
   }
 }

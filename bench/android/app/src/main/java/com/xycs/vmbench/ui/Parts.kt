@@ -20,14 +20,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -37,10 +35,8 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
@@ -64,12 +60,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -177,6 +169,7 @@ fun Modifier.flash(at: String): Modifier {
   val box = remember { arrayOfNulls<LayoutCoordinates>(1) }
   val mine = j != null && j.at == at && (page == null || page.route == j.route && !page.leaving)
   val gap = with(LocalDensity.current) { 24.dp.toPx() }
+  val full = LocalRowInset.current > 0.dp  // 一组行里的一行和卡片一样宽：往里收，不画到卡片外面
   if (mine) LaunchedEffect(j) {
     // 先等它滚进来、排好；页面还在推进来时先不闪
     withTimeoutOrNull(1000) { while (box[0]?.isAttached != true || page?.moving == true) delay(16) }
@@ -205,7 +198,7 @@ fun Modifier.flash(at: String): Modifier {
     if (f <= 0f) return@drawBehind
     // 和整页一样宽的一段往里收一点，一行的往外多出一点，和按下时一样
     val wide = size.width >= (list?.box?.takeIf { it.isAttached }?.size?.width ?: Int.MAX_VALUE)
-    val out = if (wide) -8.dp.toPx() else 8.dp.toPx()
+    val out = if (wide || full) -8.dp.toPx() else 8.dp.toPx()
     // 整张卡的比卡片再圆一圈，一行的照小圆角
     val r = (if (size.height > 110.dp.toPx()) Dim.RCard + 8.dp else Dim.ROption).toPx()
     drawRoundRect(wash, Offset(-out, 0f), Size(size.width + 2 * out, size.height + if (wide) 8.dp.toPx() else 0f), CornerRadius(r), alpha = f)
@@ -336,55 +329,6 @@ fun JumpTabs(items: List<Pair<String, String>>, jumps: JumpList, modifier: Modif
             }
           }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center,
       ) { Txt(name, Ty.Link, shade(if (on) p.violetText else p.grey), maxLines = 1) }
-    }
-  }
-}
-
-// ---------------- 下载卡 ----------------
-
-/** 下载卡上的一个按钮：字、读屏念的名字、点了做什么 */
-class Act(val text: String, val desc: String, val onClick: () -> Unit)
-
-/**
- * 正在下载的卡（导入、系统、首页都用它）：圆里的版本号 + 名字 + 下了多少，进度条，下面是等网络 / 出错的那句（bad = 红字），右下角是「取消」「暂停 / 继续」。
- * fraction = null 是不知道总量（来回扫）。各处自己凑这些字，会变的话包在 LiveTick 里
- */
-@Composable
-internal fun DownloadCard(
-  version: String?, title: String, sub: String, fraction: Float?, note: String?, bad: Boolean, acts: List<Act>, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null,
-) {
-  val p = LocalPal.current
-  val stack = bigText()
-  AppCard(modifier, onClick = onClick) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      VersionDisc(version)
-      Spacer(Modifier.width(14.dp))
-      Column(Modifier.weight(1f)) {
-        Txt(title, Ty.Note)
-        Txt(sub, Ty.Sub, p.grey)
-      }
-    }
-    Spacer(Modifier.height(12.dp))
-    ProgressBar(fraction, desc = "${title}下载进度")
-    if (note != null) Txt(note, Ty.Small, if (bad) p.red else p.grey, Modifier.padding(top = 10.dp))
-    if (acts.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-      for (a in acts) PillButton(a.text, a.onClick, if (stack) Modifier.weight(1f) else Modifier, PillKind.Outline, desc = a.desc)
-    }
-  }
-}
-
-/** 下载卡那行小字：「正在下载 · 已下 362 / 863 MB」「暂停了 · …」「停住了 · …」 */
-internal fun downloadLine(state: String, done: Long, total: Long): String = state + " · " + haveText(done, total)
-
-/** 36 的灰圆里写安卓版本；说不准版本的放系统图标 */
-@Composable
-internal fun VersionDisc(version: String?) {
-  val p = LocalPal.current
-  // 圆都一样大，后面的名字才对得齐；字最多放大两成，「12L」再大就出圆了（名字里也写着版本）
-  val d = LocalDensity.current
-  Box(Modifier.size(36.dp).clip(CircleShape).background(p.tonal).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-    if (version == null) AppIcon(Ic.Layers, null, p.ink, Dim.IconDisc) else CompositionLocalProvider(LocalDensity provides Density(d.density, minOf(d.fontScale, 1.2f))) {
-      Txt(version, Ts(15, 22, FontWeight.SemiBold), maxLines = 1)
     }
   }
 }

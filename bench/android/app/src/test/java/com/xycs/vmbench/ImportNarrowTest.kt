@@ -114,9 +114,9 @@ class ImportNarrowTest {
     AppState.reset(Route.Library)
     shot("$tag-1-system", h)
     AppState.sheet = SheetSpec("占位") { }
-    downloadSheet(GsiCatalog.get(store.ctx).find("google-BP1A.250405.005.C1-aosp")!!)
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo("google-BP1A.250405.005.C1-aosp"))
     shot("$tag-2-get", h)
-    stockSheet()
+    AppState.reset(Route.Library, Route.SystemHere(VmConfig.STOCK))
     shot("$tag-3-stock", h)
     AppState.sheet = null
     AppState.reset(Route.NewSystem)

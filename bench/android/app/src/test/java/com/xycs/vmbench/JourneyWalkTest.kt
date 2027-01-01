@@ -325,19 +325,19 @@ class JourneyWalkTest {
     pick("处理器", "2 核")
     shot("new", if (tag == "big") 2400 else 1300)
     tap("别的系统")
-    has("导入手机上的文件", "从备份导入")
+    has("导入本机文件", "从备份导入")
     shot("other-systems")
     picked = file("photos.zip", zip("a.jpg", "b.jpg"))
-    tap("导入手机上的文件")
+    tap("导入本机文件")
     until("说清楚不能导入") { Importing.step() == ImportStep.BAD }
     assertEquals(Route.Import, AppState.top)
-    has("复制原因", "换一个文件")
+    has("复制错误信息", "更换文件")
     shot("import-bad")
     picked = file("gsi.zip", zip("system.img"))
-    tap("换一个文件")
+    tap("更换文件")
     until("导入好") { Importing.step() == ImportStep.DONE }
     shot("import-done")
-    tap("用它，回去接着建")
+    tap("使用此系统新建")
     assertEquals(Route.NewSystem, AppState.top)
     has("工作")
     assertEquals("填过的还在", 2, AppState.draft.cpus)
@@ -391,8 +391,8 @@ class JourneyWalkTest {
     shot("search")
     tap("屏幕刷新率")
     assertTrue("${AppState.top}", AppState.top is Route.VmSettings)
-    has("刷新率", "画面大小和清晰度")
-    assertNull("闪过就清掉", AppState.jumpTo)
+    has("刷新率", "分辨率")
+    seen("闪过就清掉") { AppState.jumpTo == null }
     shot("search-hit")
     AppState.back()
     settle()
@@ -407,7 +407,7 @@ class JourneyWalkTest {
     settle()
     assertEquals(Route.Home, AppState.top)
     tap("系统")
-    has("导入系统", "可以下载")
+    has("导入文件", "可下载")
     not("系统库")
     shot("library", if (tag == "big") 2400 else 1300)
     assertEquals(listOf<Route>(Route.Home, Route.Library), AppState.stack.toList())
@@ -500,14 +500,20 @@ class JourneyWalkTest {
 
     // 关着时换成以太网：没有「重启后生效」，开机真的没带
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
+    seen("Wi-Fi 那一行") { find("Wi-Fi") != null && c.wifi.ssid in text() }
+    tap("Wi-Fi")
+    assertEquals(Route.VmWifi(c.id), AppState.top)
     seen("Wi-Fi 那几行") { find("联网方式") != null }
-    has("Wi-Fi 名字", c.wifi.ssid, "按流量计费")
+    has("名称", c.wifi.ssid, "按流量计费")
     shot("net-off", if (tag.endsWith("big")) 5200 else 2700)
     tap("联网方式")
     choose(1)
-    seen("换成以太网") { "Wi-Fi 名字" !in text() }
+    seen("换成以太网") { "按流量计费" !in text() }
     has("以太网")
     not("撤销")
+    AppState.back()
+    settle()
+    has("以太网")
     AppState.back()
     settle()
     tap("开机")
@@ -515,16 +521,16 @@ class JourneyWalkTest {
     assertFalse(boots()[1], "wifi=1" in boots()[1])
 
     // 开着时换回来：滑出一条，重启以后真的用上
-    AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
+    AppState.reset(Route.Detail(c.id), Route.VmWifi(c.id))
     seen("联网方式") { find("联网方式") != null }
     tap("联网方式")
     choose(0)
-    seen("滑出一条") { "联网方式 Wi-Fi" in text() }
-    has("重启后生效", "撤销", "Wi-Fi 名字")
+    seen("滑出一条") { "撤销" in text() }
+    has("重启后生效", "按流量计费")
     shot("net-waiting", if (tag.endsWith("big")) 5200 else 2700)
     AppState.back()
     settle()
-    has("联网方式 Wi-Fi")
+    has("重启后生效", "Wi-Fi", "撤销")
     tap("重启")
     yes("重启")
     until("重启完") { boots().size == 3 && engine.booted() }
@@ -567,10 +573,10 @@ class JourneyWalkTest {
     assertTrue(store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true) && store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC) == SlideWatch.WAIT_SEC)
 
     // 搜
-    jumpBySearch("Wi-Fi", "Wi-Fi 名字和密码", "Wi-Fi 名字")
-    assertEquals(Route.VmSettings(c.id), AppState.top)
+    jumpBySearch("Wi-Fi", "Wi-Fi 名字和密码", "名称")
+    assertEquals(Route.VmWifi(c.id), AppState.top)
     jumpBySearch("SELinux", "SELinux", "SELinux")
-    assertEquals(Route.VmSettings(c.id), AppState.top)
+    assertEquals(Route.VmAdvanced(c.id), AppState.top)
     jumpBySearch("刷新率", "屏幕刷新率", "刷新率")
     assertEquals(Route.VmSettings(c.id), AppState.top)
     jumpBySearch("刷新率", GuestRefresh.ADOPT_TITLE, GuestRefresh.ADOPT_TITLE)

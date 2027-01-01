@@ -10,6 +10,7 @@ import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -285,9 +286,10 @@ class LibraryShotTest {
     AppState.reset(Route.Library, Route.DownloadSystem)
     fake(a16, true, 362L shl 20)
     draw("$tag-catalog", if (big) 3600 else 2700)
-    // 12L 的圆不比别的大：名字都从一条线开始
-    nodes().filter { words(it).startsWith("Android 1") }.drop(2).let { l ->  // 最前面两个是正在下载的卡片：名字和进度条
-      assertTrue(l.any { words(it).startsWith("Android 12L") })
+    // 名字都从一条线开始，旧版本的格子里有 12L
+    assertTrue(nodes().any { words(it) == "12L" })
+    nodes().filter { words(it).startsWith("Android 1") && it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) == null }.drop(1).let { l ->  // 最前面是正在下载的卡片
+      assertTrue(l.size > 3)
       assertEquals(l.joinToString("\n") { "${it.boundsInRoot} ${words(it)}" }, 1, l.map { it.boundsInRoot.left }.distinct().size)
     }
     AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(a16.id))
@@ -371,7 +373,7 @@ class LibraryShotTest {
     AppState.sheet = null
     AppState.reset(Route.Library)
     draw("$tag-library-idle", if (big) 1900 else 1200)
-    downloadSheet(a16)
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(a16.id))
     draw("$tag-get", h)
     AppState.sheet = null
     AppState.reset(Route.NewSystem, Route.ImportBackup)
@@ -414,49 +416,48 @@ class LibraryShotTest {
     fake(a16, true, 362L shl 20)
     AppState.reset(Route.Library)
     var t = page()
-    has(t, "已装好", "共 5.8 GB", "Android 17 QPR2 GSI", "官方 · 3.2 GB", "主力机在用", "Android 14 原版", "没在用", "Android 16 QPR2 GSI", "已下 362 / 863 MB",
-      "暂停下载 Android 16 QPR2 GSI", "取消下载 Android 16 QPR2 GSI", "可以下载", "全部", "能开机", "没试过", "第三方 · ", "导入系统", "选一个文件", "厂商包只收 OTA 完整包")
-    not(t, "Bootloader", "要解锁", "Android 16 首个", "内核", "ROM 检查")
-    // 装好的、正在下的不在「可以下载」里再列一遍
-    assertEquals(1, t.lines().count { it == "Android 17 QPR2 GSI" })
-    assertEquals(1, t.lines().count { it == "Android 16 QPR2 GSI" })
+    has(t, "已安装", "占用空间", "5.8 GB", "Android 17 QPR2", "主力机 · 3.2 GB", "Android 14 原版", "未使用 · ", "Android 16 QPR2", "362 / 863 MB",
+      "暂停下载 Android 16 QPR2", "取消下载 Android 16 QPR2", "可下载", "全部", "可开机", "未测试", "第三方 · ", "导入文件", "刷机包、系统镜像", "下载系统", "Android 10–17")
+    not(t, "Bootloader", "要解锁", "Android 16 首个", "内核")
+    // 装好的、正在下的不在「可下载」里再列一遍
+    assertEquals(1, t.lines().count { it == "Android 17 QPR2" })
+    assertEquals(1, t.lines().count { it == "Android 16 QPR2" })
     // 装好的点开：新建、看说明、删除
-    tap("Android 17 QPR2 GSI")
-    has(page(), "用它新建虚拟手机", "看说明", "删除")
-    tap("删除")
-    assertNull(AppState.sheet)
-    has(AppState.dialog!!.message!!, "有 1 台虚拟手机在用它")
-    AppState.dialog = null
+    tap("Android 17 QPR2")
+    assertEquals(Route.SystemHere(g.id()), AppState.top)
+    has(page(), "新建虚拟机", "构建号", "主力机", "1 台", "删除系统")
+    tap("删除系统")
+    has(AppState.dialog!!.message!!, "删除后主力机无法开机，数据保留")
     AppState.dialog = null
     fake(null, false)
+    AppState.reset(Route.Library)
     page()
     tap("Android 14 原版")
-    has(page(), "导入的系统大多也要用它的底层文件，所以不能删")
+    has(page(), "其他系统开机时需要此镜像", "新建虚拟机")
     tap("重新下载")
-    has(AppState.dialog!!.title, "重新下载系统镜像？")
+    has(AppState.dialog!!.title, "重新下载系统？")
     AppState.dialog = null
     fake(a16, true, 362L shl 20)
+    AppState.reset(Route.Library)
     page()
-    tap("取消下载 Android 16 QPR2 GSI")
+    tap("取消下载 Android 16 QPR2")
     has(AppState.dialog!!.title, "取消下载？")
     AppState.dialog = null
     // 停着、出错
     fake(a16, false, 362L shl 20, error = DownloadRetry.PAUSED)
-    has(page(), "暂停了", "接着下载 Android 16 QPR2 GSI", "继续")
+    has(page(), "已暂停", "继续下载 Android 16 QPR2")
     fake(a16, false, 0, error = "校验不一致")
-    has(page(), "校验不一致", "重试")
+    has(page(), "文件校验失败", "继续下载 Android 16 QPR2")
     fake(null, false)
     AppState.reset(Route.Library)
     tap("全部")
     assertEquals(Route.DownloadSystem, AppState.top)
     AppState.reset(Route.Library)
-    tap("Android 15 QPR2 GSI")
-    has(page(), "只能用来测试应用和这个安卓版本兼不兼容", "不能修改、反编译，也不能转给别人", "按现状提供，不作保证", "以网页上的英文原文为准", "构建号 BP1A", "安全补丁", "下载并新建", "只下载")
-    assertTrue(off("下载并新建") && off("只下载"))
-    tap("我看过并同意这份条款")
-    assertFalse(off("下载并新建") || off("只下载"))
-    tap("看说明")
-    assertNull(AppState.sheet)
+    tap("Android 15 QPR2")
+    has(page(), "仅用于应用测试和兼容性验证", "禁止修改、反编译和转让", "按现状提供，不作保证", "查看原文", "构建号", "BP1A", "安全补丁", "下载并新建虚拟机", "仅下载", "请先同意许可条款")
+    assertTrue(off("下载并新建虚拟机") && off("仅下载"))
+    tap("同意条款")
+    assertFalse(off("下载并新建虚拟机") || off("仅下载"))
     assertEquals(Route.SystemInfo("google-BP1A.250405.005.C1-aosp"), AppState.top)
   }
 
@@ -473,7 +474,7 @@ class LibraryShotTest {
       page()
       tap("取消下载 Android 14 原版")
       val d = AppState.dialog!!
-      has(d.message!!, "排着要建的「工作机」也不建了")
+      has(d.message!!, "“工作机”将不会创建")
       AppState.dialog = null
       assertTrue(Setup.pending)
       d.onConfirm("")
@@ -482,7 +483,7 @@ class LibraryShotTest {
     engine.downloading = true
     page()
     tap("取消下载 Android 14 原版")
-    assertFalse(AppState.dialog!!.message!!.contains("不建"))
+    assertFalse(AppState.dialog!!.message!!.contains("不会创建"))
     AppState.dialog = null
   }
 
@@ -491,14 +492,14 @@ class LibraryShotTest {
     open()
     AppState.reset(Route.Library)
     page()
-    tap("Android 15 QPR2 GSI")
-    assertTrue(off("下载并新建"))
-    tap("我看过并同意这份条款")
-    tap("下载并新建")
+    tap("Android 15 QPR2")
+    assertTrue(off("下载并新建虚拟机"))
+    tap("同意条款")
+    tap("下载并新建虚拟机")
     assertNull(AppState.sheet)
     assertEquals(listOf<Route>(Route.Home), AppState.stack.toList())
-    has(page(), "Android 15 QPR2 GSI", "下好后用默认设置建一台，直接开机。")
-    tap("取消下载 Android 15 QPR2 GSI")
+    has(page(), "Android 15 QPR2", "安装后自动创建虚拟机并开机")
+    tap("取消下载 Android 15 QPR2")
     AppState.dialog!!.onConfirm("")
     AppState.dialog = null
     assertNull(Make.id)
@@ -509,34 +510,34 @@ class LibraryShotTest {
     page()
     tap("别的系统")
     page()
-    tap("Android 15 QPR2 GSI")
-    not(page(), "下载并新建", "只下载")
-    tap("下载 " + VmStore.sizeText(entry("google-BP1A.250405.005.C1-aosp").size))
+    tap("Android 15 QPR2")
+    not(page(), "下载并新建虚拟机", "仅下载")
+    tap("下载")
     assertNull(Make.id)
-    assertEquals(Route.NewSystem, AppState.top)
+    assertTrue(Route.NewSystem in AppState.stack)
     assertEquals("我的", AppState.draft.name)
     engine.gsi.pause()
     for (i in 0 until 400) if (engine.gsi.active) { Thread.sleep(5); idle() }
   }
 
-  /** 一个系统都没有：原版排在「可以下载」第一个，点了先问 */
+  /** 一个系统都没有：原版排在「可下载」第一个，点了先看说明 */
   @Test fun firstDownloadAsks() {
     open(image = false)
     wifi(false)
     AppState.reset(Route.Library)
-    has(page(), "还没有装好的系统", "官方 · 672 MB · 推荐")
+    has(page(), "官方 · 672 MB")
     tap("Android 14 原版")
-    has(page(), "672 MB", "流量", "直接开机", "下载并新建", "只下载")
+    has(page(), "672 MB", "正在使用移动数据", "可开机", "下载并新建虚拟机", "仅下载")
     assertFalse(engine.downloading)
-    AppState.sheet = null
+    AppState.reset(Route.Library)
     engine.downloading = true
     engine.dlWhat = "下载"
     engine.dlDone = 312L shl 20
     engine.dlTotal = AndroidImage.ZIP_SIZE
-    has(page(), "暂停下载 Android 14 原版", "已下 312 / 672 MB")
+    has(page(), "暂停下载 Android 14 原版", "312 / 672 MB")
     engine.downloading = false
     engine.dlError = "手机剩余空间 1.0 GB，下载和拆包还要约 3.0 GB"
-    has(page(), "手机剩余空间 1.0 GB", "重试")
+    has(page(), "存储空间不足，剩余 1.0 GB", "继续下载 Android 14 原版")
   }
 
   @Test fun newPhoneKeepsEveryChoice() {
@@ -545,7 +546,7 @@ class LibraryShotTest {
     val main = vm("主力机", VmConfig.gsi(g.id()))
     newVm()
     var t = page()
-    has(t, "推荐 · 已下载", "已下载 · 主力机在用", "处理器", "你的手机有 12 GB", "自动", "4 GB，推荐", "最省", "手机会偏紧", "容易被关掉", "名字", "更多设置", "复制已有的一台",
+    has(t, "推荐 · 已下载", "已下载 · 主力机", "处理器", "你的手机有 12 GB", "自动", "4 GB，推荐", "最省", "手机会偏紧", "容易被关掉", "名字", "更多设置", "复制已有的一台",
       "定位、相机、传感器一开始都关着，建好后再改。", "创建并开机", "从备份导入", "别的系统")
     not(t, "Bootloader", "上锁")
     tap("Android 17 QPR2 GSI")
@@ -591,13 +592,13 @@ class LibraryShotTest {
     page()
     AppState.draft.cpus = 3
     tap("别的系统")
-    has(page(), "导入手机上的文件", "填过的都在", "可以下载", "全部可以下载的")
+    has(page(), "导入本机文件", "全部可下载系统")
     Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
     Importing.began = true
     Importing.gsiId = "g9"
     AppState.go(Route.Import)
     page()
-    tap("用它，回去接着建")
+    tap("使用此系统新建")
     assertEquals(listOf(Route.Home, Route.NewSystem), AppState.stack.toList())
     assertEquals("gsi:g9", AppState.draft.system)
     assertEquals(3, AppState.draft.cpus)
@@ -631,8 +632,8 @@ class LibraryShotTest {
     assertEquals(listOf(0 to "2 GB，推荐", 3072 to "容易被关掉"), memPicks(3900, 0))
     // 滑块上拖出来的值也看得到
     assertEquals(listOf(0, 2048, 5120, 6144, 8192), memPicks(12288, 5120).map { it.first })
-    assertEquals("已下 362 / 863 MB", haveText(362L shl 20, 863L shl 20))
-    assertEquals("已下 380 MB / 1.1 GB", haveText(380L shl 20, 1126L shl 20))
+    assertEquals("362 / 863 MB", haveText(362L shl 20, 863L shl 20))
+    assertEquals("380 MB / 1.1 GB", haveText(380L shl 20, 1126L shl 20))
     assertEquals("13", versionOf(null, "Android 13 模拟器镜像"))
     assertNull(versionOf(null, "lineage-21.0-arm64_bvN"))
   }

@@ -194,13 +194,13 @@ class RomTrialUiTest {
   @Test fun fromTheQuestionToTheSwitches() {
     kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; fine; $desk")
     var t = page(Route.Detail(c.id))
-    has(t, "App 自己改的地方\n开机前 74 处")
+    has(t, "74 处更改")
     tap("开机")
     val d = AppState.dialog!!
-    assertEquals("要不要让它自己试？", d.title)
-    assertTrue("不能反悔的写在最前面", d.message!!.startsWith("选「直接开机」，这台以后就不能再自动试了"))
-    has(d.message!!, "大约 15 分钟", "会热", "屏幕要亮着", "不保证能到桌面")
-    assertEquals(listOf("让它自己试", "先不开机", "直接开机"), listOf(d.confirm, d.cancel, d.extra))
+    assertEquals("自动尝试适配？", d.title)
+    has(d.message!!, "直接开机后，此虚拟机无法再自动尝试")
+    has(d.message!!, "约 15 分钟", "多次开机", "保持亮屏", "不保证可用")
+    assertEquals(listOf("自动尝试", "取消", "直接开机"), listOf(d.confirm, d.cancel, d.extra))
     assertFalse("还没答应就不开", engine.busy)
     AppState.dialog = null
     tap("开机")
@@ -212,8 +212,8 @@ class RomTrialUiTest {
     until { boots == 1 && engine.hasConsole() && engine.stage > 0 }
     assertEquals(Route.Detail(c.id), AppState.top)
     t = page()
-    has(t, "正在自己试", "第 1 次，最多 3 次", "已用 0 分钟，一共大约 15 分钟", "这次\n先原样开一次", "屏幕要亮着", "停下", "看日志", "正在开机：第")
-    not(t, "上次\n", "开好会通知你", "停止开机", "开好后进入画面")
+    has(t, "正在自动尝试", "次数\n1 / 3", "已用时间\n0 / 15 分钟", "本次更改\n以原始状态开机", "保持亮屏", "停止", "查看日志", "正在开机")
+    not(t, "上次结果", "停止开机", "进入手机")
     assertTrue("屏幕一直亮着", ctl.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
     shot("1-first")
     val n = note()
@@ -224,7 +224,7 @@ class RomTrialUiTest {
     pass(250_000)  // 四分钟没动静：算没成
     until { boots == 2 && engine.booted() }
     t = page()
-    has(t, "第 2 次，最多 3 次", "上次\n停在「", "这次\n先不启动「DemoService」（com.oplus.demo）", "到桌面了，正在看有没有东西反复崩")
+    has(t, "次数\n2 / 3", "上次结果\n停在：", "本次更改\n停用 DemoService", "已进入桌面，正在观察")
     not(t, "进入手机")
     shot("2-second")
     AppState.setTheme(2)
@@ -250,28 +250,28 @@ class RomTrialUiTest {
     page(Route.Detail(c.id))
     pass(130_000)
     until { engine.trialLine(c)?.get(2) == "到桌面了，再看几分钟" }
-    has(page(), "第 2 次，最多 3 次", "这次\n到桌面了，再看几分钟")
+    has(page(), "次数\n2 / 3", "本次更改\n已进入桌面，正在观察")
     pass(200_000)
     until { engine.trialOver(c) }
 
     assertEquals("先看结果，不自己跳进画面", Route.Detail(c.id), AppState.top)
     t = page()
-    has(t, "能用了\n到桌面以后看了 5 分钟没有大问题", "改了 1 处，都可以单独关掉。", "看改了什么", "知道了", "进入手机", "App 自己改的地方\n1 处")
+    has(t, "可以使用\n1 处更改", "查看", "知道了", "进入手机", "\n1 处更改")
     shot("3-done")
     assertTrue(note().str(Notification.EXTRA_TITLE).endsWith("运行中"))
-    tap("看改了什么")
+    tap("查看")
     t = page()
-    has(t, "试出来的", "不启动「DemoService」（com.oplus.demo）", "一起来就崩，这次 2 回", "bluetooth adapter is null", "暂时有效，只看到一次", "开关下次开机生效", "开机前就定好的", "把 ro.demo.codecs 指到 /vendor/etc/media_codecs.xml", "自己试的报告", "现在不能自动试：")
+    has(t, "可以使用", "有效更改", "停用 DemoService", "com.oplus.demo\n可能有效", "重启后生效", "开机时的更改", "ro.demo.codecs", "设为 /vendor/etc/media_codecs.xml", "复制尝试报告", "虚拟机已正常使用，无法自动尝试")
     shot("4-list", 1500)
-    tap("不启动「DemoService」（com.oplus.demo）")
-    has(page(), "你关掉了")
-    tap("把 ro.demo.codecs 指到 /vendor/etc/media_codecs.xml")
+    tap("停用 DemoService")
+    has(page(), "com.oplus.demo\n已关闭")
+    tap("ro.demo.codecs")
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
-    has(page(), "有同一类的 media_codecs.xml。\n你关掉了", "别的 73 处")
+    has(page(), "其他更改", "73 个")
     AppState.back()
-    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 73 处")
+    has(page(), "可以使用\n无", "73 处更改")
     tap("知道了")
-    not(page(), "知道了", "看改了什么")
+    not(page(), "知道了", "可以使用")
 
     engine.shutdown()
     until { !engine.busy && !engine.running() }
@@ -289,11 +289,10 @@ class RomTrialUiTest {
     startTrial(c)
     until { !engine.busy && !engine.running() && engine.trialOver(c) }
     val t = page(Route.Detail(c.id))
-    has(t, "没开起来", "App 能改的都试过了", "自己试的报告", "复制", "再开一次", "看试的经过")
+    has(t, "复制尝试报告")
     val r = engine.trialView(c).report
-    has(t, r)
     has(r, "PKX110 · ColorOS 16.0.7", "算数 2 次，一共开机 2 次", "第 1 次开机：停在「", "第 2 次开机：停在「", "不启动「DemoService」（com.oplus.demo）：撤掉了：停了以后还是一样", "结果：没开到桌面")
-    has(t, "平常开一次机以后，就不能再自动试了")
+    has(t, "正常开机后不再自动尝试")
     assertTrue("不到一屏：\n$r", r.lines().size <= 12 && r.length < 700)
     shot("5-failed", 1300)
     var copied = ""
@@ -303,22 +302,22 @@ class RomTrialUiTest {
         copied = text
       }
     }
-    tap("复制")
+    tap("复制尝试报告")
     AppState.host = old
     assertEquals(r, copied)
-    tap("App 自己改的地方")
-    has(page(), "没开到桌面", "再试一轮", "试出来的")
+    page(Route.Detail(c.id), Route.Adapt(c.id))
+    has(page(), "未能进入桌面", "再次尝试", "有效更改", "无效，已撤销")
     kernel("while read x; do :; done")
-    tap("再试一轮")
+    tap("再次尝试")
     until { engine.trialOn(c) && engine.hasConsole() }
-    has(page(), "第 1 次，最多 3 次")
-    tap("停下")
-    assertEquals("停下，不试了？", AppState.dialog!!.title)
+    has(page(), "次数\n1 / 3")
+    tap("停止")
+    assertEquals("停止尝试？", AppState.dialog!!.title)
     AppState.dialog!!.onConfirm("")
     AppState.dialog = null
     until { !engine.busy && !engine.running() }
     assertEquals(RomAdapt.Run.PAUSED, engine.trialView(c).state)
-    has(page(Route.Detail(c.id)), "没有试完", "没有试出要另外改的。", "看试的经过", "平常开一次机以后，就不能再自动试了")
+    has(page(Route.Detail(c.id)), "尝试未完成", "正常开机后不再自动尝试")
     shot("6-stopped")
   }
 
@@ -329,8 +328,8 @@ class RomTrialUiTest {
     until { !engine.busy && !engine.running() && engine.trialOver(c) }
     assertEquals(3, boots)
     val t = page(Route.Detail(c.id))
-    has(t, "次数用完了，没试全", "次数用完了，还有 1 处没试，在「App 自己改的地方」", "App 自己改的地方\n2 处，1 条建议")
-    not(t, "都试过了")
+    has(t, "2 处更改 · 1 条建议")
+    has(page(Route.Detail(c.id), Route.Adapt(c.id)), "未能进入桌面", "停在：", "建议", "未启用")
     shot("8-ran-out", 1300)
   }
 
@@ -372,7 +371,7 @@ class RomTrialUiTest {
     assertFalse(engine.trialOn(c) || engine.trialAsk(c))
     assertNotNull("开过就算用过，和弹窗里说的一样", engine.trialCannot(c))
     assertEquals(RomAdapt.Run.NONE, engine.trialView(c).state)
-    assertFalse(page(Route.Detail(c.id)).contains("自己试的报告"))
+    assertFalse(page(Route.Detail(c.id)).contains("复制尝试报告"))
   }
 
   /** 另一台开着：不能直接换过来开（那样就没法自己试了），先关那台，关好再问 */
@@ -383,20 +382,20 @@ class RomTrialUiTest {
     until { engine.booted() }
     startVm(c)
     val d = AppState.dialog!!
-    assertEquals("先关掉平常用的？", d.title)
+    assertEquals("关闭“平常用的”？", d.title)
     d.onConfirm("")
     AppState.dialog = null
     until { !engine.busy && !engine.running() }
     assertEquals("没有自己换过来", 1, boots)
     startVm(c)
-    assertEquals("要不要让它自己试？", AppState.dialog!!.title)
+    assertEquals("自动尝试适配？", AppState.dialog!!.title)
   }
 
   /** 要重开 App 才能开的：答应过的重开以后接着试，不再问；没问过的先问 */
   @Test fun afterReopeningTheApp() {
     kernel("while read x; do :; done")
     startOnOpen(c)
-    assertEquals("要不要让它自己试？", AppState.dialog!!.title)
+    assertEquals("自动尝试适配？", AppState.dialog!!.title)
     assertFalse(engine.busy)
     AppState.dialog = null
     store.prefs().edit().putString("trialNext", c.id).commit()
@@ -408,24 +407,24 @@ class RomTrialUiTest {
     until { !engine.busy && !engine.running() }
   }
 
-  /** 反复崩、自动停的单独一段，写明为什么，一个一个能放回 */
+  /** 反复崩、自动停的单独一段，一个一个能放回 */
   @Test fun stoppedWhileRunningIsListedApart() {
     kernel("while read x; do :; done")
     engine.adaptOf(c)!!.guard(com.xycs.vmbench.rom.RomAdapt.Act.stop("com.oplus.demo", "com.oplus.demo.server.LoopService"), "5 分钟里崩了 4 回，每次都又被拉起来：x")
     var t = page(Route.Detail(c.id), Route.Adapt(c.id))
-    has(t, "反复崩，自动停的", "不启动「LoopService」（com.oplus.demo）", "5 分钟里崩了 4 回，每次都又被拉起来：x。", "自动停的，还没有停着它从头开过机", "开关下次开机生效")
-    not(t, "试出来的")
-    tap("不启动「LoopService」（com.oplus.demo）")
-    has(page(), "你关掉了")
+    has(t, "自动停用", "停用 LoopService", "com.oplus.demo\n重启后验证", "重启后生效")
+    not(t, "有效更改")
+    tap("停用 LoopService")
+    has(page(), "com.oplus.demo\n已关闭")
   }
 
   /** 字调大了也放得下；没试过的那台，页面上能自己点开始 */
   @Test @Config(fontScale = 1.6f) fun bigLetters() {
     kernel("while read x; do :; done")
     val t = page(Route.Detail(c.id), Route.Adapt(c.id))
-    has(t, "还没有让 App 自己试过", "让它自己试", "别的 73 处")
+    has(t, "未尝试", "自动尝试", "其他更改", "73 个")
     shot("7-big-list", 1200)
-    tap("让它自己试")
+    tap("自动尝试")
     until { engine.trialOn(c) && engine.hasConsole() }
     shot("7-big", 1200)
     assertTrue(RomTrial.TOTAL_MS == 15 * 60_000L)  // 页面上写的「大约 15 分钟」
@@ -443,7 +442,7 @@ class RomTrialUiTest {
     Setup.beginNew()
     for (i in 0 until 200) if (AppState.dialog == null) { idle(1700); Thread.sleep(10) }
     assertNotNull("${AppState.stack.toList()} ${Setup.createError}", AppState.dialog)
-    assertEquals("要不要让它自己试？", AppState.dialog!!.title)
+    assertEquals("自动尝试适配？", AppState.dialog!!.title)
     assertFalse(engine.busy || engine.running())
     val made = store.list().single()
     assertEquals(VmConfig.gsi(id), made.system)

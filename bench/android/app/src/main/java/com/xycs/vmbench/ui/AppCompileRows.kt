@@ -1,20 +1,12 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.AppCompile.State
 import kotlinx.coroutines.CoroutineScope
@@ -22,64 +14,101 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// 这台的设置 →「性能」里的「优化应用」：给没编过的应用补编译。做事的部分在 AppCompile，那边的状态变了会叫引擎的 changed()，这里跟着重取。
+// 虚拟机设置 → 高级 →「应用优化」：给没编过的应用补编译。做事的部分在 AppCompile，那边的状态变了会叫引擎的 changed()，这里跟着重取。
 
-internal const val OPT_TITLE = "优化应用"
-internal const val OPT_AUTO = "充电时自动优化"
-internal const val OPT_LATER = "开机到桌面后再试"
-private const val OPT_ABOUT = "把没编译过的应用编译好，它们启动时就不用每次从安装包里直接跑。会用一些存储，编的时候手机会发热。"
-private const val OPT_AUTO_ABOUT = "手机在充电、没人用虚拟机时逐个编译，一碰屏幕就停。安卓 13 及以前只能手动。对所有虚拟手机生效。"
+internal val OPT_TITLE: String get() = Words.get(R.string.system_opt)
 
 @Composable
 internal fun AppCompilePart(c: VmConfig) {
-  // 都在 ListGroup 外面读好，写在它里面会停在旧样子
   val v = rememberOff<AppCompile.View?>(null, c.id, AppState.tick) { AppCompile.view(engine, c) }
   val auto = AppCompile.isAuto(engine)
   val failed = v?.failed ?: emptyList()
   val p = LocalPal.current
-  val edge = Modifier.padding(horizontal = Dim.Edge)
   var open by remember(c.id) { mutableStateOf(false) }
-  Column {
-    HwTitle(Ic.Apk, OPT_TITLE, null, small = true)
-    Txt(OPT_ABOUT, Ty.Small, p.grey, edge)
-    if (v != null) {
+  GlassGroup {
+    if (v != null) Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
       // 编着的时候几秒换一个应用，读屏不跟着念
       val say = if (v.state == State.RUN) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-      if (v.line.isNotEmpty()) Txt(v.line, Ty.Body, p.ink, edge.padding(top = 8.dp).then(say))
-      Reveal(v.total > 0 && v.state != State.DONE && v.state != State.STOPPED && v.state != State.OFF) {
-        ProgressBar(if (v.total > 0) (v.done.toFloat() / v.total).coerceIn(0f, 1f) else 0f, modifier = edge.padding(top = 10.dp), desc = "优化进度")
+      val going = v.total > 0 && v.state != State.DONE && v.state != State.STOPPED && v.state != State.OFF
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Txt(optSay(v), Ty.Row, modifier = Modifier.weight(1f).then(say))
+        if (going) Txt("${v.done} / ${v.total}", Ty.Value, p.grey)
       }
-      Row(edge.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        val half = Modifier.weight(1f)
-        if (v.canPause) PillButton("暂停", { act { AppCompile.pause(engine, c) } }, half, PillKind.Secondary)
-        else if (v.canResume) PillButton("继续", { act { AppCompile.resume(engine, c) } }, half, PillKind.Secondary)
-        if (v.canCancel) PillButton("取消", { act { AppCompile.cancel(engine, c) } }, half, PillKind.Secondary)
-        // 没开机时也留着，点了说为什么不行
-        if (!v.canPause && !v.canResume && !v.canCancel) PillButton("开始优化", { act(OPT_LATER) { AppCompile.start(engine, c) } }, Modifier.fillMaxWidth(), PillKind.Secondary)
-      }
+      if (going) ProgressBar((v.done.toFloat() / v.total).coerceIn(0f, 1f), desc = OPT_TITLE)
+      if (v.canCancel && (v.canPause || v.canResume)) Two(bigText(), { m -> SmallButton(stringResource(R.string.base_cancel), { act { AppCompile.cancel(engine, c) } }, m) }, { m -> MoveButton(c, v, m) })
+      else if (v.canPause || v.canResume) MoveButton(c, v, Modifier.fillMaxWidth())
+      // 没开机时也留着，点了说为什么不行
+      else GlassButton(stringResource(R.string.system_opt_go), { act(R.string.system_opt_later) { AppCompile.start(engine, c) } }, Modifier.fillMaxWidth())
     }
-    ListGroup(Modifier.padding(top = 8.dp)) {
-      if (failed.isNotEmpty()) {
-        ListRow(
-          "没编成的（${failed.size}）", modifier = Modifier.semantics { stateDescription = if (open) "已展开" else "已收起" },
-          trailing = { AppIcon(if (open) Ic.Up else Ic.Down, null, p.grey, 20.dp) }, onClick = { open = !open },
-        )
-        Reveal(open) { Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) { for (s in failed) Txt(s, Ty.Small, p.grey, Modifier.padding(bottom = 8.dp)) } }
-      }
-      ToggleRow(OPT_AUTO, OPT_AUTO_ABOUT, auto, {
-        AppCompile.setAuto(engine, it)
-        AppState.refresh()
-      }, divider = false)
+    SwitchRow(stringResource(R.string.system_opt_auto), auto, {
+      AppCompile.setAuto(engine, it)
+      AppState.refresh()
+    }, sub = stringResource(R.string.system_opt_auto_sub))
+    if (failed.isNotEmpty()) {
+      MoreRow(stringResource(R.string.system_opt_failed), plural(R.plurals.system_n_items, failed.size), open) { open = !open }
+      if (open) CodeText(failed.joinToString("\n", transform = ::failedLine), 12, p.grey, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
     }
   }
 }
 
+@Composable
+private fun MoveButton(c: VmConfig, v: AppCompile.View, m: Modifier) =
+  if (v.canPause) SmallButton(stringResource(R.string.system_pause), { act { AppCompile.pause(engine, c) } }, m)
+  else SmallButton(stringResource(R.string.system_continue), { act { AppCompile.resume(engine, c) } }, m, main = true)
+
+private val LAST = Regex("正在编的 (\\S+) 停不下来")
+private val LEVEL = Regex("电量低于 (\\d+)%.*")
+
+/** 「com.a.b：虚拟机内存不足」。系统自己报的错照原样 */
+private fun failedLine(s: String): String {
+  val name = s.substringBefore('：')
+  val why = s.substringAfter('：', "")
+  val say = when {
+    "内存不够" in why -> R.string.system_op_vm_mem
+    "没编过" in why -> R.string.system_op_f_unused
+    "分钟还没完" in why -> R.string.system_f_slow
+    "系统取消" in why -> R.string.system_op_f_stop
+    "没编成" in why || "没说结果" in why || "没跑完" in why -> R.string.system_op_f_no
+    else -> 0
+  }
+  return if (why.isEmpty()) name else Words.get(R.string.system_op_f, name, if (say == 0) why else Words.get(say))
+}
+
+/** 在做什么、为什么停着 */
+private fun optSay(v: AppCompile.View): String {
+  val s = v.line
+  LEVEL.matchEntire(s)?.let { return Words.get(R.string.system_op_level, it.groupValues[1]) }
+  return when {
+    v.state == State.OFF -> Words.get(if ("关着" in s) R.string.system_op_auto_off else R.string.system_after_boot)
+    LAST.containsMatchIn(s) -> Words.get(R.string.system_op_last, LAST.find(s)!!.groupValues[1])
+    v.state == State.DONE && v.failed.isNotEmpty() -> Words.get(R.string.system_op_done_but)
+    v.state == State.DONE -> Words.get(R.string.system_op_done)
+    v.state == State.PAUSED || s.startsWith("已暂停") -> Words.get(R.string.system_paused)
+    v.state == State.RUN && v.now != null -> Words.get(R.string.system_op_run, v.now)
+    v.state == State.RUN || v.state == State.LOOK -> Words.get(R.string.system_op_look)
+    "充电" in s -> Words.get(R.string.system_op_plug)
+    "省电" in s -> Words.get(R.string.system_op_saver)
+    "有点热" in s || "热过" in s -> Words.get(R.string.system_op_hot)
+    "内存紧张" in s -> Words.get(R.string.system_op_ram)
+    "存储不到" in s -> Words.get(R.string.system_no_space_short)
+    "虚拟机内存" in s -> Words.get(R.string.system_op_vm_mem)
+    "虚拟机存储" in s -> Words.get(R.string.system_op_vm_disk)
+    "到桌面满" in s -> Words.get(R.string.system_op_soon, AppCompile.SETTLE / 60_000)
+    "不再编" in s && !s.startsWith("你取消了") || "看不了虚拟机" in s -> Words.get(R.string.system_op_gave_up)
+    "用虚拟机" in s || "正忙" in s || "放声音" in s -> Words.get(R.string.system_op_used)
+    "虚拟机停了" in s || "虚拟机关了" in s -> Words.get(R.string.system_op_off)
+    "不自动编" in s -> Words.get(R.string.system_op_manual)
+    v.state == State.STOPPED -> Words.get(R.string.system_cancelled)
+    else -> Words.get(R.string.system_op_wait)
+  }
+}
+
 /** 这几下要等引擎那边的锁（它可能正在存记录），不在界面线程上等；做完马上重取一遍。work 回答 false 就提示 no */
-private fun act(no: String = "", work: () -> Any) {
+private fun act(no: Int = 0, work: () -> Any) {
   CoroutineScope(UiIo.dispatcher).launch {
     val r = work()
     withContext(Dispatchers.Main) {
-      if (r == false) AppState.host.toast(no)
+      if (r == false && no != 0) AppState.host.toast(Words.get(no))
       AppState.refresh()
     }
   }

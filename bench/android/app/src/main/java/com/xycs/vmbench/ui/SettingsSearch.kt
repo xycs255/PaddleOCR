@@ -34,7 +34,7 @@ import androidx.compose.ui.unit.dp
 // 设置里的搜索：一张表，写着每一项叫什么、别人会怎么叫它、在哪。点了跳过去，那一行闪一下。
 // 「开发与测试」和「更多」里的开关由 DevTable.kt 那张表生成，这里只写别的页面的。
 
-/** 这台的设置（VmSettingsScreen.kt，Wi-Fi 那几行在 WifiRows.kt）里各行的地方，和那边写的 `Modifier.flash` 一样；那一页改了排法，改这里 */
+/** 虚拟机设置和它下面几页（VmSettingsScreen.kt、WifiRows.kt）里各行的地方，和那边写的 `Modifier.flash` 一样；改了排法，改这里和那边的 vmPage */
 internal object VmAt {
   const val HZ = "screen/hz"
   const val SIZE = "screen/res"
@@ -44,18 +44,18 @@ internal object VmAt {
   const val MEM = "perf/mem"
   const val CPU = "perf/cpu"
   const val GPU = "perf/gpu"
-  const val APPS = "perf/apps"
-  const val NAME = "sys/name"
+  const val APPS = "apps"
+  const val NAME = "more/name"
   const val SYSTEM = "sys/system"
-  const val SELINUX = "sys/selinux"
-  const val GUIDE = "sys/guide"
+  const val SELINUX = "more/selinux"
+  const val GUIDE = "more/guide"
   const val NET = "net/net"
-  const val LINK = "net/link"
-  const val SSID = "net/ssid"
-  const val METER = "net/meter"
+  const val LINK = "wifi/link"
+  const val SSID = "wifi/ssid"
+  const val METER = "wifi/meter"
   const val AUTO_BOOT = "net/boot"
   const val ENTER = "net/enter"
-  const val ADB = "net"
+  const val ADB = "adb"
   const val DATA = "data"
 }
 
@@ -70,7 +70,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
   val l = ArrayList<Hit>()
   if (c != null) {
     val set = c.name + " › 设置"
-    fun vm(title: String, words: String, at: String) = l.add(Hit(title, words, set, Route.VmSettings(c.id), at))
+    fun vm(title: String, words: String, at: String) = l.add(Hit(title, words, set, vmPage(c.id, at), at))
     fun page(title: String, words: String, r: Route) = l.add(Hit(title, words, c.name, r))
     fun privacy(title: String, words: String, at: String) = l.add(Hit(title, "隐私 权限 $words", c.name + " › 隐私权限", Route.Privacy(c.id), at))
     vm("屏幕刷新率", "120hz 90hz 60hz 高刷 帧率 流畅 屏幕", VmAt.HZ)
@@ -81,7 +81,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm("内存", "运存 ram gb", VmAt.MEM)
     vm("处理器", "cpu 核心 核数", VmAt.CPU)
     vm("图形", "gpu 直通 显卡 兼容图形 turnip 引擎与性能", VmAt.GPU)
-    vm(OPT_TITLE, "应用编译 启动慢 打开慢 卡 dex2oat dexopt 充电时自动优化 没编成", VmAt.APPS)
+    vm(OPT_TITLE, "优化应用 应用编译 启动慢 打开慢 卡 dex2oat dexopt 充电时自动优化 没编成", VmAt.APPS)
     page("Root", "kernelsu 面具 magisk 模块 su 超级用户", Route.Ksu(c.id))
     vm("上网", "网络 wifi 联网 断网", VmAt.NET)
     if (c.after().net) {

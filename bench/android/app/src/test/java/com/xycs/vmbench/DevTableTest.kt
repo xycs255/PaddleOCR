@@ -350,7 +350,7 @@ class DevTableTest {
     assertTrue("不是厂商系统，没有这一页", all.none { it.title == "App 自己改的地方" })
     assertEquals(listOf(Route.Adapt(c.id)), settingsIndex(c, true).find("停用名单").filter { it.title == "App 自己改的地方" }.map { it.route })
     c.net = false
-    assertTrue("没开上网，那几行也没有", settingsIndex(c).none { it.at.startsWith("net/link") || it.at == VmAt.SSID })
+    assertTrue("没开上网，那几行也没有", settingsIndex(c).none { it.at == VmAt.LINK || it.at == VmAt.SSID })
     c.net = true
     assertEquals(emptyList<Hit>(), all.find("洗衣机"))
     assertEquals(emptyList<Hit>(), all.find("  "))
@@ -407,21 +407,27 @@ class DevTableTest {
       AppState.jump(h.route, h.at)
       idle()
       lay()
-      val title = when (h.at) { RUN_AT -> "快速模式"; "look/look" -> "主题色"; "ask/sensors" -> "传感器"; else -> DEV.firstNotNullOfOrNull { s -> s.rows.firstOrNull { s.route == h.route && s.at(it) == h.at }?.let(s::name) } ?: h.title }
+      val title = when (h.at) { RUN_AT -> "快速模式"; "look/look" -> "主题色"; "ask/sensors" -> "传感器"; else -> DEV.firstNotNullOfOrNull { s -> s.rows.firstOrNull { s.route == h.route && s.at(it) == h.at }?.let(s::name) } ?: VM_NEW[h.title] ?: h.title }
       runCatching { waitSeen(title) }.onFailure { bad += "${h.where}「${h.title}」→ ${h.at}" }
     }
     assertEquals(bad.joinToString("\n"), 0, bad.size)
   }
 
+  /** 虚拟机设置那几页里的叫法和搜索结果的不一样的（搜索那边换成新名字以后删掉） */
+  private val VM_NEW = mapOf(
+    "屏幕刷新率" to "刷新率", "画面大小和清晰度" to "分辨率", "图形" to "显卡", "上网" to "联网", "Wi-Fi 名字和密码" to "名称", "打开 App 时自动开机" to "启动灵卓时自动开机", "开好后进入画面" to "开机后打开画面",
+    "换系统" to "系统", "名字" to "名称", "用电脑 adb 连" to "允许 adb 连接", "复制一台" to "复制虚拟机", "恢复出厂" to "恢复出厂设置", "删除这台" to "删除虚拟机",
+  )
+
   /** 这台的设置里的也一样，还真的闪了。Wi-Fi 那几行要等后台读完才有；用以太网时没有名字、计费这两行，闪「联网方式」 */
   @Test fun everyHitInVmSettingsFlashesItsRow() {
-    val names = mapOf("屏幕刷新率" to "刷新率", "换系统" to "系统", "Wi-Fi 名字和密码" to "Wi-Fi 名字")
+    val names = VM_NEW
     val bad = ArrayList<String>()
-    val wash = Pal(false).violetWash.toArgb()
+    val wash = palOf(false).accentWash.toArgb()
     fun washed(): Int {
       val b = Bitmap.createBitmap(a.resources.configuration.screenWidthDp * 2, a.resources.configuration.screenHeightDp * 2, Bitmap.Config.ARGB_8888)
       root.draw(Canvas(b))
-      return (0 until b.height step 6).count { b.getPixel(30, it) == wash } * 6
+      return (0 until b.height step 6).count { b.getPixel(52, it) == wash } * 6
     }
     for (eth in listOf(false, true)) {
       store.editWifi(c) { it.mode = if (eth) WifiSet.ETH else WifiSet.AUTO }

@@ -718,12 +718,12 @@ class MotionTest {
       while (AppState.jumpTo != null && System.nanoTime() - t0 < 1_500_000_000L) real(50)
       assertNull("闪了就该清掉", AppState.jumpTo)
       step(48)
-      // (30, 1300) 在闪的那一块里，(4, 1300) 在它外面。背景是光晕，两处本来就不一样，只和闪完以后比
+      // (52, 1300) 在闪的那一块里，(4, 1300) 在它外面。背景是光晕，两处本来就不一样，只和闪完以后比
       val lit = shot("flash-$scale")
       real(2500)
       step(800)
       shot("flash-done-$scale").let {
-        assertNotEquals("该有底色，闪完该淡没了", lit.getPixel(30, 1300), it.getPixel(30, 1300))
+        assertNotEquals("该有底色，闪完该淡没了", lit.getPixel(52, 1300), it.getPixel(52, 1300))
         assertEquals("外面不动", lit.getPixel(4, 1300), it.getPixel(4, 1300))
       }
       AppState.reset()
@@ -791,8 +791,8 @@ class MotionTest {
         ) {
           item("a") {
             Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-              DownloadCard("15", "Android 15 GSI", downloadLine("正在下载", 380L shl 20, 1100L shl 20), 0.34f, null, false, listOf(Act("取消", "取消") {}, Act("暂停", "暂停") {}))
-              DownloadCard("16", "Android 16 QPR2 GSI", downloadLine("停住了", 380L shl 20, 1100L shl 20), 0.34f, "没连上网，连上后点「继续」", true, listOf(Act("取消", "取消") {}, Act("继续", "继续") {}))
+              FetchCard("15", "Android 15", haveText(380L shl 20, 1100L shl 20), 0.34f, onPause = {}, onCancel = {})
+              FetchCard("16", "Android 16 QPR2", haveText(380L shl 20, 1100L shl 20), 0.34f, note = "网络连接中断", onGo = {}, onCancel = {})
               OptionGroup(listOf(Option("自动"), Option("60"), Option("90"), Option("120")), 2, {})
             }
           }

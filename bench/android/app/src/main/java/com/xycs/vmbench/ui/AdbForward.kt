@@ -14,38 +14,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 
-// 这台的「允许 adb 连接」（只开在手机本机的一个端口上，默认关）：开关、风险、怎么连。放在「上网」下面。
+// 虚拟机设置 → 高级 →「允许 adb 连接」（只开在本机的一个端口上，默认关）：开关、风险、怎么连。
 
 private const val ADDR = "127.0.0.1:${VmEngine.ADB_PORT}"
 
 @Composable
-fun AdbForwardRows(net: Boolean, on: Boolean, onChange: (Boolean) -> Unit) {
+fun AdbForwardRows(net: Boolean, on: Boolean, tag: String? = null, onChange: (Boolean) -> Unit) {
   val p = LocalPal.current
-  ToggleRow(
-    "允许 adb 连接（仅本机）",
-    if (!net) "要先打开「上网」" else "让手机上的 adb 连进虚拟机，下次开机生效",
-    on && net,
-    {
+  GlassGroup {
+    SwitchRow(stringResource(R.string.system_adb), on && net, {
       if (!it) onChange(false)
-      else AppState.confirm(
-        "允许 adb 连接？",
-        "原版系统的 adb 不用授权，还能拿到虚拟机的 root。打开后，手机上任何能联网的 App 都能连进这台虚拟机，看和改里面的东西。\n\n" +
-          "只开在手机自己的 $ADDR 上，同一个 Wi-Fi 的别的设备连不进来。用完建议关掉。", "打开", danger = true,
-      ) { onChange(true) }
-    },
-    enabled = net, divider = false,
-  )
-  if (on && net) Column(
-    Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    Txt("在手机的 Termux 里连（先 pkg install android-tools）：", Ty.Small, p.grey)
-    CopyLine("adb connect $ADDR")
-    Txt("从电脑连：手机插上 USB，先敲下面这条，再敲上面那条：", Ty.Small, p.grey)
-    CopyLine("adb forward tcp:${VmEngine.ADB_PORT} tcp:${VmEngine.ADB_PORT}")
-    Txt("手机上别的 App 也能连，用完关掉。导入的系统（GSI）里 adb 可能没开或要授权，不一定连得上。", Ty.Small, p.grey)
+      else AppState.confirm(Words.get(R.string.system_adb_ask), Words.get(R.string.system_adb_ask_sub, ADDR), Words.get(R.string.system_turn_on)) { onChange(true) }
+    }, sub = stringResource(if (net) R.string.system_adb_sub else R.string.system_adb_net), enabled = net, tag = tag)
+    if (on && net) Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Txt(stringResource(R.string.system_adb_here), Ty.Small, p.grey)
+      CopyLine("adb connect $ADDR")
+      Txt(stringResource(R.string.system_adb_pc), Ty.Small, p.grey)
+      CopyLine("adb forward tcp:${VmEngine.ADB_PORT} tcp:${VmEngine.ADB_PORT}")
+    }
   }
 }
 
@@ -54,12 +44,12 @@ fun AdbForwardRows(net: Boolean, on: Boolean, onChange: (Boolean) -> Unit) {
 private fun CopyLine(cmd: String) {
   val p = LocalPal.current
   Row(
-    Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.RGroup)).background(p.tonal)
+    Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.RInner)).background(p.track)
       .tap({ AppState.host.copy(cmd) }, true, Role.Button).heightIn(min = Dim.Touch).padding(horizontal = 14.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     CodeText(cmd, 13, p.ink, modifier = Modifier.weight(1f))
     Spacer(Modifier.width(8.dp))
-    AppIcon(Ic.Copy, "复制", p.grey, 18.dp)
+    AppIcon(Ic.Copy, stringResource(R.string.system_copy), p.grey, 18.dp)
   }
 }

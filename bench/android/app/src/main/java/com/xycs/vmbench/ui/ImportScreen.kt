@@ -4,28 +4,15 @@ import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -33,14 +20,13 @@ import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.rom.RomException
 import com.xycs.vmbench.rom.RomLook
 import com.xycs.vmbench.rom.RomReport
-import com.xycs.vmbench.rom.RomReport.Fate
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 
-// 导入系统：通用系统和厂商刷机包都从一个地方选，App 自己认。认文件 → 检查（只有厂商包，RomScan）→ 导入 → 用它新建。
+// 导入文件（样稿 GImport、GCheck）：通用系统和厂商刷机包都从一个地方选，App 自己认。认文件 → 检查（只有厂商包，RomScan）→ 导入 → 用它新建。
 // 能不能导入只看 RomSlot.why（RomReport.canImport），查完停下来由人点；通用系统认出来就直接导入。
-// 检查报告那几块（三栏、细节、提醒）在 RomCheckScreen.kt。
+// 检查结果那几块（三栏、全部检查项）在 RomCheckScreen.kt。
 
 // ---------------- 走到哪了 ----------------
 
@@ -281,9 +267,9 @@ internal object Importing {
   fun gsiWhy(): String? {
     val e = engine
     return when {
-      e.importingSys -> "正在导入系统，一次只能导一个，等它做完。"
-      e.gsi.active -> "正在下载「${e.gsi.name()}」，等它做完或者先暂停它。"
-      e.gpuBusy || GpuProbe.busy() -> "GPU 探路在跑，等它做完再导入。"
+      e.importingSys -> Words.get(R.string.system_busy_import)
+      e.gsi.active -> Words.get(R.string.system_busy_down, sysName(e.gsi.name()))
+      e.gpuBusy || GpuProbe.busy() -> Words.get(R.string.system_busy_gpu)
       else -> null
     }
   }
@@ -308,7 +294,7 @@ internal object Importing {
         pickFor(id)
         drop()
       }
-      if (!onPage()) AppState.host.toast(if (pick) "系统导入好了，已经选上" else "系统导入好了")
+      if (!onPage()) AppState.host.toast(Words.get(if (pick) R.string.system_done_picked else R.string.system_done_toast))
     }
     if (!engine.importingSys && engine.sysError == null) {  // 引擎没肯开始
       began = false
@@ -361,20 +347,18 @@ internal fun toImport() {
   if (!onPage()) AppState.go(Route.Import)
 }
 
-/** 「导入手机上的文件」；正在导入时是进度，点进去看 */
+/** 「导入本机文件」；正在导入时是进度，点进去看 */
 internal fun importLabel(): String {
   val e = engine
-  if (!Importing.busy() && !e.importingSys) return "导入手机上的文件"
+  if (!Importing.busy() && !e.importingSys) return Words.get(R.string.system_import_here)
   val r = e.rom
-  if (r.busy()) return if (r.phase == RomScan.Phase.CHECK) "正在检查刷机包 ${r.percent}%" else "正在检查刷机包…"
-  if (!e.importingSys) return "正在认文件…"
-  return "正在导入系统" + (importPct()?.let { " $it%" } ?: "…")
+  if (r.busy()) return Words.get(R.string.system_st_scan) + if (r.phase == RomScan.Phase.CHECK) " ${r.percent}%" else ""
+  if (!e.importingSys) return Words.get(R.string.system_st_look)
+  return Words.get(R.string.system_st_import) + (importPct()?.let { " $it%" } ?: "")
 }
 
 /** 导入走了百分之几；不知道是 null */
 internal fun importPct(): Int? = engine.let { if (it.sysAll > 0) (it.sysDone * 100 / it.sysAll).toInt().coerceIn(0, 100) else null }
-
-internal const val IMPORT_ABOUT = "通用系统（GSI）和厂商刷机包都从这里选，App 自己认。厂商包只收 OTA 完整包，能不能导入查完会说。只读文件，不改它。"
 
 // ---------------- 页面 ----------------
 
@@ -394,58 +378,68 @@ fun ImportScreen() {
     if (step == ImportStep.READY || step == ImportStep.DONE || step == ImportStep.BAD || step == ImportStep.COPY) state.scrollToItem(0)
   }
   val rom = Importing.rom
-  AppPage(header = { BackHeader("导入系统", badge = "Beta") }, listState = state, bottomBar = { LiveTick { ImportBar() } }) {
-    if (step == ImportStep.NONE) {
-      item("none") { LiveTick { NonePart() } }
-      item("last") { LastResult() }
-      item("notice") { Column { SectionLabel("导入厂商的刷机包之前"); Notices(top = 4.dp) } }
-      item("means") { Meanings() }
-      return@AppPage
+  val result = step == ImportStep.READY || step == ImportStep.DONE || step == ImportStep.BAD
+  val lastText = if (step == ImportStep.NONE) rememberLastResult() else null
+  SubPage(stringResource(if (result) R.string.system_result else R.string.system_import), listState = state, head = !result) {
+    when (step) {
+      ImportStep.NONE -> {
+        item("none") { LiveTick { NonePart() } }
+        if (lastText != null) item("last") { LastResult(lastText) }
+        item("flash") { FlashWarn() }
+      }
+      ImportStep.READY -> {
+        item("head") { ReadyHead(rep!!) }
+        item("counts") { Counts(rep!!) }
+        fates(rep!!, Importing.open)
+        item("all") { AllRow(rep) }
+        if (Importing.open[SHOW] == true) reportItems(rep, Importing.open)
+        item("flash") { FlashWarn() }
+        item("do") { LiveTick { ReadyBar() } }
+      }
+      ImportStep.DONE -> item("done") { LiveTick { DoneCard() } }
+      ImportStep.BAD -> {
+        item("head") { LiveTick { BadHead() } }
+        if (rep != null) {
+          item("counts") { Counts(rep) }
+          fates(rep, Importing.open)
+          item("all") { AllRow(rep) }
+          if (Importing.open[SHOW] == true) reportItems(rep, Importing.open)
+        }
+        if (rom) item("flash") { FlashWarn() }
+        item("do") { LiveTick { BadButtons() } }
+      }
+      else -> {
+        item("file") { FileCard() }
+        item("steps") { LiveTick { StepsCard(step) } }
+        if (rom) item("flash") { FlashWarn() }
+        item("do") { LiveTick { RunBar(step) } }
+      }
     }
-    item("file") { FileLine() }
-    if (step == ImportStep.BAD) {
-      item("bad") { LiveTick { BadCard() } }
-      item("bad-do") { BadButtons() }
-    } else {
-      item("know") { LiveTick { KnowCard(step) } }
-      if (step == ImportStep.COPY) item("copy") { LiveTick { CopyCard() } }
-      // 要人点的时候，提醒排在按钮和步骤前面，不用往下翻
-      if (step == ImportStep.READY) item("notice") { Notices() }
-      item("steps") { LiveTick { Steps(step) } }
-      if (step == ImportStep.DONE) item("done") { LiveTick { DoneCard() } }
-    }
-    if (rep != null) {
-      item("checked") { CheckedRow(rep, step) }
-      if (Importing.open[SHOW] == true && Importing.open[MORE] == true) reportItems(rep, Importing.open)
-    } else if (step == ImportStep.BAD) item("checked") { LookedRow() }
-    if (rom && step != ImportStep.READY) item("notice") { Notices() }
   }
 }
 
-/** open 里的键：「查了什么」、它里面的「看细节」 */
+/** open 里的键：「全部检查项」 */
 internal const val SHOW = "show"
-internal const val MORE = "more"
 
-/** 还没选：说清楚能选什么，按钮就在下面 */
+@Composable
+private fun FlashWarn() = WarnCard(stringResource(R.string.system_no_flash), stringResource(R.string.system_no_flash_sub))
+
+/** 切到后台会停：开着就不写 */
+@Composable
+private fun rememberStays(): Boolean = rememberOff(true, Unit) { store.prefs().getBoolean("fgService", true) }
+
+/** 还没选 */
 @Composable
 private fun NonePart() {
-  val p = LocalPal.current
-  Column {
-    if (Importing.wasCancelled()) Callout(
-      "已取消，没做完的部分删掉了。你的文件没有动过。", Tone.Neutral, Ic.Info, CalloutStyle.Box,
-      modifier = Modifier.padding(top = 4.dp, bottom = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-    )
-    AppCard(Modifier.padding(top = 4.dp)) {
-      Txt("选一个文件", Ty.Section, modifier = Modifier.semantics { heading() })
-      Txt(IMPORT_ABOUT, Ty.Body, p.grey, Modifier.padding(top = 4.dp))
-      Txt("通用系统选 system.img，压缩包（.zip / .7z / .tar / .gz / .xz / .lz4 / .bz2）也行。文件要你自己准备。", Ty.Body, p.grey, Modifier.padding(top = 8.dp))
-      PillButton("选一个文件", { importFile(Importing.to) }, Modifier.fillMaxWidth().padding(top = 14.dp), icon = Ic.Document)
-      val e = engine
-      val stay = rememberOff(true, Unit) { store.prefs().getBoolean("fgService", true) }
-      val note = (if (e.running() || e.busy) "虚拟机开着也能选、能查，两边都会慢一点。" else "") + if (stay) "" else "「留在后台」关着，做的时候别切到别的 App，不然可能会停。"
-      if (note.isNotEmpty()) Txt(note, Ty.Small, p.grey, Modifier.padding(top = 10.dp))
-    }
-    LinkButton("手机上没有文件，去下载一个", ::goDownload, arrow = true, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), pad = 0.dp)
+  val e = engine
+  val stay = rememberStays()
+  GlassCard(gap = 14.dp) {
+    CardHead(stringResource(R.string.system_import_kinds), stringResource(R.string.system_pick_sub), Tile(Ic.Document, TileColor.Purple))
+    if (Importing.wasCancelled()) Txt(stringResource(R.string.system_cancelled_sub), Ty.Value, LocalPal.current.grey, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    MainButton(stringResource(R.string.system_pick), { importFile(Importing.to) }, Modifier.fillMaxWidth())
+    GlassRow(stringResource(R.string.system_get), sub = stringResource(R.string.system_get_sub), onClick = ::goDownload)
+    val note = if (!stay) stringResource(R.string.system_no_stay) else if (e.running() || e.busy) stringResource(R.string.system_slow) else null
+    if (note != null) Txt(note, Ty.Sub, LocalPal.current.grey)
   }
 }
 
@@ -453,120 +447,166 @@ private fun NonePart() {
 private fun goDownload() = AppState.goBackTo(Route.DownloadSystem)
 
 @Composable
-private fun FileLine() {
-  val n = Importing.name.ifEmpty { engine.rom.name }
-  val t = n + if (Importing.size > 0) " · " + VmStore.sizeText(Importing.size) else ""
-  Txt(t.ifEmpty { "正在打开文件" }, Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(bottom = 12.dp))
+private fun FileCard() {
+  val n = Importing.name.ifEmpty { engine.rom.name }.ifEmpty { stringResource(R.string.system_opening) }
+  GlassCard { CardHead(n, if (Importing.size > 0) VmStore.sizeText(Importing.size) else null, Tile(Ic.Document, TileColor.Purple)) }
 }
 
-// ---------------- 认出来是什么、走到第几步 ----------------
+// ---------------- 走到第几步 ----------------
+
+/** 「ColorOS 16 · PLR110 · Android 16」 */
+internal fun whoText(r: RomReport): String = listOf(r.system, r.model, androidName(r.android)).filter { it.isNotEmpty() }.joinToString(" · ")
 
 @Composable
-private fun KnowCard(step: ImportStep) {
-  val r = Importing.report
-  val rom = Importing.rom
-  if (step == ImportStep.LOOK) {
-    Know(Ic.Document, "正在认是哪种文件", "只看开头和目录，不改它。文件在网盘里的话，手机可能要先把它下载完。")
-    return
-  }
-  val who = if (r == null) "" else listOf(r.system, r.model, r.android).filter { it.isNotEmpty() }.joinToString(" · ")
-  if (step == ImportStep.READY) Know(Ic.Phone, r!!.verdict(), r.because(), who)
-  else if (rom) Know(
-    Ic.Phone, "认出来了：厂商刷机包",
-    if (r != null) who + "，解开后占 " + VmStore.sizeText(r.slot().bytes()) else if (step == ImportStep.COPY) "它不能直接查" else "先查一遍，查完由你决定导不导",
-  )
-  else Know(Ic.Layers, "认出来了：通用系统（GSI）", (if (step == ImportStep.WAIT) "" else "直接导入。") + "只换系统本身，底层文件和内核用原版的，所以不是每个都开得了机。装好的系统都留着。")
-}
-
-@Composable
-private fun Know(icon: ImageVector, title: String, text: String, more: String = "") {
-  val p = LocalPal.current
-  AppCard {
-    Row {
-      AppIcon(icon, null, p.ink, Dim.IconRow, Modifier.height(lineHeight(Ty.Note)))
-      Spacer(Modifier.width(12.dp))
-      Column(Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }) {
-        Txt(title, Ty.Note)
-        Txt(text, Ty.Body, p.grey)
-        if (more.isNotEmpty()) Txt(more, Ty.Small, p.grey, Modifier.padding(top = 4.dp))
-      }
-    }
-  }
-}
-
-@Composable
-private fun Steps(step: ImportStep) {
+private fun StepsCard(step: ImportStep) {
   val p = LocalPal.current
   val e = engine
   val s = e.rom
   val rom = Importing.rom
-  val copying = s.phase == RomScan.Phase.COPY
+  val copying = step == ImportStep.CHECK && s.phase == RomScan.Phase.COPY
   val pct = when (step) {
     ImportStep.CHECK -> if (s.phase == RomScan.Phase.CHECK) s.percent else if (copying && s.all > 0) (s.done * 100 / s.all).toInt().coerceIn(0, 100) else null
     ImportStep.IMPORT -> importPct()
     else -> null
   }
   val halt = s.stopping || e.romImport.stopping
-  val at = when (step) {
-    ImportStep.LOOK -> 0
-    ImportStep.CHECK, ImportStep.COPY -> 1
-    ImportStep.WAIT -> 1
-    ImportStep.DONE -> 9
-    else -> if (rom) 2 else 1
-  }
-  val names = if (rom) listOf("认文件", "检查缺不缺东西", "导入") else if (step == ImportStep.LOOK) listOf("认文件") else listOf("认文件", "导入")
-  Column {
-    Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp)) {
-      names.forEachIndexed { i, n ->
-        StepItem(
-          if (i < at) StepState.Done else if (i == at) StepState.Current else StepState.Pending, i + 1, n,
-          trailing = if (i != at) null else when (step) {
-            ImportStep.READY -> "等你点"
-            ImportStep.WAIT, ImportStep.COPY -> "等一下"
-            else -> if (halt) "正在停下…" else if (pct != null) "$pct%" else null
-          },
-          detail = if (i != at || halt) null else when (step) {
-            ImportStep.CHECK -> if (copying) "先复制到手机里" else if (s.phase == RomScan.Phase.OPEN) "正在打开文件" else "正在" + s.what.ifEmpty { "认格式" }
-            ImportStep.IMPORT -> if (e.importingSys) e.sysWhat else "正在收尾"
-            else -> null
-          },
-          last = i == names.lastIndex,
-        )
+  val run = step == ImportStep.LOOK || step == ImportStep.CHECK || step == ImportStep.IMPORT
+  val say = stringResource(
+    when {
+      halt -> R.string.system_stopping
+      step == ImportStep.LOOK -> R.string.system_st_look
+      copying -> R.string.system_st_copy
+      step == ImportStep.CHECK -> R.string.system_st_scan
+      else -> R.string.system_st_import
+    },
+  )
+  GlassCard {
+    if (run) Box(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 26.dp), contentAlignment = Alignment.Center) {
+      Ring(if (halt) null else pct?.let { it / 100f }, desc = say) {
+        Column(Modifier.padding(horizontal = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+          if (pct != null && !halt) SmallScale { MonoUnit(pct.toString(), "%", 40, 20) }
+          SmallScale { Txt(say, Ty.Value, p.grey, align = TextAlign.Center) }
+        }
       }
     }
-    if (step != ImportStep.LOOK && step != ImportStep.CHECK && step != ImportStep.IMPORT) return@Column
-    ProgressBar(if (pct == null || halt) null else pct / 100f, desc = if (step == ImportStep.CHECK) "检查进度" else "导入进度", modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp))
-    if (step == ImportStep.LOOK) return@Column
-    val on = e.running() || e.busy
-    val stay = store.prefs().getBoolean("fgService", true)
-    Txt(
-      when {
-        s.phase == RomScan.Phase.OPEN && step == ImportStep.CHECK -> "文件在网盘里的话，手机可能要先把它下载完。"
-        copying -> haveText(s.done, s.all).replace("已下", "已复制") + "。查完就删。"
-        step == ImportStep.CHECK -> "要几分钟，可以去别的页面。" + if (on) "虚拟机照常能用，会慢一点；手机内存快不够时会自己停下。" else ""
-        else -> "可以去别的页面，会接着做。原文件不会被改动。" + (if (rom) "解开以后还会和包里写的校验核对一遍。" else "") + "导入时开不了机。"
-      } + if (stay) "" else "「留在后台」关着，别切到别的 App，不然可能会停。",
-      Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp),
+    val r = Importing.report
+    val kind = if (step == ImportStep.LOOK) null else stringResource(if (rom) R.string.system_kind_rom else R.string.system_kind_gsi)
+    StepLine(1, stringResource(R.string.system_step_look), kind, step != ImportStep.LOOK, step == ImportStep.LOOK, if (r != null) whoText(r).ifEmpty { null } else null)
+    if (rom) StepLine(
+      2, stringResource(R.string.system_step_check),
+      if (step == ImportStep.IMPORT) null else if (step == ImportStep.CHECK && s.phase == RomScan.Phase.CHECK) checkStep(s.what) else if (copying) haveText(s.done, s.all) else null,
+      step == ImportStep.IMPORT, step == ImportStep.CHECK,
+    )
+    if (step != ImportStep.LOOK) StepLine(
+      if (rom) 3 else 2, stringResource(R.string.system_step_import), if (rom && step != ImportStep.IMPORT) stringResource(R.string.system_step_ask) else null, false, step == ImportStep.IMPORT, last = true,
     )
   }
 }
 
-/** 网盘里的：先存一份临时的才能查 */
+/** 一步：圆点、下面连着的线、名字、右边的字、说明 */
 @Composable
-private fun CopyCard() {
+private fun StepLine(n: Int, title: String, right: String?, done: Boolean, now: Boolean, sub: String? = null, last: Boolean = false) {
   val p = LocalPal.current
-  val s = engine.rom
-  val why = rememberOff<String?>(null, AppState.tick) { s.cannotStart() }
-  AppCard(Modifier.padding(top = 12.dp)) {
-    Txt("先复制到手机里再查", Ty.Section)
-    s.error?.let { Txt(it.trimEnd('。') + "。", Ty.Body, p.grey, Modifier.padding(top = 4.dp)) }
-    Txt(
-      "App 会先存一份临时的，要的空间和这个文件一样大，查完就删。文件在网盘里的话会用流量。这样只能查，要导入还得先把它下载到手机里。",
-      Ty.Body, p.grey, Modifier.padding(top = 4.dp),
+  Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+      StepDot(done, now, n)
+      if (!last) Box(Modifier.padding(vertical = 4.dp).width(2.dp).weight(1f).background(if (done) p.accent else p.track))
+    }
+    Column(Modifier.weight(1f).padding(bottom = if (last) 0.dp else 16.dp)) {
+      Row(Modifier.fillMaxWidth().heightIn(min = 28.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Txt(title, Ty.Row, if (done || now) p.ink else p.grey, Modifier.weight(1f, fill = false))
+        if (right != null) Txt(right, Ty.Value, if (now) p.accentText else p.grey, Modifier.weight(1f, fill = false).padding(start = 8.dp), align = TextAlign.End)
+      }
+      if (sub != null) Txt(sub, Ty.Sub, p.grey)
+    }
+  }
+}
+
+/** 正在做的时候下面的按钮和要说的一句 */
+@Composable
+private fun RunBar(step: ImportStep) {
+  val e = engine
+  val w = Modifier.fillMaxWidth()
+  val stay = rememberStays()
+  val stopping = stringResource(R.string.system_stopping)
+  val cancel = stringResource(R.string.base_cancel)
+  Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    when (step) {
+      ImportStep.LOOK -> GlassButton(cancel, { Importing.cancelLook() }, w)
+      ImportStep.WAIT -> {
+        val rom = Importing.rom
+        val why = if (rom) rememberOff<String?>(null, AppState.tick) { e.rom.cannotStart()?.let { sayWhy(it) } } else Importing.gsiWhy()
+        if (why != null) WarnCard(stringResource(if (rom) R.string.system_cannot_check else R.string.system_cannot_import), why)
+        MainButton(stringResource(if (rom) R.string.system_start_check else R.string.system_start_import), { Importing.go() }, w, enabled = why == null)
+        GlassButton(stringResource(R.string.system_not_now), { AppState.back() }, w)
+        return@Column
+      }
+      ImportStep.COPY -> {
+        val s = e.rom
+        val why = rememberOff<String?>(null, AppState.tick) { s.cannotStart()?.let { sayWhy(it) } }
+        WarnCard(stringResource(R.string.system_copy_first), stringResource(R.string.system_copy_first_sub))
+        MainButton(stringResource(R.string.system_change_file), { importFile(Importing.to) }, w)
+        GlassButton(stringResource(R.string.system_copy_check), { s.copyFirst()?.let { AppState.host.toast(sayWhy(it)) } }, w, enabled = why == null)
+        NoteText(why ?: stringResource(R.string.system_copy_note), center = true)
+        s.errorText?.let { t -> TextButton(stringResource(R.string.system_copy_why), { AppState.host.copy(t) }, Modifier.align(Alignment.CenterHorizontally)) }
+        return@Column
+      }
+      ImportStep.CHECK -> GlassButton(cancel, { e.rom.cancel() }, w, busy = if (e.rom.stopping) stopping else null)
+      else -> GlassButton(cancel, ::cancelImport, w, enabled = e.importingSys, busy = if (e.romImport.stopping) stopping else null)
+    }
+    NoteText(
+      stringResource(
+        if (!stay) R.string.system_no_stay else if (step == ImportStep.IMPORT) R.string.system_bg_no_boot
+        else if (e.running() || e.busy) R.string.system_slow else R.string.system_bg,
+      ), center = true,
     )
-    PillButton("复制并检查", { s.copyFirst()?.let { AppState.alert("现在不能查", it) } }, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary, enabled = why == null)
-    if (why != null) Txt("$why。", Ty.Small, p.grey, Modifier.padding(top = 10.dp))
-    s.errorText?.let { t -> LinkButton("复制原因", { AppState.host.copy(t) }, icon = Ic.Copy, modifier = Modifier.padding(top = 4.dp), pad = 0.dp) }
+  }
+}
+
+private fun cancelImport() {
+  AppState.dialog = DialogSpec(Words.get(R.string.system_stop_ask), Words.get(R.string.system_stop_sub), Words.get(R.string.system_stop_yes), danger = true, cancel = Words.get(R.string.system_stop_no), onConfirm = {
+    if (engine.romImport.active) engine.romImport.cancel() else if (engine.importingSys && !engine.gsi.active) engine.cancelImport()
+  })
+}
+
+// ---------------- 查完了，能导入 ----------------
+
+@Composable
+private fun ReadyHead(r: RomReport) {
+  val t = r.because()
+  // 开到过桌面的才说开到过
+  val known = stringResource(
+    when {
+      "这个机型的 " in t -> R.string.system_known_yes
+      "这个机型只有" in t -> R.string.system_known_other
+      else -> R.string.system_known_no
+    },
+  )
+  Hero(stringResource(R.string.system_can_import), listOf(whoText(r), known).filter { it.isNotEmpty() }.joinToString("\n"), { BigDot(Ic.Check, true) })
+}
+
+/** 查完等人点：开着虚拟机时先关机；别的原因写在按钮下面 */
+@Composable
+private fun ReadyBar() {
+  val w = Modifier.fillMaxWidth()
+  val e = engine
+  val r = e.rom.report ?: return
+  val m = e.romImport
+  val on = e.active()
+  val err = if (m.doneFor === r) m.error else null
+  val why = rememberOff<String?>(null, AppState.tick) { m.cannotStart(r)?.let { sayWhy(it) } }
+  Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    if (err != null) NoteText(sayWhy(err), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, center = true)
+    if (on != null && !e.rom.copied) {
+      MainButton(stringResource(R.string.system_shut, on.name), { stopVm(on) }, w, busy = if (e.shuttingDown) stringResource(R.string.phone_stopping) else null)
+      NoteText(stringResource(R.string.system_off_first), center = true)
+    } else {
+      MainButton(
+        if (err != null) stringResource(R.string.system_retry) else stringResource(R.string.system_import_size, VmStore.sizeText(r.slot().bytes())), { m.start(r)?.let { AppState.host.toast(sayWhy(it)) } }, w, enabled = why == null,
+      )
+      if (why != null) NoteText(why, center = true)
+    }
+    GlassButton(stringResource(R.string.system_change_file), { importFile(Importing.to) }, w)
   }
 }
 
@@ -574,24 +614,23 @@ private fun CopyCard() {
 
 @Composable
 private fun DoneCard() {
-  val p = LocalPal.current
   val id = Importing.madeId() ?: return
   val f = rememberOff<Triple<String, String, Boolean>?>(null, id) {
     store.gsis().firstOrNull { it.id() == id }?.let { Triple(it.title(), VmStore.sizeText(VmStore.usedBytes(it.dir)), !store.image.ready() && store.needsStock(VmConfig.gsi(id))) }
   }
-  AppCard(Modifier.padding(top = 20.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt("导入好了", Ty.Section, modifier = Modifier.weight(1f))
-      AppIcon(Ic.Check, null, p.green, Dim.IconRow)
-    }
-    Column(Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      if (f != null) Txt("「${f.first}」已经装好，占 ${f.second}。" + if (f.third) "开机还要 Android 14 原版的底层文件，新建时会一起下载。" else "", Ty.Body, p.grey)
-      if (Importing.rom) Txt(
-        "用它单独建一台来试，默认不上网、不装 Root，内存最好给 4.5 GB 以上，内存 8 GB 的手机给不了这么多，会比较卡。第一次开机前会问你一次，要不要让 App 自己开机试几次，大约 15 分钟。" +
-          "不让它试的话，等 10 分钟还到不了桌面就关机，把日志发给开发者。",
-        Ty.Body, p.grey,
-      )
-    }
+  val w = Modifier.fillMaxWidth()
+  val to = back()
+  Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Hero(stringResource(R.string.system_done), if (f == null) null else stringResource(R.string.base_dot, sysName(f.first), f.second), { BigDot(Ic.Check, true) }) }
+    if (f?.third == true) NoteText(stringResource(R.string.system_needs_stock, VmStore.sizeText(AndroidImage.ZIP_SIZE)), center = true)
+    MainButton(
+      stringResource(when (to) { Back.NEW -> R.string.system_use_new; Back.SWITCH -> R.string.system_use_switch; Back.BACKUP -> R.string.system_use_backup; Back.NONE -> R.string.system_new }), { useIt(id) }, w,
+    )
+    if (to != Back.BACKUP) GlassButton(stringResource(R.string.system_later), {
+      Importing.drop()
+      AppState.back()
+    }, w)
+    if (Importing.rom) NoteText(stringResource(R.string.system_rom_note), center = true)
   }
 }
 
@@ -624,157 +663,34 @@ private fun useIt(id: String) {
 
 // ---------------- 不能导入 ----------------
 
+/** 原因的原话（中文）：复制给我们看的用它，页面上写 [sayWhy] */
+private fun badWhy(): String = Importing.bad ?: if (!Importing.rom) engine.sysError.orEmpty() else Importing.report.let { if (it != null) it.slot()?.why ?: it.because() else engine.rom.error.orEmpty() }
+
 @Composable
-private fun BadCard() {
-  val p = LocalPal.current
-  val e = engine
+private fun BadHead() {
   val r = Importing.report
-  val s = e.rom
+  val s = engine.rom
   val rom = Importing.rom
   // 自己这边出的错不能说成「包不行」
   val ours = if (Importing.bad != null) false else if (!rom) true else r == null && (s.errorText == null || s.errorText!!.contains("打开或者复制文件时出错"))
-  val why = Importing.bad ?: if (!rom) e.sysError.orEmpty() else r?.because() ?: s.error.orEmpty()
-  AppCard(borderColor = p.red) {
-    Column(Modifier.semantics { liveRegion = LiveRegionMode.Assertive }) {
-      AppIcon(Ic.Warn, null, p.red, 32.dp)
-      Txt(if (!ours) (if (rom) "这个包不能导入" else "这个文件不能导入") else if (rom) "没查成" else "没导入成功", Ty.HomeName, p.red, Modifier.padding(top = 8.dp).semantics { heading() })
-      Txt(why.trimEnd('。') + "。", Ty.Section, modifier = Modifier.padding(top = 8.dp))
-      if (r != null && !r.format.startsWith("OTA")) Txt("同一个版本通常另有一份 OTA 完整包，文件名里常写着 ota 或 full，换那一份再试。", Ty.Body, p.grey, Modifier.padding(top = 8.dp))
-      Txt("你的文件没有动过。", Ty.Body, p.grey, Modifier.padding(top = 8.dp))
-    }
-    val copy = if (r != null) s.copyRefusal(r) else if (rom) s.errorText else "==没导入成==\n${if (Importing.kind == RomLook.Kind.NOTHING) "zip 里没有要的文件" else why}\nApp 版本 ${e.version()}\n"
-    if (copy != null) PillButton("复制原因", { AppState.host.copy(copy) }, Modifier.padding(top = 16.dp), PillKind.Outline, Ic.Copy)
-    if (r != null) Txt("复制下来的有这个原因和包里的整张挂载表，只有路径和选项，没有你的信息。", Ty.Small, p.grey, Modifier.padding(top = 10.dp))
+  val name = Importing.name.ifEmpty { s.name }
+  val lines = listOfNotNull(sayWhy(badWhy()), if (r != null && !r.format.startsWith("OTA")) stringResource(R.string.system_try_ota) else null, name.ifEmpty { null })
+  Box(Modifier.semantics { liveRegion = LiveRegionMode.Assertive }) {
+    Hero(stringResource(if (!ours) R.string.system_bad else if (rom) R.string.system_bad_check else R.string.system_bad_import), lines.joinToString("\n"), { BigDot(Ic.Close, false) })
   }
 }
 
 @Composable
-private fun BadButtons() = Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-  PillButton("换一个文件", { importFile(Importing.to) }, Modifier.fillMaxWidth())
-  PillButton("去下载系统", ::goDownload, Modifier.fillMaxWidth(), PillKind.Secondary)
-}
-
-// ---------------- 查了什么 ----------------
-
-/** 没有报告的：只说认出来是什么、做过什么 */
-@Composable
-private fun LookedRow() {
-  val on = Importing.open[SHOW] == true
-  Column(Modifier.padding(top = 8.dp)) {
-    ListGroup {
-      ListRow(
-        "查了什么", "认出来是：" + if (Importing.rom) "厂商刷机包" else if (Importing.kind == RomLook.Kind.SYSTEM) "通用系统或者压缩包" else "认不出来的文件", divider = false,
-        onClick = { Importing.open[SHOW] = !on }, trailing = { Fold(on) },
-      )
-    }
-    Reveal(on) { Txt("只读了这个文件，没有改它，也没有联网。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(bottom = 8.dp)) }
-  }
-}
-
-@Composable
-private fun Fold(on: Boolean) = AppIcon(if (on) Ic.Up else Ic.Down, if (on) "收起" else "展开", LocalPal.current.grey, 20.dp)
-
-@Composable
-private fun CheckedRow(r: RomReport, step: ImportStep) {
-  val open = Importing.open
-  val on = open[SHOW] == true
-  val no = r.of(Fate.NO).size
-  val sub = listOf(r.of(Fate.SELF).size to "App 会自己处理", r.of(Fate.BOOT).size to "开机才知道", no to "处理不了").filter { it.first > 0 }.joinToString("，") { "${it.first} 处" + (if (it.second[0] < '\u0080') " " else "") + it.second }
-  Column(Modifier.padding(top = 12.dp)) {
-    ListGroup {
-      ListRow(
-        if (step == ImportStep.BAD) "查了什么" else if (no == 0) "查完了，没有补不了的" else "查完了，有 $no 处补不了", sub.ifEmpty { "没有要说的" }, divider = false,
-        onClick = { open[SHOW] = !on }, trailing = { Fold(on) },
-      )
-    }
-    Reveal(on) {
-      Column {
-        for (f in listOf(Fate.NO, Fate.SELF, Fate.BOOT)) if (r.of(f).isNotEmpty()) FateRows(f, r.of(f), open)
-        val all = open[MORE] == true
-        PillButton(if (all) "收起细节" else "看细节", { open[MORE] = !all }, Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(top = 16.dp, bottom = 12.dp), PillKind.Secondary)
-      }
-    }
-    PillButton("复制检查报告", { AppState.host.copy(engine.rom.copyText(r)) }, Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), PillKind.Outline, Ic.Copy)
-  }
-}
-
-// ---------------- 底下的按钮 ----------------
-
-@Composable
-private fun ImportBar() {
-  val step = Importing.step()
-  if (step == ImportStep.NONE || step == ImportStep.BAD) return
-  val p = LocalPal.current
-  val e = engine
+private fun BadButtons() {
   val w = Modifier.fillMaxWidth()
-  Column(w.padding(horizontal = Dim.Edge).padding(top = 10.dp, bottom = Dim.Bottom), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    when (step) {
-      ImportStep.LOOK -> PillButton("取消", { Importing.cancelLook() }, w, PillKind.Quit, height = Dim.ButtonBig)
-      ImportStep.WAIT -> {
-        val rom = Importing.rom
-        val why = if (rom) rememberOff<String?>(null, AppState.tick) { e.rom.cannotStart()?.let { it.trimEnd('。') + "。" } } else Importing.gsiWhy()
-        if (why != null) Txt(why, Ty.Body)
-        PillButton(if (rom) "开始检查" else "开始导入", { Importing.go() }, w, enabled = why == null)
-        PillButton("先不导入", { AppState.back() }, w, PillKind.Secondary)
-      }
-      ImportStep.COPY -> PillButton("换一个文件", { importFile(Importing.to) }, w)
-      ImportStep.CHECK -> PillButton("取消", { e.rom.cancel() }, w, PillKind.Quit, height = Dim.ButtonBig, busy = if (e.rom.stopping) "正在停下…" else null)
-      ImportStep.READY -> ReadyBar(w)
-      ImportStep.IMPORT -> PillButton("取消", ::cancelImport, w, PillKind.Quit, height = Dim.ButtonBig, enabled = e.importingSys, busy = if (e.romImport.stopping) "正在停下…" else null)
-      ImportStep.DONE -> {
-        val id = Importing.madeId() ?: return@Column
-        val to = back()
-        PillButton(when (to) { Back.NEW -> "用它，回去接着建"; Back.SWITCH -> "换成这个系统"; Back.BACKUP -> "回去选备份"; Back.NONE -> "用它新建虚拟手机" }, { useIt(id) }, w)
-        if (to != Back.BACKUP) PillButton(if (to == Back.SWITCH) "先不换" else "先不建", {
-          Importing.drop()
-          AppState.back()
-        }, w, PillKind.Secondary)
-      }
-      else -> {}
-    }
-    if (step == ImportStep.COPY) Txt("换成手机里存着的，查完就能直接导入。", Ty.Small, p.grey, w, align = TextAlign.Center)
-  }
-}
-
-private fun cancelImport() {
-  AppState.dialog = DialogSpec("不导了？", "已经解出来的部分会删掉，你的文件和别的系统都不动。", "取消导入", danger = true, cancel = "继续导入", onConfirm = {
-    if (engine.romImport.active) engine.romImport.cancel() else if (engine.importingSys && !engine.gsi.active) engine.cancelImport()
-  })
-}
-
-/** 查完等人点：开着虚拟机时先关机；别的原因写在按钮上面 */
-@Composable
-private fun ReadyBar(w: Modifier) {
-  val p = LocalPal.current
-  val e = engine
-  val r = e.rom.report ?: return
-  val m = e.romImport
-  val on = e.active()
-  val err = if (m.doneFor === r) m.error else null
-  val why = rememberOff<String?>(null, AppState.tick) { m.cannotStart(r) }
-  if (err != null) {
-    val halted = err == GuestShell.Cancelled().message
-    Txt(
-      if (halted) "已取消，解到一半的删掉了，你的文件没有动过。" else "没导入成：" + err.trimEnd('。') + "。你的文件没有动过。",
-      Ty.Body, if (halted) p.grey else p.red, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-    )
-  }
-  if (on != null && !e.rom.copied) {
-    Txt("导入要占满手机几分钟，先把${sayName(on.name)}关掉。", Ty.Body)
-    PillButton("关掉${sayName(on.name)}", { stopVm(on) }, w, busy = if (e.shuttingDown) "正在关机…" else null)
-  } else {
-    if (why != null) Txt(why.trimEnd('。') + "。", Ty.Body)
-    PillButton(if (err != null) "再试一次" else "导入，占 " + VmStore.sizeText(r.slot().bytes()), { m.start(r)?.let { AppState.alert("现在不能导入", it) } }, w, enabled = why == null)
-  }
-  // 选错了包：当场就能换。复制过来查的本来就不能导入，不用「先不导入」
-  val other = @Composable { m: Modifier -> PillButton("换一个文件", { importFile(Importing.to) }, m, PillKind.Secondary) }
-  val later = @Composable { m: Modifier -> PillButton("先不导入", { AppState.back() }, m, PillKind.Secondary) }
-  if (e.rom.copied) other(w)
-  else if (bigText()) {
-    other(w)
-    later(w)
-  } else Row(w, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    other(Modifier.weight(1f))
-    later(Modifier.weight(1f))
+  val s = engine.rom
+  val r = Importing.report
+  Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    MainButton(stringResource(R.string.system_change_file), { importFile(Importing.to) }, w)
+    GlassButton(stringResource(R.string.system_get), ::goDownload, w)
+    val copy = if (r != null) s.copyRefusal(r) else if (Importing.rom) s.errorText
+    else "==没导入成==\n${if (Importing.kind == RomLook.Kind.NOTHING) "zip 里没有要的文件" else badWhy()}\nApp 版本 ${engine.version()}\n"
+    if (copy != null) GlassButton(stringResource(R.string.system_copy_why), { AppState.host.copy(copy) }, w)
+    if (r != null) NoteText(stringResource(R.string.system_copy_why_note), center = true)
   }
 }

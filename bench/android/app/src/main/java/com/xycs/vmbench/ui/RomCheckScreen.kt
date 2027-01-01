@@ -1,229 +1,139 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.SnapshotStateMap
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.rom.RomReport
 import com.xycs.vmbench.rom.RomReport.Fate
-import com.xycs.vmbench.rom.RomReport.Result
 import com.xycs.vmbench.rom.RomReport.State
 
-// 刷机包的检查报告：导入页（ImportScreen.kt）里用的几块。先分三栏：App 会自己处理、开机才知道、处理不了；整份报告收在「看细节」里。
-// 最要紧的是不能让人以为「能导入 = 能用」，也不能让人去刷真手机：RomReport.NOTICES 那几句在查厂商包的每一步都画出来。
+// 刷机包的检查结果（样稿 GCheck）：导入页（ImportScreen.kt）里用的几块。上面是三个数，开机后确认和无法处理的列出来，别的收在「全部检查项」里。
+// 说明和依据的原话都在「复制检查报告」里。
 
-// ---------------- 一直要看得到的几句 ----------------
-
+/** App 重开过：上次的结果只剩文字；查到一半没了也算。没有是 null */
 @Composable
-internal fun Notices(top: Dp = 20.dp) {
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = top), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    for (t in RomReport.NOTICES) {
-      val hot = t == RomReport.DONT_FLASH
-      Row {
-        AppIcon(if (hot) Ic.Warn else Ic.Info, null, if (hot) LocalPal.current.red else LocalPal.current.ink, Dim.IconDisc, Modifier.height(lineHeight(Ty.Body, Dim.IconDisc)))
-        Spacer(Modifier.width(12.dp))
-        Txt(t, Ty.Body, if (hot) LocalPal.current.red else LocalPal.current.ink, Modifier.weight(1f))
-      }
-    }
-  }
-}
-
-/** App 重开过：上次的结果只剩文字；查到一半没了也在这里说 */
-@Composable
-internal fun LastResult() {
+internal fun rememberLastResult(): String? {
   val s = engine.rom
-  val t = rememberOff<String?>(null, s.seq) { if (s.error == null) s.last() else null } ?: return
-  if (t == RomScan.HALF) {
-    Callout(t, Tone.Neutral, Ic.Info, CalloutStyle.Box, modifier = Modifier.padding(top = 20.dp))
-    return
-  }
+  return rememberOff<String?>(null, s.seq) { if (s.error == null) s.last() else null }
+}
+
+@Composable
+internal fun LastResult(t: String) {
+  if (t == RomScan.HALF) return WarnCard(stringResource(R.string.system_half), stringResource(R.string.system_half_sub))
   val on = Importing.open["last"] == true
-  Column(Modifier.padding(top = 12.dp)) {
-    ListGroup {
-      ListRow(
-        "上次查的结果", t.lineSequence().firstOrNull { it.startsWith("结论：") }?.removePrefix("结论："), divider = false,
-        onClick = { Importing.open["last"] = !on }, trailing = { AppIcon(if (on) Ic.Up else Ic.Down, if (on) "收起" else "展开", LocalPal.current.grey, 20.dp) },
-      )
-    }
-    Reveal(on) {
-      Column(Modifier.padding(horizontal = Dim.Edge)) {
-        RawBox(t.trimEnd())
-        PillButton("复制检查报告", { AppState.host.copy(t) }, Modifier.padding(top = 12.dp), PillKind.Outline, Ic.Copy)
-      }
+  GlassGroup {
+    MoreRow(stringResource(R.string.system_last), null, on) { Importing.open["last"] = !on }
+    if (on) {
+      Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { CodeText(t.trimEnd(), 12, LocalPal.current.grey) }
+      GlassRow(stringResource(R.string.system_copy_report), onClick = { AppState.host.copy(t) }, end = { CopyMark() })
     }
   }
 }
 
-private fun meaning(f: Fate): String = when (f) {
-  Fate.SELF -> "和原版不一样的地方，导入和开机时会照着改，每一处都写为什么"
-  Fate.BOOT -> "只看文件看不出来，不拦着导入，可能会让它开不了机"
-  Fate.NO -> "我们现在没有办法的，多半就开不了机。能不能导入，看最上面那一句"
-}
-
 @Composable
-internal fun Meanings() = Column {
-  SectionLabel("厂商的包查完会分三栏")
-  ListGroup {
-    for (f in Fate.entries) ListRow(f.label, meaning(f), leading = { AppIcon(iconOf(f), null, LocalPal.current.ink, Dim.IconRow) }, divider = f != Fate.entries.last())
+private fun CopyMark() = AppIcon(Ic.Copy, null, LocalPal.current.grey, 20.dp)
+
+/** 自动处理、开机后确认、无法处理各几项 */
+@Composable
+internal fun Counts(r: RomReport) = NumCells(listOf(
+  r.of(Fate.SELF).size.toString() to stringResource(R.string.system_fate_self), r.of(Fate.BOOT).size.toString() to stringResource(R.string.system_fate_boot), r.of(Fate.NO).size.toString() to stringResource(R.string.system_fate_no),
+))
+
+/** 无法处理的、开机后确认的 */
+internal fun LazyListScope.fates(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
+  for (f in listOf(Fate.NO, Fate.BOOT)) {
+    val l = r.of(f)
+    if (l.isEmpty()) continue
+    item("label-$f") { GroupLabel(stringResource(if (f == Fate.NO) R.string.system_fate_no else R.string.system_fate_boot)) }
+    item("fate-$f") { GlassGroup { for (i in l) ItemRow(i, open, state = false) } }
   }
 }
 
-private fun iconOf(f: Fate) = when (f) {
-  Fate.SELF -> Ic.Info
-  Fate.BOOT -> Ic.Help
-  Fate.NO -> Ic.Close
-}
-
-// ---------------- 三栏 ----------------
-
+/** 「全部检查项」「复制检查报告」 */
 @Composable
-internal fun FateRows(f: Fate, items: List<RomReport.Item>, open: SnapshotStateMap<String, Boolean>) = Column {
-  SectionTitle(f.label, "${items.size} 处")
-  ListGroup { items.forEachIndexed { i, it -> ItemRow(it, open, i < items.lastIndex, tag = false) } }
-}
-
-/** 开机时会改的每一处和来由：和写给虚拟机的那份清单对得上 */
-@Composable
-private fun FixRows(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
-  val l = r.slot().fixes(engine.lean(), store.prefs().getBoolean(VmEngine.QUEUES_PREF, false))
-  val on = open["fixes"] == true
-  Column {
-    SectionLabel("开机时会改的地方")
-    ListGroup { FixList(l, on) { open["fixes"] = !on } }
+internal fun AllRow(r: RomReport) {
+  val on = Importing.open[SHOW] == true
+  GlassGroup {
+    MoreRow(stringResource(R.string.system_all_checks), plural(R.plurals.system_n_checks, r.items.size), on) { Importing.open[SHOW] = !on }
+    GlassRow(stringResource(R.string.system_copy_report), onClick = { AppState.host.copy(engine.rom.copyText(r)) }, end = { CopyMark() })
   }
 }
 
-// ---------------- 结果 ----------------
-
-/** 「看细节」展开的那几块 */
+/** 「全部检查项」展开的那几块 */
 internal fun LazyListScope.reportItems(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
-  item("result") { ResultCard(r) }
-  for (g in RomReport.Group.entries) if (r.of(g).isNotEmpty()) item(g.name) { GroupRows(g, r.of(g), open) }
-  if (r.canImport()) item("fixes") { LiveTick { FixRows(r, open) } }
-  item("parts") { Parts(r) }
-}
-
-/** 黄不用琥珀色：琥珀只表示「正在用」 */
-@Composable
-private fun colorOf(r: Result): Color = when (r) {
-  Result.GREEN -> LocalPal.current.green
-  Result.RED -> LocalPal.current.red
-  else -> LocalPal.current.ink
-}
-
-/** 绿不画勾：勾会被看成「能用」 */
-private fun iconOf(r: Result) = when (r) {
-  Result.GREEN -> Ic.Info
-  Result.YELLOW -> Ic.Warn
-  Result.RED -> Ic.Close
-  Result.UNKNOWN -> Ic.Help
-}
-
-@Composable
-private fun ResultCard(r: RomReport) {
-  val p = LocalPal.current
-  val c = colorOf(r.result)
-  AppCard(Modifier.padding(top = 20.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      AppIcon(iconOf(r.result), null, c, 28.dp)
-      Spacer(Modifier.width(12.dp))
-      Txt("检查结果：" + r.result.label, Ty.Section, c, Modifier.weight(1f))
+  for (g in RomReport.Group.entries) {
+    val l = r.of(g)
+    if (l.isEmpty()) continue
+    item("group-$g") {
+      GroupLabel(stringResource(
+        when (g) {
+          RomReport.Group.PACKAGE -> R.string.system_g_package
+          RomReport.Group.BOOT -> R.string.system_g_boot
+          RomReport.Group.SCREEN -> R.string.system_g_screen
+          RomReport.Group.MAKER -> R.string.system_g_maker
+          else -> R.string.system_g_device
+        },
+      ))
     }
-    Txt(r.headline, Ty.Note, modifier = Modifier.padding(top = 4.dp))
-    if (r.unread()) Txt(RomReport.NOT_MISSING, Ty.Small, p.grey)
-    // 是哪几样：不用往下翻就看得到
-    for (st in listOf(State.CANNOT, State.FIX, State.UNSURE)) {
-      val l = r.items.filter { it.state == st }
-      if (l.isNotEmpty()) Txt(st.label + "：" + l.joinToString("、") { it.title }, Ty.Body, if (st == State.CANNOT) p.red else if (st == State.FIX) p.ink else p.grey, Modifier.padding(top = 4.dp))
-    }
-    Spacer(Modifier.height(12.dp))
-    for ((k, v) in listOf(
-      "系统" to r.system.ifEmpty { "认不出是哪家的" }, "安卓" to r.android, "机型" to r.model.ifEmpty { "包里没写" }, "格式" to r.format,
-      "空间" to "要用的分区解开后 ${VmStore.sizeText(r.bytes)}", "文件" to engine.rom.name,
-    )) if (v.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(vertical = 3.dp).semantics(mergeDescendants = true) {}) {
-      Txt(k, Ty.Value, p.grey, Modifier.padding(end = 16.dp))
-      Txt(v, Ty.Value, modifier = Modifier.weight(1f))
-    }
+    item(g.name) { GlassGroup { for (i in ORDER.flatMap { s -> l.filter { it.state == s } }) ItemRow(i, open, state = true) } }
   }
+  if (r.canImport()) item("fixes") { LiveTick { FixRows(r, open) } }
+  item("parts") { Parts(r, open) }
 }
 
 /** 要紧的排前面 */
-private val ORDER = listOf(State.CANNOT, State.FIX, State.UNSURE, State.ADAPT, State.INFO)
+private val ORDER = listOf(State.CANNOT, State.FIX, State.UNSURE, State.ADAPT, State.INFO, State.HAVE)
 
 @Composable
-private fun GroupRows(g: RomReport.Group, items: List<RomReport.Item>, open: SnapshotStateMap<String, Boolean>) {
-  val p = LocalPal.current
-  val rows = ORDER.flatMap { s -> items.filter { it.state == s } }
-  val fine = items.filter { it.state == State.HAVE }
-  val key = "fine-$g"
-  Column {
-    SectionLabel(g.label)
-    ListGroup {
-      rows.forEachIndexed { i, it -> ItemRow(it, open, i < rows.lastIndex || fine.isNotEmpty()) }
-      if (fine.isNotEmpty()) {
-        val on = open[key] == true
-        ListRow(
-          "${fine.size} 项没问题", fine.joinToString("、") { it.title }, divider = on, onClick = { open[key] = !on },
-          trailing = { AppIcon(if (on) Ic.Up else Ic.Down, if (on) "收起" else "展开", p.grey, 20.dp) },
-        )
-        if (on) fine.forEachIndexed { i, it -> ItemRow(it, open, i < fine.lastIndex) }
-      }
-    }
-  }
-}
+private fun stateText(s: State): String = stringResource(
+  when (s) {
+    State.HAVE -> R.string.system_is_ok
+    State.ADAPT -> R.string.system_is_adapt
+    State.FIX -> R.string.system_is_fix
+    State.CANNOT -> R.string.system_unsupported
+    State.UNSURE -> R.string.system_is_unsure
+    State.INFO -> R.string.system_is_info
+  },
+)
 
 /** 点开最多列这么多条依据 */
 private const val EVIDENCE = 60
 
+/** 一项：名字、个数；点开是依据（路径、名字、属性值）。state = 右边写状态 */
 @Composable
-private fun ItemRow(i: RomReport.Item, open: SnapshotStateMap<String, Boolean>, divider: Boolean, tag: Boolean = true) {
-  val p = LocalPal.current
-  val key = if (tag) i.id else "fate-" + i.id  // 上面三栏和细节里各点各的
+private fun ItemRow(i: RomReport.Item, open: SnapshotStateMap<String, Boolean>, state: Boolean) {
+  val key = if (state) i.id else "fate-" + i.id  // 上面和展开里各点各的
   val on = open[key] == true
   val n = i.evidence.size
-  val color = when (i.state) {
-    State.HAVE -> p.green
-    State.CANNOT -> p.red
-    State.FIX -> p.ink
-    else -> p.grey
-  }
-  RowFrame(null, 56.dp, divider, click = Modifier.tap(if (n > 0) ({ open[key] = !on }) else null, label = if (on) "收起依据" else "看依据", area = true)) {
-    Column(Modifier.weight(1f)) {
-      Row {
-        Txt(i.title, Ty.Row, modifier = Modifier.weight(1f))
-        if (tag) Txt(i.state.label, Ty.Link, color, Modifier.padding(start = 12.dp, top = 2.dp), maxLines = 1)
-      }
-      Txt(i.text, Ty.Small, p.grey)
-      if (n > 0 && !on) Txt(if (n == 1) i.evidence[0] else "${i.evidence[0]} 等 $n 个", Ty.Tiny, p.violetText, Modifier.padding(top = 2.dp), maxLines = 1)
-      if (on) RawBox((i.evidence.take(EVIDENCE) + if (n > EVIDENCE) listOf("…一共 $n 个") else emptyList()).joinToString("\n"), Modifier.padding(top = 8.dp, bottom = 4.dp))
-    }
+  val click: (() -> Unit)? = if (n > 0) ({ open[key] = !on }) else null
+  GlassRow(
+    checkTitle(i.id, i.title), sub = checkNote(i), value = if (state) stateText(i.state) else if (n > 1) plural(R.plurals.system_n_items, n) else null, onClick = click,
+    end = if (click == null) null else ({ AppIcon(if (on) Ic.Up else Ic.Down, stringResource(if (on) R.string.system_fold else R.string.system_unfold), LocalPal.current.grey, 16.dp) }),
+  )
+  if (on) Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
+    CodeText((i.evidence.take(EVIDENCE) + if (n > EVIDENCE) listOf("… $n") else emptyList()).joinToString("\n"), 12, LocalPal.current.grey)
   }
 }
 
+/** 开机时会改的每一处：和写给虚拟机的那份清单对得上 */
 @Composable
-private fun Parts(r: RomReport) {
-  val p = LocalPal.current
-  val (use, other) = r.parts.partition { it.used }
-  val (rest, odd) = other.partition { it.known }
-  Column {
-    SectionLabel("分区")
-    Column(Modifier.padding(horizontal = Dim.Edge), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-      Txt("要用的：" + use.joinToString("、") { it.name + "（" + (if (it.fs.isEmpty()) "" else it.fs + "，") + VmStore.sizeText(it.size) + "）" }.ifEmpty { "没有" }, Ty.Small)
-      if (odd.isNotEmpty()) Txt("不认识的：" + odd.joinToString("、") { it.name } + "。里面没有查，不知道要不要用。", Ty.Small)
-      if (rest.isNotEmpty()) Txt("用不到的：" + rest.joinToString("、") { it.name } + "。芯片、内核和固件用 App 自己的。", Ty.Small, p.grey)
-    }
+private fun FixRows(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
+  val l = rememberOff(emptyList(), r, AppState.tick) { r.slot().fixes(engine.lean(), store.prefs().getBoolean(VmEngine.QUEUES_PREF, false)) }
+  val on = open["fixes"] == true
+  GlassGroup { FixList(l, on) { open["fixes"] = !on } }
+}
+
+@Composable
+private fun Parts(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
+  val on = open["parts"] == true
+  GlassGroup {
+    MoreRow(stringResource(R.string.system_parts), r.parts.size.toString(), on) { open["parts"] = !on }
+    if (on) for (x in r.parts.sortedBy { if (it.used) 0 else if (it.known) 2 else 1 }) GlassRow(
+      x.name, value = VmStore.sizeText(x.size), sub = stringResource(if (x.used) R.string.system_part_used else if (x.known) R.string.system_part_not else R.string.system_part_odd) + if (x.fs.isEmpty()) "" else " · " + x.fs,
+    )
   }
 }

@@ -1,8 +1,9 @@
 package com.xycs.vmbench
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
 
-// 开着时改了、要重启才生效的：底部滑出一条，写着改了什么，能重启、能撤销。这台的页面、设置、隐私权限、手机信息共用。
+// 开着时改了、要重启才生效的：底部滑出一条，写着改了什么，能重启、能撤销。详情、设置、隐私权限、设备信息共用。
 // 值放在哪、什么时候合进去：VmPending、VmEngine.setNext。机型和编号、Wi-Fi、相机、传感器是直接存的，引擎自己认得和这次开机的不一样。
 
 /** 改了的、还没用上的：给人看的一项一项；reopen = 普通重启没用，要重开 App */
@@ -13,24 +14,28 @@ internal fun waiting(c: VmConfig): Waiting? {
   val e = engine
   if (!e.isRunning(c) || e.shuttingDown || e.trialOn(c)) return null
   val n = c.after()
+  fun w(id: Int, vararg x: Any) = Words.get(id, *x)
+  fun on(name: Int, on: Boolean) = w(R.string.system_w_set, w(name), w(if (on) R.string.base_on else R.string.base_off))
   val l = c.next.keys().map { k ->
     when (k) {
-      VmPending.MEM -> "内存 " + if (n.memMb == 0) "自动" else VmStore.memText(n.memMb.toLong())
-      VmPending.CPUS -> "处理器 ${n.cpus} 核"
-      VmPending.RES -> "画面 " + VmStore.resText(n.res)
-      VmPending.DPI -> "显示大小 " + if (n.dpi == 0) "自动" else "${n.dpi}"
-      VmPending.GPU -> if (n.gpuPass()) "GPU 直通" else "兼容图形"
-      VmPending.SKIA -> if (n.gpuSkiaVk) "界面用 Vulkan 画" else "界面不用 Vulkan 画"
-      VmPending.TILE -> if (n.gpuTileOff) "分块画 关" else "分块画 自动"
-      VmPending.NET -> if (n.net) "上网 开" else "上网 关"
-      VmPending.ADB -> if (n.adbForward) "电脑调试 开" else "电脑调试 关"
-      else -> "SELinux " + SelinuxMode.title(n.selinux == SelinuxMode.STRICT)
+      VmPending.MEM -> w(R.string.system_w_set, w(R.string.system_mem), if (n.memMb == 0) w(R.string.system_auto) else VmStore.memText(n.memMb.toLong()))
+      VmPending.CPUS -> w(R.string.system_w_set, w(R.string.system_cpu), Words.count(R.plurals.system_n_cores, n.cpus, n.cpus))
+      VmPending.RES -> w(R.string.system_w_set, w(R.string.system_res), if (VmStore.isFollow(n.res)) w(QUALITY[VmStore.followQuality(n.res)]) else resName(n.res))
+      VmPending.DPI -> w(R.string.system_w_set, w(R.string.system_dpi), dpiName(n.dpi))
+      VmPending.GPU -> w(if (n.gpuPass()) R.string.system_gpu_pass else R.string.system_gpu_std)
+      VmPending.SKIA -> on(R.string.system_gpu_vk, n.gpuSkiaVk)
+      VmPending.TILE -> on(R.string.system_gpu_tile, !n.gpuTileOff)
+      VmPending.NET -> on(R.string.system_net, n.net)
+      VmPending.ADB -> on(R.string.system_w_adb, n.adbForward)
+      else -> w(R.string.system_w_set, "SELinux", w(if (n.selinux == SelinuxMode.STRICT) R.string.system_sel_strict else R.string.system_sel_loose))
     }
   }.toMutableList()
-  if (e.identStale(c)) l += "手机信息"
-  e.wifiStale(c).let { if (it.isNotEmpty()) l += it }
-  if (newCamera(c)) l += if (c.camera == CamHub.PICTURE) "相机 图片代替" else "相机 真实"
-  if (newSensors(c)) l += "传感器 真实"
+  if (e.identStale(c)) l += w(R.string.system_info)
+  e.wifiStale(c).let {
+    if (it.isNotEmpty()) l += if (it == "联网方式 以太网") w(R.string.system_eth) else if ("密码" in it) w(R.string.system_wifi_pass_full) else if ("名字" in it) w(R.string.system_wifi_name_full) else w(R.string.system_wifi)
+  }
+  if (newCamera(c)) l += w(R.string.phone_cam)
+  if (newSensors(c)) l += w(R.string.phone_sen)
   return if (l.isEmpty()) null else Waiting(l, restartNeedsReopen(c))
 }
 
@@ -47,7 +52,7 @@ private fun undoWaiting(c: VmConfig) {
   if (cam) engine.setCamera(c, CamHub.OFF)
   if (sen) engine.setSensors(c, false)
   AppState.refresh()
-  AppState.host.toast("没改，还是原来的")
+  AppState.host.toast(Words.get(R.string.system_undone))
 }
 
 /** 改一项要重启才生效的设置，界面当场跟着变 */
@@ -63,8 +68,8 @@ internal fun PendingBar(c: VmConfig) {
   val re = w?.reopen == true
   val busy = if (re) relaunchBusy() else null
   SlideBar(
-    w != null, if (re) "要重开 App 才生效" else "重启后生效", if (busy != null) "正在$busy，等它做完再重开" else w?.words?.joinToString("、"),
-    (if (re && busy == null) "重开" else "重启") to { restartVm(c) }, "撤销" to { undoWaiting(c) },
+    w != null, stringResource(if (re) R.string.system_after_reopen else R.string.base_after_restart), if (busy != null) stringResource(R.string.system_w_busy) else w?.words?.joinToString(stringResource(R.string.system_comma)),
+    stringResource(R.string.base_restart) to { restartVm(c) }, stringResource(R.string.base_undo) to { undoWaiting(c) },
   )
 }
 
@@ -74,5 +79,5 @@ internal fun rememberWaitTag(c: VmConfig): (String) -> String? {
   AppState.tick
   val on = engine.live(c)
   val app = rememberOff<Set<String>>(emptySet(), c.id, AppState.tick) { engine.needApp(c) }
-  return { k -> if (!on || !c.next.has(k)) null else if (k in app) "重开 App 后生效" else "重启后生效" }
+  return { k -> if (!on || !c.next.has(k)) null else Words.get(if (k in app) R.string.system_after_reopen else R.string.base_after_restart) }
 }

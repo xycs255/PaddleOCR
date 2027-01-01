@@ -98,21 +98,21 @@ class SkipGuideUiTest {
   @Test fun fromTheRowToTheDesktopAndBack() {
     assertEquals("开机后可用", e.guideCannot(c))
     askGuide(c)
-    assertTrue(AppState.dialog!!.let { it.title == "没问到" && it.message == "开机后可用" })
+    assertTrue(AppState.dialog!!.let { it.title == "无法跳过开机引导" && it.message == "开机后可用" })
     AppState.dialog = null
     e.start(c)
     until("开机") { e.running() && e.stage >= 8 }
 
     // 没有别的桌面：说明原因，不给做的按钮
     File(g, "nodesk").writeText("")
-    ask().let { assertTrue(it.title, it.title == "现在不能跳过" && it.message!!.contains("没有找到别的能当桌面的") && it.confirm == "知道了") }
+    ask().let { assertTrue(it.title, it.title == "无法跳过开机引导" && it.message!!.contains("未找到桌面应用") && it.confirm == "知道了") }
     File(g, "nodesk").delete()
     File(g, "dark").writeText("")
-    ask().let { assertTrue(it.message, it.title == "现在不能跳过" && it.message!!.contains("把屏幕点亮")) }
+    ask().let { assertTrue(it.message, it.title == "无法跳过开机引导" && it.message!!.contains("点亮虚拟机屏幕")) }
     File(g, "dark").delete()
 
     val d = ask()
-    assertTrue(d.title, d.title == "跳过开机引导？" && d.message!!.contains("com.meizu.setup") && d.message!!.contains("com.meizu.flyme.launcher") && d.confirm == "跳过")
+    assertTrue(d.title, d.title == "跳过开机引导？" && d.message!!.contains("随时恢复开机引导") && d.confirm == "跳过")
     assertFalse("没点确定以前什么也不改", File(g, "off").exists() || File(g, "record").exists())
     d.onConfirm("")
     until("跳过") { said == "已经跳过" }
@@ -120,7 +120,7 @@ class SkipGuideUiTest {
     assertEquals("1\n1\n", File(g, "s.device_provisioned").readText() + File(g, "s.user_setup_complete").readText())
 
     val back = ask()
-    assertTrue(back.title, back.title.contains("放回去") && back.confirm == "放回去")
+    assertTrue(back.title, back.title == "恢复开机引导？" && back.confirm == "恢复")
     back.onConfirm("")
     until("放回去") { said == "引导放回去了" }
     assertFalse(File(g, "off").exists() || File(g, "record").exists())
