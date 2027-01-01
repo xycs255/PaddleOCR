@@ -131,6 +131,31 @@ public class PhoneVsyncTest {
     w.stop();
   }
 
+  /** 刚升上来时手机说的是名义上的周期：这一档量到过就用量到的，没量到过、别的档照它说的 */
+  @Test public void aNominalPeriodIsReplacedByTheMeasuredOne() throws Exception {
+    final long fast = 8_333_333, slow = 16_666_667;
+    p.says = p.always = fast;
+    settled();
+    p.next.add(FAST);
+    w.kick();
+    pass(30);
+    w.kick();
+    pass(30);
+    p.says = p.always = slow;
+    w.kick();
+    pass(30);
+    p.says = p.always = fast;
+    w.kick();
+    pass(30);
+    List<Long> h = p.heard;
+    assertEquals("没量到过，照它说的", fast, (long) h.get(0));
+    assertEquals(FAST, (long) h.get(1));
+    assertEquals("名义上的换成量到的", FAST, (long) h.get(2));
+    assertTrue("别的档不换：" + h, h.contains(slow));
+    assertEquals(FAST, (long) h.get(h.size() - 1));
+    w.stop();
+  }
+
   /** 刚问过不到 200 毫秒：等满了再问，连着按也一样 */
   @Test public void notTooOften() throws Exception {
     settled();

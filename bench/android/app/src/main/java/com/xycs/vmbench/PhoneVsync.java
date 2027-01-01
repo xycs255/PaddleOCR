@@ -8,6 +8,8 @@ import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
 import androidx.annotation.RequiresApi;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * 跟着手机的 vsync（docs/refresh-rate.md §4）：每秒问一次手机屏幕的节奏，经渲染器告诉虚拟机的内核。
@@ -58,6 +60,8 @@ final class PhoneVsync {
   /** 上次问到的周期，0 = 还没问到过；还能多问几次 */
   private long last;
   private int more;
+  /** 屏幕自己报的周期 → 真正量到过的周期 */
+  private final Map<Long, Long> real = new HashMap<>();
 
   PhoneVsync(Screen screen, Out out) {
     this.screen = screen;
@@ -95,6 +99,17 @@ final class PhoneVsync {
 
   private static boolean differ(long a, long b) {
     return a > 0 && b > 0 && Math.abs(a - b) > b / 50;
+  }
+
+  /**
+   * 手机刚升上刷新率、还没量过屏幕时，说的是名义上的周期（8.333，其实 8.29）。照它走一秒就错开 5 毫秒，正好是手指刚按下的那一秒。
+   * 所以说的和名义上一样时，用这一档上次量到的；没量到过就照它说的
+   */
+  private long real(long period, long says) {
+    if (says <= 0 || differ(period, says)) return period;
+    if (Math.abs(period - says) * 2000 <= says) return real.getOrDefault(says, period);
+    real.put(says, period);
+    return period;
   }
 
   /** 问到了：和屏幕说的对不上，或者和上次的不一样，手机多半正在换，过一会儿再问；对上了就不再多问 */
@@ -139,12 +154,13 @@ final class PhoneVsync {
       next(EVERY_MS);
     }
     screen.ask((deadline, period) -> {
-      long says = screen.says();
+      long says = screen.says(), p;
       synchronized (this) {
         if (th == null) return;
         heard(period, says);
+        p = real(period, says);
       }
-      out.vsync(deadline, period);
+      out.vsync(deadline, p);
     });
   }
 
