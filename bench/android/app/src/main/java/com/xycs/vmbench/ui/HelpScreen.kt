@@ -1,42 +1,97 @@
 package com.xycs.vmbench
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 
-// 使用说明（设置 → 关于）：一段一个小标题，写的都是现在界面上真有的东西，改了按钮名字这里也要改。
+// 使用说明（设置 › 关于，样稿 GHelp）：四组，一行一个题目，点开是几条短句，同时只开一个。写的都是现在界面上真有的东西，改了按钮名字这里也要改。
 
-private val HELP_ITEMS = listOf(
-  "开始" to "第一次打开点「建第一台虚拟手机」：从 Google 官方下载 Android 14 模拟器镜像（672 MB），拆包后约 1.5 GB，然后建一台并开机。第一次开机要几分钟。下载时可以离开：断了会自己重试，下好后回首页点「继续创建」。",
-  "停用子进程限制" to "手机的「开发者选项」里打开「停用子进程限制」（Disable child process restrictions）。虚拟机里每个进程在手机上都是这个 App 的子进程，安卓默认超过 32 个就杀。",
-  "多台虚拟手机" to "可以建很多台（应用、文件、设置、KernelSU 都各是各的），同一时间只开一台；想开另一台，点它的「换到这台」，前一台会先正常关机。「复制一台」连装好的应用和文件一起复制。",
-  "画面" to "「进入手机」后：右边缘有个小把手，点一下展开按键条：收起、返回、主页、多任务、上次用的工具、全部工具、重启或关机。按住把手往里拖，直接收起画面。手机的返回手势 = 虚拟机的返回，不会退出画面。在画面里按手机的音量键会传给虚拟机；离开画面，音量键照常管手机。",
-  "声音" to "虚拟机的声音从手机放出来，还不能录音。来电或别的 App 放音时会先停，回到这里就恢复。只想安静一会儿点「工具 → 静音」；一直不要就关掉「设置 → 更多 → 声音」，下次开机生效。",
-  "横屏" to "画面里「工具 → 横屏」让虚拟机里的系统一起转成横的，只支持竖屏的 App 会居中、两边留黑。点「竖屏」或者离开画面就转回来。只是把手机横过来，虚拟机不会自己转；给了它传感器的，第一次会关掉虚拟机里的「自动旋转」，想要可以在虚拟机里再打开。",
-  "隐私权限" to "每台虚拟手机自己选要不要用手机的传感器、定位和相机，默认都关。打开后，也只有虚拟机里的 App 真的在用时才向手机要，不用了就停；首页和这台的「隐私权限」里看得到现在正在用什么，画面里的「工具」最上面也有，在那里能直接关掉。定位还可以给一个你指定的位置，或者只说在哪一片（约 3 公里见方，不给准确位置，但有时会离得很近）。相机可以用手机的，也可以用一张图片代替；要安卓 14 及以上的系统，打开后重启虚拟机才有。录音还没做。",
-  "录屏和小窗" to "「工具 → 录屏」只录虚拟机的画面，没有声音，存在相册的 Movies/灵卓；切到后台、息屏、转屏、离开画面时会自动停下并保存。「小窗」是手机的画中画，只能看、不能点，点展开回到全屏再操作。",
-  "装应用" to "开机后点「装应用」把手机上的 APK 装进虚拟机，可以多选，也认 .apks/.xapk/.apkm 拆分包；只能装 64 位的 App。",
-  "防截屏和录屏" to "在这台的「隐私权限」里打开。这台开着时，手机的截图、录屏、投屏和最近任务都拍不到这个 App，画面是黑的，或者手机提示不让截。「工具」里的截图和录屏不受影响。手机系统自己存心要看，这个挡不住。",
-  "传文件" to "「传文件」里可以把手机上的文件放进虚拟机的 Download，也可以把虚拟机里的文件取回手机（存到 Download/灵卓）。同名的不会覆盖，会自动加 (1)。",
-  "剪贴板" to "「剪贴板同步」默认关着。打开后，手机上复制的文字（包括密码）也会进虚拟机，虚拟机里复制的也会到手机；只传文字。「输入文字」能打中文，不用先开同步。",
-  "自检" to "开着机时，在画面里点「工具 → 自检」，或者在这台的「出问题了」里点「自检」：App 会把传文件、剪贴板、声音、网络、横屏这些功能挨个真做一遍，1 到 2 分钟，列出哪些通过、哪些没过和原因。觉得哪里不对劲时先跑一次，把结果复制出来就能说清楚。",
-  "快照和备份" to "关机后才能拍快照，开着时点「关机并拍快照」就行，拍完会自动再开机，不要可以关掉。每份都是完整的一份数据，和这台现在占的差不多大，存在 App 里，卸载 App 或删掉这台就一起没了。要长期留着用「导出备份」存成 .vmbak.zip；它没有加密，里面有这台的全部数据和登录状态，不要发给别人。",
-  "KernelSU" to "新建时选了 KernelSU，开机就加载。管理器 App 要自己下载 APK 再用「装应用」装。换家族、还原原版在这台的「Root」页（关机时做）。模块装坏了开不了机，用「Root」页或没开起来那一页里的「停用模块再开」：所有模块停用（以后也停着，要到管理器里重新打开），KernelSU 本身和 root 照常可用。KernelSU 没生效时，用「Root」页里的按钮修补并刷入（App 自带的 kernelsu.ko）；管理器自己的「安装 → 直接安装」可以试，但没验证过，选了重启的话虚拟机会重新开机。",
-  "别的系统" to "「系统」里可以下载别的系统，也可以点「选一个文件」导入自己的 GSI（system.img，支持 .zip / .7z / .tar / .xz / .gz / .lz4 / .bz2 / 稀疏镜像）。vendor 和内核仍用原版的，所以安卓 10 到 13 的 GSI 开不了机；想用这几个版本，在「系统」的「可以下载」里下 Google 官方模拟器镜像，它自带 vendor。手机厂商的完整刷机包有两种布局可以试着导入：一加、OPPO、realme 的，和系统这边只有 system、system_ext、product 三个分区的（后一种在手机上只有魅族 22 的 Flyme 到过桌面；卡在开机引导里就用这台的「设置 → 系统 → 跳过开机引导」）。选了它会先查一遍，告诉你它是什么、缺什么、能不能导入，再由你决定；别把这种包刷进真手机。",
-  "出问题时" to "在这台的「出问题了」里点「把日志发给开发者」，摘要和完整日志压成一个文件，发给谁由你选，手机的 Download 里也会存一份。只想发几行文字，进「看日志」点「复制摘要」（App 自己挑出要紧的内容，一次就能粘贴完）。开机结束（开完了，或者虚拟机自己退出了）会自动存一份摘要到「历史」，开机没完成就停了、或者开完机后意外停止还会另存一份完整日志。日志下面的输入框能敲控制台命令。",
+private class Ask(val title: Int, vararg val lines: Int)
+
+private val HELP = listOf(
+  R.string.setting_h_start to listOf(
+    Ask(R.string.setting_h_create, R.string.setting_h_create_1, R.string.setting_h_create_2, R.string.setting_h_create_3, R.string.setting_h_create_4),
+    Ask(R.string.setting_h_many, R.string.setting_h_many_1, R.string.setting_h_many_2, R.string.setting_h_many_3),
+    Ask(R.string.setting_h_limit, R.string.setting_h_limit_1, R.string.setting_h_limit_2, R.string.setting_h_limit_3),
+  ),
+  R.string.setting_h_use to listOf(
+    Ask(R.string.setting_h_screen, R.string.setting_h_screen_1, R.string.setting_h_screen_2, R.string.setting_h_screen_3),
+    Ask(R.string.setting_h_sound, R.string.setting_h_sound_1, R.string.setting_h_sound_2, R.string.setting_h_sound_3),
+    Ask(R.string.setting_h_land, R.string.setting_h_land_1, R.string.setting_h_land_2, R.string.setting_h_land_3),
+    Ask(R.string.setting_h_rec, R.string.setting_h_rec_1, R.string.setting_h_rec_2, R.string.setting_h_rec_3),
+    Ask(R.string.setting_h_apps, R.string.setting_h_apps_1, R.string.setting_h_apps_2),
+    Ask(R.string.setting_h_files, R.string.setting_h_files_1, R.string.setting_h_files_2, R.string.setting_h_files_3),
+  ),
+  R.string.setting_h_data to listOf(
+    Ask(R.string.setting_h_priv, R.string.setting_h_priv_1, R.string.setting_h_priv_2, R.string.setting_h_priv_3),
+    Ask(R.string.setting_h_cap, R.string.setting_h_cap_1, R.string.setting_h_cap_2, R.string.setting_h_cap_3),
+    Ask(R.string.setting_h_back, R.string.setting_h_back_1, R.string.setting_h_back_2, R.string.setting_h_back_3),
+  ),
+  R.string.setting_h_fix to listOf(
+    Ask(R.string.setting_h_ksu, R.string.setting_h_ksu_1, R.string.setting_h_ksu_2, R.string.setting_h_ksu_3),
+    Ask(R.string.setting_h_imp, R.string.setting_h_imp_1, R.string.setting_h_imp_2, R.string.setting_h_imp_3),
+    Ask(R.string.setting_check, R.string.setting_h_check_1, R.string.setting_h_check_2),
+    Ask(R.string.setting_log_share, R.string.setting_h_log_1, R.string.setting_h_log_2),
+  ),
 )
+
+/** 句子里要填的：下载多大、相册和下载里的文件夹名（别的句子没有占位符，多给的不会出现） */
+@Composable
+private fun line(id: Int) = when (id) {
+  R.string.setting_h_create_2 -> stringResource(id, VmStore.sizeText(AndroidImage.ZIP_SIZE))
+  R.string.setting_h_rec_1, R.string.setting_h_files_2 -> stringResource(id, "灵卓")
+  else -> stringResource(id)
+}
 
 @Composable
 fun HelpScreen() {
-  AppPage(header = { BackHeader("使用说明") }) {
-    for ((i, it) in HELP_ITEMS.withIndex()) {
-      val (title, body) = it
-      item("h-$title") {
-        Column {
-          SectionTitle(title, top = if (i == 0) 0.dp else 20.dp)
-          Txt(body, Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge))
+  var open by rememberSaveable { mutableIntStateOf(0) }  // 第几题开着（从头数），-1 = 都收着
+  SubPage(stringResource(R.string.setting_help)) {
+    var n = 0
+    for ((g, asks) in HELP) {
+      val from = n
+      n += asks.size
+      item("t-$g") { GroupLabel(stringResource(g)) }
+      item("g-$g") { GlassGroup { asks.forEachIndexed { i, a -> AskRow(a, open == from + i) { open = if (open == from + i) -1 else from + i } } } }
+    }
+  }
+}
+
+@Composable
+private fun AskRow(a: Ask, open: Boolean, onClick: () -> Unit) {
+  val p = LocalPal.current
+  val say = stringResource(if (open) R.string.setting_t_expanded else R.string.setting_t_collapsed)
+  Column {
+    Row(
+      Modifier.fillMaxWidth().semantics { stateDescription = say }.tap(onClick, area = true).heightIn(min = 50.dp).padding(horizontal = 16.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Txt(stringResource(a.title), Ty.Row, modifier = Modifier.weight(1f))
+      AppIcon(Ic.Down, null, p.grey, 20.dp, Modifier.rotate(if (open) 180f else 0f))
+    }
+    Reveal(open) {
+      Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (l in a.lines) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          Box(Modifier.padding(top = 9.dp).size(4.dp).drawBehind { drawCircle(p.accent) })
+          Txt(line(l), Ty.Value, p.grey, Modifier.weight(1f))
         }
       }
     }

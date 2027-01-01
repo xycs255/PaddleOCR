@@ -1,13 +1,10 @@
 package com.xycs.vmbench
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,6 +12,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.lab.ActionSpec
@@ -31,71 +33,47 @@ import java.util.Locale
 private fun timeOf(wallSec: Long, withDate: Boolean = false): String =
   SimpleDateFormat(if (withDate) "MM-dd HH:mm:ss" else "HH:mm:ss", Locale.US).format(Date(wallSec * 1000L))
 
+private fun comma() = if (Words.zh()) "、" else ", "
+
+/** 提示 / 出错：图标 + 一句话，读屏会念出来 */
+@Composable
+internal fun LabNote(text: String, ok: Boolean = false, modifier: Modifier = Modifier) =
+  Row(modifier.fillMaxWidth().semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    AppIcon(if (ok) Ic.Check else Ic.Warn, null, LocalPal.current.grey, 18.dp, Modifier.padding(top = 1.dp))
+    Txt(text, Ty.Value, modifier = Modifier.weight(1f))
+  }
+
 /** 会话卡：状态、剩余时间、当前动作、上次结束的原因、立即关闭 */
 @Composable
 internal fun LabSessionCard(info: SessionInfo, onStop: () -> Unit) {
   val p = LocalPal.current
-  val kind = when (info.phase) {
-    SessionInfo.Phase.OFF -> PillKind2.Stopped
-    SessionInfo.Phase.STARTING -> PillKind2.Booting
-    SessionInfo.Phase.ON -> PillKind2.Running
-    SessionInfo.Phase.ENDING -> PillKind2.ShuttingDown
-  }
   val live = info.phase != SessionInfo.Phase.OFF
-  AppCard(Modifier.padding(top = 4.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt("远程测试", Ty.Section, modifier = Modifier.weight(1f))
-      StatusPill(kind, LabText.phase(info.phase))
-    }
+  GlassCard(gap = 10.dp) {
+    CardHead(stringResource(R.string.setting_remote), LabText.phase(info.phase), Tile(Ic.ExternalLink, if (live) TileColor.Blue else TileColor.Grey))
     if (live) {
-      Spacer(Modifier.height(10.dp))
-      Callout(
-        "远程测试开着：云端助手可以向这台手机发白名单里的测试命令。需要时点下面的「立即关闭」，或用通知栏里的按钮。",
-        Tone.Danger, Ic.Warn, CalloutStyle.Strip,
-      )
+      Txt(stringResource(R.string.setting_rl_warn), Ty.Value)
       if (info.durationMs > 0) {
-        Spacer(Modifier.height(12.dp))
-        val frac = (info.remainingMs.toFloat() / info.durationMs.toFloat()).coerceIn(0f, 1f)
-        ProgressBar(frac, desc = "剩余时间")
-        Spacer(Modifier.height(8.dp))
-        Row {
-          Txt("剩余 ${LabLogic.remaining(info.remainingMs)}", Ty.Small, p.grey, Modifier.weight(1f))
-          Txt("已执行 ${info.handled} 条", Ty.Small, p.grey)
-        }
+        ProgressBar((info.remainingMs.toFloat() / info.durationMs.toFloat()).coerceIn(0f, 1f), desc = stringResource(R.string.setting_rl_left_bar))
+        Txt(stringResource(R.string.setting_rl_left, LabLogic.remaining(info.remainingMs)) + " · " + pluralStringResource(R.plurals.setting_rl_ran, info.handled, info.handled), Ty.Small, p.grey)
       }
-      Spacer(Modifier.height(6.dp))
-      if (info.currentAction.isEmpty()) Txt("空闲", Ty.Small, p.grey) else CodeText("正在跑 ${info.currentAction}", 13, p.grey)
-      if (info.queued > 0) Txt("排队 ${info.queued} 条", Ty.Small, p.grey)
-      Txt("档位：" + info.tiers.joinToString("、") { LabText.tier(it) } + if (info.rampOk) "（含内存斜坡）" else "", Ty.Small, p.grey)
-      if (!info.engineLinked) {
-        Spacer(Modifier.height(10.dp))
-        Callout("还没连上手机上的测试引擎，命令会失败；等几秒或重新开启。", Tone.Warn, Ic.Warn, CalloutStyle.Strip)
-      }
-    } else if (info.endReason.isNotEmpty()) {
-      Spacer(Modifier.height(8.dp))
-      Txt("上次结束：" + LabText.endReason(info.endReason), Ty.Body, p.grey)
-    } else {
-      Spacer(Modifier.height(8.dp))
-      Txt("默认关闭。只在你点「开启」之后才会工作；App 重开、手机重启后都是关着的。", Ty.Body, p.grey)
-    }
-    if (info.lastError.isNotEmpty()) {
-      Spacer(Modifier.height(10.dp))
-      Callout(LabText.reason(info.lastError), Tone.Warn, Ic.Warn, CalloutStyle.Strip)
-    }
-    if (live) {
-      Spacer(Modifier.height(14.dp))
-      PillButton(
-        if (info.phase == SessionInfo.Phase.ENDING) "正在关闭…" else "立即关闭", onStop, Modifier.fillMaxWidth(), PillKind.Quit,
-        enabled = info.phase != SessionInfo.Phase.ENDING,
+      Txt(
+        (if (info.currentAction.isEmpty()) stringResource(R.string.setting_rl_idle) else stringResource(R.string.setting_rl_doing, info.currentAction)) +
+          if (info.queued > 0) " · " + stringResource(R.string.setting_rl_queue, info.queued) else "", Ty.Small, p.grey,
       )
+      Txt(stringResource(if (info.rampOk) R.string.setting_rl_tiers_ramp else R.string.setting_rl_tiers, info.tiers.joinToString(comma()) { LabText.tier(it) }), Ty.Small, p.grey)
+      if (!info.engineLinked) LabNote(stringResource(R.string.setting_rl_no_engine))
+    } else if (info.endReason.isNotEmpty()) Txt(LabText.endReason(info.endReason), Ty.Small, p.grey)
+    if (info.lastError.isNotEmpty()) LabNote(LabText.reason(info.lastError))
+    if (live) {
+      val ending = info.phase == SessionInfo.Phase.ENDING
+      GlassButton(stringResource(R.string.setting_rl_off_now), onStop, Modifier.fillMaxWidth(), busy = if (ending) stringResource(R.string.setting_rl_ending) else null)
     }
   }
 }
 
-/** 开启面板：时长和档位。每次打开都是默认选择（重型、root 只读、内存斜坡全部不勾），不继承上次，也不存盘 */
+/** 开启面板：时长和范围。每次打开都是默认选择（重型、root 只读、内存斜坡全部不勾），不继承上次，也不存盘 */
 @Composable
 internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
-  val p = LocalPal.current
   var choice by remember { mutableStateOf(LabLogic.initialChoice()) }
   var busy by remember { mutableStateOf(false) }
   var problems by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -112,7 +90,7 @@ internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
       } else if (!rep.allOk()) {
         busy = false
         val bad = rep.checks.filter { !it.ok }
-        problems = bad.map { LabText.check(it.name) + "：" + LabText.reason(it.code) }
+        problems = bad.map { Words.get(R.string.setting_rl_pair, LabText.check(it.name), LabText.reason(it.code)) }
         if (bad.any { it.code == "notif_off" }) AppState.host.requestNotifications()
       } else {
         ctl.start(c.minutes, c.tiers(), c.ramp) { _, e2 ->
@@ -123,98 +101,56 @@ internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
     }
   }
 
-  SectionLabel("开启远程测试")
-  Box(Modifier.padding(horizontal = Dim.Edge)) {
-    SegTabs(LabLogic.MINUTES.map { "$it 分钟" }, LabLogic.MINUTES.indexOf(choice.minutes).coerceAtLeast(0), {
-      choice = choice.copy(minutes = LabLogic.MINUTES[it])
-    }, enabled = !busy)
-  }
-  Spacer(Modifier.height(12.dp))
-  ListGroup {
-    ToggleRow("读取", "固定开启：读设备信息、引擎状态、日志摘要", true, {}, enabled = false)
-    ToggleRow("运行测试", "开机、M0 基准、机制测试、GPU 只读探路等", choice.t1, { choice = choice.copy(t1 = it) }, enabled = !busy)
-    ToggleRow(
-      "重型测试", "会让 GPU 满载发热；每次开启都要重新勾", choice.t2, { choice = choice.withT2(it) }, enabled = !busy,
+  Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+    Seg(
+      LabLogic.MINUTES.map { stringResource(R.string.setting_rl_min, it) }, LabLogic.MINUTES.indexOf(choice.minutes).coerceAtLeast(0), { choice = choice.copy(minutes = LabLogic.MINUTES[it]) },
+      enabled = !busy, label = stringResource(R.string.setting_rl_time),
     )
-    if (choice.t2) {
-      ToggleRow(
-        "允许内存斜坡（最多 512 MB）", "只给 GPU G0B 用；可能让后台应用被系统清理", choice.ramp, { choice = choice.withRamp(it) },
-        enabled = !busy,
-      )
+    GlassGroup {
+      SwitchRow(stringResource(R.string.setting_rl_t0), true, {}, sub = stringResource(R.string.setting_rl_t0_sub), enabled = false)
+      SwitchRow(stringResource(R.string.setting_rl_t1), choice.t1, { choice = choice.copy(t1 = it) }, sub = stringResource(R.string.setting_rl_t1_sub), enabled = !busy)
+      SwitchRow(stringResource(R.string.setting_rl_t2), choice.t2, { choice = choice.withT2(it) }, sub = stringResource(R.string.setting_rl_t2_sub), enabled = !busy)
+      if (choice.t2) SwitchRow(stringResource(R.string.setting_rl_ramp), choice.ramp, { choice = choice.withRamp(it) }, sub = stringResource(R.string.setting_rl_ramp_sub), enabled = !busy)
+      // 没找到 su 也能勾：有的 root 管理器授权以后才看得见，用不了会说原因
+      SwitchRow(stringResource(R.string.setting_rl_tr), choice.tr, { choice = choice.copy(tr = it) }, sub = stringResource(if (su) R.string.setting_rl_tr_sub else R.string.setting_rl_tr_none), enabled = !busy)
     }
-    ToggleRow(
-      "root 只读",
-      if (su) "只读测量，不改系统；最长 15 分钟；含 dmesg 里虚拟化相关的几行" else "常见位置没找到 su（有的 root 管理器要授权后才看得见），可以照样勾选，用不了会提示原因",
-      choice.tr, { choice = choice.copy(tr = it) }, enabled = !busy, subTone = Tone.Danger, divider = false,
+    if (choice.tr) LabNote(stringResource(R.string.setting_rl_tr_warn), modifier = Modifier.padding(horizontal = 16.dp))
+    for (t in problems) LabNote(t, modifier = Modifier.padding(horizontal = 16.dp))
+    Two(
+      bigText(), { GlassButton(stringResource(R.string.base_cancel), onClose, it, enabled = !busy) },
+      { MainButton(stringResource(R.string.setting_rl_open_btn), { go() }, it, busy = if (busy) stringResource(R.string.setting_rl_checking) else null) },
     )
+    NoteText(pluralStringResource(R.plurals.setting_rl_open_note, choice.minutes, choice.minutes), center = true)
   }
-  if (choice.tr) {
-    Spacer(Modifier.height(10.dp))
-    Callout("本次会让云端助手用 root 读系统信息（只读，不写，最长 15 分钟）；root 管理器可能弹出授权窗口。", Tone.Danger, Ic.Warn, CalloutStyle.Box)
-  }
-  if (problems.isNotEmpty()) {
-    Spacer(Modifier.height(10.dp))
-    for (t in problems) {
-      Callout(t, Tone.Danger, Ic.Warn, CalloutStyle.Box, modifier = Modifier.padding(bottom = 6.dp))
-    }
-  }
-  Spacer(Modifier.height(14.dp))
-  Row(Modifier.padding(horizontal = Dim.Edge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    PillButton("取消", onClose, Modifier.weight(1f), PillKind.Secondary, enabled = !busy)
-    PillButton("开启", { go() }, Modifier.weight(1f), enabled = !busy, height = Dim.Button, busy = if (busy) "检查中…" else null)
-  }
-  FootNote(
-    "开启前会先检查通知、令牌、密钥、仓库、电量和温度。最长 ${choice.minutes} 分钟，到点自动关闭。",
-  )
 }
 
 /** 检查结果列表（测试连接和开启前检查共用） */
 @Composable
-internal fun LabReportList(r: LabControl.TestReport) {
-  for (c in r.checks) {
-    val tone = if (c.ok) Tone.Success else if (c.name == "token_scope") Tone.Warn else Tone.Danger
-    val text = LabText.check(c.name) + "：" + if (c.ok) "通过" else LabText.reason(c.code)
-    Callout(text, tone, if (c.ok) Ic.Check else Ic.Warn, CalloutStyle.Strip, modifier = Modifier.padding(horizontal = Dim.Edge, vertical = 4.dp))
-  }
+internal fun LabReportList(r: LabControl.TestReport) = Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+  for (c in r.checks) LabNote(stringResource(R.string.setting_rl_pair, LabText.check(c.name), if (c.ok) stringResource(R.string.setting_rl_pass) else LabText.reason(c.code)), c.ok)
 }
 
-/** 本机试跑：点一条白名单动作，经和远程命令同一条执行路径跑一遍，结果留在下面 */
+/** 本机试跑：点一条白名单动作，经和远程命令同一条执行路径跑一遍，结果留在下面。root 只读的只能在远程会话里跑，不列 */
 @Composable
-internal fun LabLocalSection(
-  rows: List<LabLocalRow>,
-  settings: LabSettings,
-  onRun: (ActionSpec) -> Unit,
-  onCancel: (String) -> Unit,
-) {
-  val p = LocalPal.current
+internal fun LabLocalSection(rows: List<LabLocalRow>, settings: LabSettings, onRun: (ActionSpec) -> Unit, onCancel: (String) -> Unit) {
   var more by remember { mutableStateOf(false) }
-  SectionLabel("本机试跑", "和远程命令走同一条路径")
-  ListGroup {
-    for (n in listOf("lab.ping", "device.facts", "engine.status")) {
-      val spec = com.xycs.vmbench.lab.ActionRegistry.get(n) ?: continue
-      ListRow(
-        when (n) { "lab.ping" -> "ping"; "device.facts" -> "设备信息"; else -> "引擎状态" }, LabText.actionDesc(n),
-        chevron = true, onClick = { onRun(spec) },
-      )
-    }
-    ListRow("更多动作", if (more) "收起" else "按档位列出全部白名单动作", chevron = true, divider = false, onClick = { more = !more })
-  }
-  if (more) {
-    for ((tier, specs) in LabLogic.localActions()) {
-      SectionLabel(LabText.tier(tier), if (tier == "T2") "会让 GPU 满载" else null)
-      ListGroup {
-        specs.forEachIndexed { i, s ->
-          ListRow(s.name, LabText.actionDesc(s.name), chevron = true, divider = i < specs.size - 1, onClick = { onRun(s) })
-        }
+  Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+    GroupLabel(stringResource(R.string.setting_rl_local))
+    GlassGroup {
+      for ((n, name) in listOf("lab.ping" to R.string.setting_rl_ping, "device.facts" to R.string.setting_rl_facts, "engine.status" to R.string.setting_rl_engine)) {
+        val spec = com.xycs.vmbench.lab.ActionRegistry.get(n) ?: continue
+        GlassRow(stringResource(name), onClick = { onRun(spec) })
       }
+      GlassRow(stringResource(if (more) R.string.setting_rl_less else R.string.setting_rl_more), onClick = { more = !more }, arrow = false)
     }
-    FootNote(
-      "root 只读的动作只能在远程会话里跑（su 只在测试进程里用），这里不列。",
-    )
-  }
-  if (rows.isNotEmpty()) {
-    SectionLabel("结果", "最近 ${rows.size} 条，只在内存里")
-    for (r in rows.take(8)) LabLocalCard(r, settings, onCancel)
+    if (more) for ((tier, specs) in LabLogic.localActions()) {
+      GroupLabel(LabText.tier(tier))
+      GlassGroup { for (s in specs) GlassRow(s.name, sub = LabText.actionDesc(s.name), onClick = { onRun(s) }) }
+    }
+    if (rows.isNotEmpty()) {
+      GroupLabel(stringResource(R.string.setting_rl_results))
+      for (r in rows.take(8)) LabLocalCard(r, settings, onCancel)
+    }
   }
 }
 
@@ -223,71 +159,41 @@ private fun LabLocalCard(r: LabLocalRow, settings: LabSettings, onCancel: (Strin
   val p = LocalPal.current
   val done = r.state == "done"
   val running = r.state == "running"
-  AppCard(Modifier.padding(bottom = 12.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+  GlassCard(gap = 8.dp) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       CodeText(r.action, 15, p.ink, Modifier.weight(1f), weight = FontWeight.SemiBold)
-      Txt(LabText.state(r.state), Ty.Link, if (done) p.green else if (running) p.grey else p.red)
+      Txt(LabText.state(r.state), Ty.Small, p.grey)
     }
     Txt(timeOf(r.startedWall) + if (!running) " · " + LabLogic.duration(r.ms) else "", Ty.Small, p.grey)
-    if (!done && !running && r.code.isNotEmpty()) {
-      Spacer(Modifier.height(6.dp))
-      Txt(LabText.blocked(r.code).ifEmpty { r.code }, Ty.Small, p.red)
-    }
+    if (!done && !running && r.code.isNotEmpty()) LabNote(LabText.blocked(r.code).ifEmpty { r.code })
     val ml = LabLogic.metricsLine(r.metrics)
-    if (ml.isNotEmpty()) {
-      Spacer(Modifier.height(6.dp))
-      CodeText(ml, 12, p.grey)
-    }
+    if (ml.isNotEmpty()) CodeText(ml, 12, p.grey)
     val txt = r.previewText ?: r.rawText
     if (!txt.isNullOrEmpty()) {
-      Spacer(Modifier.height(8.dp))
-      RawBox(
-        txt.take(700) + if (txt.length > 700) "\n…（共 ${txt.length} 字，复制可看全部）" else "",
-      )
-      if (r.redactions > 0) {
-        Txt("已抹掉 ${r.redactions} 处敏感内容（${r.redactKinds.joinToString("、")}）", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
-      }
-      if (r.textGatedOff && !settings.textReturn) {
-        Spacer(Modifier.height(6.dp))
-        Callout("远程时这段文字默认不回传（「允许回传日志文字」关着）。", Tone.Accent, Ic.Info, CalloutStyle.Strip)
-      }
+      RawBox(txt.take(700) + if (txt.length > 700) "\n" + stringResource(R.string.setting_rl_cut, txt.length) else "")
+      if (r.redactions > 0) Txt(stringResource(R.string.setting_rl_pair, pluralStringResource(R.plurals.setting_rl_redact, r.redactions, r.redactions), r.redactKinds.joinToString(comma())), Ty.Small, p.grey)
+      if (r.textGatedOff && !settings.textReturn) LabNote(stringResource(R.string.setting_rl_gated))
     }
-    if (running || !txt.isNullOrEmpty()) {
-      Row(Modifier.padding(top = 4.dp)) {
-        if (!txt.isNullOrEmpty()) ChipButton("复制", { AppState.host.copy(txt) }, icon = Ic.Copy)
-        if (running) {
-          Spacer(Modifier.width(8.dp))
-          ChipButton("取消", { onCancel(r.id) })
-        }
-      }
+    if (running || !txt.isNullOrEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      if (!txt.isNullOrEmpty()) SmallButton(stringResource(R.string.setting_t_copy), { AppState.host.copy(txt) })
+      if (running) SmallButton(stringResource(R.string.base_cancel), { onCancel(r.id) })
     }
   }
 }
 
 /** 历史：最近执行过的命令（只存动作名、状态、码、耗时和一行摘要，不存参数和令牌） */
 @Composable
-internal fun LabHistorySection(rows: List<LabControl.HistoryRow>?, onClear: () -> Unit) {
-  val p = LocalPal.current
-  SectionLabel("历史", rows?.let { "最近 ${it.size} 条" })
-  if (rows == null) {
-    Txt("读取中…", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
-    return
-  }
-  if (rows.isEmpty()) {
-    Txt("还没有执行过命令。", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
-    return
-  }
-  ListGroup {
-    rows.forEachIndexed { i, r ->
-      val sub = LabText.state(r.state) + (if (r.code.isNotEmpty() && r.code != "ok") " · " + LabText.blocked(r.code) else "") +
-        if (r.ms > 0) " · " + LabLogic.duration(r.ms) else ""
-      ListRow(r.action, sub, value = timeOf(r.wallSec, true), divider = i < rows.size - 1, onClick = {
-        AppState.alert(r.action, r.first.ifEmpty { "（没有摘要）" })
-      })
+internal fun LabHistorySection(rows: List<LabControl.HistoryRow>?, onClear: () -> Unit) = Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+  GroupLabel(stringResource(R.string.setting_rl_hist))
+  GlassGroup {
+    if (rows.isNullOrEmpty()) GlassRow(stringResource(if (rows == null) R.string.setting_log_loading else R.string.setting_rl_hist_none))
+    else for (r in rows) {
+      val sub = LabText.state(r.state) + (if (r.code.isNotEmpty() && r.code != "ok") " · " + LabText.blocked(r.code) else "") + if (r.ms > 0) " · " + LabLogic.duration(r.ms) else ""
+      GlassRow(r.action, sub = timeOf(r.wallSec, true) + " · " + sub, onClick = { AppState.alert(r.action, r.first.ifEmpty { Words.get(R.string.setting_rl_no_digest) }) })
     }
   }
-  LinkButton("清除历史", onClear, Ic.Trash, p.red, modifier = Modifier.padding(horizontal = Dim.Edge), pad = 0.dp)
+  if (!rows.isNullOrEmpty()) GlassButton(stringResource(R.string.setting_rl_hist_clear), onClear, Modifier.fillMaxWidth(), red = true)
 }
 
-/** 参数的中文说明（本机试跑逐项问参数时用） */
+/** 参数的说明（本机试跑逐项问参数时用） */
 internal fun labParamTitle(spec: ActionSpec, p: ParamSpec) = "${spec.name} · ${p.name}"

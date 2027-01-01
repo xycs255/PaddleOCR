@@ -68,6 +68,15 @@ final class MakerBoost {
     other.forget();
   }
 
+  /** 原版系统那边 / 厂商系统这边：是没开成自动关掉的 */
+  boolean stockOff() {
+    return other.off() != null;
+  }
+
+  boolean autoOff() {
+    return bad.off() != null;
+  }
+
   String stockDesc() {
     String off = other.off();
     return "上面选了第几档，用同址模式开的原版安卓和 GSI 也带第几档。没开到桌面，App 会自动不带它再开。下次开机生效" + (off == null ? "" : "。" + off);

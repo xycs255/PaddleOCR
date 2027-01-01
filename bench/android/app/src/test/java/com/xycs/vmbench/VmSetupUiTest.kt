@@ -349,7 +349,7 @@ class VmSetupUiTest {
     tall()
     tap("运行方式")
     assertEquals(Route.AppSettings, AppState.top)
-    has("所有虚拟手机共用", "快速模式", "安全模式")
+    has("运行模式", "快速模式", "安全模式")
   }
 
   // ---------------- 新建 ----------------
@@ -472,12 +472,12 @@ class VmSetupUiTest {
     has("手机信息", "屏幕、性能、系统、连接、数据", "发日志、自检")
     tap("出问题了")
     assertEquals(Route.Trouble(c.id), AppState.top)
-    has("把日志发给开发者", "会在手机的 Download 里存一份", "看日志", "自检", "开机后可用")
-    tap("看日志")
+    has("分享日志", "同时保存到 Download", "日志", "自检", "需先启动虚拟机")
+    tap("日志")
     assertEquals(Route.Log(c.id), AppState.top)
-    has("复制摘要", "分享完整日志", "Download 里存一份")
+    has("复制摘要", "分享日志", "在 Download 保存一份")
     // 点了马上变灰，写着在做
-    nodes().last { it.config.contains(SemanticsActions.OnClick) && "分享完整日志" in words(it) }.config[SemanticsActions.OnClick].action!!()
+    nodes().last { it.config.contains(SemanticsActions.OnClick) && "分享日志" in words(it) }.config[SemanticsActions.OnClick].action!!()
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
     assertTrue(logBusy)
     idle(1)
@@ -492,10 +492,9 @@ class VmSetupUiTest {
     engine.level = VmEngine.ERR
     engine.status = "开机失败：安卓开机要用的服务「zygote」反复退出（5 次），到不了桌面"
     show(Route.Detail(c.id))
-    has("再开一次", "把日志发给开发者", "会在手机的 Download 里存一份")
-    not("分享日志")
+    has("再开一次", "分享日志", "分享时在 Download 保存一份")
     val t = text()
-    assertTrue(t.indexOf("再开一次") < t.indexOf("把日志发给开发者") && t.indexOf("把日志发给开发者") < t.indexOf("看日志"))
+    assertTrue(t.indexOf("再开一次") < t.indexOf("分享日志") && t.indexOf("分享日志") < t.indexOf("看日志"))
     draw("failed", 1300)
   }
 

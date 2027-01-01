@@ -5,16 +5,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -27,13 +22,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.delay
 
-// 令牌与密钥页。令牌：输入框遮盖，保存后只显示末 4 位。密钥：只在生成的那一刻显示一次，点「我已复制，关闭」就再也取不回。
+// 令牌与密钥页。令牌：输入框遮盖，保存后只显示末 4 位。密钥：只在生成的那一刻显示一次，点「已复制，关闭」就再也取不回。
 // 所有输入、显示的明文只放在本页的普通状态里；页面离开、App 退到后台、屏幕旋转都会清空。窗口带 FLAG_SECURE。
 
 private const val CLIP_LABEL = "远程测试密钥"
@@ -45,7 +41,6 @@ fun RemoteLabSecretsScreen() {
   val app = ctx.applicationContext
   val info = LabUi.rememberInfo()
   val ctl = remember(app) { LabUi.control(app) }
-  val p = LocalPal.current
   val orient = LocalConfiguration.current.orientation
 
   // 旋转后这几个状态重新开始（明文不跟着留下）
@@ -102,7 +97,7 @@ fun RemoteLabSecretsScreen() {
       busy = false
       if (err != null) say(false, LabText.reason(err)) else {
         input = ""
-        say(true, "已保存 · 末 4 位 $last4")
+        say(true, Words.get(R.string.setting_rs_saved, last4))
       }
     }
   }
@@ -127,85 +122,61 @@ fun RemoteLabSecretsScreen() {
     }
   }
 
-  AppPage(header = { BackHeader("令牌与密钥") }) {
+  SubPage(stringResource(R.string.setting_rs_title)) {
     item("token") {
-      Column(Modifier.fillMaxWidth()) {
-        SectionLabel("GitHub 令牌", LabLogic.tokenLine(info))
-        Box(Modifier.padding(horizontal = Dim.Edge)) {
-          SecretField(input, { input = it }, "粘贴 github_pat_ 开头的令牌", enabled = !busy && !live)
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.padding(horizontal = Dim.Edge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-          PillButton("粘贴", { paste() }, Modifier.weight(1f), PillKind.Secondary, enabled = !busy && !live)
-          PillButton("保存", { saveToken() }, Modifier.weight(1f), enabled = !busy && !live && input.isNotEmpty(), height = Dim.Button)
-        }
-        FootNote(
-          "只接受细粒度令牌，并且只授权给上一页填的那一个私有仓库（权限：Contents 读写）。保存后不会再显示，只留末 4 位。",
+      Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+        GroupLabel(stringResource(R.string.setting_rs_token), right = LabLogic.tokenLine(info))
+        SecretField(input, { input = it }, stringResource(R.string.setting_rs_hint), enabled = !busy && !live)
+        Two(
+          bigText(), { GlassButton(stringResource(R.string.setting_rs_paste), { paste() }, it, enabled = !busy && !live) },
+          { MainButton(stringResource(R.string.setting_btn_save), { saveToken() }, it, enabled = !busy && !live && input.isNotEmpty()) },
         )
-        if (msg.isNotEmpty()) {
-          Spacer(Modifier.height(10.dp))
-          Callout(msg, if (msgOk) Tone.Success else Tone.Danger, if (msgOk) Ic.Check else Ic.Warn, CalloutStyle.Box)
-        }
-        if (live) {
-          Spacer(Modifier.height(10.dp))
-          Callout("远程测试开着时不能改令牌和密钥，先关闭。", Tone.Warn, Ic.Warn, CalloutStyle.Box)
-        }
+        NoteText(stringResource(R.string.setting_rs_note))
+        if (msg.isNotEmpty()) LabNote(msg, msgOk, Modifier.padding(horizontal = 16.dp))
+        if (live) LabNote(stringResource(R.string.setting_rs_live), modifier = Modifier.padding(horizontal = 16.dp))
       }
     }
     item("secret") {
-      Column(Modifier.fillMaxWidth()) {
-        SectionLabel("签名密钥", LabLogic.keyLine(info))
+      Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+        GroupLabel(stringResource(R.string.setting_rs_key), right = LabLogic.keyLine(info))
         val k = shown
-        if (k != null) {
-          AppCard {
-            Txt("只显示这一次", Ty.Note)
-            Spacer(Modifier.height(4.dp))
-            Txt("先复制，填到云端环境的变量里（不要发到聊天里）。点「我已复制，关闭」后就再也看不到，只能重新生成（剪贴板里的这份也会同时清掉）。", Ty.Body, p.grey)
-            Spacer(Modifier.height(10.dp))
-            CodeText(
-              k, 14, p.onConsole,
-              modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.ROption)).background(p.console).padding(12.dp),
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-              PillButton("复制", {
+        if (k != null) GlassCard(gap = 10.dp) {
+          CardHead(stringResource(R.string.setting_rs_once), stringResource(R.string.setting_rs_once_sub))
+          RawBox(k)
+          Two(
+            bigText(), {
+              GlassButton(stringResource(R.string.setting_t_copy), {
                 copySecret(app, k)
                 copied++
-              }, Modifier.weight(1f), PillKind.Secondary, icon = Ic.Copy)
-              PillButton("我已复制，关闭", {
+              }, it)
+            },
+            {
+              GlassButton(stringResource(R.string.setting_rs_close), {
                 shown = null
                 clearOurClip(app)
-              }, Modifier.weight(1f), PillKind.Secondary)
-            }
-          }
-          Spacer(Modifier.height(8.dp))
-        }
-        Box(Modifier.padding(horizontal = Dim.Edge)) {
-          PillButton(
-            if (info.keySet) "重新生成密钥" else "生成密钥", {
-              if (info.keySet) {
-                val why = "旧密钥会作废：云端环境里对应的变量要同步更新，密钥编号也会加一。"
-                AppState.confirm("生成新密钥？", why, "生成", true) { makeSecret() }
-              } else makeSecret()
+              }, it)
             },
-            Modifier.fillMaxWidth(), PillKind.Secondary, enabled = !busy && !live && shown == null,
           )
         }
+        GlassButton(stringResource(if (info.keySet) R.string.setting_rs_remake else R.string.setting_rs_make), {
+          val again = info.keySet
+          if (again) AppState.confirm(Words.get(R.string.setting_rs_make_ask), Words.get(R.string.setting_rs_make_body), Words.get(R.string.setting_rs_make_yes), danger = true) { makeSecret() }
+          else makeSecret()
+        }, Modifier.fillMaxWidth(), enabled = !busy && !live && shown == null)
       }
     }
     item("manage") {
-      Column(Modifier.fillMaxWidth()) {
-        SectionLabel("管理")
-        ListGroup {
-          ListRow("加密自检", "把一段测试内容加密再解密一遍，确认手机的密钥库能用", chevron = true, onClick = {
-            ctl.selfCheck { r, err -> if (err != null) say(false, "自检没通过：" + LabText.reason(err)) else say(true, "自检通过：" + (r ?: "ok")) }
+      Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+        GroupLabel(stringResource(R.string.setting_rs_manage))
+        GlassGroup {
+          GlassRow(stringResource(R.string.setting_rs_check), onClick = {
+            ctl.selfCheck { _, err -> if (err != null) say(false, Words.get(R.string.setting_rs_check_bad, LabText.reason(err))) else say(true, Words.get(R.string.setting_rs_check_ok)) }
           })
-          ListRow("清除令牌", danger = true, enabled = info.tokenSet && !live, onClick = { confirmClearToken() })
-          ListRow("清除密钥", danger = true, enabled = info.keySet && !live, onClick = { confirmClearKey() })
-          ListRow("重置全部", "令牌和密钥都清掉（含手机密钥库里的那把）", danger = true, enabled = !live, divider = false, onClick = {
-            val why = "令牌和密钥都会从手机上删除，云端助手立刻不能再用；要再开启需要重新填写和生成。"
-            AppState.confirm("重置全部？", why, "重置", true) {
-              ctl.resetAll { _, err -> if (err != null) say(false, LabText.reason(err)) else say(true, "已全部清除") }
+          GlassRow(stringResource(R.string.setting_rl_token_clear), red = true, arrow = false, enabled = info.tokenSet && !live, onClick = { confirmClearToken() })
+          GlassRow(stringResource(R.string.setting_rl_key_clear), red = true, arrow = false, enabled = info.keySet && !live, onClick = { confirmClearKey() })
+          GlassRow(stringResource(R.string.setting_rs_reset), sub = stringResource(R.string.setting_rs_reset_sub), red = true, arrow = false, enabled = !live, onClick = {
+            AppState.confirm(Words.get(R.string.setting_rs_reset_ask), Words.get(R.string.setting_rs_reset_body), Words.get(R.string.setting_rs_reset_yes), true) {
+              ctl.resetAll { _, err -> if (err != null) say(false, LabText.reason(err)) else say(true, Words.get(R.string.setting_rs_reset_done)) }
               shown = null
               input = ""
             }
@@ -214,14 +185,16 @@ fun RemoteLabSecretsScreen() {
       }
     }
     item("howto") {
-      Column(Modifier.fillMaxWidth()) {
-        SectionLabel("云端设置（3 步）")
-        Txt(
-          "1. 在 GitHub 上建一个私有仓库，名字和上一页填的一致。\n" +
-            "2. 建一个只授权给这个仓库、权限是 Contents 读写的细粒度令牌，粘贴到上面保存。\n" +
-            "3. 把上面生成的密钥填进云端环境变量 VMLAB_KEY（不要发到聊天里）。",
-          Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge),
-        )
+      Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+        GroupLabel(stringResource(R.string.setting_rs_cloud))
+        GlassCard(gap = 10.dp) {
+          listOf(R.string.setting_rs_step1, R.string.setting_rs_step2, R.string.setting_rs_step3).forEachIndexed { i, t ->
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+              StepDot(false, false, i + 1)
+              Txt(stringResource(t), Ty.Body, modifier = Modifier.weight(1f))
+            }
+          }
+        }
       }
     }
   }

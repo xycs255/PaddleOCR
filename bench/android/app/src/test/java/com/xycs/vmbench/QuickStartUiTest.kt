@@ -161,7 +161,7 @@ class QuickStartUiTest {
     AppState.reset(Route.Detail(c.id))
     assertTrue(text(), "快速模式没开成（" in text())
     AppState.reset(Route.AppSettings)
-    assertTrue(text(), "已经换回安全模式" in text())
+    assertTrue(text(), "已改为安全模式" in text())
     engine.quickSeen()
     AppState.reset(Route.Detail(c.id))
     assertFalse(text(), "快速模式没开成" in text())

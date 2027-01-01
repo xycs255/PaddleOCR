@@ -62,7 +62,7 @@ class SelfCheckShotTest {
     assertFalse(e.selfCheckRun())
     AppState.reset(Route.Detail(c.id), Route.SelfCheck(c.id))
     shot(a.window.decorView, "1-off")
-    assertTrue("写着一共几项", texts(a.window.decorView).contains("一共 ${SelfCheck.COUNT} 项"))
+    assertTrue("写着一共几项", texts(a.window.decorView).contains("${SelfCheck.COUNT} 项 · 1–2 分钟"))
     val items = listOf(
       SelfCheck.Item("shell", "命令通道", SelfCheck.OK, "root 身份，安卓 14，来回 0.4 秒"),
       SelfCheck.Item("system", "系统服务和时间", SelfCheck.WARN, "这次开机崩过 1 个原生进程：com.android.systemui（线程 RenderThread，SIGSEGV，开机第 22 秒）",

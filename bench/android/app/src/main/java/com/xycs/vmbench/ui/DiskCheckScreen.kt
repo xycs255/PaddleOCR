@@ -1,12 +1,12 @@
 package com.xycs.vmbench
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
@@ -14,57 +14,44 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun DiskCheckScreen(c: VmConfig) {
-  AppPage(header = { BackHeader(DiskCheck.TITLE, who = c.name) }) {
-    item("run") { DiskRunCard(c) }
-    item("result") { DiskResult(c) }
+  SubPage(stringResource(R.string.setting_dev_disk), who = c.name) {
+    item("run") { LiveTick { DiskRunCard(c) } }
+    item("result") { LiveTick { DiskResult(c) } }
   }
 }
 
 @Composable
 private fun DiskRunCard(c: VmConfig) {
-  AppState.tick
   val e = engine
   val why = rememberOff<String?>(null, c.id, AppState.tick) { e.cannotDiskCheck(c) }
-  RunCard(
-    "看磁盘加密以后会慢多少",
-    "开一次很短的虚拟机，用三个临时的空磁盘比速度：现在的、合并读写的、加密的，再核对数据有没有错。慢不超过 10 % 才算能过。" +
-      "不进安卓，不碰「${c.name}」的数据。要 770 MB 空地方，测完就删。测完以前别离开这一页，也别锁屏，别边充电边测。",
-    "开始测试", why,
-    if (e.diskCheckBusy) Running(if (e.jobDone > 0) "第 ${e.jobDone} 组，共 ${e.jobAll} 组" else "正在开测试内核", jobFrac(), "别离开这一页，也别锁屏。一般一分半左右，最多等 3 分钟。中间核对数据时，数字会停十几秒。", e.jobCancelable) else null,
-  ) { e.diskCheckRun(c) }
-  LimitNote(!e.diskCheckBusy)
+  Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+    RunCard(
+      stringResource(R.string.setting_disk_sub), stringResource(R.string.setting_t_hold), why,
+      if (e.diskCheckBusy) Running(jobStep(), jobFrac(), stringResource(R.string.setting_t_hold), e.jobCancelable) else null,
+    ) { e.diskCheckRun(c) }
+    LimitNote(!e.diskCheckBusy)
+  }
 }
 
 @Composable
 private fun DiskResult(c: VmConfig) {
-  AppState.tick
   val e = engine
-  val p = LocalPal.current
   val busy = e.diskCheckBusy
   val r by produceState<DiskCheck.Report?>(null, c.id, busy) {
     value = if (busy) null else withContext(UiIo.dispatcher) { VmEngine.diskCheckReport(c) }
   }
   if (busy) return
   val rep = r ?: return
-  Column(Modifier.fillMaxWidth()) {
-    SectionLabel("结果") { LinkButton("复制", { AppState.host.copy(rep.full() + "\n" + e.deviceLine()) }, pad = 0.dp) }
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    ResultTitle(stringResource(R.string.setting_t_result), { rep.full() + "\n" + e.deviceLine() })
     val lines = rep.lines()
-    ResultHead(lines.first(), rep.failed(), "${relTime(rep.time)}，App ${rep.app}，${rep.env}", rep.old)
-    for (l in lines.drop(1)) Txt(l, Ty.Note, p.grey, Modifier.padding(horizontal = Dim.Edge, vertical = 2.dp))
-    if (rep.raw().isNotEmpty()) RawBox(rep.raw().joinToString("\n"), Modifier.padding(horizontal = Dim.Edge, vertical = 8.dp))
+    ResultCard(lines.first(), testedText(rep.time, rep.app, rep.env), rep.old) { for (l in lines.drop(1)) Txt(l, Ty.Value, LocalPal.current.grey) }
+    if (rep.raw().isNotEmpty()) RawBox(rep.raw().joinToString("\n"))
     for ((phase, l) in rep.items().groupBy { it.phase }) {
-      SectionLabel("${DiskCheck.PHASE_NAME[phase]}（${l.first().rounds()} 轮）")
-      ListGroup {
-        l.forEachIndexed { n, i ->
-          val color = when (i.state()) {
-            DiskCheck.OK -> p.green
-            DiskCheck.FAIL -> p.red
-            else -> p.grey
-          }
-          ResultRow(DiskCheck.MARK[i.state()], color, i.name, i.why() + "\n" + i.speeds(), divider = n < l.lastIndex)
-        }
-      }
+      val n = l.first().rounds()
+      GroupLabel(stringResource(if (phase == 0) R.string.setting_disk_warm else R.string.setting_disk_cold), right = pluralStringResource(R.plurals.setting_disk_rounds, n, n))
+      GlassGroup { for (i in l) ResultRow(DiskCheck.MARK[i.state()], i.name, i.why() + "\n" + i.speeds()) }
     }
-    LinkButton("看完整日志", { AppState.go(Route.LogFile(c.id, VmEngine.diskCheckLog(c).path)) }, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp), arrow = true, pad = 0.dp)
+    GlassGroup { GlassRow(stringResource(R.string.setting_t_log), onClick = { AppState.go(Route.LogFile(c.id, VmEngine.diskCheckLog(c).path)) }) }
   }
 }

@@ -290,7 +290,7 @@ class AppCompileUiTest {
   /** 搜「优化应用」「编译」「启动慢」都有，点了那一段在眼前；字调大了也一样 */
   @Test fun searchLandsHere() {
     for (q in listOf(OPT_TITLE, "编译", "启动慢")) {
-      jump(settingsIndex(c).find(q).first { it.title == OPT_TITLE })
+      jump(settingsIndex(c).find(q).first { it.at == VmAt.APPS })
       assertEquals(Route.VmSettings(c.id), AppState.top)
       for (w in listOf(OPT_TITLE, "开始优化"))
         assertTrue("搜「$q」跳过去看不见「$w」", nodes().any { w in words(it) && it.children.isEmpty() && it.boundsInRoot.let { b -> b.height > 0 && b.top >= 0 && b.bottom < 1688 } })
@@ -301,7 +301,7 @@ class AppCompileUiTest {
 
   private fun shots(tag: String) {
     val out = File("build/ui-shots").apply { mkdirs() }
-    jump(settingsIndex(c).first { it.title == OPT_TITLE })
+    jump(settingsIndex(c).first { it.at == VmAt.APPS })
     Thread.sleep(Motion.FLASH_STILL + 300L)  // 闪的那一下过去，它等的是真的时钟
     fun shot(n: String) {
       AppState.refresh()

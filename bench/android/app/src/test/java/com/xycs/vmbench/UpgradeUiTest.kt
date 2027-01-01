@@ -112,8 +112,8 @@ class UpgradeUiTest {
     Setup.resume()
     assertEquals(listOf("没建完的", 2, 2048, 1, 0), AppState.draft.run { listOf(name, cpus, memMb, res, refresh) })
     Setup.clearPending()
-    // 改过的开关，「改动过的」里看得到
-    page(Route.Developer, "改动过的", "滑动时推后诊断", GuestRefresh.ADOPT_TITLE)
+    // 改过的开关，「已修改」里看得到
+    page(Route.Developer, "滑动时推迟诊断", "跟随实际刷新率")
     // 主题色的旧写法也认
     assertEquals(2, AccentState.saved(VmStore.get(app).prefs()))
   }

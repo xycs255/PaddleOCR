@@ -30,7 +30,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.time.Duration
 
-/** 开关总表（DevTable.kt）、「开发与测试」、设置里的搜索、三项底栏。图在 app/build/ui-shots/dev-*.png，宽 360 */
+/** 开关总表（DevTable.kt）、开发者选项、设置里的搜索、三项底栏。图在 app/build/ui-shots/dev-*.png，宽 360 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "+w360dp-h720dp-xhdpi")
@@ -205,17 +205,17 @@ class DevTableTest {
     part(DevPart.Boot, KsuSafeBoot.PREF, "verboseBoot", "selinux")
     go(Route.DevGroup(DevPart.Boot))
     lay(9000)
-    texts().let { t -> for (w in listOf("KernelSU", "内置参数", "启动参数", "恢复默认", "panic=10", "debug", "nokaslr")) assertTrue(w, w in t) }
+    texts().let { t -> for (w in listOf("KernelSU", "内核", "启动参数", "panic=10", "debug", "nokaslr")) assertTrue(w, w in t) }
     // 实验室：测流畅度的开关；开始测试、只测手机、对比、记录
     part(DevPart.Graphics, "smoothBtn")
     go(Route.Lab)
     lay(9000)
-    texts().let { t -> for (w in listOf("M0 基准", "两种模式对比", "测试记录")) assertTrue("$w：$t", w in t); assertTrue(t.toString(), t.any { "只测手机" in it }) }
-    // 开发者选项 → 运行模式、实验室 → 快速模式：设置里的「运行方式」
+    texts().let { t -> for (w in listOf("基准测试", "运行模式对比", "测试记录", "仅测本机")) assertTrue("$w：$t", w in t) }
+    // 开发者选项 → 运行模式、实验室 → 快速模式：设置里的「运行模式」
     go(Route.AppSettings)
     lay(9000)
-    texts().let { t -> for (w in listOf("运行方式", "快速模式", "安全模式")) assertTrue(w, w in t) }
-    // 开发者选项 → 远程测试
+    texts().let { t -> for (w in listOf("运行模式", "快速模式", "安全模式")) assertTrue(w, w in t) }
+    // 远程测试
     go(Route.Developer)
     lay(9000)
     assertTrue("远程测试" in texts())
@@ -230,18 +230,18 @@ class DevTableTest {
     go(Route.Developer, Route.SlideTest)
     lay(9000)
     val t = texts()
-    for (x in SlideCompare.ITEMS) assertTrue(x.title, x.title in t)
-    assertTrue("$t", "比出来的：应用优先用核" in t && t.any { it.startsWith("「4096」更顺：") } && t.any { "现在比不了：先开机" in it })
+    for (x in listOf("送显缓冲", "前台应用优先", "固定虚拟机核心", "合成余量")) assertTrue("$x：$t", x in t)
+    assertTrue("$t", "应用优先用核" in t && t.any { it.startsWith("「4096」更顺：") } && t.any { it == "需先启动虚拟机" })
     assertTrue("$t", t.any { "默认的设置没有改" in it })
     shot("slide-compare")
   }
 
-  // ---- 「改动过的」 ----
+  // ---- 已修改的 ----
 
   /** 每一项都改一下：马上列在最上面、写着现在的值；改回去就没了，撤销又回来 */
   @Test fun changedOnesAreListedAndGoBack() {
     go(Route.AppSettings, Route.Developer)
-    assertTrue("都是默认值，没有改动过的。" in texts())
+    assertTrue("均为默认设置" in texts())
     for (s in DEV_SETTINGS) {
       @Suppress("UNCHECKED_CAST")
       when (s) {
@@ -254,10 +254,10 @@ class DevTableTest {
       lay()
       if (s.key == RunMode.DIRECT_PREF) idle()
       assertEquals(s.title, listOf(s.key), devChanged().map { it.key })
-      texts().let { t -> assertTrue("「${s.title}」没列出来：$t", "改动过的" in t && s.title in t && s.text() in t) }
-      tap("把「${s.title}」改回默认")
+      texts().let { t -> assertTrue("「${s.title}」没列出来：$t", s.title in t && s.text() in t) }
+      tap("恢复${s.title}")
       assertFalse("「${s.title}」没改回去", s.changed)
-      assertTrue(s.title, "都是默认值，没有改动过的。" in texts())
+      assertTrue(s.title, "均为默认设置" in texts())
     }
     tap("撤销")
     val last = DEV_SETTINGS.last()
@@ -268,13 +268,13 @@ class DevTableTest {
     store.prefs().edit().putBoolean("accelSvc", true).putBoolean("accelLazy", true).putBoolean(VmScreen.TOUCH_NOW_PREF, false).putString("extraArgs", "debug").commit()
     go(Route.AppSettings)
     lay(4000)
-    assertTrue(texts().toString(), "改动过 4 项" in texts())
-    tap("开发与测试")
-    assertTrue("开了 2 项" in texts())
+    assertTrue(texts().toString(), "已修改 4 项" in texts())
+    tap("开发者选项")
+    assertTrue(texts().toString(), "已修改 4 项" in texts())
     shot("changed")
-    tap("全部改回")
+    tap("全部恢复")
     assertEquals(0, devChanged().size)
-    assertTrue(texts().toString(), "都改回默认了" in texts() && "开了 2 项" !in texts())
+    assertTrue(texts().toString(), "已全部恢复默认" in texts() && "均为默认设置" in texts())
     tap("撤销")
     assertEquals(4, devChanged().size)
     // 改回去的参数，从启动参数那页出来不会又写回去
@@ -302,17 +302,18 @@ class DevTableTest {
 
   /** 新加速到第 4 档，内存那页多出两项，那句「会多出两项」就不说了；这时才搜得到它们 */
   @Test fun twoMoreInMemory() {
-    val name = MemFlow.CACHE_TITLE.removePrefix("厂商系统：")
+    val name = "内存紧张时清理文件缓存"
+    val note = "“厂商系统加速”选择第 4 档后显示更多选项"
     go(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Memory))
     lay(6000)
-    texts().let { t -> assertTrue(t.toString(), name !in t && t.any { "会多出两项" in it }) }
-    assertTrue(settingsIndex(c).none { it.title == MemFlow.CACHE_TITLE })
+    texts().let { t -> assertTrue(t.toString(), name !in t && note in t) }
+    assertTrue(settingsIndex(c).none { it.title == name })
     engine.boost.set(MakerBoost.FLOW)
     AppState.refresh()
     idle()
     lay(6000)
-    texts().let { t -> assertTrue(t.toString(), name in t && t.none { "会多出两项" in it }) }
-    assertTrue(settingsIndex(c).any { it.title == MemFlow.CACHE_TITLE })
+    texts().let { t -> assertTrue(t.toString(), name in t && note !in t) }
+    assertTrue(settingsIndex(c).any { it.title == name })
   }
 
   // ---- 搜索 ----
@@ -321,34 +322,39 @@ class DevTableTest {
     val all = settingsIndex(c)
     fun first(q: String, want: String) = assertEquals("搜「$q」", want, all.find(q).firstOrNull()?.title)
     fun has(q: String, vararg want: String) = all.find(q).map { it.title }.let { t -> for (w in want) assertTrue("搜「$q」该有「$w」：$t", w in t) }
-    first("120Hz", "屏幕刷新率")
-    first("分辨率", "画面大小和清晰度")
+    first("120Hz", "刷新率")
+    first("分辨率", "分辨率")
     first("震动", "震动")
-    has("振动", "震动", "试震动")
-    first("优化应用", OPT_TITLE)
-    has("编译", OPT_TITLE)
-    has("启动慢", OPT_TITLE)
+    has("振动", "震动", "测试震动")
+    first("优化应用", "应用优化")
+    has("编译", "应用优化")
+    has("启动慢", "应用优化")
     first("刷机包", "导入系统")
-    has("开发者选项", "开发与测试")
-    has("内存", "内存", MemGive.TITLE, DevPart.Memory.title)
-    has("后台", "留在后台", "停用子进程限制", MemGive.TITLE)
+    first("开发者选项", "开发者选项")
+    has("开发与测试", "开发者选项")
+    has("内存", "内存", "自动释放内存")
+    has("后台", "后台运行", "停用子进程限制", "自动释放内存")
     has("附加内核参数", "启动参数")
-    has("归还内存", MemGive.TITLE)
+    has("归还内存", "自动释放内存")
     has("gsi 应急", "跳过 bpf 加载")
-    has("实验室", "M0 基准")
+    has("实验室", "基准测试")
     has("声音", "声音")
-    has("机型", "手机信息")
+    has("机型", "设备信息")
     has("SELinux", "SELinux")
-    has("wifi", "上网", "联网方式", "Wi-Fi 名字和密码", "按流量计费", "自检")
+    has("wifi", "联网", "联网方式", "Wi-Fi 名称", "按流量计费", "自检")
     has("以太网", "联网方式")
-    has("清晰度", "画面大小和清晰度")
-    has("实际的刷新率", GuestRefresh.ADOPT_TITLE)
-    has("按应用降", GuestRefresh.HOLD_TITLE)
-    has("推后诊断", "滑动时推后诊断")
-    has("停用名单", VmEngine.NO_STOPS_TITLE)
-    has("多给内存", MemAuto.TITLE)
-    assertTrue("不是厂商系统，没有这一页", all.none { it.title == "App 自己改的地方" })
-    assertEquals(listOf(Route.Adapt(c.id)), settingsIndex(c, true).find("停用名单").filter { it.title == "App 自己改的地方" }.map { it.route })
+    has("清晰度", "分辨率")
+    has("实际的刷新率", "跟随实际刷新率")
+    has("按应用降", "不按应用降低刷新率")
+    has("推后诊断", "滑动时推迟诊断")
+    has("停用名单", "不停用预设组件")
+    has("多给内存", "自动内存上限提高到 6 GB")
+    // 中文界面里打英文，英文界面里打中文（见 englishFindsBoth）都搜得到
+    has("refresh rate", "刷新率")
+    has("Developer options", "开发者选项")
+    has("dark mode", "深色模式和主题色")
+    assertTrue("不是厂商系统，没有这一页", all.none { it.title == "兼容性调整" })
+    assertEquals(listOf(Route.Adapt(c.id)), settingsIndex(c, true).find("停用名单").filter { it.title == "兼容性调整" }.map { it.route })
     c.net = false
     assertTrue("没开上网，那几行也没有", settingsIndex(c).none { it.at.startsWith("net/link") || it.at == VmAt.SSID })
     c.net = true
@@ -360,35 +366,43 @@ class DevTableTest {
     assertTrue(settingsIndex(null).none { it.where.contains("主力机") } && settingsIndex(null).isNotEmpty())
   }
 
+  @Test @Config(qualifiers = "+en") fun englishFindsBoth() {
+    val all = settingsIndex(c)
+    for ((q, want) in listOf("refresh" to "Refresh rate", "刷新率" to "Refresh rate", "vibration" to "Vibration", "存储" to "Storage", "language" to "Language", "SELinux" to "SELinux", "logs" to "Logs"))
+      assertTrue("$q：${all.find(q).map { it.title }}", all.find(q).any { it.title == want })
+    for (h in all) assertTrue("${h.title} ${h.where}", (h.title + h.where.replace("主力机", "")).none { it in '\u4e00'..'\u9fff' })
+    for (e in DEV.flatMap { it.rows }) assertTrue(e.title, e.title.none { it in '\u4e00'..'\u9fff' })
+  }
+
   @Test fun searchOnThePage() {
     go(Route.AppSettings)
     type("120Hz")
-    texts().let { t -> assertTrue(t.toString(), "找到 4 项" in t && "屏幕刷新率" in t && "主力机 › 设置" in t && "外观" !in t) }
+    texts().let { t -> assertTrue(t.toString(), "刷新率" in t && "主力机 › 虚拟机设置" in t && "屏幕常亮" !in t) }
     type("洗衣机")
-    assertTrue("没找到。换个说法试试，比如「内存」「后台」。" in texts())
+    assertTrue("无搜索结果" in texts())
     type("自旋")
-    tap("spawn 自旋")
+    tap("进程创建时自旋")
     assertEquals(Route.DevGroup(DevPart.Accel), AppState.top)
     // 回来，搜的词还在；再按返回先清空
     AppState.back()
     idle()
     lay()
-    assertTrue(texts().toString(), "找到 1 项" in texts())
+    assertTrue(texts().toString(), "1 项结果" in texts())
     a.onBackPressedDispatcher.onBackPressed()
     idle()
     lay()
     assertEquals(Route.AppSettings, AppState.top)
-    assertTrue("外观" in texts())
+    assertTrue("屏幕常亮" in texts())
     // 就在这一页的：结果收起来，那一行露出来
     type("运行方式")
-    tap("运行方式")
+    tap("运行模式")
     waitSeen("快速模式")
   }
 
   /** 等它滚到眼前；跳转里有等的真时钟 */
-  private fun waitSeen(title: String) {
+  private fun waitSeen(title: String, old: String? = null) {
     val h = a.resources.configuration.screenHeightDp * 2f
-    fun seen() = nodes().any { title in words(it) && it.boundsInRoot.let { b -> b.height > 0 && b.top >= 0 && b.bottom <= h } }
+    fun seen() = nodes().any { (title in words(it) || old != null && old in words(it)) && it.boundsInRoot.let { b -> b.height > 0 && b.top >= 0 && b.bottom <= h } }
     val t0 = System.nanoTime()
     while (AppState.jumpTo != null && System.nanoTime() - t0 < 5_000_000_000L) {
       Thread.sleep(20)
@@ -398,7 +412,7 @@ class DevTableTest {
     assertTrue("跳到了，看不见「$title」：${AppState.top} ${texts()}", seen())
   }
 
-  /** 每一条搜索结果点了，那一行都在眼前；收着的一段自己展开 */
+  /** 每一条搜索结果点了，那一行都在眼前；在下一级页里的也跳得到 */
   @Test fun everyHitLandsOnItsRow() {
     val bad = ArrayList<String>()
     for (h in settingsIndex(c)) {
@@ -407,17 +421,22 @@ class DevTableTest {
       AppState.jump(h.route, h.at)
       idle()
       lay()
-      val title = when (h.at) { RUN_AT -> "快速模式"; "look/look" -> "主题色"; "ask/sensors" -> "传感器"; else -> DEV.firstNotNullOfOrNull { s -> s.rows.firstOrNull { s.route == h.route && s.at(it) == h.at }?.let(s::name) } ?: h.title }
+      val title = when (h.at) { RUN_AT -> "快速模式"; "look/look" -> "主题色"; else -> h.title }
       runCatching { waitSeen(title) }.onFailure { bad += "${h.where}「${h.title}」→ ${h.at}" }
     }
     assertEquals(bad.joinToString("\n"), 0, bad.size)
   }
 
+  /** 虚拟机设置那一页还是旧样子时的叫法；那一页换成新的以后删掉 */
+  private val VM_OLD = mapOf(
+    VmAt.SIZE to "画面大小和清晰度", VmAt.GPU to "图形", VmAt.APPS to OPT_TITLE, VmAt.NET to "上网", VmAt.SSID to "Wi-Fi 名字",
+    VmAt.AUTO_BOOT to "打开 App 时自动开机", VmAt.ENTER to "开好后进入画面", VmAt.NAME to "名字",
+  )
+
   /** 这台的设置里的也一样，还真的闪了。Wi-Fi 那几行要等后台读完才有；用以太网时没有名字、计费这两行，闪「联网方式」 */
   @Test fun everyHitInVmSettingsFlashesItsRow() {
-    val names = mapOf("屏幕刷新率" to "刷新率", "换系统" to "系统", "Wi-Fi 名字和密码" to "Wi-Fi 名字")
     val bad = ArrayList<String>()
-    val wash = Pal(false).violetWash.toArgb()
+    val wash = palOf(false).accentWash.toArgb()
     fun washed(): Int {
       val b = Bitmap.createBitmap(a.resources.configuration.screenWidthDp * 2, a.resources.configuration.screenHeightDp * 2, Bitmap.Config.ARGB_8888)
       root.draw(Canvas(b))
@@ -429,9 +448,9 @@ class DevTableTest {
         if ('/' !in h.at || h.route != Route.VmSettings(c.id) || eth && !h.at.startsWith("net/")) continue
         go(Route.AppSettings)
         AppState.jump(h.route, h.at)
-        val title = if (eth && h.at in listOf(VmAt.SSID, VmAt.METER)) "联网方式" else names[h.title] ?: h.title
+        val title = if (eth && h.at in listOf(VmAt.SSID, VmAt.METER)) "联网方式" else h.title
         runCatching {
-          waitSeen(title)
+          waitSeen(title, VM_OLD[h.at])
           val n = washed()
           assertTrue("闪了 $n 像素高", n >= 48 && (n < 300 || !h.at.startsWith("net/")))
         }.onFailure { bad += "「${h.title}」→ ${h.at}${if (eth) "（以太网）" else ""}：${it.message!!.take(60)}" }
@@ -481,8 +500,6 @@ class DevTableTest {
       go(Route.AppSettings, Route.Developer, Route.DevGroup(p))
       shot("$tag-${p.name.lowercase()}-screen", true)
       lay(16000)
-      nodes().filter { it.config.getOrNull(SemanticsProperties.StateDescription) == "已收起" }.forEach { it.config.getOrNull(SemanticsActions.OnClick)?.action!!() }
-      idle()
       shot("$tag-${p.name.lowercase()}")
     }
     go(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Lab)

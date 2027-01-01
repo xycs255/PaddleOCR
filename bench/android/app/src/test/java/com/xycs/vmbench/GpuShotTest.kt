@@ -176,7 +176,7 @@ class GpuShotTest {
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8b-glyph")
     assertTrue("结论和那一步都要说", texts(root).split("画坏了：离屏层（分块）").size >= 3)
-    assertTrue(texts(root), texts(root).contains("测三分钟") && texts(root).contains("「字形图三分钟」的结果") && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
+    assertTrue(texts(root), texts(root).contains("约 3 分钟") && texts(root).split("分块渲染\n").size >= 3 && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
     // v176 起的结果：改好了，下一步怎么试也写着
     for (i in 0..1) {
       val j = GpuCheck.Judge(i, true)
@@ -205,7 +205,7 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8d-speed")
-    assertTrue(texts(root), texts(root).contains("测一分钟") && texts(root).contains("「分块快不快」的结果") && texts(root).contains("分块画：列表快 31%，半透明叠层差不多，模糊慢 12%") && texts(root).contains("不看画得对不对"))
+    assertTrue(texts(root), texts(root).contains("约 1 分钟") && texts(root).split("分块渲染速度\n").size >= 3 && texts(root).contains("分块画：列表快 31%，半透明叠层差不多，模糊慢 12%") && texts(root).contains("不看画得对不对"))
     File(c.logs(), "keep1").renameTo(File(c.logs(), GpuCheck.FILE))
     File(c.logs(), "keep2").renameTo(File(c.logs(), GpuCheck.GLYPH_FILE))
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
@@ -259,6 +259,6 @@ class GpuShotTest {
     AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test))
     shot(root, "10-developer", 3600)
     val dev = texts(root)
-    assertTrue(dev, dev.contains(GpuCheck.TITLE) && !dev.contains("GPU 转发自检"))
+    assertTrue(dev, dev.contains("GPU 测试") && !dev.contains("GPU 转发自检"))
   }
 }

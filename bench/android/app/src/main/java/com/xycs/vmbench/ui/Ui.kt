@@ -68,6 +68,8 @@ sealed interface Route {
   data object Developer : Route
   /** 开发与测试里的一组 */
   data class DevGroup(val part: DevPart) : Route
+  /** 开发者选项 → 画面 → 容错与缓存、缓冲与时序、厂商系统刷新率、诊断记录 */
+  data class DevMore(val sub: DevSub) : Route
   /** 开发与测试 → 测试 → M0 基准：测速、两种模式的结果（以前底栏的「实验室」） */
   data object Lab : Route
   data object Bench : Route
@@ -82,6 +84,11 @@ sealed interface Route {
   data object MoreSettings : Route
   /** 设置 → 帮助和关于：使用说明、版本 */
   data object About : Route
+  /** 关于 → 开源许可、第三方组件 */
+  data object Licenses : Route
+  data object ThirdParty : Route
+  /** 一份许可证的全文（assets/licenses 里的文件名） */
+  data class LicenseText(val file: String) : Route
   /** 设置 › 语言 */
   data object Language : Route
   /** 开发与测试 → 远程测试（默认关闭，开关不存盘） */
@@ -91,7 +98,19 @@ sealed interface Route {
 }
 
 /** 开发与测试分成的几组 */
-enum class DevPart(val title: String) { Boot("内核与启动"), Accel("加速"), Memory("内存"), Graphics("图形"), Test("测试") }
+enum class DevPart(val label: Int, val about: Int) {
+  Boot(R.string.setting_dev_boot, R.string.setting_dev_boot_sub), Accel(R.string.setting_dev_accel, R.string.setting_dev_accel_sub), Memory(R.string.setting_dev_memory, R.string.setting_dev_memory_sub),
+  Graphics(R.string.setting_dev_graphics, R.string.setting_dev_graphics_sub), Test(R.string.setting_dev_test, R.string.setting_dev_test_sub);
+
+  val title: String get() = Words.get(label)
+}
+
+/** 画面那一组的下级页 */
+enum class DevSub(val label: Int) {
+  Cache(R.string.setting_dev_cache), Buffers(R.string.setting_dev_buffers), Maker(R.string.setting_dev_maker_hz), Record(R.string.setting_dev_record);
+
+  val title: String get() = Words.get(label)
+}
 
 /** 手机这边的事（选文件、分享、重开 App……），VmActivity 实现 */
 interface Host {
@@ -269,13 +288,13 @@ object AppState {
     dialog = DialogSpec(title, message, Words.get(R.string.base_got_it), cancel = null)
   }
 
-  fun ask(title: String, initial: String, hint: String = "", message: String? = null, confirm: String = "保存", onOk: (String) -> Unit) {
+  fun ask(title: String, initial: String, hint: String = "", message: String? = null, confirm: String = Words.get(R.string.setting_btn_save), onOk: (String) -> Unit) {
     dialog = DialogSpec(title, message, confirm, input = initial, inputHint = hint, onConfirm = onOk)
   }
 
   /** 从一列选项里选一个（选中就关；没有确认按钮） */
   fun choose(title: String, items: List<String>, selected: Int, onPick: (Int) -> Unit) {
-    dialog = DialogSpec(title, null, "取消", cancel = null, items = items, selected = selected, onPick = onPick)
+    dialog = DialogSpec(title, null, Words.get(R.string.base_cancel), cancel = null, items = items, selected = selected, onPick = onPick)
   }
 }
 

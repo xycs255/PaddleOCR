@@ -1,9 +1,8 @@
 package com.xycs.vmbench
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -12,17 +11,19 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// 和真机对比（开发与测试 → 测试）：同一套测试在手机和虚拟机里轮流做。做事的部分在 GapBench，次序在 GapRun，线在 GapScore；下面还有「帧账」。
+// 与本机对比（开发者选项 › 测试）：同一套测试在手机和虚拟机里轮流做。做事的部分在 GapBench，次序在 GapRun，线在 GapScore；下面还有「帧记录」。
 
 @Composable
 internal fun GapScreen() {
   var kind by rememberSaveable { mutableIntStateOf(0) }
-  AppPage(header = { BackHeader(Gap.TITLE) }) {
-    item("run") { LiveTick { GapRunCard(kind) } }
+  SubPage(stringResource(R.string.setting_dev_gap)) {
     item("kind") { LiveTick { GapKind(kind) { kind = it } } }
+    item("run") { LiveTick { GapRunCard(kind) } }
     item("result") { LiveTick { GapResult() } }
     item("ledger") { LiveTick { GapLedger() } }
   }
@@ -30,24 +31,22 @@ internal fun GapScreen() {
 
 private val KINDS = listOf(false, true)
 
+private fun minutes(secs: Int) = maxOf(1, (secs + 30) / 60)
+
 @Composable
 private fun GapRunCard(kind: Int) {
-  AppState.tick
   val e = engine
   val g = e.gap
   val all = KINDS[kind]
   val why = rememberOff<String?>(null, AppState.tick, kind) { g.cannot(all) }
   val base = rememberOff(false, AppState.tick, kind) { e.running() && g.base(all) != null }
-  val name = rememberOff("", AppState.tick) { g.target()?.name ?: "" }
+  val name = rememberOff<String?>(null, AppState.tick) { g.target()?.name }
+  val time = minutes(Gap.secs(all, base)).let { pluralStringResource(R.plurals.setting_gap_time, it, it) }
   RunCard(
-    if (name.isEmpty()) "虚拟手机比真机慢多少" else "「$name」比真机慢多少",
-    if (base) "它正开着，手机的数用 24 小时内量过的。想重新量手机，先把它关掉。" else "先趁虚拟机关着量手机，再自动开机，等它静下来，两边轮流量。测的时候别锁屏、别切走，也别充电。",
-    "开始（${Gap.about(Gap.secs(all, base))}）", why,
+    name ?: stringResource(R.string.setting_t_vm), stringResource(R.string.base_dot, time, stringResource(if (base) R.string.setting_gap_base else R.string.setting_gap_first)), why,
     if (g.busy) Running(
-      g.now, if (g.total > 0) (g.done.toFloat() / g.total).coerceIn(0f, 1f) else null,
-      (if (g.paused) "测试先停着，弄好了会自己接着量。" else if (g.left > 0) "量完还要${Gap.about(g.left)}，等虚拟机的时间另算。" else "") +
-        "随时可以取消，已经量到的会留着。" + if (g.all) "测试界面自己开自己关时，按返回也是停。" else "",
-      true,
+      if (g.paused) stringResource(R.string.setting_gap_paused) else engineText(g.now) ?: stringResource(R.string.setting_dev_testing), if (g.total > 0) (g.done.toFloat() / g.total).coerceIn(0f, 1f) else null,
+      if (g.left > 0 && !g.paused) minutes(g.left).let { pluralStringResource(R.plurals.setting_gap_left, it, it) } else stringResource(R.string.setting_t_hold), true,
     ) else null,
     onCancel = { g.stop() },
   ) { g.start(all) }
@@ -55,17 +54,10 @@ private fun GapRunCard(kind: Int) {
 
 @Composable
 private fun GapKind(kind: Int, onKind: (Int) -> Unit) {
-  AppState.tick
   if (engine.gap.busy) return
-  Column(Modifier.fillMaxWidth()) {
-    SectionLabel("量哪些")
-    OptionGroup(
-      listOf(
-        Option("快速", "计算、内存、线程接力、起进程、文件、网络。不开别的界面"),
-        Option("全套", "再加冷启动、开界面、滑动、画图、触摸。测试界面会自己开开关关；在虚拟机里要临时装一个小应用，做完就删"),
-      ),
-      kind, onKind, Modifier.padding(horizontal = Dim.Edge), label = "量哪些", vertical = true,
-    )
+  GlassGroup {
+    PickRow(stringResource(R.string.setting_gap_quick), kind == 0, { onKind(0) }, sub = stringResource(R.string.setting_gap_quick_sub))
+    PickRow(stringResource(R.string.setting_gap_full), kind == 1, { onKind(1) }, sub = stringResource(R.string.setting_gap_full_sub))
   }
 }
 
@@ -73,7 +65,6 @@ private class GapData(val last: Gap.Report, val whole: Gap.Report?, val copy: St
 
 @Composable
 private fun GapResult() {
-  AppState.tick
   val g = engine.gap
   val busy = g.busy
   val d by produceState<GapData?>(null, busy, g.seq) {
@@ -81,54 +72,42 @@ private fun GapResult() {
   }
   if (busy) return
   val r = d ?: return
-  Column(Modifier.fillMaxWidth()) {
-    SectionLabel("结果") { LinkButton("复制", { AppState.host.copy(r.copy) }, pad = 0.dp) }
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    ResultTitle(stringResource(R.string.setting_t_result), { r.copy })
     GapTable(r.last)
     r.whole?.let { GapTable(it) }
-    FootNote("「线」是我们定的目标，不是真机的标准。「不稳」是样本太少或者几轮差得太多，这次不算数。「没判」是数不够，或者两边量的不是一回事。每一轮的原始数字在「复制」里，诊断摘要里也有这张表。")
+    NoteText(stringResource(R.string.setting_gap_note))
   }
 }
 
 @Composable
 private fun GapTable(rep: Gap.Report) {
-  val p = LocalPal.current
-  ResultHead(rep.score.summary(), false, "${relTime(rep.time)}，App ${rep.app}，${rep.env()}", rep.old)
-  val l = rep.score.results()
-  if (l.isNotEmpty()) ListGroup(Modifier.padding(bottom = 12.dp)) {
-    l.forEachIndexed { i, x ->
-      ResultRow(
-        GapScore.MARK[x.mark], if (x.mark == GapScore.PASS) p.green else if (x.mark == GapScore.FAIL) p.ink else p.grey, x.line.name,
-        "${GapScore.numbers(x)}；线 ${GapScore.lineText(x.line)}", listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }), divider = i < l.lastIndex,
-      )
-    }
+  ResultCard(rep.score.summary(), testedText(rep.time, rep.app, rep.env()), rep.old) {
+    for (t in rep.notes + rep.score.errors() + listOfNotNull(rep.score.drift().ifEmpty { null })) Txt(t, Ty.Small, LocalPal.current.grey)
   }
-  val more = rep.notes + rep.score.errors().map { "出错：$it" } + listOfNotNull(rep.score.drift().ifEmpty { null })
-  if (more.isNotEmpty()) FootNote(more.joinToString("\n"), Modifier.padding(bottom = 12.dp))
+  val l = rep.score.results()
+  if (l.isNotEmpty()) GlassGroup {
+    for (x in l) ResultRow(GapScore.MARK[x.mark], x.line.name, "${GapScore.numbers(x)}；线 ${GapScore.lineText(x.line)}", listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }))
+  }
 }
 
-/** 帧账：每秒桌面、系统界面、合成器在干什么。只在手动点的时候记 */
+/** 帧记录：每秒桌面、系统界面、合成器在干什么。只在手动点的时候记 */
 @Composable
 private fun GapLedger() {
-  AppState.tick
   val e = engine
   val g = e.gap
   if (g.busy) return
   val why = rememberOff<String?>(null, AppState.tick) { g.cannotLedger() }
   val f by produceState<FrameLedger?>(null, g.ledgerBusy, g.seq) { value = withContext(UiIo.dispatcher) { g.ledger() } }
-  Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-    SectionLabel(FrameLedger.TITLE) {
-      f?.let { x -> LinkButton("复制", { AppState.host.copy(x.full()) }, pad = 0.dp) }
-    }
+  Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     RunCard(
-      "卡的那几秒，时间花在哪", "记一分钟桌面、系统界面和合成器的主线程：在跑、等核、等锁，还是在内核里。点了以后回到画面照常用。会让虚拟机慢一点点，不用时不记。",
-      "记一分钟", why, if (g.ledgerBusy) Running("正在记", jobFrac(), "回到虚拟机画面，做会卡的那件事。", e.jobCancelable) else null,
+      stringResource(R.string.setting_gap_ledger), stringResource(R.string.setting_gap_ledger_sub), why,
+      if (g.ledgerBusy) Running(stringResource(R.string.setting_dev_testing), jobFrac(), stringResource(R.string.setting_gap_ledger_hold), e.jobCancelable) else null, stringResource(R.string.setting_dev_start),
     ) { g.startLedger() }
     f?.takeIf { !g.ledgerBusy }?.let { x ->
-      Spacer(Modifier.height(20.dp))
-      ResultHead("上次记的", false, x.head(), false)
-      val l = x.rows()
-      ListGroup(Modifier.padding(bottom = 12.dp)) { l.forEachIndexed { i, r -> ListRow(r.name, r.text, divider = i < l.lastIndex) } }
-      FootNote("每一秒的明细在「复制」里，时刻能和系统日志里的掉帧记录对上。「内核里」包括缺页、等页表锁和内核自己的活，这里分不开。")
+      ResultTitle(stringResource(R.string.setting_gap_ledger_last), { x.full() })
+      GlassGroup(Modifier.padding(bottom = 4.dp)) { for (r in x.rows()) GlassRow(r.name, sub = r.text, arrow = false) }
+      NoteText(x.head())
     }
   }
 }

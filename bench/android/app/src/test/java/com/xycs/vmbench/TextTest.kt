@@ -34,6 +34,7 @@ class TextTest {
         assertTrue("$k 要以 ${f}_ 开头", k.startsWith(f + "_"))
         assertTrue("$k 写了两遍", seen.add(k))
         assertEquals("$k 的占位符", marks(v), marks(zh[k]!!))
+        for (s in listOf(v, zh[k]!!)) assertTrue("$k 有占位符，百分号要写 %%：$s", marks(s).isEmpty() || '%' !in s.replace(Regex("%\\d\\$\\w|%%"), ""))
         assertTrue("$k 有没编号的占位符：$v", !Regex("%[sd]").containsMatchIn(v + zh[k]))
         assertTrue("$k 的英文里有中文：$v", k == "base_lang_zh" || v.none { it in '\u4e00'..'\u9fff' })
         assertTrue("$k 末尾有句号：${zh[k]}", !zh[k]!!.endsWith("。"))

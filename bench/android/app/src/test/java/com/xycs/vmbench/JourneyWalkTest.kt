@@ -39,7 +39,7 @@ import java.util.zip.ZipOutputStream
 
 /**
  * 从头走到尾，全靠点界面：第一次打开 → 下载、建第一台、开机 → 画面 → 工具 → 改设置要重启 → 重启 → 关机 → 导入一个系统、用它新建 →
- * 没开起来 → 发日志 → 开发与测试 → 搜索跳转。虚拟机是个假程序（一段 sh）：说到桌面了，等着收「reboot」再退出。
+ * 没开起来 → 发日志 → 开发者选项 → 搜索跳转。虚拟机是个假程序（一段 sh）：说到桌面了，等着收「reboot」再退出。
  * 图在 app/build/ui-shots/walk-*.png：360 宽浅色、412 宽深色、360 宽字号 1.6 倍
  */
 @RunWith(RobolectricTestRunner::class)
@@ -348,55 +348,55 @@ class JourneyWalkTest {
     val w = store.list().first { it.name == "工作" }
     AppState.reset(Route.Detail(w.id))
     settle()
-    has("没开起来", "把日志发给开发者", "会在手机的 Download 里存一份", "看日志")
+    has("没开起来", "分享日志", "分享时在 Download 保存一份", "看日志")
     shot("failed", if (tag == "big") 2200 else 1100)
 
     // 发日志：点了马上变灰，做完弹出系统分享
     while (shadowOf(a).nextStartedActivity != null) { }
-    (find("把日志发给开发者"))!!.config[SemanticsActions.OnClick].action!!()
+    (find("分享日志"))!!.config[SemanticsActions.OnClick].action!!()
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
     assertTrue(logBusy)
     until("整理完") { !logBusy }
     AppState.reset(Route.Detail(w.id), Route.Trouble(w.id))
     settle()
-    has("把日志发给开发者", "看日志", "自检")
+    has("分享日志", "日志", "自检")
     shot("trouble")
-    tap("看日志")
-    has("复制摘要", "分享完整日志")
+    tap("日志")
+    has("复制摘要", "分享日志")
     shot("logs")
 
-    // 开发与测试
+    // 开发者选项
     AppState.reset()
     settle()
     tap("设置")
     assertEquals(Route.AppSettings, AppState.top)
-    has("运行方式", "更多", "开发与测试", "帮助和关于")
+    has("运行模式", "更多设置", "开发者选项", "关于")
     shot("app-settings", if (tag == "big") 2400 else 1200)
-    tap("开发与测试")
-    has("都是默认值", "内核与启动", "加速", "内存", "图形", "测试", "远程测试")
+    tap("开发者选项")
+    has("均为默认设置", "内核与启动", "加速", "内存", "画面", "测试", "远程测试")
     tap("内核与启动")
     tap("详细开机日志")
     AppState.back()
     settle()
-    has("改动过的", "全部改回", "详细开机日志")
+    has("已修改 1 项", "全部恢复", "详细开机日志")
     shot("dev")
-    tap("把「详细开机日志」改回默认")
-    has("都是默认值", "撤销")
+    tap("恢复详细开机日志")
+    has("均为默认设置", "撤销")
     AppState.back()
     settle()
 
     // 搜索跳转
     type("120hz")
-    has("屏幕刷新率", "找到")
+    has("刷新率", "项结果")
     shot("search")
-    tap("屏幕刷新率")
+    tap("刷新率")
     assertTrue("${AppState.top}", AppState.top is Route.VmSettings)
     has("刷新率", "画面大小和清晰度")
     assertNull("闪过就清掉", AppState.jumpTo)
     shot("search-hit")
     AppState.back()
     settle()
-    has("屏幕刷新率")  // 搜的词还在
+    has("项结果", "锁定刷新率")  // 搜的词还在
     tap("清空")
     type("刷机包")
     tap("导入系统")
@@ -539,8 +539,7 @@ class JourneyWalkTest {
       tap("出问题了")
       tap("自检")
       assertEquals(Route.SelfCheck(c.id), AppState.top)
-      has("Wi-Fi")
-      tap("开始自检")
+      tap("开始测试")
       until("自检做完") { VmEngine.selfCheckReport(c) != null && !engine.checkBusy }
       seen("结果画出来") { "Wi-Fi 连接" in text() }
       has("连着，地址 192.168.127.2，不按流量计费")
@@ -548,33 +547,36 @@ class JourneyWalkTest {
     }
 
     // 两个新开关：点了当场变，也真存下了
-    for ((t, k) in listOf(GuestRefresh.ADOPT_TITLE to GuestRefresh.ADOPT_PREF, "滑动时推后诊断" to SlideWatch.WAIT_PREF)) {
-      AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Graphics))
+    for ((t, k) in listOf("跟随实际刷新率" to GuestRefresh.ADOPT_PREF, "滑动时推迟诊断" to SlideWatch.WAIT_PREF)) {
+      AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Graphics), Route.DevMore(if (k == SlideWatch.WAIT_PREF) DevSub.Record else DevSub.Maker))
       settle()
       assertTrue("「$t」默认是开的", on(t))
       tap(t)
       assertFalse("「$t」点了没当场变", on(t))
       assertEquals(false, if (k == SlideWatch.WAIT_PREF) store.prefs().getInt(k, SlideWatch.WAIT_SEC) > 0 else store.prefs().getBoolean(k, true))
     }
+    AppState.back()
+    settle()
+    assertEquals(Route.DevGroup(DevPart.Graphics), AppState.top)
     shot("graphics", if (tag.endsWith("big")) 4200 else 2200)
     AppState.back()
     settle()
-    has("改动过的", "滑动时推后诊断")
+    has("已修改 2 项", "滑动时推迟诊断")
     shot("changed")
-    tap("全部改回")
+    tap("全部恢复")
     if (AppState.dialog != null) yes(AppState.dialog!!.confirm)
-    has("都是默认值")
+    has("均为默认设置")
     assertTrue(store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true) && store.prefs().getInt(SlideWatch.WAIT_PREF, SlideWatch.WAIT_SEC) == SlideWatch.WAIT_SEC)
 
     // 搜
-    jumpBySearch("Wi-Fi", "Wi-Fi 名字和密码", "Wi-Fi 名字")
+    jumpBySearch("Wi-Fi", "Wi-Fi 名称", "Wi-Fi 名字")
     assertEquals(Route.VmSettings(c.id), AppState.top)
     jumpBySearch("SELinux", "SELinux", "SELinux")
     assertEquals(Route.VmSettings(c.id), AppState.top)
-    jumpBySearch("刷新率", "屏幕刷新率", "刷新率")
+    jumpBySearch("刷新率", "刷新率", "刷新率")
     assertEquals(Route.VmSettings(c.id), AppState.top)
-    jumpBySearch("刷新率", GuestRefresh.ADOPT_TITLE, GuestRefresh.ADOPT_TITLE)
-    assertEquals(Route.DevGroup(DevPart.Graphics), AppState.top)
+    jumpBySearch("刷新率", "跟随实际刷新率", "跟随实际刷新率")
+    assertEquals(Route.DevMore(DevSub.Maker), AppState.top)
   }
 
   @Test fun wifiLight() {

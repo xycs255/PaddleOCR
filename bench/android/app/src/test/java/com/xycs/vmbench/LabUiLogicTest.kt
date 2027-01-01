@@ -12,11 +12,20 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 import java.io.File
 
-/** 远程测试页的纯逻辑和文案表（JVM，不碰 Android）。 */
+/** 远程测试页的纯逻辑和文案表（文案在资源里，所以要 Robolectric）。 */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class LabUiLogicTest {
+  @Before fun words() = Words.init(RuntimeEnvironment.getApplication())
+
   private fun src(rel: String): String {
     val f = File("src/main/java/com/xycs/vmbench/$rel")
     assertTrue("找不到 ${f.absolutePath}", f.isFile)
@@ -180,6 +189,15 @@ class LabUiLogicTest {
     for (p in listOf(i, e, b, s)) assertTrue(LabLogic.paramHint(p).isNotEmpty())
   }
 
+  /** 英文也一样：每个都有，同一张表里不重样，没有中文 */
+  @Test @Config(qualifiers = "+en") fun englishTexts() {
+    val t = listOf(LabText.endKeys().map { LabText.endReason(it) }, LabText.blockedKeys().map { LabText.blocked(it) }, LabText.checkKeys().map { LabText.check(it) },
+      LabText.reasonKeys().map { LabText.reason(it) }, LabText.actionKeys().map { LabText.actionDesc(it) })
+    for (k in t.take(3)) assertEquals(k.size, k.toSet().size)
+    for (x in t.flatten()) assertTrue(x, x.isNotBlank() && x.none { it in '\u4e00'..'\u9fff' })
+    assertEquals("47 min 12 sec", LabLogic.remaining(47 * 60_000L + 11_500))
+  }
+
   @Test fun formatting() {
     assertEquals("47 分 12 秒", LabLogic.remaining(47 * 60_000L + 11_500))
     assertEquals("35 秒", LabLogic.remaining(34_200))
@@ -195,8 +213,8 @@ class LabUiLogicTest {
     assertEquals("未设置", LabLogic.tokenLine(none))
     assertEquals("未生成", LabLogic.keyLine(none))
     val set = SessionInfo.Builder().apply { tokenSet = true; tokenLast4 = "ab12"; keySet = true; kid = "k3" }.build()
-    assertEquals("已保存 · 末 4 位 ab12", LabLogic.tokenLine(set))
-    assertEquals("k3 · 已生成", LabLogic.keyLine(set))
+    assertEquals("末 4 位 ab12", LabLogic.tokenLine(set))
+    assertEquals("k3 已生成", LabLogic.keyLine(set))
   }
 
   @Test fun uiFilesKeepSecretsOutOfSavedStateAndDialogs() {
@@ -206,7 +224,7 @@ class LabUiLogicTest {
       assertFalse("$f 不该用 rememberSaveable", t.contains("rememberSaveable"))
       assertFalse("$f 不该用 savedInstanceState", t.contains("savedInstanceState"))
       for (line in t.lines().filter { Regex("AppState\\.(alert|confirm|ask|choose)").containsMatchIn(it) })
-        assertFalse("$f 的对话框那行带令牌/密钥变量：$line", Regex("token|key", RegexOption.IGNORE_CASE).containsMatchIn(line))
+        assertFalse("$f 的对话框那行带令牌/密钥变量：$line", Regex("token|key", RegexOption.IGNORE_CASE).containsMatchIn(line.replace(Regex("R\\.string\\.\\w+"), "")))
     }
     assertTrue(src("ui/SecretField.kt").contains("PasswordVisualTransformation"))
     assertTrue(src("ui/RemoteLabScreen.kt").contains("SecureWindow("))
@@ -214,7 +232,7 @@ class LabUiLogicTest {
   }
 
   @Test fun developerEntryOnlyWatches() {
-    // 「开发与测试」里的入口行只旁观：打开它不能把 :lab 拉起来
+    // 「开发者选项」里的入口行只旁观：打开它不能把 :lab 拉起来
     val t = src("ui/RemoteLabScreen.kt").substringAfter("fun RemoteLabEntry()").substringBefore("fun RemoteLabScreen()")
     assertTrue(t.contains("rememberInfo(watchOnly = true)"))
   }
