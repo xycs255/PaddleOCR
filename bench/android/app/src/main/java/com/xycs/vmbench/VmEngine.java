@@ -421,6 +421,11 @@ public final class VmEngine {
     boost = new MakerBoost(store.prefs());
     tune = new CommonTune(store.prefs());
     extras = new MakerExtras(store.prefs());
+    video = new HwVideo(store.prefs(), appVersion(), new File(ctx.getFilesDir(), "hwvideo.live"));
+    new Thread(() -> {  // 要问系统服务，先看好：设置里要说能不能用，开机也要用
+      HwVideo.look();
+      changed();
+    }, "codecs").start();
     direct = new DirectMap(this);
     memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
       private PhoneMem mem;
@@ -552,6 +557,7 @@ public final class VmEngine {
     VmGfx.postAsync = store.prefs().getBoolean(VmGfx.POST_ASYNC_PREF, true);
     VmGfx.pickFour = store.prefs().getBoolean(VmGfx.PICK_FOUR_PREF, true);
     VmGfx.presentAt = store.prefs().getBoolean(VmGfx.PRESENT_AT_PREF, true);
+    VmGfx.yuvAhb = video.on();
     VmGfx.binFmtZero = store.prefs().getBoolean(VmGfx.BIN_FMT_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
@@ -610,6 +616,7 @@ public final class VmEngine {
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
     boolean innocent = byGpu || gone != null && gone.innocentBoot();
     innocent |= extras.killed(innocent) != null;  // 关掉了的话，设置里和以后每次开机都会说
+    videoSay = video.opened(gone != null && gone.kind == AppExit.Kind.NATIVE, innocent);
     boolean byDirect = !innocent && direct.left();
     direct.killed(innocent);
     if (byDirect) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 也是一次只怪一样，它最新，先怪它
@@ -1181,7 +1188,7 @@ public final class VmEngine {
       if (gp != null && bud[0] < LogDigest.GPU_BUDGET) gp = gpuSection(bud[0]);
     }
     // 后面要插的几段先写好，按真的长度给基础摘要留地方。宿主状态带不带进程扫描要看摘要里有没有「开机慢在哪」，先按带的算
-    String wt = windowTimeline(mine ? ctxRelief.summary() : "");
+    String wt = (mine ? videoSection() : "") + windowTimeline(mine ? ctxRelief.summary() : "");
     String snd = mine ? VmSound.section(ctx) + cam.section(c.camera, VmGfx.camStats()) + vib.section() : "";
     String hw = HostWatch.section(mine);
     String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
@@ -2264,10 +2271,12 @@ public final class VmEngine {
       long deskMs = stage >= DONE ? SystemClock.elapsedRealtime() - bootDoneAt : 0;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       ctxRelief.stopped();
+      videoLook();
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
       memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || (wifiRan != null || extras.active() || quickBoot(c, doctor) || verdict != null && verdict.gpuNew) && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
       BootDoctor d = doctor;
       guardEnded(c, asked);
+      videoEnded(asked, lastExit == 137 || lastExit == 9 || hostKilled);
       boostEnded(asked, lastExit == 137 || lastExit == 9 || hostKilled);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
       BootDoctor.Plan pl = plan;
@@ -2980,6 +2989,7 @@ public final class VmEngine {
     String trying = Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, "启动参数太长");
     l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, true) ? "开关没开" : trying);
     l.add(VmGfx.ONE_GO_TITLE, "1".equals(RunMode.knobValue(cmd, COMPOSE_KEY)), !VmGfx.oneGo ? "开关没开" : trying);
+    l.add(HwVideo.Say.TITLE + "（" + HwVideo.names(video.now() == 0 ? HwVideo.ALL : video.now()) + "）", video.now() != 0, Carried.first(videoNo, "原因见「视频解码」那行"));
     l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
     l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
@@ -3124,6 +3134,12 @@ public final class VmEngine {
     // 图层直接在手机上合成：默认开，带不带也是那样的规矩。看进程起来时的开关，渲染器那一半也是那时定的
     if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)))
       opt.add(VmGfx.COMPOSE_ARG + "1");
+    // 视频硬件解码：默认开，带不带还是那样的规矩，另外要手机和这个系统都有解码的那一头
+    videoNo = Carried.first(!video.on() ? HwVideo.Say.OFF : null, gpuSelftest ? "GPU 自检那次不带" : !everyday ? "测速、对比、自己试的那几次不带" : null,
+        !"all".equals(RunMode.finalPolicy(cmd, ex)) ? HwVideo.Say.SAFE : null, rom != null && !extras.allowed() ? "上次带着没开好，厂商系统先不带" : null, retry ? "这次在自动恢复" : null,
+        gfxSock == null ? "图形渲染器没起来" : !VmGfx.canMedia() ? HwVideo.Say.OLD_LIB : null, gsi != null && gsi.ownVendor() ? HwVideo.Say.OWN_VENDOR : null);
+    List<HwVideo.Dec> codecs = HwVideo.look();
+    List<String> videoArgs = HwVideo.args(video.want(videoNo, codecs));
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
@@ -3153,6 +3169,7 @@ public final class VmEngine {
     wifiAt = netSock == null ? null : new WifiAt(c.id, c.wifi.copy(), store.wifiByDefault(c), store.wifiApi(c));
     List<String> airArgs = air == null ? new ArrayList<>() : air.args();
     opt.addAll(airArgs);
+    opt.addAll(videoArgs);  // 最后：放不下时先放下它，虚拟机自己会解
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
     // 没放进去的就当没有：不然虚拟机里列着传感器却永远没有数据
     leftOut = noRoom;
@@ -3161,10 +3178,15 @@ public final class VmEngine {
       air = null;
       wifiNo = "启动参数太长，放不下";
     }
+    if (!VmGfx.setMedia(video.boot(cmd, ex, codecs, rom == null, videoNo), video.live()) && video.now() != 0) note(HwVideo.TAG + "渲染器没收下解码器的名单，视频放不出来就把「" + HwVideo.Say.TITLE + "」关掉再开机");
+    logOnly(HwVideo.TAG + "这次" + video.planned());
+    if (videoSay != null) note(HwVideo.TAG + videoSay);
+    videoSay = null;
     if (rom != null) extras.begin(c, !switches ? 0 : (vsyncGiven || !RunMode.hasKey(cmd, VSYNC_KEY) ? 0 : MakerExtras.VSYNC)
         | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF)
         | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP)
         | (RunMode.hasKey(ex, COMPOSE_KEY) || !RunMode.hasKey(cmd, COMPOSE_KEY) ? 0 : MakerExtras.COMPOSE)
+        | (video.mine() == 0 ? 0 : MakerExtras.MEDIA)
         | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
     String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
@@ -3412,6 +3434,102 @@ public final class VmEngine {
     note(t);
     toast(t);
     changed();
+  }
+
+  // ---- 视频硬件解码（HwVideo）。界面接 hwVideo、setHwVideo、hwVideoWhyNot、hwVideoOff、hwVideoNow 五个 ----
+
+  final HwVideo video;
+  /** App 刚起来时就定了的退回，等下次开机写进日志 */
+  private String videoSay;
+  /** 这次开机没带的原因；null = 该带 */
+  private volatile String videoNo;
+
+  /** 开关，默认开 */
+  boolean hwVideo() {
+    return video.on();
+  }
+
+  /** 下次开机生效。打开时，以前自动退回过的、厂商系统放下的都重新试 */
+  void setHwVideo(boolean on) {
+    video.set(on);
+    if (on) extras.forget();
+    changed();
+  }
+
+  /** 这台下次开机为什么不带，能直接显示；会带是 null */
+  String hwVideoWhyNot(VmConfig c) {
+    if (!video.on()) return HwVideo.Say.OFF;
+    if (VmGfx.mediaTooOld()) return HwVideo.Say.OLD_LIB;
+    SystemImport g = store.gsiOf(c);
+    if (g != null && g.ownVendor()) return HwVideo.Say.OWN_VENDOR;
+    List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
+    if (!wantsCohostAll() || recoverySafe(c)) return HwVideo.Say.SAFE;
+    if (store.isMaker(c) && !extras.allowed()) return extras.off();
+    if (!asUsual(recoveryOff(c), store.isMaker(c))) return HwVideo.Say.RECOVERY;
+    List<HwVideo.Dec> l = HwVideo.known();
+    if (l == null) return HwVideo.Say.LOOKING;
+    int have = HwVideo.hardware(l);
+    if (have == 0) return HwVideo.Say.NO_DECODER;
+    if ((have & ~HwVideo.typed(ex)) == 0) return HwVideo.given(new ArrayList<>(), ex) != 0 ? null : HwVideo.Say.TYPED;
+    return (have & ~video.offMask()) == 0 ? video.offWhy() : null;
+  }
+
+  /** 上次自动退回的原因；没有是 null */
+  String hwVideoOff() {
+    return video.offWhy();
+  }
+
+  /** 正在用什么解，几个用换行隔开；没在放是 null */
+  String hwVideoNow() {
+    HwVideo.State s = vm == null ? null : HwVideo.State.of(VmGfx.mediaState());
+    return s == null || s.now.isEmpty() ? null : String.join("\n", s.now);
+  }
+
+  /** 看一眼账：新开过解码器就记一行；解不了的当场说，重启以后换掉，不替用户重启 */
+  private HwVideo.State videoLook() {
+    HwVideo.State s = HwVideo.State.of(VmGfx.mediaState());
+    String l = video.toLog(s);
+    if (l != null) logOnly(HwVideo.TAG + "这次" + video.planned() + "。到现在：" + l);
+    videoTell(video.look(s), true);
+    return s;
+  }
+
+  private void videoTell(String t, boolean loud) {
+    if (t == null) return;
+    note(HwVideo.TAG + t);
+    if (loud) toast(t);
+    changed();
+  }
+
+  /** 到桌面以后每分钟看一眼 */
+  private void videoWatch(Process p) {
+    if (video.now() == 0) return;
+    ui.postDelayed(() -> {
+      if (vm != p || p == null) return;
+      videoLook();
+      videoWatch(p);
+    }, 60_000);
+  }
+
+  private void videoEnded(boolean asked, boolean host) {
+    boolean other = bootTest || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed;
+    videoTell(video.ended(stage >= DONE, asked, !sawPowerDown && !explained(), host || other), true);
+  }
+
+  /** 摘要的「视频」一节，带上渲染器日志里最近一台的那几行。每次开机都说，没带的写为什么 */
+  private String videoSection() {
+    ArrayList<String> log = new ArrayList<>();
+    if (video.now() != 0) {
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(new File(ctx.getFilesDir(), "vmgfx.log")), StandardCharsets.UTF_8))) {
+        for (String l; (l = r.readLine()) != null; ) {
+          l = gfxText(l);
+          if (l.startsWith("虚拟机已连接")) log.clear();
+          if (l.startsWith(HwVideo.TAG)) log.add(l.substring(HwVideo.TAG.length()));
+        }
+      } catch (IOException ignored) {  // 没有日志：只写账
+      }
+    }
+    return video.section(video.now() == 0 ? null : videoLook(), log);
   }
 
   /** 只关同址加速。系统文件直接映射自己数、自己关，这里不碰 */
@@ -5588,6 +5706,7 @@ public final class VmEngine {
     ksuSafe.line(line);
     refreshLine(line);
     composeLine(line);
+    videoTell(video.line(line, stopping || shuttingDown), false);
     sf.line(line);
     opens.line(line);
     if (line.startsWith(WifiDrops.DOWN)) wifiDropped(c);
@@ -5659,6 +5778,8 @@ public final class VmEngine {
         boost.reached();
         tune.reached();
         extras.reached();
+        videoTell(video.reached(), true);
+        videoWatch(bootedVm);
         BootVerdict v = verdict;
         GpuGuard gg = gpuGuard;
         if (v != null && v.gpuNew && gg != null && !gg.failed()) {

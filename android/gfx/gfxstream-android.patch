@@ -118,7 +118,7 @@ index 4eb1b3a..4fe3da8 100644
      union {
 diff --git a/host/common/include/gfxstream/host/vmgfx_ctx.h b/host/common/include/gfxstream/host/vmgfx_ctx.h
 new file mode 100644
-index 0000000..1343b0d
+index 0000000..ec40bad
 --- /dev/null
 +++ b/host/common/include/gfxstream/host/vmgfx_ctx.h
 @@ -0,0 +1,247 @@
@@ -191,7 +191,7 @@ index 0000000..1343b0d
 +}
 +
 +// 渲染器自己的上下文拿来做什么。kGuest = 替虚拟机建的，算在 tPuid 头上
-+enum Use { kGuest, kShared, kSync, kReadback, kWindow, kNoWindow, kUses };
++enum Use { kGuest, kShared, kSync, kReadback, kWindow, kNoWindow, kVideo, kUses };
 +inline thread_local Use tUse = kGuest;
 +struct Using {
 +    const Use was = tUse;
@@ -386,7 +386,7 @@ index 95e89ad..fc9fea3 100644
          "AsyncComposeSupport",
          "If enabled, allows the guest to use asynchronous render control commands "
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 01959d3..0cbfce8 100644
+index 01959d3..d5d358d 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
 @@ -16,6 +16,7 @@
@@ -476,16 +476,17 @@ index 01959d3..0cbfce8 100644
      // When false is returned, the callback won't be called. The callback will
      // be called on the PostWorker thread without blocking the current thread.
      AsyncResult composeWithCallback(uint32_t bufferSize, void* buffer,
-@@ -580,6 +608,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -580,6 +608,9 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
      void onLastColorBufferRef(uint32_t handle);
  
      IColorBufferRef findColorBuffer(HandleType p_colorbuffer) override;
 +    int findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out);
++    bool sizeOf(HandleType handle, int* width, int* height);
 +    VmgfxUpload uploadLayout(HandleType handle, int width, int height, GLenum format, GLenum type);
      void openColorBufferByWindow(uint32_t colorBufferHandle) override;
      bool closeColorBufferByWindow(uint32_t colorBufferHandle) override;
      uint32_t genHandleLocked() override;
-@@ -628,6 +658,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -628,6 +659,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
      void setVsyncHz(int vsyncHz);
      void scheduleVsyncTask(VsyncThread::VsyncTask task);
      void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
@@ -493,7 +494,7 @@ index 01959d3..0cbfce8 100644
      void setDisplayActiveConfig(int configId);
      int getDisplayConfigsCount();
      int getDisplayConfigsParam(int configId, EGLint param);
-@@ -835,7 +866,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -835,7 +867,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
           bool useSubWindow);
  
      bool removeSubWindow_locked();
@@ -502,7 +503,7 @@ index 01959d3..0cbfce8 100644
      // Returns the set of ColorBuffers destroyed (for further cleanup)
      std::vector<HandleType> cleanupProcGLObjects_locked(uint64_t puid, bool forced = false);
  
-@@ -1133,8 +1164,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -1133,8 +1165,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
          int h;
          int dpiX;
          int dpiY;
@@ -514,7 +515,7 @@ index 01959d3..0cbfce8 100644
      };
      std::map<int, DisplayConfig> mDisplayConfigs;
      int mDisplayActiveConfigId = -1;
-@@ -1721,7 +1754,10 @@ FrameBuffer::Impl::~Impl() {
+@@ -1721,7 +1755,10 @@ FrameBuffer::Impl::~Impl() {
  }
  
  WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback& readback) {
@@ -525,7 +526,7 @@ index 01959d3..0cbfce8 100644
      switch (readback.cmd) {
      case ReadbackCmd::Init:
          m_readbackWorker->init();
-@@ -1743,6 +1779,10 @@ WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback&
+@@ -1743,6 +1780,10 @@ WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback&
  }
  
  WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
@@ -536,7 +537,7 @@ index 01959d3..0cbfce8 100644
      switch (post.cmd) {
          case PostCmd::Post: {
              // We wrap the callback like this to workaround a bug in the MS STL implementation.
-@@ -1757,6 +1797,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+@@ -1757,6 +1798,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
                              },
                              "Wait for post");
                      });
@@ -546,7 +547,7 @@ index 01959d3..0cbfce8 100644
              m_postWorker->post(post.cb, std::move(postCallback), post.colorTransform);
              decColorBufferRefCountNoDestroy(post.cbHandle);
              break;
-@@ -1771,6 +1814,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+@@ -1771,6 +1815,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
              if (post.composeVersion <= 1) {
                  composeCallback = std::move(post.completionCallback);
                  composeRequest = ToFlatComposeRequest((ComposeDevice*)post.composeBuffer.data());
@@ -556,7 +557,7 @@ index 01959d3..0cbfce8 100644
              } else {
                  // std::shared_ptr(std::move(...)) is WA for MSFT STL implementation bug:
                  // https://developercommunity.visualstudio.com/t/unable-to-move-stdpackaged-task-into-any-stl-conta/108672
-@@ -1787,7 +1833,16 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+@@ -1787,7 +1834,16 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
                      });
                  composeRequest = ToFlatComposeRequest((ComposeDevice_v2*)post.composeBuffer.data());
              }
@@ -573,7 +574,7 @@ index 01959d3..0cbfce8 100644
              break;
          }
          case PostCmd::Clear:
-@@ -2119,9 +2174,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -2119,9 +2175,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
          return false;
      }
  
@@ -587,7 +588,7 @@ index 01959d3..0cbfce8 100644
  
      std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
      std::future<void> postWorkerContinueSignalFuture;
-@@ -2137,6 +2193,70 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -2137,6 +2194,70 @@ bool FrameBuffer::Impl::removeSubWindow() {
      return removeSubWindow_locked();
  }
  
@@ -658,7 +659,7 @@ index 01959d3..0cbfce8 100644
  bool FrameBuffer::Impl::removeSubWindow_locked() {
      if (!m_useSubWindow) {
          GFXSTREAM_ERROR("Cannot remove native sub-window in this configuration");
-@@ -2579,7 +2699,7 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
+@@ -2579,7 +2700,7 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
      }
  
      enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() {
@@ -667,7 +668,7 @@ index 01959d3..0cbfce8 100644
      });
  }
  
-@@ -2593,7 +2713,9 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
+@@ -2593,7 +2714,9 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
  }
  
  void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
@@ -678,7 +679,7 @@ index 01959d3..0cbfce8 100644
      bool renderThreadWithThisPuidExists = false;
  
      do {
-@@ -2608,6 +2730,15 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
+@@ -2608,6 +2731,15 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
              });
          if (renderThreadWithThisPuidExists && !m_shuttingDown) {
              gfxstream::base::sleepUs(10000);
@@ -694,7 +695,7 @@ index 01959d3..0cbfce8 100644
          }
      } while (renderThreadWithThisPuidExists && !m_shuttingDown);
  
-@@ -2738,6 +2869,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
+@@ -2738,6 +2870,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
      auto colorBuffer = findColorBuffer(p_colorbuffer);
      if (!colorBuffer) {
          // bad colorbuffer handle
@@ -702,7 +703,7 @@ index 01959d3..0cbfce8 100644
          return;
      }
  
-@@ -2766,6 +2898,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
+@@ -2766,6 +2899,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
          return false;
      }
  
@@ -712,7 +713,7 @@ index 01959d3..0cbfce8 100644
      AutoLock mutex(m_lock);
  
      auto colorBuffer = findColorBuffer(p_colorbuffer);
-@@ -3525,7 +3660,87 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
+@@ -3525,7 +3661,87 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
      return false;
  }
  
@@ -800,7 +801,7 @@ index 01959d3..0cbfce8 100644
      std::promise<void> promise;
      std::future<void> completeFuture = promise.get_future();
      auto composeRes =
-@@ -4136,6 +4351,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
+@@ -4136,6 +4352,36 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
  
  void FrameBuffer::Impl::unlockGlobalState() { unlock(); }
  
@@ -812,6 +813,16 @@ index 01959d3..0cbfce8 100644
 +    gl::ColorBufferGl* cbGl = it->second.cb->getColorBufferGl();
 +    if (cbGl) *out = cbGl->ahbStorage();
 +    return *out ? 0 : -EOPNOTSUPP;
++}
++
++bool FrameBuffer::Impl::sizeOf(HandleType handle, int* width, int* height) {
++    AutoLock colorBufferMapLock(m_colorBufferMapLock);
++    auto it = m_colorbuffers.find(handle);
++    gl::ColorBufferGl* cbGl = it == m_colorbuffers.end() || !it->second.cb ? nullptr : it->second.cb->getColorBufferGl();
++    if (!cbGl) return false;
++    *width = (int)cbGl->getWidth();
++    *height = (int)cbGl->getHeight();
++    return true;
 +}
 +
 +VmgfxUpload FrameBuffer::Impl::uploadLayout(HandleType handle, int width, int height, GLenum format,
@@ -827,7 +838,7 @@ index 01959d3..0cbfce8 100644
  IColorBufferRef FrameBuffer::Impl::findColorBuffer(HandleType p_colorbuffer) {
      AutoLock colorBufferMapLock(m_colorBufferMapLock);
      auto it = m_colorbuffers.find(p_colorbuffer);
-@@ -4426,6 +4661,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
+@@ -4426,6 +4672,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
      GFXSTREAM_INFO("%s: id:%d, %dx%d", __func__, configId, m_framebufferWidth, m_framebufferHeight);
  }
  
@@ -846,7 +857,7 @@ index 01959d3..0cbfce8 100644
  int FrameBuffer::Impl::getDisplayConfigsCount() {
      AutoLock mutex(m_lock);
      return mDisplayConfigs.size();
-@@ -4446,7 +4693,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -4446,7 +4704,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
          case FB_YDPI:
              return mDisplayConfigs[configId].dpiY;
          case FB_FPS:
@@ -855,7 +866,7 @@ index 01959d3..0cbfce8 100644
          case FB_MIN_SWAP_INTERVAL:
              return -1;
          case FB_MAX_SWAP_INTERVAL:
-@@ -4704,10 +4951,17 @@ EGLint FrameBuffer::Impl::chooseConfig(EGLint* attribs, EGLint* configs, EGLint
+@@ -4704,10 +4962,17 @@ EGLint FrameBuffer::Impl::chooseConfig(EGLint* attribs, EGLint* configs, EGLint
  HandleType FrameBuffer::Impl::createEmulatedEglContext(int config, HandleType shareContextHandle,
                                                         GLESApi version) NO_THREAD_SAFETY_ANALYSIS {
      ENSURE_GL_EMULATION_VALUE(0);
@@ -877,7 +888,7 @@ index 01959d3..0cbfce8 100644
  }
  
  void FrameBuffer::Impl::destroyEmulatedEglContext(HandleType contextHandle)
-@@ -4771,6 +5025,11 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
+@@ -4771,6 +5036,11 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
              if (!info) {
                  GFXSTREAM_FATAL("RenderThreadGL not available.");
              }
@@ -889,7 +900,7 @@ index 01959d3..0cbfce8 100644
              if (!info->currContext) {
                  uint32_t syncContext;
                  uint32_t syncSurface;
-@@ -4977,13 +5236,21 @@ bool FrameBuffer::Impl::bindContext(HandleType p_context, HandleType p_drawSurfa
+@@ -4977,13 +5247,21 @@ bool FrameBuffer::Impl::bindContext(HandleType p_context, HandleType p_drawSurfa
          return false;
      }
  
@@ -916,7 +927,7 @@ index 01959d3..0cbfce8 100644
  }
  
  void FrameBuffer::Impl::createYUVTextures(uint32_t type, uint32_t count, int width, int height,
-@@ -5154,6 +5421,16 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+@@ -5154,6 +5432,16 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
  
  bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
  
@@ -933,12 +944,16 @@ index 01959d3..0cbfce8 100644
  int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
  
  int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
-@@ -5412,6 +5689,15 @@ int FrameBuffer::getColorBufferScreenshot(
+@@ -5412,6 +5700,19 @@ int FrameBuffer::getColorBufferScreenshot(
  
  void FrameBuffer::onLastColorBufferRef(uint32_t handle) { mImpl->onLastColorBufferRef(handle); }
  
 +int FrameBuffer::findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out) {
 +    return mImpl->findAhbStorage(handle, out);
++}
++
++bool FrameBuffer::sizeOf(HandleType handle, int* width, int* height) {
++    return mImpl->sizeOf(handle, width, height);
 +}
 +
 +VmgfxUpload FrameBuffer::uploadLayout(HandleType handle, int width, int height, GLenum format,
@@ -949,7 +964,7 @@ index 01959d3..0cbfce8 100644
  IColorBufferRef FrameBuffer::findColorBuffer(HandleType p_colorbuffer) {
      return mImpl->findColorBuffer(p_colorbuffer);
  }
-@@ -5509,6 +5795,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -5509,6 +5810,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
  
  int FrameBuffer::getDisplayActiveConfig() { return mImpl->getDisplayActiveConfig(); }
  
@@ -960,7 +975,7 @@ index 01959d3..0cbfce8 100644
  bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
      return mImpl->flushColorBufferFromVk(colorBufferHandle);
  }
-@@ -5737,5 +6027,44 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
+@@ -5737,5 +6042,57 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
      return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
  }
  
@@ -1003,10 +1018,23 @@ index 01959d3..0cbfce8 100644
 +// vmgfx：发出去的最后一个编号。编号只增不减，比它大的 ColorBuffer 是这以后才建的
 +uint32_t vmgfxNewestHandle() { return sNextHandle.load(); }
 +
++// vmgfx：视频硬件解码的兜底路（底不是 AHB，显卡画不进去）：三个平面紧挨着的 YUV 缓冲有多大；整张换掉。
++// 都不用有当前的 context，不能拿着别的锁调
++bool vmgfxYuvSize(uint32_t handle, int* width, int* height) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb || !fb->sizeOf(handle, width, height)) return false;
++    const VmgfxUpload need = fb->uploadLayout(handle, *width, *height, GL_RGBA, GL_UNSIGNED_BYTE);
++    return need.i420 && need.bytes <= (size_t)*width * *height * 3 / 2;
++}
++bool vmgfxPutYuv(uint32_t handle, int width, int height, void* pixels) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    return fb && fb->updateColorBufferDeprecated(handle, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++}
++
  }  // namespace host
  }  // namespace gfxstream
 diff --git a/host/frame_buffer.h b/host/frame_buffer.h
-index b845f07..1302cf6 100644
+index b845f07..3d03963 100644
 --- a/host/frame_buffer.h
 +++ b/host/frame_buffer.h
 @@ -35,6 +35,7 @@
@@ -1041,18 +1069,19 @@ index b845f07..1302cf6 100644
  
      // Return a pointer to the global instance. initialize() must be called
      // previously, or this will return NULL.
-@@ -384,6 +395,10 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+@@ -384,6 +395,11 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
  
      void onLastColorBufferRef(uint32_t handle);
      IColorBufferRef findColorBuffer(HandleType p_colorbuffer);
 +    // vmgfx：见 frame_buffer.cpp 末尾的 vmgfxFindAhb
 +    int findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out);
++    bool sizeOf(HandleType handle, int* width, int* height);
 +    // vmgfx：updateColorBufferDeprecated（同样的参数）会从 pixels 里读多少、按什么排法。没有这个编号就是空的
 +    VmgfxUpload uploadLayout(HandleType handle, int width, int height, GLenum format, GLenum type);
      BufferPtr findBuffer(HandleType p_buffer);
  
      bool registerProcessCleanupCallback(void* key, uint64_t contextId,
-@@ -435,6 +450,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+@@ -435,6 +451,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
      void scheduleVsyncTask(VsyncThread::VsyncTask task);
      void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
      void setDisplayActiveConfig(int configId);
@@ -1642,10 +1671,10 @@ index 0000000..2bd8dbd
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
-index 122d0ca..a8f236c 100644
+index 122d0ca..b0070f4 100644
 --- a/host/gl/color_buffer_gl.cpp
 +++ b/host/gl/color_buffer_gl.cpp
-@@ -15,12 +15,18 @@
+@@ -15,12 +15,19 @@
  */
  #include "color_buffer_gl.h"
  
@@ -1653,6 +1682,7 @@ index 122d0ca..a8f236c 100644
 +
  #include <GLES2/gl2ext.h>
  #include <stdio.h>
++#include <stdlib.h>
  #include <string.h>
  
 +#include <algorithm>
@@ -1664,7 +1694,7 @@ index 122d0ca..a8f236c 100644
  
  #include "OpenGLESDispatch/DispatchTables.h"
  #include "OpenGLESDispatch/EGLDispatch.h"
-@@ -303,6 +309,217 @@ std::optional<FormatOpenglParams> GetFormatOpenglParameters(GfxstreamFormat form
+@@ -303,6 +310,217 @@ std::optional<FormatOpenglParams> GetFormatOpenglParameters(GfxstreamFormat form
      };
  }
  
@@ -1882,7 +1912,7 @@ index 122d0ca..a8f236c 100644
  }  // namespace
  
  // static
-@@ -326,6 +543,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+@@ -326,6 +544,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
                                                          textureDraw, pixelReadFormats)};
  
      cb->m_format = format;
@@ -1890,7 +1920,7 @@ index 122d0ca..a8f236c 100644
      cb->m_fastBlitSupported = fastBlitSupported;
      cb->m_numBytes = (size_t)bufsize;
  
-@@ -342,15 +560,17 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+@@ -342,15 +561,23 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
  
      s_gles2.glGenTextures(1, &cb->m_tex);
      s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_tex);
@@ -1903,7 +1933,13 @@ index 122d0ca..a8f236c 100644
 -                         formatOpenglParams.pixelDataComponents,
 -                         formatOpenglParams.pixelDataType,
 -                         /*pixel data=*/nullptr);
-+    if (!features.AhbColorBuffer.enabled() || !cb->attachAhbStorage()) {
++    // vmgfx：视频硬件解码（android/gfx/mediadec.h）把画面直接画进 YUV 缓冲，兼容图形里也只有它们用 AHB 做底。渲染器的 Vulkan 特性会给同一个编号另配内存
++    static const bool yuvAhb = [] {
++        const char* e = getenv("VMGFX_YUV_AHB");
++        return e && !strcmp(e, "1");
++    }();
++    const bool ahb = features.AhbColorBuffer.enabled() || (yuvAhb && IsYuvFormat(format) && !features.Vulkan.enabled());
++    if (!ahb || !cb->attachAhbStorage()) {
 +        s_gles2.glTexImage2D(GL_TEXTURE_2D,
 +                             /*level=*/0,
 +                             /*internalFormat=*/formatOpenglParams.internalFormat,
@@ -1917,7 +1953,7 @@ index 122d0ca..a8f236c 100644
      s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
      s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
      s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-@@ -461,6 +681,10 @@ ColorBufferGl::~ColorBufferGl() {
+@@ -461,6 +688,10 @@ ColorBufferGl::~ColorBufferGl() {
      GLuint tex[2] = {m_tex, m_blitTex};
      s_gles2.glDeleteTextures(2, tex);
  
@@ -1928,7 +1964,7 @@ index 122d0ca..a8f236c 100644
      if (m_memoryObject) {
          s_gles2.glDeleteMemoryObjectsEXT(1, &m_memoryObject);
      }
-@@ -468,6 +692,54 @@ ColorBufferGl::~ColorBufferGl() {
+@@ -468,6 +699,54 @@ ColorBufferGl::~ColorBufferGl() {
      delete m_resizer;
  }
  
@@ -1983,7 +2019,7 @@ index 122d0ca..a8f236c 100644
  
  static void convertRgbaPixels(void* dst, const void* src, uint32_t w, uint32_t h, GfxstreamFormat format) {
      const size_t pixelCount = w * h;
-@@ -558,6 +830,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+@@ -558,6 +837,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
      }
  
      waitSync();
@@ -1991,7 +2027,7 @@ index 122d0ca..a8f236c 100644
  
      if (!bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          return false;
-@@ -569,7 +842,17 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+@@ -569,7 +849,17 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
      s_gles2.glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlignment);
      s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
  
@@ -2010,7 +2046,7 @@ index 122d0ca..a8f236c 100644
          s_gles2.glReadPixels(x, y, width, height, formatParams.pixelDataComponents,
                               formatParams.pixelDataType, pixels);
      } else {
-@@ -588,6 +871,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+@@ -588,6 +878,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
                  "UNIMPLEMENTED: GLES driver doesn't support readback for "
                  "(components=0x%x type=0x%x) and no software conversion implemented.",
                  formatParams.pixelDataComponents, formatParams.pixelDataType);
@@ -2018,7 +2054,7 @@ index 122d0ca..a8f236c 100644
              res = false;
          }
      }
-@@ -636,6 +920,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
+@@ -636,6 +927,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
          GFXSTREAM_ERROR("Failed to readPixelsScaled: m_resizer is null.");
          return false;
      }
@@ -2026,7 +2062,7 @@ index 122d0ca..a8f236c 100644
      GLuint tex = m_resizer->update(m_tex, width, height, rotation);
      if (bindFbo(&m_scaleRotationFbo, tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -754,13 +1039,19 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
+@@ -754,13 +1046,19 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
  
      waitSync();
  
@@ -2050,7 +2086,7 @@ index 122d0ca..a8f236c 100644
  }
  
  void ColorBufferGl::reformat(GfxstreamFormat format) {
-@@ -813,6 +1104,12 @@ void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures)
+@@ -813,6 +1111,12 @@ void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures)
      GFXSTREAM_ERROR("Unsupported format %s", formatString.c_str());
  }
  
@@ -2063,7 +2099,7 @@ index 122d0ca..a8f236c 100644
  bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
                                GfxstreamFormat pixelsFormat, const void* pixels,
                                void* metadata) {
-@@ -823,8 +1120,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -823,8 +1127,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
  
      const bool isYuvColorBuffer = IsYuvFormat(m_format);
  
@@ -2077,7 +2113,7 @@ index 122d0ca..a8f236c 100644
              reformat(pixelsFormat);
          }
          m_needFormatCheck = false;
-@@ -845,6 +1146,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -845,6 +1153,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
          // tests which seem to sometimes upload RGB data and sometimes upload
          // YUV data.
          m_yuv_converter->drawConvertFromFormat(m_format, x, y, width, height, (char*)pixels, metadata);
@@ -2085,7 +2121,7 @@ index 122d0ca..a8f236c 100644
  
          unbindFbo();
  
-@@ -859,11 +1161,26 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -859,11 +1168,26 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
          }
          const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
  
@@ -2117,7 +2153,7 @@ index 122d0ca..a8f236c 100644
      }
  
      if (m_fastBlitSupported) {
-@@ -874,6 +1191,58 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -874,6 +1198,58 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
      return true;
  }
  
@@ -2176,7 +2212,7 @@ index 122d0ca..a8f236c 100644
  bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
      const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
      if (numBytes < needed) {
-@@ -892,7 +1261,7 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
+@@ -892,7 +1268,7 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
          // common code path for vk & gles
          size_t needed = m_yuv_converter->getDataSize();
          outContents->resize(needed);
@@ -2185,7 +2221,7 @@ index 122d0ca..a8f236c 100644
      } else {
          outContents->resize(m_numBytes);
          return readPixels(0, 0, m_width, m_height, m_format, outContents->data(),
-@@ -910,6 +1279,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+@@ -910,6 +1286,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
          // no Current context
          return false;
      }
@@ -2193,7 +2229,7 @@ index 122d0ca..a8f236c 100644
  
      if (m_fastBlitSupported) {
          s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
-@@ -1056,6 +1426,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+@@ -1056,6 +1433,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
          // Restore previous viewport.
          s_gles2.glViewport(vport[0], vport[1], vport[2], vport[3]);
          unbindFbo();
@@ -2203,7 +2239,7 @@ index 122d0ca..a8f236c 100644
      }
  
      return true;
-@@ -1075,6 +1448,12 @@ bool ColorBufferGl::bindToTexture() {
+@@ -1075,6 +1455,12 @@ bool ColorBufferGl::bindToTexture() {
          return false;
      }
  
@@ -2216,7 +2252,7 @@ index 122d0ca..a8f236c 100644
      if (tInfo->currContext->clientVersion() > GLESApi_CM) {
          s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
      } else {
-@@ -1088,6 +1467,12 @@ bool ColorBufferGl::bindToTexture2() {
+@@ -1088,6 +1474,12 @@ bool ColorBufferGl::bindToTexture2() {
          return false;
      }
  
@@ -2229,7 +2265,7 @@ index 122d0ca..a8f236c 100644
      s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
      return true;
  }
-@@ -1096,6 +1481,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+@@ -1096,6 +1488,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
      if (!m_eglImage) {
          return false;
      }
@@ -2237,7 +2273,7 @@ index 122d0ca..a8f236c 100644
  
      RenderThreadInfoGl* const tInfo = RenderThreadInfoGl::get();
      if (!tInfo) {
-@@ -1117,6 +1503,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+@@ -1117,6 +1510,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
  }
  
  GLuint ColorBufferGl::getViewportScaledTexture() {
@@ -2245,7 +2281,7 @@ index 122d0ca..a8f236c 100644
      if (!m_resizer) {
          return m_tex;
      }
-@@ -1159,6 +1546,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
+@@ -1159,6 +1553,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
      }
  
      waitSync();
@@ -2253,7 +2289,7 @@ index 122d0ca..a8f236c 100644
  
      if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -1179,6 +1567,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
+@@ -1179,6 +1574,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
      }
  
      waitSync();
@@ -2261,7 +2297,7 @@ index 122d0ca..a8f236c 100644
  
      if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -1239,6 +1628,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
+@@ -1239,6 +1635,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
      cb->m_blitEGLImage = blitEGLImage;
      assert(eglImage && blitEGLImage);
      cb->m_format = format;
@@ -2269,7 +2305,7 @@ index 122d0ca..a8f236c 100644
      cb->m_fastBlitSupported = fastBlitSupported;
      cb->m_needFormatCheck = needFormatCheck;
  
-@@ -1284,6 +1674,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
+@@ -1284,6 +1681,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
  
  bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
                                   bool dedicated, bool linearTiling) {
@@ -2280,7 +2316,7 @@ index 122d0ca..a8f236c 100644
      RecursiveScopedContextBind context(m_helper);
      if (!context.isOk()) {
          GFXSTREAM_ERROR("Failed to bind context in ColorBufferGl::importMemory()");
-@@ -1383,6 +1777,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+@@ -1383,6 +1784,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
  }
  
  bool ColorBufferGl::importEglNativePixmap(void* pixmap, bool preserveContent) {

@@ -197,6 +197,11 @@
     `vmgfx_vsync` 多了 `lead` 参数，App 和 `libvmgfx.so` 必须一起换。余量写成固定数时它不起作用。2.5 毫秒（`kEarly`）是估的，等手机日志再改。改了跑 `check-gfx.sh present`。
   - **画面线程用实时优先级**（补丁 0210，`um_fifo_ui=1`，归「应用优先用核」`topShare` 管）：vinit 写 `sys.use_fifo_ui=1`，少于 4 个核不写；内核给普通线程的保底是每 30 毫秒 3 毫秒，冷启动变慢就放宽到 5。看 `cohost: profile sched` 行末的 `ui N`，0 就是没生效；新字段只能接在行末。
     同一个参数还让 `kernelsu.ko` 在 ksud 报完开机完成、来问安全模式那一刻把它和模块脚本挪进后台组（`ksu_um_scripts_yield`，两家的补丁都有）：别提前到报开机完成那一刻，Nova 的 ksud 中间要补起内置 zygisk，常驻进程会跟着留在后台组。改了要重编 `kernelsu-*.ko`，跑 `android/vinit/bg-test.sh`。
+- **v181 视频硬件解码，手机这一侧**（默认开，安全模式不带，没在手机上跑过；怎么退回见 `android/README.md` 的 v181）：虚拟机内核（0211）把 goldfish 解码组件的请求经渲染器的连接送来（`GFPIPE_MEDIA` = 11），`android/gfx/mediadec.cpp` 管账，`mediacodec.cpp` 是手机的 AMediaCodec，`mediapaint.cpp` 用显卡画进虚拟机的缓冲，`mediaparse.h` 是格式、核对、码流和颜色。
+  - 虚拟机写来的编号、位置、长度都不能信，只在 `mediaparse.h` 和 `Service::message` 里核对。**解不了也要回一份「没有」（`none()`），不能让 ping 失败**：组件会整个 abort；H.264、HEVC 的 Decode 一定要回「整包吃掉了」，回 0 会死循环。
+  - 每个交进去的时间戳最后都要还一帧：丢了拿上一张顶。改了这里的账跑 `check-gfx.sh proto`（里面 30 种改坏的都要认得出来），改了画法跑 `check-gfx.sh modes`。
+  - App 在 `HwVideo.java`：三个 `androidboot.qemu.hwcodec.*=2`（必须正好是 2）、给渲染器的名单、退回怎么记、摘要的「视频」一节；显示给用户的字都在 `HwVideo.Say`。VP8 和 VP9 共用一个属性，VP8 坏了不能连累 VP9。内核那句 `goldfish_pipe: media ready` App 在认，要一起改。
+  - 兼容图形里视频的缓冲要显卡画得进去，靠 `VMGFX_YUV_AHB=1`（装渲染器库时看开关），只对没开 Vulkan 的渲染器起作用。
 - **界面**（v149 的样子，v168 按样稿重排；v168 的没在真机看过）。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角，动效的时长在 `Theme.kt` 的 `Motion`；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
   - 叫法：底栏是「设备、系统、设置」。没有「系统库」「实验室」「引擎与性能」「开发者选项」这几个名字了，对应「系统」「开发与测试」「设置 → 运行方式」「开发与测试」；「附加内核参数」在界面里叫「启动参数」，引擎的日志里还是老名字。说到手机自己的开发者选项时写明是「手机的」。老位置到新位置的表在 `android/README.md` 的 v168。
   - 开关点了要马上变：改完调 `AppState.refresh()`，那一块放在 `LiveTick` 里（参数没变的组件会被 Compose 跳过，停在旧样子）。选一项的行，标题加进 `SwitchRedrawTest`。
