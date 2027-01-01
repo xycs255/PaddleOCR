@@ -51,6 +51,7 @@ public class RomTrialEngineTest {
     VmService.visible = true;
     open();
     e.store.prefs().edit().putBoolean("topShare", false).putBoolean(PhoneVsync.PREF, false).commit();  // 默认开着，没开成会多开一次；它们各有自己的测试
+    VmGfx.oneGo = false;
     e.store.image.dir.mkdirs();
     for (String p : AndroidImage.PARTS) StoreFixture.img(e.store.image.part(p), 1, false);
     StoreFixture.put(new File(e.store.image.dir, "READY"), (byte) '1');

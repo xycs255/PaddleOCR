@@ -217,7 +217,9 @@ internal val DEV: List<DevSection> = listOf(
     toggle(SfTiming.PREF, SfTiming.TITLE, false, "合成服务 surfaceflinger 掉帧 漏帧 卡顿 高刷 sfdepth vm.sf.depth", trial = true, put = { makerSwitch(SfTiming.PREF, it) }) {
       "给安卓的合成服务多半个周期，上一帧没画完也不丢这一帧，滑动可能更顺；触摸可能慢几毫秒，图形占的内存可能多一点。只在同址模式、高于 75 Hz、安卓 14 以上时起作用。没在手机上试过，开不了机时用安全模式开，会不带它。下次开机生效" + engine.extras.note()
     },
-    toggle(VmGfx.ONE_GO_PREF, "合成和送显一次做完", false, "延迟 帧", trial = true) { "每一帧少在两个线程之间来回等。画面不对就关掉，重开 App 后生效" },
+    toggle(VmGfx.ONE_GO_PREF, VmGfx.ONE_GO_TITLE, true, "合成和送显一次做完 合成服务 hwc 延迟 帧 掉帧 整屏 compose", trial = true, put = { makerSwitch(VmGfx.ONE_GO_PREF, it) }) {
+      "虚拟机不再自己先拼一整屏，几层画面交给手机一次拼好直接显示，每一帧早一点。有模糊、阴影的画面还是虚拟机自己拼。只认安卓 14 自带的图形服务，只在同址模式里带。画面不对就关掉。重开 App、再开虚拟机后生效" + engine.extras.note()
+    },
     toggle(VmGfx.CTX_GUARD_PREF, "图形上下文建不出来时重试", true, "崩溃 opengl", trial = true) { "手机的图形驱动没答应时，等一会儿再试。关掉的话，应用可能一画图就崩。重开 App 后生效" },
     toggle(CtxRelief.PREF, "图形上下文快用完时请后台应用放掉", true, "崩溃 opengl 32 闪退", trial = true) { "手机给每个 App 的个数有限，虚拟机里所有应用一起用。快满时请后台应用放掉，实在不够就结束几个缓存着的。关掉的话，应用开多了，新开的可能闪退。重开 App 后生效" },
     toggle(VmGfx.DIRECT_PREF, "直接送手机的合成器", true, "延迟 拷贝 帧", trial = true) { "每帧少拷贝一次。要安卓 10 以上，出了错会自动退回原来的办法。重开 App 后生效" },

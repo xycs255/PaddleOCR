@@ -2183,6 +2183,10 @@ extern "C" int vmgfx_tune(const char* key, int value) {
         std::lock_guard<std::mutex> lock(gPaceLock);
         was = pace().fixed() ? (int)(pace().target() / 1000) : 0;
         if (value >= 0) pace().aim(value * 1000ll);
+    } else if (!strcmp(key, "one_go")) {
+        if (value > 1 || !gfxstream::host::gl::oneGo()) return -1;
+        auto& now = gfxstream::host::gl::oneGoNow();
+        was = value < 0 ? now.load() : now.exchange(value);
     } else if (!strcmp(key, "thread_table")) {
         if (value > 1) return -1;
         return value < 0 ? gThreadTable.load() : gThreadTable.exchange(value);  // 每次滑完都会拨一下，不写日志

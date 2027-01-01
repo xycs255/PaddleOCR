@@ -831,7 +831,7 @@ static void test_kcheck(void) {
     unlink(CMDLINE_PATH);
 }
 
-// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条、跟着手机的 vsync 六条、厂商系统的亮度两条）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
+// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条、跟着手机的 vsync 六条、厂商系统的亮度两条、主机合成）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
 // 打上以后只差要的那几条指令，权限、属主不变，能执行。反汇编由 vintf-test.sh 接着查
 static char *slurp_bin(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
@@ -912,6 +912,7 @@ static void test_hwc(const char *outdir) {
     CHECK(hwc_go(0) == 0, "没有参数"); SAME("没有参数");
     static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1",
                                       "vm.vsync=0", "vm.vsync", "vm.vsync=", "vm.vsync=11", "xvm.vsync=1",
+                                      "vm.hwc.compose=0", "vm.hwc.compose", "vm.hwc.compose=", "vm.hwc.compose=11", "xvm.hwc.compose=1",
                                       "vm.hwc.bright=1", "vm.hwc.bright", "vm.hwc.bright=0"};  // 原版安卓：亮度怎么写都不打
     fake_vsync = 1;
     for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0 && !hwc_out[0], "%s：%s", OFF[i], hwc_out); SAME(OFF[i]); }
@@ -955,10 +956,12 @@ static void test_hwc(const char *outdir) {
         CHECK(hwc_go(0) == 0 && count(hwc_out, "patch skipped (") == 1 && count(hwc_out, "vinit: brightness patch skipped (unknown hwc3, ") == 1, "%s", hwc_out);
         CMD("vm.fps.modes=1 vm.vsync=1");
         CHECK(hwc_go(1) == 0 && count(hwc_out, "patch skipped (unknown hwc3, ") == 4 && count(hwc_out, "vinit: brightness patch skipped (") == 1, "%s", hwc_out);
+        rom_on = 0;
+        CMD("vm.hwc.compose=1");
+        CHECK(hwc_go(0) == 0 && count(hwc_out, "\n") == 1 && count(hwc_out, "vinit: compose patch skipped (unknown hwc3, ") == 1, "%s", hwc_out);
         b = slurp_bin(BIN, &m);
         CHECK(m == len && !memcmp(b, bad, len) && fps_mounts() == 0, "%s：文件变了", BAD[i]);
         free(b);
-        rom_on = 0;
         CMD("a=1 vm.fps.modes=1 b=2\n");
     }
     free(bad);
@@ -1039,6 +1042,24 @@ static void test_hwc(const char *outdir) {
         unlink(CMDLINE_PATH);
         SAME("卸掉以后");
         free(b); free(r2);
+    }
+    // 主机合成：自己一个、和别的全部一起（互相不碰同一条，碰了 hwc_patch 会说 word）
+    const int compose = sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0];
+    fake_vsync = 1;
+    for (int every = 0; every < 2; every++) {
+        rom_on = every;
+        CMD(every ? "vm.fps.modes=1 vm.hwc.compose=1 vm.vsync=1" : "a=1 vm.hwc.compose=1\n");
+        CHECK(hwc_go(every) == 1 && count(hwc_out, "vinit: compose patch ok\n") == 1 && count(hwc_out, "\n") == (every ? 5 : 1), "%s", hwc_out);
+        char *b = slurp_bin(BIN, &m);
+        int words = 0;
+        for (size_t i = 0; m == n && i < n; i += 4) words += memcmp(b + i, bin + i, 4) != 0;
+        CHECK(m == n && words == compose + (every ? 21 : 0), "差了 %d 条指令", words);
+        save(outdir, every ? "hwc3.every" : "hwc3.compose", b, m);
+        free(b);
+        umount2(BIN, 0);
+        umount2(RC, 0);
+        unlink(CMDLINE_PATH);
+        SAME("卸掉以后");
     }
     rom_on = 0;
     free(bin); free(rc);

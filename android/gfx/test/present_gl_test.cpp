@@ -8,6 +8,8 @@
 //                           两边送上去的画面和次序要一样；STUCK=1 = 栅栏一直不响
 //   present_gl_test pick    用哪一块缓冲（gl/direct_present.h）：假的手机按 8.33 毫秒一拍、回调以后 6 毫秒才用完。新的挑法不许等，
 //                           以前的（vmgfx_tune 改过去）会等；第四块建不出来、换尺寸、断开窗口、来回改都不卡死、不漏
+//   present_gl_test layers  hwc3 交来的图层（转、翻、裁、透明、没预乘、纯色、次序）画得和直接算的一样；不等显卡画完就回话，给客户机的
+//                           释放栅栏等显卡真的读完才响。NODIRECT=1 = 画到窗口上的那条路
 //   present_gl_test fail    FAKE_SC_FAIL / FAKE_AHB_FAIL 设了某种失败：要退回窗口，画面不能断、不能旧
 #include <dirent.h>
 #include <dlfcn.h>
@@ -58,6 +60,7 @@ static int gFail = 0, gPass = 0;
 static int fd = -1;
 static std::string in;
 static int gInputs = 0;  // 收到几批触摸
+static int gIncs = 0;    // 响了几个给客户机的栅栏
 static void msg(uint32_t id, uint32_t type, const std::string& d) {
     uint32_t h[3] = {id, type, (uint32_t)d.size()};
     std::string b = std::string((char*)h, 12) + d;
@@ -70,6 +73,7 @@ static bool one() {
     if (h[2] && recv(fd, &d[0], h[2], MSG_WAITALL) != (ssize_t)h[2]) return false;
     if (h[0] == 1 && h[1] == 2) in += d;
     if (h[1] == 7) gInputs++;
+    if (h[1] == 5) gIncs++;
     return true;
 }
 static std::string call(uint32_t op, const std::vector<uint32_t>& a, size_t want, const std::string& tail = "") {
@@ -768,6 +772,159 @@ static void pick() {
     usleep(100000);
     CHECK(openFds() <= fds + 4 && liveAhb() <= ahb + 1);
 }
+// ---- hwc3 交来的图层 ----
+static std::vector<ComposeLayer> gLayers;
+struct Rgba { double v[4]; };
+static uint8_t byteAt(const ComposeLayer& l, int x, int y, int c, uint32_t seed) {  // 图层缓冲里的内容
+    const int a = l.cbHandle == gShared[3].handle ? 255 : 60 + (x * 7 + y * 3 + seed * 11) % 196;  // 第 3 块当作不透明的窗口
+    if (c == 3) return a;
+    const int v = c == 0 ? (x * 3 + seed * 40) % 256 : c == 1 ? (y * 5 + seed * 30) % 256 : (x + y * 2) % 256;
+    return l.blendMode == HWC2_BLEND_MODE_COVERAGE ? v : v * a / 255;
+}
+static void fill(Shared& s, const ComposeLayer& like, uint32_t seed) {
+    CHECK(gpuWrote(s.fd) == 0);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int c = 0; c < 4; c++) s.map[(size_t)y * s.r.stride + x * 4 + c] = byteAt(like, x, y, c, seed);
+}
+// 照 HAL 的规定直接算：先左右翻、上下翻，再顺时针转 90 度，放到 displayFrame
+static std::vector<uint32_t> expect(const std::vector<uint32_t>& seeds) {
+    std::vector<uint32_t> out((size_t)W * H);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            double dst[3] = {0, 0, 0};
+            for (size_t i = 0; i < gLayers.size(); i++) {
+                const ComposeLayer& l = gLayers[i];
+                const auto& f = l.displayFrame;
+                if (x < f.left || x >= f.right || y < f.top || y >= f.bottom) continue;
+                double s[4];
+                if (l.composeMode == HWC2_COMPOSITION_SOLID_COLOR) {
+                    s[0] = l.color.r, s[1] = l.color.g, s[2] = l.color.b, s[3] = l.color.a;
+                } else {
+                    const int fw = f.right - f.left, fh = f.bottom - f.top;
+                    int u = x - f.left, v = y - f.top, sw = fw, sh = fh;
+                    if (l.transform & HWC_TRANSFORM_ROT_90) {  // 顺时针 90 度把 (u, v) 放到 (高 - 1 - v, u)，倒回去
+                        const int t = u;
+                        u = v, v = fw - 1 - t, sw = fh, sh = fw;
+                    }
+                    if (l.transform & HWC_TRANSFORM_FLIP_H) u = sw - 1 - u;
+                    if (l.transform & HWC_TRANSFORM_FLIP_V) v = sh - 1 - v;
+                    for (int c = 0; c < 4; c++) s[c] = byteAt(l, (int)l.crop.left + u, (int)l.crop.top + v, c, seeds[i]);
+                }
+                const double a = s[3] / 255 * l.alpha, k = l.blendMode == HWC2_BLEND_MODE_COVERAGE ? a : l.alpha;
+                for (int c = 0; c < 3; c++)
+                    dst[c] = std::min(255.0, std::round(s[c] * k + (l.blendMode == HWC2_BLEND_MODE_NONE ? 0 : dst[c] * (1 - a))));
+            }
+            out[(size_t)y * W + x] = (uint32_t)dst[0] << 16 | (uint32_t)dst[1] << 8 | (uint32_t)dst[2];
+        }
+    return out;
+}
+static int worst(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    int m = 0;
+    for (size_t i = 0; i < a.size(); i++)
+        for (int s = 0; s < 24; s += 8) m = std::max(m, abs((int)(a[i] >> s & 255) - (int)(b[i] >> s & 255)));
+    return m;
+}
+// 出一帧，要一个栅栏，交给内核去等（goldfish_sync）
+static void present(uint32_t target) {
+    std::string dev(sizeof(ComposeDevice_v2) + gLayers.size() * sizeof(ComposeLayer), '\0');
+    auto* d = (ComposeDevice_v2*)&dev[0];
+    d->version = 2, d->displayId = 0, d->targetHandle = target, d->numLayers = gLayers.size();
+    memcpy(d->layer, gLayers.data(), gLayers.size() * sizeof(ComposeLayer));
+    call(OP_rcComposeAsync, {(uint32_t)dev.size(), (uint32_t)dev.size()}, 0, dev);
+    const std::string r = call(OP_rcCreateSyncKHR, {0x3144, 8, 0x3145, 0xffffffff, 8, 1, 8, 8}, 16);
+    uint64_t w[3] = {0, 0, 1234};
+    memcpy(w, r.data(), 16);
+    CHECK(w[0]);
+    msg(0, 4, std::string((char*)w, sizeof w));
+    call(OP_rcDestroySyncKHRAsync, {(uint32_t)w[0], (uint32_t)(w[0] >> 32)}, 0);
+}
+static void layers() {
+    const bool direct = !getenv("NODIRECT");
+    std::vector<uint32_t> target;
+    for (int i = 0; i < 3; i++) target.push_back(num(call(OP_rcCreateColorBufferDMA, {W, H, 0x1908, 0}, 4)));
+    std::mt19937 rng(180);
+    auto upTo = [&](int n) { return (int)(rng() % n); };
+    int turns = 0, off = 0;
+    gpuSlow(1);
+    for (int k = 0; k < (direct ? 200 : 40); k++) {
+        gLayers.clear();
+        std::vector<uint32_t> seeds;
+        const int n = 1 + upTo(5);
+        for (int i = 0; i < n; i++) {
+            ComposeLayer l{};
+            const bool solid = upTo(5) == 0;
+            l.composeMode = solid ? HWC2_COMPOSITION_SOLID_COLOR : HWC2_COMPOSITION_DEVICE;
+            l.transform = (hwc_transform_t)(k < 8 ? k : upTo(8));
+            const bool turned = l.transform & HWC_TRANSFORM_ROT_90;
+            const int w = 1 + upTo(W), h = 1 + upTo(turned ? W : H), x = upTo(W - w + 1), y = upTo(H - h + 1);
+            l.displayFrame = {x, y, x + w, y + h};
+            const int sw = turned ? h : w, sh = turned ? w : h, cx = upTo(W - sw + 1), cy = upTo(H - sh + 1);
+            l.crop = {(float)cx, (float)cy, (float)(cx + sw), (float)(cy + sh)};
+            if (i == 0 && upTo(2)) {  // 平常的最底下一层：铺满、不透明
+                l.transform = HWC_TRANSFORM_NONE, l.displayFrame = {0, 0, W, H}, l.crop = {0, 0, W, H}, l.blendMode = HWC2_BLEND_MODE_NONE;
+            } else {
+                l.blendMode = 1 + upTo(3);
+            }
+            l.alpha = l.blendMode == HWC2_BLEND_MODE_NONE || upTo(2) ? 1 : upTo(101) / 100.f;
+            l.color = {(uint8_t)upTo(256), (uint8_t)upTo(256), (uint8_t)upTo(256), (uint8_t)(upTo(2) ? 255 : upTo(256))};
+            if (!solid && i < 4) l.cbHandle = gShared[i].handle, fill(gShared[i], l, seeds.emplace_back(k * 5 + i));
+            else l.composeMode = HWC2_COMPOSITION_SOLID_COLOR, l.cbHandle = 0, seeds.push_back(0);
+            gLayers.push_back(l);
+        }
+        present(target[turns++ % 3]);
+        const auto want = expect(seeds);
+        auto got = seen();
+        for (int i = 0; i < 20 && !direct && worst(got, want) > n; i++) got = seen();  // X 那边晚一点
+        const int m = worst(got, want);
+        off = std::max(off, m);
+        CHECK(gOnLayer == direct);
+        if (m > (n == 1 ? 1 : 2) && gFail++ < 5)
+            fprintf(stderr, "失败 第 %d 帧：%d 层，最多差 %d；头一层 转 %d 混合 %d 透明 %.2f\n", k, n, m, gLayers[0].transform, gLayers[0].blendMode, gLayers[0].alpha);
+    }
+    printf("画面 图层：最多差 %d\n", off);
+    CHECK(stat("compose_wait") == 0);
+    // 安全模式：改成老路，画出来一样，读完才回话
+    const long long w0 = stat("compose_wait");
+    CHECK(vmgfx_tune("one_go", 0) == 1 && vmgfx_tune("one_go", 2) == -1);
+    present(target[0]);
+    CHECK(stat("compose_wait") == w0 + 1);
+    CHECK(vmgfx_tune("one_go", 1) == 0);
+    // 慢的显卡：回话的时候还没读完，给客户机的栅栏等读完才响；和客户机自己画的整屏混着来，最多一帧在外面
+    gLayers.resize(1);
+    ComposeLayer& l = gLayers[0];
+    l = {}, l.cbHandle = gShared[0].handle, l.composeMode = HWC2_COMPOSITION_DEVICE, l.displayFrame = {0, 0, W, H}, l.crop = {0, 0, W, H};
+    l.blendMode = HWC2_BLEND_MODE_NONE, l.alpha = 1;
+    call(OP_rcGetFBParam, {1}, 4);
+    usleep(300000);
+    while (recv(fd, &turns, 1, MSG_PEEK | MSG_DONTWAIT) > 0) one();
+    gpuSlow(60);
+    const long long d0 = stat("present_direct"), a0 = stat("post_async");
+    int early = 0;
+    for (int k = 0; k < 20; k++) {
+        gIncs = 0;
+        l.cbHandle = gShared[k % 3].handle;
+        fill(gShared[k % 3], l, k);
+        const int64_t t = nowMs();
+        present(target[k % 3]);
+        early += gIncs == 0 && (!direct || gpuPending() == 1);
+        CHECK(gpuPending() <= 1);
+        while (!gIncs && one()) {}
+        CHECK(nowMs() - t >= 50);
+        for (int i = 0; i < 20 && gpuPending(); i++) usleep(1000);  // 手机那个栅栏同一刻响，另一个线程
+        CHECK(gpuPending() == 0);
+        if (k % 4 == 3) {
+            gpuSlow(1);
+            draw(gShared[3], k), post(gShared[3]);
+            gpuSlow(60);
+        }
+    }
+    CHECK(early == 20);
+    CHECK(stat("post_timeout") == 0 && stat("compose_wait") == w0 + 1);
+    if (direct) CHECK(stat("present_direct") - d0 == 25 && stat("post_async") - a0 >= 20);
+    gpuSlow(1), l.cbHandle = gShared[0].handle, fill(gShared[0], l, 9), present(target[0]);
+    CHECK(worst(seen(), expect({9})) <= 1);
+}
 static void connectTo(const std::string& sock) {
     fd = -1;
     for (int i = 0; i < 1000 && fd < 0; i++) {
@@ -803,8 +960,10 @@ static void async(const std::string& sock, bool picking) {
     post(gShared[3]);
     show(W, H);
     gWant = {first};
-    for (int i = 0; i < 1000 && order().empty(); i++) usleep(2000);
-    if (picking) {
+    for (int i = 0; i < 1000 && order().empty() && !getenv("NODIRECT"); i++) usleep(2000);
+    if (getenv("LAYERS")) {
+        layers();
+    } else if (picking) {
         pick();
     } else if (getenv("STUCK")) {
         asyncStuck();
@@ -833,10 +992,11 @@ static void async(const std::string& sock, bool picking) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "off";
     const bool on = mode == "on", fail = mode == "fail";
-    const bool late = mode == "async" || mode == "pick";
+    const bool late = mode == "async" || mode == "pick" || mode == "layers";
+    if (mode == "layers") setenv("LAYERS", "1", 1);
     setenv("VMGFX_FEATURES", late ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,AhbColorBuffer:enabled" : "GlAsyncSwap:enabled,AsyncComposeSupport:enabled", 1);
     if (late && !getenv("STUCK")) setenv("VMGFX_POST_WAIT_MS", "5000", 0);  // 机器忙的时候假的显卡会晚，不能算它不响
-    if (on || fail || late) setenv("VMGFX_DIRECT", "1", 1);
+    if (on || fail || (late && !getenv("NODIRECT"))) setenv("VMGFX_DIRECT", "1", 1);
     if (!dlopen("libandroid.so", RTLD_NOW | RTLD_GLOBAL)) CHECK(!on);
     scScreen = sym<int(void*, int, int, uint32_t*)>("fake_sc_screen");
     scShown = sym<int()>("fake_sc_shown");

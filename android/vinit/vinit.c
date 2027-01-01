@@ -27,7 +27,8 @@
 // 手机信息：App 在 initramfs 里放了 /id/props 时把型号、序列号追加到最后读的那份 build.prop，虚拟基带也由它打开，见 id.h。
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；vm.vsync=1 时再改六条，让它跟着
-// 手机的 vsync；GPU 直通时也要改它（等栅栏）；厂商系统另改两条，调亮度不再回「不支持」（vm.hwc.bright=0 不改）。见 hwc_patch()。
+// 手机的 vsync；GPU 直通时也要改它（等栅栏）；厂商系统另改两条，调亮度不再回「不支持」（vm.hwc.bright=0 不改）；
+// vm.hwc.compose=1 时图层交给渲染器一次画完。见 hwc_patch()。
 // 振动：vm.vib=<手机的马达会什么> 时把底座的振动服务换成 vmvib，见 vibrator()。
 // 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
 // 给合成服务多留一个周期：vm.sf.depth=<一个周期几纳秒> 时加七条属性，见 sftiming.h。
@@ -1431,14 +1432,22 @@ static void bpf_maps_rc(void) {
 // 虚拟机没有背光：回 0 只表示收到了，不编数值，画面的明暗也不变。
 // 只给一加布局的厂商系统（rom_on 而且不是 rom_std）打，原版和别家的一条指令都不多改；附加内核参数 vm.hwc.bright=0 退回。
 //
+// 主机合成（HWC_COMPOSE）：hwc3 本来会把几个图层交给渲染器一次画完（rcComposeAsync），虚拟机不用自己再画一遍整屏。可是 SurfaceFlinger
+// 开机时一定会发一次颜色变换，hwc3 收到就记下「有颜色变换」，不看是不是单位矩阵，也从来不清，于是每一帧都退回虚拟机自己画。
+// 改成：矩阵不是单位矩阵才算有（夜间模式、色弱矫正照旧由虚拟机画），换回单位矩阵就恢复。图层自己的颜色变换一样。
+// 渲染器画不了的图层：有自己的颜色变换、亮度不是 1（HDR 和 SDR 混着）、不是 sRGB（视频、P3、HDR）。原来整屏都退回，碰不到；
+// 现在要明说画不了。有一层画不了，这一帧就照旧全部由虚拟机画，和原来一模一样。
+// 主机合成的帧也不还送显栅栏（和 HWC_FENCE 一样）：它响的时刻是显卡画完，不是屏幕刷新，SurfaceFlinger 拿去算 vsync 会算歪。
+// 只在 App 传了 vm.hwc.compose=1 时做；安全模式、自动恢复不带。
+//
 // 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
 // 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
 // 不加 nosuid：init 启动服务时要换 SELinux 域，nosuid 的挂载点上可能不让换。
 // 标签：策略还没加载，这时写进 tmpfs 的标签不算数，加载后它是 tmpfs，init 会以「没有域转换」拒绝启动服务。
 // 所以 rc 里写明 seclabel（原本就是从文件标签推出这个域），再在 early-init 把文件的标签恢复成原来的。
 //
-// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch 也是这两种。
-// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器；调亮度照旧回「不支持」。
+// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch、compose patch 也是这两种。
+// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器；调亮度照旧回「不支持」；整屏照旧由虚拟机自己画。
 #define HWC_BIN "/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
 #define HWC_RC "/vendor/etc/init/hwc3.rc"
 #define HWC_SIZE 348296
@@ -1476,6 +1485,70 @@ static const struct hwc_fix HWC_FPS[] = {
     // Display::setBrightness：s0 是亮度，开头是 fcmp s0, #0；0x2e60c 是「回 8」，后面就是 ret
     {0x2e60c, 0x52800100, 0x52800000},  // mov  w0, #0          原来回 8 = 不支持
     {0x2e5cc, 0x54000205, 0x14000010},  // b    0x2e60c         原来是 b.pl：小于 0 的（-1 = 关背光）打一行日志、回 4
+}, HWC_COMPOSE[] = {
+    // Display::setColorTransform：x19 是对象，x20 指向传来的 vector。矩阵照存 +0x20c，+0x24c「有颜色变换」原来一律写 1，改成算出来的
+    {0x2e584, 0x6f00e400, 0xf9400288},  // ldr x8, [x20]
+    {0x2e588, 0x52800028, 0xad400500},  // ldp q0, q1, [x8]
+    {0x2e590, 0xaa1303e0, 0xad410d02},  // ldp q2, q3, [x8, #0x20]
+    {0x2e594, 0x39093268, 0xad000520},  // stp q0, q1, [x9]
+    {0x2e598, 0xad000120, 0xad010d22},  // stp q2, q3, [x9, #0x20]
+    {0x2e59c, 0xad010120, 0x94004f44},  // bl 0x422ac                     下面那个「是不是单位矩阵」
+    {0x2e5a0, 0xf9400288, 0x39093268},  // strb w8, [x19, #0x24c]
+    {0x2e5a4, 0xad410101, 0xaa1303e0},  // mov x0, x19                    接着是原来的解锁
+    {0x2e5a8, 0xad400903, 0xd503201f},  // nop
+    {0x2e5ac, 0xad010121, 0xd503201f},  // nop
+    {0x2e5b0, 0xad000923, 0xd503201f},  // nop
+    // HostFrameComposer::validateDisplay 的循环：原来问的是 getCompositionType
+    {0x401d8, 0x94000826, 0x94000828},  // bl 0x42278                     下面那个「主机画不画得了」
+    // HostFrameComposer::presentDisplay 主机合成那条路还给 SurfaceFlinger 的送显栅栏；图层自己的栅栏是另外 dup 的，不变
+    {0x4102c, 0x9400216d, 0x12800000},  // mov w0, #-0x1                  原来是 bl dup；-1 的走法后面本来就有
+    // Layer::getCompositionType：只是取 +0x34，原来另外 29 条是拼一个没人看的错误，腾出来放下面两个
+    {0x42270, 0xd10143ff, 0xb9403400},  // ldr w0, [x0, #0x34]
+    {0x42274, 0xa9027bfd, 0xd65f03c0},  // ret
+    // 主机画不画得了：x0 是图层，回它的合成方式，画不了的回 1（CLIENT）。+0xc8 亮度不是 1、+0xc4 有自己的颜色变换、
+    // +0x38 数据空间有 sRGB（0x08810000）以外的位、合成方式大于 4，都算画不了
+    {0x42278, 0xf9001bf5, 0x52a11029},  // mov w9, #0x8810000
+    {0x4227c, 0xa9044ff4, 0xb940c80a},  // ldr w10, [x0, #0xc8]
+    {0x42280, 0x910083fd, 0x3943100b},  // ldrb w11, [x0, #0xc4]
+    {0x42284, 0xd53bd055, 0x2946a000},  // ldp w0, w8, [x0, #0x34]
+    {0x42288, 0xf94016a8, 0x52a7f00c},  // mov w12, #0x3f800000
+    {0x4228c, 0xf81f83a8, 0x0a290108},  // bic w8, w8, w9
+    {0x42290, 0xb9403413, 0x4a0c014a},  // eor w10, w10, w12
+    {0x42294, 0xa9007fff, 0x2a0a0108},  // orr w8, w8, w10
+    {0x42298, 0xf9000bff, 0x2a0b0108},  // orr w8, w8, w11
+    {0x4229c, 0x7100227f, 0x7100011f},  // cmp w8, #0x0
+    {0x422a0, 0x54000143, 0x7a440802},  // ccmp w0, #0x4, #0x2, eq
+    {0x422a4, 0xaa0003f4, 0x1a9f9400},  // csinc w0, w0, wzr, ls
+    {0x422a8, 0x910003e8, 0xd65f03c0},  // ret
+    // 是不是单位矩阵：q0–q3 是四行，w8 回 0 = 是、1 = 不是。只动 v0–v7 和 w8
+    {0x422ac, 0x2a1303e0, 0x1e2e1004},  // fmov s4, #1.00000000
+    {0x422b0, 0x94001e30, 0x6e046085},  // ext v5.16b, v4.16b, v4.16b, #0xc
+    {0x422b4, 0x394003e8, 0x6e044086},  // ext v6.16b, v4.16b, v4.16b, #0x8
+    {0x422b8, 0xb9403693, 0x6e042087},  // ext v7.16b, v4.16b, v4.16b, #0x4
+    {0x422bc, 0x36000068, 0x4e24e400},  // fcmeq v0.4s, v0.4s, v4.4s
+    {0x422c0, 0xf9400be0, 0x4e25e421},  // fcmeq v1.4s, v1.4s, v5.4s
+    {0x422c4, 0x94001cc3, 0x4e26e442},  // fcmeq v2.4s, v2.4s, v6.4s
+    {0x422c8, 0xf94016a8, 0x4e27e463},  // fcmeq v3.4s, v3.4s, v7.4s
+    {0x422cc, 0xf85f83a9, 0x4e211c00},  // and v0.16b, v0.16b, v1.16b
+    {0x422d0, 0xeb09011f, 0x4e231c42},  // and v2.16b, v2.16b, v3.16b
+    {0x422d4, 0x540000e1, 0x4e221c00},  // and v0.16b, v0.16b, v2.16b
+    {0x422d8, 0x2a1303e0, 0x6eb1a800},  // uminv s0, v0.4s
+    {0x422dc, 0xa9444ff4, 0x1e260008},  // fmov w8, s0
+    {0x422e0, 0xa9427bfd, 0x11000508},  // add w8, w8, #0x1
+    {0x422e4, 0xf9401bf5, 0xd65f03c0},  // ret
+    // Layer::setColorTransform：x0 是图层，x10 是矩阵。照存 +0x84，+0xc4 也改成算出来的
+    {0x42cd4, 0x6f00e400, 0xaa0003eb},  // mov x11, x0
+    {0x42cd8, 0xaa0003e8, 0xad400540},  // ldp q0, q1, [x10]
+    {0x42cdc, 0x52800029, 0xad410d42},  // ldp q2, q3, [x10, #0x20]
+    {0x42ce0, 0x2a1f03e0, 0x3c884160},  // stur q0, [x11, #0x84]
+    {0x42ce4, 0x39031109, 0x3c894161},  // stur q1, [x11, #0x94]
+    {0x42ce8, 0x3c8b4100, 0x3c8a4162},  // stur q2, [x11, #0xa4]
+    {0x42cec, 0x3c8a4100, 0x3c8b4163},  // stur q3, [x11, #0xb4]
+    {0x42cf0, 0x3c894100, 0xaa1e03ec},  // mov x12, x30
+    {0x42cf4, 0x3c884100, 0x97fffd6e},  // bl 0x422ac
+    {0x42cf8, 0xf9400029, 0x39031168},  // strb w8, [x11, #0xc4]
+    {0x42cfc, 0xad410121, 0x2a1f03e0},  // mov w0, wzr
+    {0x42d00, 0xad400923, 0xd65f0180},  // ret x12
 };
 
 static void sha256(const unsigned char *p, size_t n, unsigned char out[32]) {
@@ -1525,8 +1598,8 @@ static int write_file(const char *path, const void *data, size_t n) {
     return close(fd) < 0 || at < n ? -1 : 0;
 }
 
-enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8 };
-static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
+enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8, HWC_WANT_COMPOSE = 16 };
+static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness", "compose"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
 enum { HWC_KINDS = sizeof HWC_NAME / sizeof HWC_NAME[0] };
 
 // 说一声没打上；要了哪几样就说哪几样
@@ -1568,6 +1641,7 @@ static int hwc_patch(int gpu) {
         else hwc_skip(HWC_WANT_VSYNC, "kernel");
     }
     if (rom_on && !rom_std && !(cmdline_get("vm.hwc.bright", v, sizeof v) && !strcmp(v, "0"))) want |= HWC_WANT_BRIGHT;
+    if (cmdline_get("vm.hwc.compose", v, sizeof v) && !strcmp(v, "1")) want |= HWC_WANT_COMPOSE;
     if (!want) return 0;
 
     const char *why = "write";
@@ -1579,7 +1653,8 @@ static int hwc_patch(int gpu) {
     if (n != HWC_SIZE || memcmp(sum, HWC_SHA, sizeof sum)) return hwc_skip(want, "unknown hwc3, %lld bytes", (long long)st.st_size);
     const struct { const struct hwc_fix *fix; size_t n; } SETS[] = {
         {HWC_FPS, sizeof HWC_FPS / sizeof HWC_FPS[0]}, {HWC_FENCE, sizeof HWC_FENCE / sizeof HWC_FENCE[0]},
-        {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}, {HWC_BRIGHT, sizeof HWC_BRIGHT / sizeof HWC_BRIGHT[0]}};
+        {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}, {HWC_BRIGHT, sizeof HWC_BRIGHT / sizeof HWC_BRIGHT[0]},
+        {HWC_COMPOSE, sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0]}};
     _Static_assert(sizeof SETS / sizeof SETS[0] == HWC_KINDS, "HWC_NAME");
     for (size_t k = 0; k < HWC_KINDS; k++)
         for (const struct hwc_fix *f = SETS[k].fix; (want >> k & 1) && f < SETS[k].fix + SETS[k].n; f++) {
