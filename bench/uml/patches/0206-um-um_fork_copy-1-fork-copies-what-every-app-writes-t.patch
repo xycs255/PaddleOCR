@@ -14,8 +14,8 @@ How: copy_pte_range() gets the pages before it takes the locks and gives them to
 which is there for pinned pages: the child's copy is exclusive, writable and dirty, and the
 zygote's PTE is left alone, so that its own next write does not fault either. Only for a zygote
 with a single thread, which is how it forks, or the child could see half of what another thread
-writes. With no memory for the taking, below the low watermarks, or a memory cgroup that is full,
-the page is shared as ever. That never fails a fork.
+writes. With no memory for the taking (the blocks kept for interrupts are not), below the low
+watermarks, or a memory cgroup that is full, the page is shared as ever. That never fails a fork.
 
 um_cohost_lazy_start() leaves the marks of these pages, which are the young ones, and makes ranges
 of them, so the sync that follows finds them, and nothing else.
@@ -183,10 +183,10 @@ index c227adf..9346223 100644
  	if (um_direct_mode) {
 diff --git a/arch/um/kernel/fork_copy.c b/arch/um/kernel/fork_copy.c
 new file mode 100644
-index 0000000..ded2680
+index 0000000..31a39f9
 --- /dev/null
 +++ b/arch/um/kernel/fork_copy.c
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,311 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * um_fork_copy=1 (kernel command line, or /sys/module/kernel/parameters at run
@@ -347,13 +347,13 @@ index 0000000..ded2680
 +		if (same >= FORK_KIDS_SAME)
 +			all[nr++] = all[i];		/* nr <= i */
 +	}
-+	z->vpn = kmemdup_array(all, nr, sizeof(*all), GFP_KERNEL);
++	if (nr)
++		z->vpn = kmemdup_array(all, nr, sizeof(*all), GFP_KERNEL);
 +	kfree(all);
-+	if (ZERO_OR_NULL_PTR(z->vpn)) {
-+		z->vpn = NULL;
-+		return;
-+	}
++	if (nr && !z->vpn)
++		return;		/* as above */
 +	z->nr = nr;
++	/* they have been heard; if they had nothing in common, the next three are asked */
 +	for (i = 0; i < FORK_KIDS; i++) {
 +		kid_put(z->kid[i]);
 +		z->kid[i] = NULL;
@@ -409,7 +409,8 @@ index 0000000..ded2680
 +/* pages in one piece, as many of the n as there are for the taking, without the page table locks */
 +static unsigned int batch_alloc(struct um_fork_batch *b, struct mm_struct *mm, unsigned int n)
 +{
-+	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOWARN;
++	/* NOMEMALLOC: or what may not sleep gets the blocks that are kept for interrupts */
++	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOWARN | __GFP_NOMEMALLOC;
 +	struct page *page;
 +	unsigned int i, got;
 +	int order;
@@ -529,7 +530,7 @@ index 77e45a6..b3fba7c 100644
  	/*
  	 * If init_new_context wasn't called, this will be
 diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
-index 184393a..9d95daf 100644
+index 8371588..8a7316c 100644
 --- a/arch/um/kernel/tlb.c
 +++ b/arch/um/kernel/tlb.c
 @@ -10,6 +10,7 @@

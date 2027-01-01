@@ -17,6 +17,10 @@ With um_mprot_keep=1:
    nothing is lost of present, writable, young and dirty. A PTE with more rights is marked as
    before, and the sync on the way back to the guest maps it anew. A sibling that is faster faults,
    as it does after cohost_spurious_flush=0.
+ - a flush unmaps all from its first page to its last, and an unmarked page in between would come
+   back by a fault of its own. So mm/mprotect.c flushes what it has when it comes to a page that
+   needs none: one munmap() for each run of pages that lose something, more of them than before,
+   and nothing else is gone.
  - only a page with a shadow (cohost_svc=) that becomes writable is flushed all the same: it is not
    the page that is mapped.
 
@@ -25,8 +29,7 @@ can be switched at run time; the app passes 1 together with its other switches f
 
 bench/uml/tests/tlbsync has threads that mprotect() at random between faults, reclaim and munmap(),
 with what the generic code makes of a batch, and the mappings themselves in "flags". How often apps
-do it is not known: an estimate is 1 to 4 ms of host calls for an app that starts. Only built, no
-phone has run it yet.
+do it is not known, and so not what it saves. Only built, no phone has run it yet.
 
 diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
 index 2032cc4..6914a81 100644
@@ -95,10 +98,10 @@ index c405705..17431a6 100644
  extern unsigned long um_kvm_shootdowns, um_kvm_shot_borrower;
  
 diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
-index 1261e9f..184393a 100644
+index 1261e9f..8371588 100644
 --- a/arch/um/kernel/tlb.c
 +++ b/arch/um/kernel/tlb.c
-@@ -2612,3 +2612,42 @@ void um_flush_spurious_fault(struct vm_area_struct *vma, unsigned long address,
+@@ -2612,3 +2612,47 @@ void um_flush_spurious_fault(struct vm_area_struct *vma, unsigned long address,
  	}
  	flush_tlb_page(vma, address);
  }
@@ -128,6 +131,11 @@ index 1261e9f..184393a 100644
 + *  - Fewer rights, or another page: as ever. So is the order that writers in the
 + *    kernel rely on, a flush between the PTE and the read of its page.
 + *
++ * A flush here is a munmap() of all from its first page to its last. One between
++ * two that lose rights would go with them, have no mark, and come back by a fault
++ * for each page. So mm/mprotect.c flushes what it has when it comes to a page that
++ * needs none, and there is one munmap() for each run of pages that lose something.
++ *
 + * And as there, "the same page" is not true for code with a shadow
 + * (cohost_svc=) that can be written from now on: um_prot_unshadow().
 + */
@@ -141,3 +149,16 @@ index 1261e9f..184393a 100644
 +	    cohost_svc_phys(vma->vm_mm, address & PAGE_MASK, pte_val(pte) & PAGE_MASK))
 +		flush_tlb_page(vma, address);
 +}
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+index 2c57c70..60adf03 100644
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -137,6 +137,8 @@ static __always_inline void prot_commit_flush_ptes(struct vm_area_struct *vma,
+ 	modify_prot_commit_ptes(vma, addr, ptep, oldpte, ptent, nr_ptes);
+ 	if (pte_needs_flush(oldpte, ptent))
+ 		tlb_flush_pte_range(tlb, addr, nr_ptes * PAGE_SIZE);
++	else	/* um_mprot_keep: what is before these pages goes, and they stay */
++		tlb_flush_mmu_tlbonly(tlb);
+ }
+ 
+ /*

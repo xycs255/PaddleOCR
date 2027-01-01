@@ -95,13 +95,16 @@ static void op_munmap(void){int k=ends?rnd(NT):1+rnd(NT-2);struct gather g;opnam
  if(pm&&alone){pud_t*pu=pud_offset(p4d_offset(pgd_offset(mm,tbase[k]),tbase[k]),tbase[k]);g.tb[g.nt++]=pud_val(*pu)&PAGE_MASK;pud_clear(pu);jitter();g_note(&g,tbase[k],PAGE_SIZE);
   if(al4){p4d_t*p4=p4d_offset(pgd_offset(mm,tbase[k]),tbase[k]);g.tb[g.nt++]=p4d_val(*p4)&PAGE_MASK;p4d_clear(p4);jitter();}}
  g_finish(&g);gone(k,tbase[k],tbase[k]+PMD_SIZE);mmap_read_unlock(mm);}
+#define tlb_flush_pte_range(t,a,n) g_note((struct gather*)(t),a,n)
+#define tlb_flush_mmu_tlbonly(t) g_tlbonly((struct gather*)(t))
+#include "mprot.inc"
 /* change_present_ptes(): read-only, writable, PROT_NONE, or what it is. In a batch the old one has the young and dirty bits of all */
 static void op_protect(void){int k=rnd(NT),how=rnd(4);unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE,e=min(a+(1+rnd(40))*PAGE_SIZE,tbase[k]+PMD_SIZE),s;struct gather g;struct vm_area_struct vv={mm};opname="mprotect";
  mmap_write_lock(mm);pmd_t*pm=pmdp(a);spinlock_t*l;pte_t*p;g_open(&g);
  if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)){pte_t v=ptep_modify_prot_start(&vv,s,p),n;
    if(!rnd(8))v=pte_mkyoung(rnd(2)?v:pte_mkdirty(v));
    n=pte_modify(v,how==3&&pte_read(v)?pte_write(v)?PAGE_SHARED:PAGE_READONLY:how==1?PAGE_SHARED:how==2?PAGE_NONE:PAGE_READONLY);
-   ptep_modify_prot_commit(&vv,s,p,v,n);if(pte_needs_flush(v,n))g_note(&g,s,PAGE_SIZE);}
+   prot_commit_flush_ptes(&vv,s,p,v,n,1,0,false,&g.t);}
   pte_unmap_unlock(p,l);}
  g_finish(&g);
  if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)&&!lone()){unsigned long h=host[k*512+pte_index(s)];

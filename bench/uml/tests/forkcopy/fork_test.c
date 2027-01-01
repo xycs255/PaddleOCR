@@ -48,6 +48,7 @@ static int locks, kallocs, fail_k;
 #define GFP_KERNEL 1
 #define __GFP_RECLAIM 1
 #define __GFP_NOWARN 2
+#define __GFP_NOMEMALLOC 8
 #define GFP_HIGHUSER_MOVABLE (4 | __GFP_RECLAIM)
 static void *kzalloc(size_t n, int g) { if (locks) die("sleeps with a lock"); if (fail_k && !rnd(fail_k)) return NULL; kallocs++; return calloc(1, n); }
 #define kmalloc_array(n, s, g) kzalloc((n) * (s), g)
@@ -74,6 +75,7 @@ static struct page *alloc_pages(int gfp, int order)
 	static int at = BLOCKS; int i, n = 1 << order, t;
 	if (locks) die("allocates with a page table lock");
 	if (gfp & __GFP_RECLAIM) die("would reclaim in the middle of a fork");
+	if (gfp && !(gfp & __GFP_NOMEMALLOC)) die("takes what is kept for interrupts");
 	if (low) die("takes the last memory");
 	if (order > max_order || (fail_page && !rnd(fail_page))) return NULL;
 	for (t = 0; t < 2 * NP; t += n, at += n) {
@@ -329,6 +331,24 @@ static void learn(void)	/* the first forks, until there is a list; the same coun
 	for (l = 0; l < nwant; l++) if (zyg.context.zygote->vpn[l] != want[l]) die("another list");
 	nlists++;
 }
+/* three apps with nothing in common: no list, they are let go, and the next three make one */
+static void strangers(void)
+{
+	struct mm_struct *m; int i, n, had;
+	zygote_make(); strcpy(me.comm, "app_process64"); me.mm = &zyg; um_fork_copy = 1; um_fork_copy_exec(); if (!(m = do_fork(&zyg))) die("a fork failed"); mm_drop(m); free(m);
+	had = kallocs;
+	for (n = 0; n < 7; n++) {
+		if (!(m = do_fork(&zyg))) die("a fork failed");
+		if (zyg.context.zygote->vpn) die("a list of nothing");
+		if (!m->context.fork_kid != (n == 3)) die(n == 3 ? "asked too early" : "not asked");
+		for (i = 0; i < 100; i++) um_fork_note_cow(m, BASE + (n < 3 ? 100 * n + i : i) * PAGE_SIZE);
+		jiffies += 3 * HZ; mm_drop(m); free(m);
+		if (n == 3 && kallocs != had) die("what they said is kept: %d", kallocs - had);
+	}
+	if (!(m = do_fork(&zyg))) die("a fork failed");
+	if (!zyg.context.zygote->vpn || zyg.context.zygote->nr != 100) die("no list of the next three");
+	mm_drop(m); free(m); mm_drop(&zyg); if (kallocs) die("%d allocations are left", kallocs);
+}
 /* an app's threads all fault at once */
 static void *noter(void *x) { struct mm_struct *m = x; for (int i = 0; i < 3000; i++) um_fork_note_cow(m, BASE + i * PAGE_SIZE); return NULL; }
 int main(int argc, char **argv)
@@ -354,8 +374,8 @@ int main(int argc, char **argv)
 		if (zyg.context.zygote && !zyg.context.zygote->vpn) die("the list is gone");
 		mm_drop(&zyg); for (i = 2; i < NP; i++) if (mem[i].refs) die("page %d is left", i); if (kallocs) die("%d allocations are left", kallocs);
 	}
+	fail_k = 0; strangers();
 	/* the limit, and threads */
-	fail_k = 0;
 	for (round = 0; round < 300; round++) { struct mm_struct m = { }; pthread_t t[4]; struct um_fork_kid *k = kzalloc(sizeof(*k), 0); k->until = jiffies + 9; refcount_set(&k->ref, 1); m.context.fork_kid = k;
 	  for (i = 0; i < 4; i++) pthread_create(&t[i], NULL, noter, &m); for (i = 0; i < 4; i++) pthread_join(t[i], NULL);
 	  for (i = 0; i < (int) FORK_LIST; i++) if (!k->vpn[i]) die("a hole"); um_fork_copy_free(&m); if (kallocs) die("the record is left"); }

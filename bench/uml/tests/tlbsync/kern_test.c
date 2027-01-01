@@ -384,6 +384,9 @@ static void kern(void)
 	printf("ok: as before: the page stays mapped, and nothing knows\n");
 }
 /* cohost_spurious_flush, cohost_young_flush: what is flushed, and what a sync makes of it */
+#define tlb_flush_pte_range(t, a, n) ((t)->start = min((t)->start, (a)), (t)->end = max((t)->end, (a) + (n)))
+#define tlb_flush_mmu_tlbonly(t) ((t)->end ? tlb_flush(t), (t)->start = TASK_SIZE, (t)->end = 0 : 0)
+#include "mprot.inc"
 static void flags(void)
 {
 	struct vm_area_struct v = { mm };
@@ -438,6 +441,32 @@ static void flags(void)
 		shadow_ = 0;
 		if (um_tlb_sync(mm) || compare(mm, a, 1, 2) != 1) die("not mapped in the end");
 		if (pte_write(new)) *(volatile char *)a = 1;
+	}
+	/* read-only for 80 pages, of which it takes something from two in ten: what lies between stays. 1: the switch is off */
+	for (k = 0; k < 2; k++) {
+		struct mmu_gather tlb = { .mm = mm, .start = TASK_SIZE };
+		long un, left;
+		int i;
+
+		what = k ? "mprotect() of a range, um_mprot_keep=0" : "mprotect() of a range";
+		um_mprot_keep = !k;
+		for (i = 0; i < 80; i++)
+			set_pte_at(mm, UV + i * PAGE_SIZE, walk(mm, UV + i * PAGE_SIZE),
+				   __pte(pte_val(scattered(i)) & ~(i % 10 < 2 ? 0UL : _PAGE_RW | _PAGE_DIRTY)));
+		if (um_tlb_sync(mm) || compare(mm, UV, 80, 1) != 80) die("test: setup");
+		un = nunmap;
+		for (i = 0; i < 80; i++) {
+			pte_t *q = walk(mm, UV + i * PAGE_SIZE), old = ptep_modify_prot_start(&v, UV + i * PAGE_SIZE, q);
+
+			prot_commit_flush_ptes(&v, UV + i * PAGE_SIZE, q, old, pte_modify(old, PAGE_READONLY), 1, 0, false, &tlb);
+		}
+		tlb_flush_mmu_tlbonly(&tlb);
+		left = compare(mm, UV, 80, 0);
+		if (left != (k ? 0 : 64) || nunmap - un != (k ? 1 : 8)) {
+			fprintf(stderr, "%ld left, %ld munmap()s\n", left, nunmap - un);
+			die("not what lost something, and only that");
+		}
+		if (um_tlb_sync(mm) || compare(mm, UV, 80, 1) != 80) die("not mapped in the end");
 	}
 #endif
 	for (k = 0; k < 2; k++) {

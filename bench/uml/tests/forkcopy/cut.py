@@ -21,11 +21,13 @@ MUT = {
  'leak_passed':   ('c', '		folio_put(page_folio(b->page + b->i++));\n	if (b->i < b->n &&', '		b->i++;\n	if (b->i < b->n &&'),
  'uncharged':     ('c', 'if (mem_cgroup_charge(page_folio(page + got), mm, gfp))', 'if (0)'),
  'reclaims':      ('c', '(GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM)', 'GFP_HIGHUSER_MOVABLE'),
+ 'reserves':      ('c', ' | __GFP_NOMEMALLOC', ''),
  'low_memory':    ('c', 'lo == hi || um_free_is_low()', 'lo == hi'),
  'for_ever':      ('c', '	if (!b->n)\n		return;\n	b->vpn', '	b->vpn'),
  # the list
  'one_is_enough': ('c', '#define FORK_KIDS_SAME	2', '#define FORK_KIDS_SAME	1'),
  'all_three':     ('c', '#define FORK_KIDS_SAME	2', '#define FORK_KIDS_SAME	3'),
+ 'strangers_stay': ('c', '	if (nr && !z->vpn)\n', '	if (!z->vpn)\n'),
  'not_unique':    ('c', 'if (vpn[j] && (!j || vpn[j] != vpn[j - 1]))', 'if (vpn[j])'),
  'past_the_end':  ('c', '	if (i < FORK_LIST)\n		WRITE_ONCE', '	if (1)\n		WRITE_ONCE'),
  'for_good':      ('c', '!time_before(jiffies, k->until) || ', ''),

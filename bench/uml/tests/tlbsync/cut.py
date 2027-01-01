@@ -69,6 +69,7 @@ MUT={ # name: (text, from, to)
  'keep_no_mark':    ('P','	if (pte_same(READ_ONCE(*ptep), pte))\n		return;\n	set_ptes(vma->vm_mm, addr, ptep, pte, 1);','	*ptep = pte;'),
  'flags_keep_shadow': ('P','		um_prot_unshadow(vma, addr, pte);\n','		;\n'),
  'flags_keep_same': ('P','	if (pte_same(READ_ONCE(*ptep), pte))\n		return;\n',''),
+ 'flags_keep_between': ('MP','	else	/* um_mprot_keep: what is before these pages goes, and they stay */\n		tlb_flush_mmu_tlbonly(tlb);\n',''),
  'flags_keep_flush': ('TF','	return !READ_ONCE(um_mprot_keep) ||','	return 1 ||'),
  # sync_test
  'no_pause':        ('t','	ops->resume = next;\n	return true;','	return false;'),
@@ -88,7 +89,7 @@ MUT={ # name: (text, from, to)
 }
 if M: # few: not broken, only a small set, so that ranges merge; the broken ones have it too
     S=re.sub('UM_SYNC_RANGES\t32','UM_SYNC_RANGES\t3',S); assert 'RANGES\t3\n' in S
-if M and M!='few' and MUT[M][0] not in ('TF','MC','PR','MR'):
+if M and M!='few' and MUT[M][0] not in ('TF','MC','PR','MR','MP'):
     v,a,b=MUT[M]; g=globals(); assert g[v].count(a)==1,(M,g[v].count(a)); g[v]=g[v].replace(a,b)
 # a place to stop a sync between its look at an entry and what it makes of it: ./t det
 t,nh=re.subn(r'(\t\tret = sync_table_mark\([^;]*, (\w+_SIZE)[^;]*;\n)',r'\1\t\thook(addr, \2);\n',t); assert nh==3
@@ -127,13 +128,16 @@ if M[:5]=='move_' and MUT[M][0]=='MR':
 LP=open(K+'/include/linux/pgtable.h').read()
 b.insert(0, cut(LP,'static inline bool ptep_test_and_clear_young(','\n}\n')+'\n}\n')
 b.insert(0, 'bool ptep_clear_flush_young(struct vm_area_struct *, unsigned long, pte_t *);')
-TF,MC,PR=map(rd,('include/asm/tlbflush.h','include/asm/mmu_context.h','kernel/process.c'))
-if M and M!='few' and MUT[M][0] in ('TF','MC','PR'):
+MP=open(K+'/mm/mprotect.c').read(); TF,MC,PR=map(rd,('include/asm/tlbflush.h','include/asm/mmu_context.h','kernel/process.c'))
+if M and M!='few' and MUT[M][0] in ('TF','MC','PR','MP'):
     v,x,y=MUT[M]; g=globals(); assert g[v].count(x)==1,(M,g[v].count(x)); g[v]=g[v].replace(x,y)
 open(O+'/flush.inc','w').write('\n'.join([cut(TF,'struct um_sync_stats {','extern struct um_sync_stats'), cut(TF,'struct um_flush_stats {','extern struct um_flush_stats'), cut(TF,'struct um_move_stats {','extern struct um_move_stats'), 'extern struct um_move_stats um_move_stats;',
  cut(MC,'struct um_cur_mm {','/* cohost_svc=: a fork'), cut(TF,'static inline void flush_tlb_page(','extern void um_flush_tlb_kernel_range')]))
 open(O+'/entry.inc','w').write('\n'.join([cut(PR,'struct task_struct *__switch_to(struct','\n}\n')+'\n}\n', cut(CO,'void __noreturn cohost_thread_start(void)','\n}\n')+'\n}\n']))
 open(O+'/body.inc','w').write('\n'.join(b))
+# mm/mprotect.c and what it is made of, for a test that says what tlb_flush_pte_range() and tlb_flush_mmu_tlbonly() are
+open(O+'/mprot.inc','w').write('\n'.join([cut(LP,'static inline pte_t pte_advance_pfn(','\n}\n')+'\n}\n#define pte_next_pfn(pte) pte_advance_pfn(pte, 1)\n#ifndef pte_mkwrite\n#define pte_mkwrite(pte, vma) pte_mkwrite_novma(pte)\n#endif',
+ cut(LP,'static inline void modify_prot_commit_ptes(','\n}\n')+'\n}\n', cut(MP,'static __always_inline void prot_commit_flush_ptes(','\n}\n')+'\n}\n']))
 # which test finds it
 def by(m):
     if m=='room_is_done': return 'sync_test 20 2 0'
