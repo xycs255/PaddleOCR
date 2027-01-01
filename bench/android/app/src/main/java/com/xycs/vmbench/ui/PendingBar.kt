@@ -21,6 +21,7 @@ internal fun waiting(c: VmConfig): Waiting? {
       VmPending.DPI -> "显示大小 " + if (n.dpi == 0) "自动" else "${n.dpi}"
       VmPending.GPU -> if (n.gpuPass()) "GPU 直通" else "兼容图形"
       VmPending.SKIA -> if (n.gpuSkiaVk) "界面用 Vulkan 画" else "界面不用 Vulkan 画"
+      VmPending.TILE -> if (n.gpuTileOff) "分块画 关" else "分块画 自动"
       VmPending.NET -> if (n.net) "上网 开" else "上网 关"
       VmPending.ADB -> if (n.adbForward) "电脑调试 开" else "电脑调试 关"
       else -> "SELinux " + SelinuxMode.title(n.selinux == SelinuxMode.STRICT)

@@ -1,0 +1,73 @@
+tu: Adreno 830: GMEM by default
+
+One chip: chip_id 0x44050001, the A830 as kgsl reports it. Every render pass
+that can use GMEM does, as with TU_DEBUG=gmem; the autotuner is not asked,
+because it mixes the two ways and that mix was never looked at. All other
+sliced a8xx parts keep what patch 0004 does. TU_DEBUG=sysmem goes back.
+
+Seen on that phone (gpu-hello):
+
+  Stores left out blocks when RB_RESOLVE_CNTL_4 held another program's 1.
+  Planted on purpose, the 1 broke 290 of 296 frames without patch 0017 and none
+  of 462 with it; in the VM 195 of 195 and none of 243. Drawing as usual, 3666
+  frames on the phone and 2352 in the VM were right.
+
+  GPU time for a frame of 1440x3168, sysmem and GMEM: a list 0.96 and 0.58 ms,
+  translucent layers 4.79 and 1.46 ms, a blur 1.69 and 0.84 ms.
+
+Not seen: another program writing the register between the last write of patch
+0017 and the store. The test did not get in there, so it says nothing about it.
+
+The misplaced bins of patch 0004 never came back with patch 0009, but what
+cured them was not found out, and a small test could not reproduce them. The
+UI of a real Android (17, drawn with Vulkan) ran for 146 s with TU_DEBUG=gmem
+and patch 0017: no GPU faults, nobody reported a wrong picture. The same with
+the UI drawn through OpenGL has not been looked at.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -945,6 +945,16 @@
+    return phys_dev->info->chip == A8XX && phys_dev->info->tile_align_w > 32;
+ }
+ 
++/* Sliced parts that render to GMEM unless told otherwise. By chip_id and one at
++ * a time, never a whole family: a chip gets in after somebody has used the UI
++ * of a real Android with TU_DEBUG=gmem on it.
++ */
++static bool
++tu8_gmem_by_default(const struct tu_physical_device *phys_dev)
++{
++   return phys_dev->dev_id.chip_id == 0x44050001; /* Adreno 830, kgsl */
++}
++
+ /* RB_RESOLVE_CNTL_4. With 1 in it the stores leave out the 32x8 pixel blocks
+  * that were only cleared. Other programs do leave a 1, it is not saved with our
+  * context, and nothing else in this driver writes it. So it is written twice:
+@@ -1560,16 +1570,19 @@
+    }
+ 
+    /* a8xx parts that split GMEM over several slices (tile_align_w is 32 pixels
+-    * per slice): on A830 with kgsl a window that takes two bins comes out with
+-    * the second bin on top of the first one, and every third 32 pixel column
+-    * from the wrong place. TU_DEBUG=gmem,resolvecntl drew the UI there without
+-    * that, but some text came out garbled now and then, and it is not known yet
+-    * whether GMEM is to blame. Until that is understood render straight to memory.
+-    * Everything below only weighs speed, so nothing after this may pick GMEM.
+-    * TU_DEBUG=gmem, above, still does, for the test (gpu-hello, tiles.gmem).
++    * per slice): on A830 with kgsl windows of two bins once came out wrong, that
++    * was before tu8_emit_leftover_regs() and tu8_emit_resolve_cntl4(). Only the
++    * chips where the result has been looked at since use GMEM, the others render
++    * straight to memory.
++    *
++    * Either way the autotuner is not asked, and neither is the check below: it
++    * is the same choice as with TU_DEBUG=gmem or sysmem, so what was tested
++    * with those is what runs. Both words, above, still have the last say.
+     */
+    if (tu8_has_sliced_gmem(cmd->device->physical_device)) {
+-      cmd->state.rp.gmem_disable_reason = "GMEM is broken on multi-slice a8xx";
++      if (tu8_gmem_by_default(cmd->device->physical_device))
++         return false;
++      cmd->state.rp.gmem_disable_reason = "GMEM is not tested on this a8xx";
+       return true;
+    }
+ 

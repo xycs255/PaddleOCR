@@ -1,4 +1,4 @@
-// 补丁 0004、0008、0009、0016、0017 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）、
+// 补丁 0004、0008、0009、0016、0017、0018 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）、
 // RB_RESOLVE_CR_CNTL（0x8816）和 RB_RESOLVE_CNTL_4（0x88f0，写回之前还要再写一次），TU_RB_POKE 认哪些写法。
 // 被测的几个函数由 ../check.sh 从打好补丁的 tu_cmd_buffer.cc 里原样剪出来（gmem-default.inc），这里只补它们用到的类型。
 // 只看驱动写出的命令对不对；画面对不对只有手机知道。
@@ -56,27 +56,31 @@ static void tu_cs_emit_write_reg(struct tu_cs *cs, uint16_t reg, uint32_t v) { t
 static int bad, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { bad++; printf("不对：" __VA_ARGS__); printf("（%s）\n", #c); } } while (0)
 
-/* 芯片：编号照 freedreno_devices.py。a830drm 是桌面内核报的那种写法，没试过 */
-static const struct { const char *name; uint64_t id; struct fd_dev_info info; } gpus[] = {
-	{ "a830", 0x44050001, { 8, 96 } }, { "a830drm", 0xffff44050000, { 8, 96 } }, { "a830next", 0x44050002, { 8, 96 } }, { "a829", 0x44030a20, { 8, 64 } },
-	{ "a840", 0xffff44050A31, { 8, 96 } }, { "a810", 0xffff44010000, { 8, 32 } }, { "a750", 0x43051401, { 7, 96 } }, { "a740", 0x43050a01, { 7, 96 } },
+/* 芯片：编号照 freedreno_devices.py。a830drm 是桌面内核报的那种写法，a830old、a830next 是编的，都没试过。gmem = 默认就分块 */
+static const struct { const char *name; uint64_t id; struct fd_dev_info info; bool gmem; } gpus[] = {
+	{ "a830", 0x44050001, { 8, 96 }, true }, { "a830drm", 0xffff44050000, { 8, 96 }, false }, { "a830old", 0x44050000, { 8, 96 }, false },
+	{ "a830next", 0x44050002, { 8, 96 }, false }, { "a829", 0x44030a20, { 8, 64 }, false }, { "a840", 0xffff44050A31, { 8, 96 }, false },
+	{ "a810", 0xffff44010000, { 8, 32 }, false }, { "a750", 0x43051401, { 7, 96 }, false }, { "a740", 0x43050a01, { 7, 96 }, false },
 };
 
 enum { SYS, GM, TUNE };
+/* 画的东西：平常的；四种分不了块的；分得了、但块太多又没有硬件分拣，驱动自己挑时会嫌慢的 */
+enum { PLAIN, NO_FIT, EMPTY, TESS, STOPPED, MANY_BINS, SHAPES };
 struct result { int mode; std::vector<uint32_t> bin, direct, cr, c4, store; };
 /* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么；cr、c4：一块之前往 0x8816、0x88f0 写了什么；store：写回之前往 0x88f0 写了什么 */
-static struct result ask(unsigned g, uint64_t flags)
+static struct result ask(unsigned g, uint64_t flags, int shape = PLAIN)
 {
 	struct tu_physical_device p = { { 0, gpus[g].id }, &gpus[g].info };
 	struct tu_autotune at = {};
 	struct tu_device d = { &p, &at };
-	static const struct tu_tiling_config t = { true, { true, true } };
+	const struct tu_tiling_config t = { shape != NO_FIT, { shape != MANY_BINS, true } };
 	struct tu_cmd_buffer cmd = {};
 	struct tu_cs a = { &d, {}, {} }, b = { &d, {}, {} }, s = { &d, {}, {} };
 	tu_autotune::rp_ctx_t ctx = NULL;
 	struct result r;
 	cmd.device = &d, cmd.state.tiling = &t;
-	cmd.state.render_areas[0].extent = { 1296, 2852 };
+	cmd.state.render_areas[0].extent = { 1296, shape == EMPTY ? 0u : 2852u };
+	cmd.state.rp.has_tess = shape == TESS, cmd.state.rp.disable_gmem = shape == STOPPED;
 	dbg = flags;
 	r.mode = use_sysmem_rendering(&cmd, &ctx, 0) ? SYS : GM;
 	if (at.asked)
@@ -115,9 +119,19 @@ int main(void)
 		const char *n = gpus[g].name;
 		const bool a8 = gpus[g].info.chip == 8, sliced = a8 && gpus[g].info.tile_align_w > 32;
 		struct result r = ask(g, 0);
-		/* 多片的 A8xx 一个都没放开，Adreno 830 也没有：填 gmem,resolvecntl 时有人看到花字，原因没查到 */
-		CHECK(r.mode == (sliced ? SYS : TUNE), "%s：默认的模式是 %d", n, r.mode);
+		/* 多片的 A8xx 只放开了 0x44050001 这一个编号（补丁 0018），别的编号，同是 830 的也算，仍直接画到内存 */
+		CHECK(r.mode == (gpus[g].gmem ? GM : sliced ? SYS : TUNE), "%s：默认的模式是 %d", n, r.mode);
 		CHECK(r.bin == (sliced ? zero : none) && r.direct == none, "%s：默认写的不对", n);
+		/* 放开的那个，留空和填 gmem 一样：能分块的都分，分不了的才不分，都不去问 autotune；写的寄存器也一样 */
+		for (int s = 0; s < SHAPES; s++) {
+			const struct result def = ask(g, 0, s), gm = ask(g, TU_DEBUG_GMEM, s);
+			const bool can = s == PLAIN || s == MANY_BINS;
+			CHECK(gm.mode == (can ? GM : SYS), "%s：gmem 画第 %d 种", n, s);
+			CHECK(!gpus[g].gmem || (def.mode == gm.mode && def.bin == gm.bin && def.direct == gm.direct && def.cr == gm.cr && def.c4 == gm.c4 && def.store == gm.store),
+			      "%s：第 %d 种，留空和 gmem 不一样", n, s);
+			CHECK(gpus[g].gmem || !sliced || def.mode == SYS, "%s：第 %d 种，没放开的分了块", n, s);
+			CHECK(ask(g, TU_DEBUG_SYSMEM, s).mode == SYS, "%s：sysmem 画第 %d 种", n, s);
+		}
 		/* 退路：和没有 0009 时一样，什么都不多写 */
 		r = ask(g, TU_DEBUG_SYSMEM);
 		CHECK(r.mode == SYS && r.direct == none, "%s：sysmem", n);

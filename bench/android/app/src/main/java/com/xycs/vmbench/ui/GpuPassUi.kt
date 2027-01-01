@@ -62,7 +62,13 @@ internal fun GpuModeCards(c: VmConfig) {
     e.gpuFence(c)?.let { Callout("这个系统的合成服务打不上补丁，直通时画面可能闪或缺块", Tone.Warn, Ic.Info, CalloutStyle.Box) }
     if (!running) GpuSoftCallout(c)
     if (on) ListGroup {
-      ToggleRow("界面用 Vulkan 画", "安卓的界面跳过 OpenGL，直接用 Vulkan。能开机、但画面不对时可以换着试", vk, { setNext(c, VmPending.SKIA, it) }, divider = false)
+      ToggleRow("界面用 Vulkan 画", "安卓的界面跳过 OpenGL，直接用 Vulkan。能开机、但画面不对时可以换着试", vk, { setNext(c, VmPending.SKIA, it) })
+      val debug = e.gpuDebug()
+      val over = GpuPass.saysTiling(debug)
+      ToggleRow(
+        "分块画", if (over) "「驱动调试选项」里写了 $debug，以那里为准" else "自动时 Adreno 830 分块画，更快，别的显卡由驱动定。字花、缺块、错位就关掉",
+        !n.gpuTileOff, { setNext(c, VmPending.TILE, !it) }, enabled = !over, divider = false, on = "自动",
+      )
     }
   }
 }
@@ -114,7 +120,7 @@ internal fun askGpuDebug() {
   AppState.ask(
     "GPU 直通驱动的调试选项", engine.gpuDebug(), "比如 sysmem",
     "画面花、卡死时按别人的要求填，平时留空。几个词用逗号隔开，写进 TU_DEBUG。对所有开了 GPU 直通的虚拟手机和「${GpuCheck.TITLE}」生效，下次开机起。\n\n" +
-      "Adreno 830（骁龙 8 至尊版）留空时不分块，直接画到内存。填 gmem 是强制分块，以前偶尔会花掉几个字。原因查到了：驱动有个寄存器没写，里面留着别的程序的值。这一版改了；有没有用，先做一遍「${GpuCheck.TITLE}」里的「${GpuCheck.GLYPH_TITLE}」。它说「改好了」再填 gmem 试一台，不想试了就清空。",
+      "Adreno 830（骁龙 8 至尊版）留空时分块画。字花、缺块、错位，填 sysmem 就是不分块；只想改一台，到那台的「图形」里把「分块画」选成「关」。这里写了 gmem 或 sysmem，就以这里为准。",
   ) {
     val v = GpuPass.debug(it)
     if (v == null) AppState.host.toast("只能写小写字母、数字、下划线，用逗号隔开") else engine.setGpuDebug(v)
@@ -161,7 +167,7 @@ private fun GlyphRunCard(c: VmConfig) {
   RunCard(
     GpuCheck.GLYPH_TITLE,
     "看分块画会花字的毛病改好了没有。先故意弄出会花的情形，没改过的和改过的驱动轮着画，几秒就能分出来；再照平时的样子画字和透明的层，看还有没有别的原因。" +
-      "手机上一分半钟，虚拟机里一分钟。默认是不分块的，测完也不会替你改。「驱动调试选项」里填的词照用。",
+      "手机上一分半钟，虚拟机里一分钟。Adreno 830 默认就是分块画的；测完不会替你改设置。「驱动调试选项」里填的词照用。",
     "测三分钟", why,
     if (e.gpuCheckBusy && e.gpuCheckGlyph) Running("第 ${e.gpuCheckPart + 1} 步，共 2 步：${GpuCheck.NAME[e.gpuCheckPart]}", null, "第一步一分半钟，第二步一分多钟。手机可能会热、会卡。", e.jobCancelable) else null,
   ) {

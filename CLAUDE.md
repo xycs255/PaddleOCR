@@ -231,7 +231,7 @@
 - **优化应用**（v169，自动的默认开）没在手机上跑过。引擎在 `AppCompile`，界面在 `ui/AppCompileRows.kt`（这台的设置 → 性能）。`View.line` 直接显示，几/几、还剩几个引擎都拼好了，界面别再拼；`view()` 和四个按钮都要等引擎的锁，不在界面线程上调。「充电时自动优化」是一个开关管所有虚拟机。界面里叫「优化应用」，日志和摘要里叫「应用编译」。按钮按下时 `start/pause/resume/cancel` 自己把 `line` 换好，不等那条线程转过来；安卓 13 及以前编着的停不下来，这句由 `line()` 现拼。
 - **着色器的账**（v169）没在手机上跑过。`android/gfx/vmshader.h` 挂在 `GLDispatch` 的函数表上，只记数；摘要认渲染器日志里开头是「着色器」的行（`VmEngine.shaderLines`），改了要一起改。**不要打开 `GlProgramBinaryLinkStatus`**，原因在 `vmshader.h` 开头。测试是 `shader_gl_test`，在 `check-gfx.sh modes` 里，只证明 Mesa。
 - **滑动的四样**（v170，全都没在手机上跑过，写法见 `android/README.md` 的 v170；漏帧能少多少只是推测，不要写成「变顺了」）：
-  - 送显不等显卡（`VMGFX_POST_ASYNC`，`gfxstream-android.patch` 里的 `gl/post_async.*`，默认开）：只在「直接送手机的合成器」开着、GPU 直通时起作用。规矩：送显线程做任何事以前先 `settle()`，最多一帧在外面没画完；靠的是客户机的合成服务收到第 N 帧的回话才放开第 N−1 帧那块，换了合成服务的版本要重新核对。改了跑 `android/gfx/test/check-gfx.sh present`。
+  - 送显不等显卡（`VMGFX_POST_ASYNC`，`gfxstream-android.patch` 里的 `gl/post_async.*`，默认开）：只在「直接送手机的合成器」开着（`directPresent`，v177 起默认开，不分直通还是转发）、GPU 直通时起作用。规矩：送显线程做任何事以前先 `settle()`，最多一帧在外面没画完；靠的是客户机的合成服务收到第 N 帧的回话才放开第 N−1 帧那块，换了合成服务的版本要重新核对。改了跑 `android/gfx/test/check-gfx.sh present`。
   - 合成多留一个周期（`sfDepth`，`vm.sf.depth=`，默认关）：App 只传周期（`SfTiming.java`），七条属性由 `android/vinit/sftiming.h` 查过再写，**要么全写要么全不写**，和 `phase_offset` 混着写合成服务会当场中止、开不了机。改了跑 `android/vinit/sftiming-test.sh`、`SfTimingTest`、`RefreshEngineTest`、`RomTrialEngineTest`。`vinit: sf timing …` 那行 `SfTiming.Watch` 在读，两边一起改。默认改成开以前要有手机上的对照，厂商系统还要有没开成就放下的办法。
   - 送显挑手机真的用完了的缓冲（v174，`pickFour`，默认开，`VMGFX_PICK_OLD=1` 退回）：主力机上直接送显 13055 帧，`present_stuck` 0 次，第四块没用到（v174 的一份日志，兼容图形）。以前因为挑错等了多少没分开量过，不要写成「省了多少」。
   - 空闲核不陪醒（0197）只在 `um_soft_ipi` 开着时走新路。改 `idle_block()`、IPI 的记号或 `ipi_open` 后跑 `bench/uml/tests/idlewake`、`softipi`。
@@ -253,11 +253,11 @@
 - **fork 太慢**：cohost 模式下创建进程比手机原生慢约 24 倍，宿主 clone 要拷贝约 1935 个 VMA。v128 写了两个默认关的开关（模板进程 `cohost_tmpl`、按需映射 `cohost_lazy`），效果没测过；进程池仍只有设计，见 `android/docs/cohost-fork-pool.md`。
 - **画面卡顿（#82）**：说好要做的 gfxinfo / SurfaceFlinger 帧统计还没做。
 - **GPU 直通（v134 起，Turnip 路线）能开进安卓了**：v135 在主力机上 2026-12-24 开了四次，都到桌面（第一次 13.1 秒）。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`。
-  - **分块渲染（GMEM）默认不开**：A830 上 v136 画出来是错位的，直接画到内存（`TU_DEBUG=sysmem`）就正常，所以多片的 A8xx 默认都这样（Turnip 补丁 0004），**不能去掉**。填 `gmem,resolvecntl` 在主力机上没再看到错位（v169、v170），但 v170 有人看到个别字偶尔花掉；v174 的自测里**手机 App 自己跑（不开虚拟机）分块也坏**（旁边没有别的在画时 812 帧坏 8 帧），所以是驱动的问题，不是虚拟机的；而且只看过「界面用 Vulkan 画」的，默认的 OpenGL 界面没看过。v171 的补丁 0009（没在手机上跑过）只是强制分块时每块多写一次 `RB_RESOLVE_GMEM_BUFFER_CNTL` = 0，默认没变。
-    - A830 也好、别的型号也好，要改成默认分块，先照 `android/gpu/turnip/README.md` 最后一节在那台手机上看过（两种界面各一次、看字、用 `sysmem` 对照），一次只加一个 `chip_id`。`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：错位从来没重现过，也不画字。
+  - **分块渲染（GMEM）：只有 A830（`chip_id` 0x44050001）默认开**（v177，补丁 0018，没在手机上跑过），别的多片 A8xx 默认直接画到内存（补丁 0004，**不能去掉**，v136 在 A830 上错位过）。退回：这台的「分块画」选「关」，或调试选项填 `sysmem`。真界面只在 v176 填 `gmem`、界面用 Vulkan 时看过 146 秒，OpenGL 界面没看过。
+    - 别的型号要默认分块，先照 `android/gpu/turnip/README.md` 最后一节在那台手机上看过，一次只加一个 `chip_id`，`GpuPass.TILED` 一起改（`check.sh` 会对）。`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：错位从来没重现过，也不画字。
     - 画字和透明层的是 `tiles.texels`（v173，`gpu-hello/texels.h`，App 里另有「字形图三分钟」，v175 以前叫「字形图五分钟」）。v174 当场查出来的是真的写错了，照日志重算，坏的正好是清屏以后没画到过的 32x8 小块（字形图一个像素不差），留着上一帧的内容。**全对只能说「这样用没坏」**，不能写成花字修好了。说「哪个词有用」先看 `again=`：不是 `corrupt` 就说明不了什么；再看 `tiles.retry.*` 画够 `need=` 没有（`too_short` 不算）。
-    - **原因在手机上查到了**（v175 的「字形图五分钟」）：坏帧里 `RB_RESOLVE_CNTL_4`（0x88f0）都是 1，好帧都是 0，故意写 1 就帧帧坏；上游从来不写它，1 是别的程序留下的。v175 猜的 0x8816（补丁 0016）不是原因，写 1 留着只为值固定。补丁 0017（v176，**没在手机上跑过**）分块时每块开头和写回之前各写一次 0，`nocntl4` 不写；直接画到内存时不执行。写回只有 `tu6_emit_gmem_stores` 一条路，升级 Mesa 时要重新核对。
-    - 「字形图三分钟」（`--glyph-only`，`tx_plan`）专门查 0017 有没有用：`plant.raw` 是故意弄坏的，坏了是应该的。要 `fix=cntl4 proof=planted` 才算改好，`healed`、`harmless`、`mixed` 都不算；`other=gap` 是写回之前那点空当没挡住，算没改好；别的不是 `none` 就是还有别的原因。旁边留 1 的那个要不停地画：显卡空约 300 微秒就断电，留的 1 会丢。判定在 `plant_of`、`other_of`，改了要跑 `gpu-hello/test/texels-test.c`（`check.sh` 里有）。手机上没有这样的结果以前，别写「修好了」；有了也不等于可以默认分块。
+    - **原因在手机上查到了**（v175 的「字形图五分钟」）：坏帧里 `RB_RESOLVE_CNTL_4`（0x88f0）都是 1，好帧都是 0，故意写 1 就帧帧坏；上游从来不写它，1 是别的程序留下的。v175 猜的 0x8816（补丁 0016）不是原因，写 1 留着只为值固定。补丁 0017（v176，手机上验过：故意留 1，不带它 296 帧坏 290，带着 462 帧坏 0）分块时每块开头和写回之前各写一次 0，`nocntl4` 不写；直接画到内存时不执行。写回只有 `tu6_emit_gmem_stores` 一条路，升级 Mesa 时要重新核对。
+    - 「字形图三分钟」（`--glyph-only`，`tx_plan`）专门查 0017 有没有用：`plant.raw` 是故意弄坏的，坏了是应该的。要 `fix=cntl4 proof=planted` 才算改好，`healed`、`harmless`、`mixed` 都不算；`other=gap` 是写回之前那点空当没挡住，算没改好；别的不是 `none` 就是还有别的原因。旁边留 1 的那个要不停地画：显卡空约 300 微秒就断电，留的 1 会丢。判定在 `plant_of`、`other_of`，改了要跑 `gpu-hello/test/texels-test.c`（`check.sh` 里有）。别的型号没有这样的结果以前，别写「修好了」。
     - `rbnote` 一份 64 个字的排法，补丁 0016 的 `tu8_emit_rbnote`、`texels.h` 的 `note_reg`、`test/fake-hal.c` 的 `put_note` 三处一样；`TU_RB_POKE` 只从环境变量读，名单里只有七个寄存器，别放宽。
     - `a2djunk` 只给自测用，别让用户填；`a2dregs` 绝不能放进分块写回用的 `store_cp_blit`；`clearsync` 是读源码看出的差别，硬件要不要等没有证实。
     - 改 `tiles.*` 的行或名字，`GpuCheck.java`（结论、先后、`TEX_NAMES`）、`check.sh`、`turnip/README.md` 要一起改；默认那一遍合起来不能超过 4.5 秒。

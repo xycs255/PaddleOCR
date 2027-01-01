@@ -6,7 +6,7 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * 「分块快不快」：同样的画面，显卡分块画（gmem）和不分块、直接画到内存（sysmem）各要多久。为以后要不要默认分块提供依据，不改任何设置。
+ * 「分块快不快」：同样的画面，显卡分块画（gmem）和不分块、直接画到内存（sysmem）各要多久。只量快慢，不改任何设置；哪种显卡默认分块见 {@link GpuPass#TILED}。
  *
  * <p>流程和「GPU 直通测试」同一套（{@link GpuCheck}，kind = SPEED），只有手机上那一步：虚拟机里画的也是这块 GPU，再量一遍要改 init、多开一次机，没做。
  * 量和下结论都在 gpu-hello（speed.h）里；这里只把它的话翻成人话。
@@ -18,7 +18,7 @@ final class GpuSpeed {
   static final String LIMIT = "只量快慢，不看画得对不对，也量不到费不费电。";
   static final String NOTE = "快 30% 就是显卡每帧少用三成时间。快慢以「不停地画」那几行为准；一秒 120 帧时显卡会降频，那几行只作参考。"
       + "「模糊」是每一小步都强制分块，算分块最吃亏的情形，真用起来不一定慢这么多。" + LIMIT
-      + "会不会花屏看「" + GpuCheck.GLYPH_TITLE + "」，它没说改好就别打开分块。「驱动调试选项」里填的词不算在内。没在虚拟机里量。";
+      + "会不会花屏看「" + GpuCheck.GLYPH_TITLE + "」，它没说改好，就把这台的「分块画」选成「关」。「驱动调试选项」里填的词不算在内。没在虚拟机里量。";
   /** 一共几轮（speed.h 的 SP_ROUNDS）。没画够的轮不算，少于五轮不下结论 */
   private static final String ROUNDS = "6";
 

@@ -445,6 +445,7 @@ public class SlideCompareTest {
   }
 
   @Test public void whatCannotBeCompared() {
+    VmGfx.direct = false;
     assertTrue(e.slideTest.cannot(SlideCompare.PICK), e.slideTest.cannot(SlideCompare.PICK).contains("直接送手机的合成器"));
     assertNull(e.slideTest.cannot(SlideCompare.PIN));
     e.bootSlide = "安全模式（seccomp）、跟着手机的屏幕刷新 关";
