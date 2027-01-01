@@ -3,7 +3,6 @@ package com.xycs.vmbench
 import android.app.Notification
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
@@ -14,7 +13,6 @@ import com.xycs.vmbench.rom.RomAdapt
 import com.xycs.vmbench.rom.RomTrial
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -116,14 +114,15 @@ class RomTrialUiTest {
     var i = 0
     while (i++ < 4000 && !ok()) {
       Thread.sleep(5)
-      shadowOf(Looper.getMainLooper()).idle()
+      pass(0)
     }
     assertTrue("${engine.stage} ${engine.status}", ok())
   }
 
-  private fun pass(ms: Long) {
+  /** 虚拟机那边也要走一会儿 */
+  private fun live(ms: Long) {
     for (t in 0 until ms step 5000) {
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5000))
+      pass(5000)
       Thread.sleep(3)
     }
   }
@@ -140,7 +139,7 @@ class RomTrialUiTest {
     lay(h)
     repeat(4) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     lay(h + 2)
     lay(h)
@@ -194,7 +193,7 @@ class RomTrialUiTest {
   @Test fun fromTheQuestionToTheSwitches() {
     kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; fine; $desk")
     var t = page(Route.Detail(c.id))
-    has(t, "厂商系统适配\n开机前 74 处")
+    has(t, "厂商系统适配\n74 处更改")
     tap("开机")
     val d = AppState.dialog!!
     assertEquals("自动尝试适配？", d.title)
@@ -221,7 +220,7 @@ class RomTrialUiTest {
     assertEquals("第 1 次，最多 3 次 · 0 分钟", n.str(Notification.EXTRA_TEXT))
     assertEquals(listOf("停止"), n.actions.map { it.title.toString() })
 
-    pass(250_000)  // 四分钟没动静：算没成
+    live(250_000)  // 四分钟没动静：算没成
     until { boots == 2 && engine.booted() }
     t = page()
     has(t, "次数\n2 / 3", "上次结果\n停在：", "本次更改\n停用 DemoService", "已进入桌面，正在观察")
@@ -248,15 +247,15 @@ class RomTrialUiTest {
     has(t, "正在自动尝试", "查看进度")
     not(t, "打开")
     page(Route.Detail(c.id))
-    pass(130_000)
+    live(130_000)
     until { engine.trialLine(c)?.get(2) == "到桌面了，再看几分钟" }
     has(page(), "次数\n2 / 3", "本次更改\n已进入桌面，正在观察")
-    pass(200_000)
+    live(200_000)
     until { engine.trialOver(c) }
 
     assertEquals("先看结果，不自己跳进画面", Route.Detail(c.id), AppState.top)
     t = page()
-    has(t, "可以使用\n1 处更改", "查看", "知道了", "进入手机", "\n1 处更改")
+    has(t, "可以使用\n1 处更改", "查看", "知道了", "打开", "厂商系统适配\n1 处更改")
     shot("3-done")
     assertTrue(note().str(Notification.EXTRA_TITLE).endsWith("运行中"))
     tap("查看")
@@ -269,7 +268,7 @@ class RomTrialUiTest {
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
     has(page(), "其他更改", "73 个")
     AppState.back()
-    has(page(), "没有试出要另外改的。", "厂商系统适配\n开机前 73 处")
+    has(page(), "可以使用\n无需更改设置", "厂商系统适配\n73 处更改")
     tap("知道了")
     not(page(), "知道了", "可以使用")
 
@@ -292,7 +291,7 @@ class RomTrialUiTest {
     has(t, "开机失败", "可用的自动调整均已尝试", "复制尝试报告", "重新开机", "厂商系统适配")
     val r = engine.trialView(c).report
     has(r, "PKX110 · ColorOS 16.0.7", "算数 2 次，一共开机 2 次", "第 1 次开机：停在「", "第 2 次开机：停在「", "不启动「DemoService」（com.oplus.demo）：撤掉了：停了以后还是一样", "结果：没开到桌面")
-    has(t, "正常开机后不再自动尝试")
+    has(t, "正常开机后将无法再次自动尝试")
     assertTrue("不到一屏：\n$r", r.lines().size <= 12 && r.length < 700)
     shot("5-failed", 1300)
     var copied = ""
@@ -350,7 +349,7 @@ class RomTrialUiTest {
     }
     repeat(4) {
       size()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     val b = Bitmap.createBitmap(720, 1440, Bitmap.Config.ARGB_8888)
     root.draw(Canvas(b))

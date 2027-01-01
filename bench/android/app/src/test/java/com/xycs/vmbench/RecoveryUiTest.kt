@@ -1,20 +1,17 @@
 package com.xycs.vmbench
 
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import java.io.File
-import java.time.Duration
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -34,7 +31,7 @@ class RecoveryUiTest {
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       Thread.sleep(30)  // init_boot 在后台线程里读
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(9000, View.MeasureSpec.EXACTLY))
     root.layout(0, 0, 1233, 9000)
@@ -106,7 +103,7 @@ class RecoveryUiTest {
     assertFalse(e.busy || e.retrying())
     e.current = null
     ctl.pause().stop().destroy()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+    pass(500)
   }
 
   @Test fun otherPagesTellTheSameStory() {
@@ -135,13 +132,13 @@ class RecoveryUiTest {
       assertFalse(t, t.contains("要等下次开机才生效") || t.contains("重启后切换为") || t.contains("现在跑的是") || t.contains(" · 下次开机生效"))
     }
     var t = page(Route.Ksu(c.id))
-    assertTrue(t, t.contains("本次未加载") && t.contains("自动恢复未加载 KernelSU") && t.contains("按原来的方式再试"))
+    assertTrue(t, t.contains("本次未加载") && t.contains("自动恢复未加载 KernelSU") && t.contains("恢复原方式"))
     assertFalse(t, t.contains("KernelSU 未生效"))
-    // 点了「按原来的方式再试」：等重启就行
+    // 点了「恢复原方式」：等重启就行
     recoveryRetry(c).second()
     t = page(Route.Ksu(c.id))
     assertTrue(t, t.contains("下次开机加载 KernelSU"))
-    assertFalse(t, t.contains("KernelSU 未生效") || t.contains("按原来的方式再试"))
+    assertFalse(t, t.contains("KernelSU 未生效") || t.contains("恢复原方式"))
     t = page(Route.AppSettings)
     assertTrue(t, t.contains("当前为安全模式，重启后切换为快速模式"))
     // 真的没加载上的，和以前一样
@@ -151,7 +148,7 @@ class RecoveryUiTest {
     set("vm", null)
     e.current = null
     ctl.pause().stop().destroy()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+    pass(500)
   }
 
   /** 每台自己选 SELinux：设置里能改；严格没开成过，设置页和这台的页面都说原因，点一下再试 */
@@ -181,6 +178,6 @@ class RecoveryUiTest {
     t = page(Route.DevGroup(DevPart.Boot))
     assertTrue(t, t.contains("在各虚拟机中设置"))
     ctl.pause().stop().destroy()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+    pass(500)
   }
 }

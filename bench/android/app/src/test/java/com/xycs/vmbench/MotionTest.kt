@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import androidx.activity.BackEventCompat
@@ -36,7 +35,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
@@ -95,7 +93,7 @@ class MotionTest {
     while (left > 0) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       val d = minOf(16, left)
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(d.toLong()))
+      pass(d.toLong())
       left -= d
     }
   }
@@ -636,8 +634,8 @@ class MotionTest {
     open()
     fun up() {
       AppState.sheet = SheetSpec("选一张快照") { close ->
-        ListRow("第一行", chevron = true, onClick = { close() })
-        for (i in 2..5) ListRow("第 $i 行")
+        GlassRow("第一行", onClick = { close() })
+        for (i in 2..5) GlassRow("第 $i 行")
       }
       step(400)
     }
@@ -672,7 +670,7 @@ class MotionTest {
   @Test fun sheetClosedWhileDragged() {
     open()
     fun up(): Float {
-      AppState.sheet = SheetSpec("选一张快照") { for (i in 1..5) ListRow("第 $i 行") }
+      AppState.sheet = SheetSpec("选一张快照") { for (i in 1..5) GlassRow("第 $i 行") }
       step(400)
       return nodes().first { it.config.getOrNull(SemanticsProperties.PaneTitle) == "选一张快照" }.boundsInWindow.top
     }
@@ -778,30 +776,10 @@ class MotionTest {
     show = true
     a.setContent {
       AppTheme(a.resources.configuration.uiMode and 0x30 == 0x20) {
-        val jumps = rememberJumpList()
-        AppPage(
-          header = {
-            Column {
-              BackHeader("设置", who = "主力机")
-              JumpTabs(listOf("屏幕" to "a", "性能" to "b", "系统" to "c", "连接" to "d", "数据" to "e"), jumps)
-            }
-          },
-          jumps = jumps,
-          float = { SlideBar(show, "改了 3 处", "重启后生效", "重启" to { tick++ }, "撤销" to { tick += 10 }) },
-        ) {
-          item("a") {
-            Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-              FetchCard("15", "Android 15", haveText(380L shl 20, 1100L shl 20), 0.34f, onPause = {}, onCancel = {})
-              FetchCard("16", "Android 16 QPR2", haveText(380L shl 20, 1100L shl 20), 0.34f, note = "网络连接中断", onGo = {}, onCancel = {})
-              OptionGroup(listOf(Option("自动"), Option("60"), Option("90"), Option("120")), 2, {})
-            }
-          }
-          for ((k, t) in listOf("b" to "性能", "c" to "系统", "d" to "连接", "e" to "数据")) item(k) {
-            Column(Modifier.flash("$k/x")) {
-              SectionTitle(t)
-              ListGroup { for (i in 1..4) ListRow("$t $i", "说明") }
-            }
-          }
+        SubPage("设置", who = "主力机", float = { SlideBar(show, "改了 3 处", "重启后生效", "重启" to { tick++ }, "撤销" to { tick += 10 }) }) {
+          item("a") { FetchCard("15", "Android 15", haveText(380L shl 20, 1100L shl 20), 0.34f, onPause = {}, onCancel = {}) }
+          item("b") { FetchCard("16", "Android 16 QPR2", haveText(380L shl 20, 1100L shl 20), 0.34f, note = "网络连接中断", onGo = {}, onCancel = {}) }
+          for ((k, t) in listOf("c" to "系统", "d" to "连接")) item(k) { GlassGroup(Modifier.flash("$k/x")) { for (i in 1..4) GlassRow("$t $i", sub = "说明") } }
         }
       }
     }
@@ -814,23 +792,9 @@ class MotionTest {
       n!!.config[SemanticsActions.OnClick].action!!()
       step(200)
     }
-    fun on(t: String): Boolean {
-      var n: SemanticsNode? = row(t)
-      while (n != null && !n.config.contains(SemanticsProperties.Selected)) n = n.parent
-      return n!!.config[SemanticsProperties.Selected]
-    }
-    assertTrue(on("屏幕"))
     tap("重启")
     tap("撤销")
     assertEquals(11, tick)
-    tap("连接")
-    assertTrue("点了「连接」该选中它", on("连接") && !on("屏幕"))
-    assertTrue(words().contains("连接 1"))
-    shot("kit-$tag-jump")
-    tap("数据")
-    assertTrue(on("数据"))
-    tap("屏幕")
-    assertTrue(on("屏幕"))
     show = false
     step(100)
     assertFalse(words().contains("改了 3 处"))
@@ -868,8 +832,8 @@ class MotionTest {
       AppTheme(false) {
         Box(Modifier.fillMaxSize().background(LocalPal.current.bg)) {
           Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            OptionGroup(listOf(Option("自动"), Option("60"), Option("90"), Option("120")), sel, { sel = it })
-            OptionGroup(listOf(Option("自动"), Option("60")), -1, { })
+            Seg(listOf("自动", "60", "90", "120"), sel, { sel = it }, label = "刷新率")
+            Seg(listOf("自动", "60"), -1, { }, label = "没选")
             PhonePicture(face, 160.dp, step = ring)
             Reveal(open) { Box(Modifier.height(80.dp)) { Txt("展开的", Ty.Row) } }
             ProgressBar(ring / 6f)

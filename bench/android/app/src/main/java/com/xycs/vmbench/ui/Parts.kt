@@ -9,12 +9,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,26 +26,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -59,7 +46,6 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -262,73 +248,6 @@ internal fun KeepPlace(state: LazyListState) {
           back.join()
           touch.cancel()
       }
-    }
-  }
-}
-
-// ---------------- 分段跳转条 ----------------
-
-/** 分段跳转条和列表之间的线：`val jumps = rememberJumpList()`，AppPage 传 jumps = jumps，header 里放 JumpTabs(…, jumps) */
-class JumpList internal constructor(internal val state: LazyListState) {
-  internal var find: (String) -> Int = { -1 }
-
-  /** 点了哪一段，正滚过去：先不跟着滚动换 */
-  internal var going by mutableStateOf<String?>(null)
-}
-
-@Composable
-fun rememberJumpList(): JumpList {
-  val s = rememberLazyListState()
-  return remember(s) { JumpList(s) }
-}
-
-/** 标题栏下面那条「屏幕 性能 系统 …」：点了滚到那一段，滚动时跟着变。items = 名字 to 那一段 LazyColumn 项的 key；每一段要自己是一项 */
-@Composable
-fun JumpTabs(items: List<Pair<String, String>>, jumps: JumpList, modifier: Modifier = Modifier) {
-  val p = LocalPal.current
-  val still = rememberReduceMotion()
-  val scope = rememberCoroutineScope()
-  val state = jumps.state
-  val line = with(LocalDensity.current) { 40.dp.roundToPx() }
-  val now by remember(items, state) {
-    derivedStateOf {
-      jumps.going?.let { g -> return@derivedStateOf items.indexOfFirst { it.second == g } }
-      val seen = state.layoutInfo.visibleItemsInfo
-      val first = state.firstVisibleItemIndex
-      // 滚到底了：最后一段够不着顶上，看得见就算它
-      if (!state.canScrollForward && state.canScrollBackward) {
-        val last = seen.lastOrNull()?.index ?: first
-        return@derivedStateOf items.indexOfLast { jumps.find(it.second) in 0..last }.coerceAtLeast(0)
-      }
-      val at = seen.lastOrNull { it.offset <= line }?.index ?: first
-      items.indexOfLast { jumps.find(it.second) in 0..at }.coerceAtLeast(0)
-    }
-  }
-  Row(
-    modifier.fillMaxWidth().drawBehind { drawRect(p.line, Offset(0f, size.height - 1.dp.toPx()), Size(size.width, 1.dp.toPx())) }
-      .horizontalScroll(rememberScrollState()).padding(start = Dim.Edge, end = Dim.Edge, top = 4.dp, bottom = 10.dp).selectableGroup(),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    items.forEachIndexed { i, (name, key) ->
-      val on = i == now
-      val src = remember { MutableInteractionSource() }
-      val bring = remember { BringIntoViewRequester() }
-      if (on) LaunchedEffect(Unit) { bring.bringIntoView() }
-      Box(
-        Modifier.bringIntoViewRequester(bring).feel(src, ring = 22.dp).heightIn(min = Dim.Touch).clip(RoundedCornerShape(22.dp)).background(shade(if (on) p.accentWash else p.accentWash.copy(alpha = 0f)))
-          .selectable(on, src, null, true, Role.Tab) {
-            val to = jumps.find(key)
-            if (to >= 0) scope.launch {
-              jumps.going = key
-              try {
-                if (still) state.scrollToItem(if (i == 0) 0 else to) else state.animateScrollToItem(if (i == 0) 0 else to)
-                snapshotFlow { state.isScrollInProgress }.first { !it }
-              } finally {
-                if (jumps.going == key) jumps.going = null
-              }
-            }
-          }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center,
-      ) { Txt(name, Ty.Link, shade(if (on) p.violetText else p.grey), maxLines = 1) }
     }
   }
 }

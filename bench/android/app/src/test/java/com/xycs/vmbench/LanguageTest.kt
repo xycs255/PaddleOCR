@@ -1,7 +1,6 @@
 package com.xycs.vmbench
 
 import android.app.LocaleManager
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -15,10 +14,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import java.time.Duration
 
 /** 设置里的语言：马上换，引擎和页面栈都不动；安卓 13 起交给系统，以下自己换。虚拟机的语言跟手机走，不跟 App 里选的走 */
 @RunWith(RobolectricTestRunner::class)
@@ -42,7 +39,7 @@ class LanguageTest {
 
   private fun idle() = repeat(4) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    pass(200)
   }
 
   private fun nodes(): List<SemanticsNode> {

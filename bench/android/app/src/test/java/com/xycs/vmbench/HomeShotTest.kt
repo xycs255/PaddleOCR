@@ -2,23 +2,8 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
-import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
@@ -30,13 +15,11 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 首页的每一种样子、对话框、各种组件（样稿 NHome、NHomeDark、EHome）。图在 app/build/ui-shots/home-*.png、kit-*.png，和样稿一样 390×844 */
 @RunWith(RobolectricTestRunner::class)
@@ -52,7 +35,7 @@ class HomeShotTest {
 
   private fun idle() = repeat(4) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    pass(200)
   }
 
   private fun open() {
@@ -199,7 +182,7 @@ class HomeShotTest {
     Readings.setForTest(Reading())
     for (i in 0 until 12) {  // 图要几个点才画得出来
       engine.cpuPct = intArrayOf(12, 18, 15, 31, 22, 40, 26, 19)[i % 8]
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+      pass(5000)
     }
     engine.cpuPct = 18
     page()
@@ -238,7 +221,7 @@ class HomeShotTest {
     AppState.sheet = null
     idle()
     tap("更多")
-    has(nodes().map(::words).joinToString("\n"), "虚拟机详情", "隐私权限", "虚拟机设置", "快照", "文件", "故障排查", "重命名")
+    has(nodes().map(::words).joinToString("\n"), "虚拟机详情", "隐私权限", "虚拟机设置", "快照", "文件与剪贴板", "故障排查", "重命名")
     draw("home-$tag-more")
     AppState.sheet = null
     idle()
@@ -379,7 +362,7 @@ class HomeShotTest {
       val asked = ArrayList<Boolean>()
       val on = kotlinx.coroutines.MainScope()
       on.launch { PhoneStill.follow(key) { dark -> asked += dark; grab(dark) } }
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(sec))
+      pass(sec * 1000)
       on.cancel()
       return asked
     }
@@ -431,83 +414,6 @@ class HomeShotTest {
     assertEquals(m, homeModel(store.list(), HomeFacts.now))
     close()
   }
-
-  @Composable private fun Kit() {
-    val p = LocalPal.current
-    Column(Modifier.fillMaxSize().background(p.bg).verticalScroll(rememberScrollState())) {
-      BackHeader("隐私权限", sub = "它能看到什么，你说了算", who = "主力机")
-      Column(Modifier.padding(horizontal = Dim.Edge), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ReadingBar("正在读取你的大概位置", "10:21 开始", Ic.Location, "关掉定位" to {})
-        ReadingBar("现在没在读你的位置", "问起定位，只会拿到你选的地方")
-        OptionGroup(listOf(Option("关闭", "拿不到"), Option("指定位置", "你选的地方"), Option("大概", "知道哪一片"), Option("真实", "准确位置")), 2, {}, label = "定位")
-        OptionGroup(listOf(Option("关闭", "拿不到，不能自动转屏"), Option("真实", "知道转动和晃动")), 0, {})
-        SegTabs(listOf("跟随系统", "浅色", "深色"), 0, {})
-      }
-      SectionTitle("相机", icon = Ic.Camera)
-      ListGroup {
-        ListRow("隐私权限", "定位 大概 · 相机 图片代替", icon = Ic.Eye, chevron = true, onClick = {}, inUse = "定位使用中")
-        ListRow("系统", value = "Android 17 原版", icon = Ic.Layers, chevron = true, onClick = {})
-        ListRow("快照", value = "先关机", icon = Ic.History, chevron = true, onClick = {}, enabled = false)
-        ToggleRow("剪贴板", checked = false, onChange = {}, leading = Ic.Copy, on = "共享", off = "不共享")
-        ToggleRow("防截屏", "开着时截不到这个 App", true, {}, leading = Ic.NoCapture, divider = false)
-      }
-      Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Consequence("刷系统会清空应用和文件", "先拍快照，刷坏了能恢复回来。", danger = true)
-        SegmentBar(6, 4, 4, failedAt = 4, desc = "停在第 5 步，共 6 步")
-        ProgressBar(0.4f)
-        Row {
-          ToolButton(Ic.Grid, "装应用", {}, Modifier.weight(1f))
-          ToolButton(Ic.StopRecord, "停止 01:24", {}, Modifier.weight(1f), active = true)
-          ToolButton(Ic.Share, "传文件", {}, Modifier.weight(1f), on = true)
-          ToolButton(Ic.Camera, "截图", {}, Modifier.weight(1f), enabled = false)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-          PillButton("关机并解锁", {}, Modifier.weight(1f), PillKind.Danger)
-          PillButton("先导出备份", {}, Modifier.weight(1f))
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-          PillButton("重启", {}, Modifier.weight(1f), PillKind.Secondary)
-          PillButton("关机", {}, Modifier.weight(1f), PillKind.Quit)
-          PillButton("换到这台", {}, kind = PillKind.Outline)
-        }
-        PillButton("创建", {}, Modifier.fillMaxWidth(), enabled = false)
-      }
-    }
-  }
-
-  private fun kit(tag: String) {
-    open()
-    val dark = a.resources.configuration.uiMode and 0x30 == 0x20
-    a.setContent { AppTheme(dark) { Kit() } }
-    draw("kit-$tag")
-    a.setContent {
-      AppTheme(dark) {
-        Column(Modifier.fillMaxSize().background(LocalPal.current.bg)) {
-          PhoneBar()
-          Row(Modifier.padding(20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) { for (f in PhoneFace.entries) PhonePicture(f, 60.dp + 1.dp, step = 3, still = desktop()) }
-          Row(Modifier.padding(20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) { for (f in PhoneFace.entries) PhonePicture(f, 28.dp, step = 3, still = desktop()) }
-          VmCard("测试机", "Android 14 · 已关机", PhoneFace.Off, {}, "换到这台", {}, modifier = Modifier.padding(horizontal = 20.dp))
-          StepItem(StepState.Done, 1, "启动内核")
-          StepItem(StepState.Current, 2, "启动安卓", "正在做")
-          StepItem(StepState.Pending, 3, "打开你的数据", last = true)
-          Callout("还没下载系统镜像，下载完才能开机", Tone.Neutral, Ic.Download, CalloutStyle.Box, action = "下载" to {})
-          AppCard(Modifier.padding(top = 12.dp)) { Callout("只影响这台", Tone.Warn, Ic.Info) }
-          ChoiceCard("KVM", "这台手机用不了", true, {}, modifier = Modifier.padding(top = 12.dp))
-        }
-      }
-    }
-    draw("kit-$tag-2")
-    AppState.dialog = DialogSpec("恢复到“更新系统之前”？", "现在的应用和文件会被换掉。", "先存一份再恢复", extra = "直接恢复", extraDanger = true)
-    a.setContent { AppTheme(dark) { DialogHost() } }
-    draw("kit-$tag-dialog3")
-    close()
-  }
-
-  @Test fun kitLight() = kit("light")
-
-  @Test @Config(qualifiers = "+night") fun kitDark() = kit("dark")
-
-  @Test @Config(fontScale = 1.5f) fun kitBig() = kit("big")
 
   @Test fun oldAccentsMapped() {
     val p = RuntimeEnvironment.getApplication().getSharedPreferences("acc", 0)

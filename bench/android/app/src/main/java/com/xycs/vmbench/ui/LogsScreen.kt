@@ -323,7 +323,7 @@ private fun failedHere(c: VmConfig, hasFails: Boolean) = hasFails && engine.curr
 /** 上次没开起来 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
 @Composable
 private fun FailedNote(c: VmConfig) =
-  NoteCard(failName(engine.stage), engineText(failReason(engine.status)) ?: stringResource(R.string.setting_log_saved), stringResource(R.string.setting_t_share)) { askShareLogs(c) }
+  NoteCard(failName(engine.stage), engineNote(failReason(engine.status)) ?: stringResource(R.string.setting_log_saved), stringResource(R.string.setting_t_share)) { askShareLogs(c) }
 
 // ---------------- 控制台 ----------------
 

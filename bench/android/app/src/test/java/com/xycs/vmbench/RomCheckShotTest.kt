@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
 import android.os.CancellationSignal
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -16,7 +15,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,7 +26,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -78,7 +75,7 @@ class RomCheckShotTest {
     while (!ok()) {
       assertTrue("等太久", System.nanoTime() < end)
       Thread.sleep(5)
-      shadowOf(Looper.getMainLooper()).idle()
+      pass(0)
     }
   }
 
@@ -92,7 +89,7 @@ class RomCheckShotTest {
     lay(h)
     repeat(4) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     lay(h + 2)  // 高度不变系统就不重新量，列表里新加的几行出不来
     lay(h)

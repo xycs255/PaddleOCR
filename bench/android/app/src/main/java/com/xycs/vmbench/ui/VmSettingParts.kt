@@ -53,7 +53,7 @@ internal fun MemBlock(memMb: Int, system: String, modifier: Modifier, tag: Strin
   val name = stringResource(R.string.system_mem)
   SetBlock(name, h?.takeIf { it.total > 0 }?.let { stringResource(R.string.system_phone_has, VmStore.memText(it.total / 512 * 512)) }, modifier, tag) {
     if (h == null) return@SetBlock
-    val l = memPicks(h.total, 0, h.auto.toInt()).map { it.first }
+    val l = memPicks(h.total, 0, h.auto.toInt())
     var fine by rememberSaveable { mutableStateOf(memMb !in l) }
     val own = fine || memMb !in l
     Seg(l.map { if (it == 0) stringResource(R.string.system_auto) else VmStore.memText(it.toLong()) } + stringResource(R.string.system_own), if (own) l.size else l.indexOf(memMb), {
@@ -79,7 +79,7 @@ internal fun CpuBlock(cpus: Int, modifier: Modifier, tag: String?, onCpus: (Int)
   // 准确的核数要读一个系统文件，放后台；读出来前先用进程看到的
   val seen = remember { Runtime.getRuntime().availableProcessors().let { minOf(it, VmStore.KERNEL_MAX_CPUS) to it } }
   val (max, cores) = rememberOff(seen) { VmStore.maxCpus() to VmStore.hostCores() }
-  val l = cpuPicks(max, cores, cpus).map { it.first }
+  val l = cpuPicks(max, cpus)
   val name = stringResource(R.string.system_cpu)
   SetBlock(name, stringResource(R.string.system_phone_has, plural(R.plurals.system_n_cores, cores)), modifier, tag) {
     Seg(l.map { plural(R.plurals.system_n_cores, it) }, l.indexOf(cpus), { onCpus(l[it]) }, label = name)

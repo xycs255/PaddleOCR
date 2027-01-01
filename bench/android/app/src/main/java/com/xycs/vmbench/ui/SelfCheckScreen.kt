@@ -26,7 +26,7 @@ private fun CheckCard(c: VmConfig) {
   val e = engine
   RunCard(
     stringResource(R.string.setting_check_sub, SelfCheck.COUNT), stringResource(R.string.setting_check_what), if (e.isRunning(c) && e.booted()) null else "先开机",
-    if (e.checkBusy && e.current?.id == c.id) Running(engineText(e.checkLabel) ?: jobStep(), jobFrac(), stringResource(R.string.setting_check_hold), e.jobCancelable) else null,
+    if (e.checkBusy && e.current?.id == c.id) Running(engineNote(e.checkLabel) ?: jobStep(), jobFrac(), stringResource(R.string.setting_check_hold), e.jobCancelable) else null,
   ) { e.selfCheckRun() }
 }
 

@@ -81,7 +81,7 @@ private val SAID = listOf(
   Said("它用的导入系统已经删了.*", R.string.system_gone),
 )
 
-/** 引擎说的一句原因换成界面的字；对不上的，中文照原话（去掉句号），英文给一句通用的（other） */
+/** 引擎说的一句原因换成界面的字；对不上的交给 [engineText] */
 internal fun sayWhy(s: String, other: Int = R.string.system_err): String {
   val t = s.trim().trimEnd('。', '…')
   for (x in SAID) {
@@ -94,7 +94,7 @@ internal fun sayWhy(s: String, other: Int = R.string.system_err): String {
       else -> if (a.isEmpty()) Words.get(x.id) else Words.get(x.id, *a.map { if (x.name) sysName(it) else it }.toTypedArray())
     }
   }
-  return if (Words.zh()) t else Words.get(other)
+  return engineText(t, other)
 }
 
 /** 后台活的名字（引擎里叫「导入备份」「复制「主力机」」）；不认识的，中文照原话，英文写「Working」 */

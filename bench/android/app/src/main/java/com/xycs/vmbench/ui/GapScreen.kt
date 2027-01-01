@@ -45,7 +45,7 @@ private fun GapRunCard(kind: Int) {
   RunCard(
     name ?: stringResource(R.string.setting_t_vm), stringResource(R.string.base_dot, time, stringResource(if (base) R.string.setting_gap_base else R.string.setting_gap_first)), why,
     if (g.busy) Running(
-      if (g.paused) stringResource(R.string.setting_gap_paused) else engineText(g.now) ?: stringResource(R.string.setting_dev_testing), if (g.total > 0) (g.done.toFloat() / g.total).coerceIn(0f, 1f) else null,
+      if (g.paused) stringResource(R.string.setting_gap_paused) else engineNote(g.now) ?: stringResource(R.string.setting_dev_testing), if (g.total > 0) (g.done.toFloat() / g.total).coerceIn(0f, 1f) else null,
       if (g.left > 0 && !g.paused) minutes(g.left).let { pluralStringResource(R.plurals.setting_gap_left, it, it) } else stringResource(R.string.setting_t_hold), true,
     ) else null,
     onCancel = { g.stop() },
@@ -83,11 +83,11 @@ private fun GapResult() {
 @Composable
 private fun GapTable(rep: Gap.Report) {
   ResultCard(rep.score.summary(), testedText(rep.time, rep.app, rep.env()), rep.old) {
-    for (t in rep.notes + rep.score.errors() + listOfNotNull(rep.score.drift().ifEmpty { null })) Txt(t, Ty.Small, LocalPal.current.grey)
+    for (t in rep.notes + rep.score.errors() + listOfNotNull(rep.score.drift().ifEmpty { null })) engineNote(t)?.let { Txt(it, Ty.Small, LocalPal.current.grey) }
   }
   val l = rep.score.results()
   if (l.isNotEmpty()) GlassGroup {
-    for (x in l) ResultRow(GapScore.MARK[x.mark], x.line.name, "${GapScore.numbers(x)}；线 ${GapScore.lineText(x.line)}", listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }))
+    for (x in l) ResultRow(GapScore.MARK[x.mark], x.line.name, stringResource(R.string.setting_gap_line, Say.of(GapScore.numbers(x)), Say.of(GapScore.lineText(x.line))), listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }))
   }
 }
 
@@ -106,8 +106,8 @@ private fun GapLedger() {
     ) { g.startLedger() }
     f?.takeIf { !g.ledgerBusy }?.let { x ->
       ResultTitle(stringResource(R.string.setting_gap_ledger_last), { x.full() })
-      GlassGroup(Modifier.padding(bottom = 4.dp)) { for (r in x.rows()) GlassRow(r.name, sub = r.text, arrow = false) }
-      NoteText(x.head())
+      GlassGroup(Modifier.padding(bottom = 4.dp)) { for (r in x.rows()) GlassRow(Say.of(r.name), sub = Say.of(r.text), arrow = false) }
+      NoteText(Say.of(x.head()))
     }
   }
 }

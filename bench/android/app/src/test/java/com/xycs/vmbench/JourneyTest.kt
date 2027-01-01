@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import androidx.compose.ui.graphics.Color
@@ -31,7 +30,6 @@ import org.robolectric.shadows.ShadowStatFs
 import org.robolectric.shadows.ShadowToast
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 下载 → 继续创建、只下载、取消去哪；重开 App；通知；音量键；长文字分享；主题色。顺手把改过的页面出图（build/ui-shots/j-*） */
 @RunWith(RobolectricTestRunner::class)
@@ -73,7 +71,7 @@ class JourneyTest {
   private fun idle(ms: Long = 600) {
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms / 6))
+      pass(ms / 6)
     }
   }
 
@@ -483,7 +481,7 @@ class JourneyTest {
     assertTrue(t.length < MAX_TEXT + 50)
     assertTrue(t.endsWith("第 59999 行"))
     assertTrue(t.lines()[1].startsWith("第 "))
-    assertTrue(ShadowToast.getTextOfLatestToast().contains("最后一段"))
+    assertTrue(ShadowToast.getTextOfLatestToast().contains("仅复制了末尾部分"))
     a.copy("短")
     assertEquals("已复制", ShadowToast.getTextOfLatestToast())
   }
@@ -513,9 +511,9 @@ class JourneyTest {
       val p = Pal(dark, i)
       val n = "${ACCENTS[i].name}${if (dark) "深" else "浅"}"
       // 按钮上的白字（15–17，中等粗细）按样稿的颜色，最低的是蓝色 3.6：够大字和控件的 3，不到小字的 4.5
-      assertTrue("$n 按钮", contrast(p.violet, p.onViolet) >= 3.5f)
-      for ((w, bg) in listOf("底" to p.bg, "卡片" to p.surface, "二级卡片" to p.tonal, "淡底" to p.violetWash))
-        assertTrue("$n 字在$w 上", contrast(p.violetText, bg.compositeOver(p.bg)) >= 4.5f)
+      assertTrue("$n 按钮", contrast(p.accent, p.onAccent) >= 3.5f)
+      for ((w, bg) in listOf("底" to p.bg, "卡片" to p.sheet, "轨道" to p.track, "淡底" to p.accentWash))
+        assertTrue("$n 字在$w 上", contrast(p.accentText, bg.compositeOver(p.bg)) >= 4.5f)
     }
   }
 

@@ -229,16 +229,6 @@ internal fun cancelImageConfirm(after: () -> Unit = {}) {
 
 // ---------------- 可下载 ----------------
 
-/** 「ROM 检查」那一行下面的字；正在查时是进度 */
-internal fun romSub(): String {
-  val r = engine.rom
-  return when {
-    !r.busy() -> Words.get(R.string.system_rom_sub)
-    r.phase == RomScan.Phase.CHECK -> Words.get(R.string.system_rom_at, r.percent)
-    else -> Words.get(R.string.system_st_scan)
-  }
-}
-
 /** 还没下载的 Android 14 原版 */
 @Composable
 internal fun StockGetRow() = GlassRow(

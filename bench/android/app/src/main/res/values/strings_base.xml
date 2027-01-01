@@ -12,10 +12,8 @@
   <string name="base_got_it">OK</string>
   <string name="base_done">Done</string>
   <string name="base_delete">Delete</string>
-  <string name="base_edit">Edit</string>
   <string name="base_restart">Restart</string>
   <string name="base_undo">Undo</string>
-  <string name="base_search">Search</string>
   <string name="base_more">More</string>
   <string name="base_all">All</string>
   <string name="base_on">On</string>

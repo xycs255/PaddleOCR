@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -10,12 +9,10 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /**
  * 传输页、取文件页的截图（build/ui-shots/transfer-*.png）。目录是 GuestKit 里真列出来的，记录是编的。
@@ -31,7 +28,7 @@ class TransferShotTest {
   private fun idle() {
     for (i in 0 until 8) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
       Thread.sleep(60)  // 列目录在 IO 线程，脚本真跑
     }
   }

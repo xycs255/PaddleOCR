@@ -2,11 +2,9 @@ package com.xycs.vmbench
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
@@ -141,10 +139,10 @@ private fun GpuResult(c: VmConfig, kind: Int) {
   val rep = r ?: return
   fun text() = rep.full() + "\n" + e.deviceLine()
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    ResultTitle(gpuKindName(kind), { text() }, rep.title() to { text() })
+    ResultTitle(gpuKindName(kind), { text() }, Say.of(rep.title()) to { text() })
     ResultCard(rep.summary(), testedText(rep.time, rep.app, rep.vm), rep.old) {
-      rep.advice()?.let { Txt(it, Ty.Value) }
-      if (kind == GpuCheck.SPEED) Txt((GpuSpeed.rows(rep.parts[0]) + GpuSpeed.NOTE).joinToString("\n"), Ty.Small, p.grey)
+      engineNote(rep.advice())?.let { Txt(it, Ty.Value) }
+      if (kind == GpuCheck.SPEED) Txt((GpuSpeed.rows(rep.parts[0]) + GpuSpeed.NOTE).mapNotNull(::engineNote).joinToString("\n"), Ty.Small, p.grey)
     }
     GlassGroup {
       rep.parts.take(rep.steps()).forEachIndexed { n, i ->

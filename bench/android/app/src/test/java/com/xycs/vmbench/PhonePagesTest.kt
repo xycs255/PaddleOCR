@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsActions
@@ -21,7 +20,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -76,7 +74,7 @@ class PhonePagesTest {
   private fun idle() {
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
       Thread.sleep(25)  // 读文件在后台线程
     }
   }
@@ -282,6 +280,8 @@ class PhonePagesTest {
     shot("$t-new-copy", 900)
     AppState.draft.cloneFrom = null
     AppState.draft.cloneFrom = null
+    idle()
+    a.window.decorView.let { it.measure(View.MeasureSpec.makeMeasureSpec(it.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(5000, View.MeasureSpec.EXACTLY)); it.layout(0, 0, it.width, 5000) }  // 窄屏大字时在一屏以外
     idle()
     tap(vmName("屏幕", "Display"))
     shot("$t-new-screen")

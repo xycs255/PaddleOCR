@@ -51,7 +51,6 @@ fun WelcomeScreen() {
         Txt(stringResource(R.string.base_app_name), Ty.Bar1)
       }
     },
-    side = Dim.Edge, gap = Dim.Gap,
   ) {
     item("art") { Trio() }
     item("say") {

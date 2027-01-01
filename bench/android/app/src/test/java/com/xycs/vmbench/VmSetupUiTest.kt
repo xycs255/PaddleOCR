@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -28,7 +27,6 @@ import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowToast
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /**
  * 新建、这台的设置、「出问题了」：能选的都点一遍，点了当场变；开着改的底下滑出「重启后生效」、能撤销；
@@ -86,7 +84,7 @@ class VmSetupUiTest {
 
   private fun idle(n: Int = 3) = repeat(n) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+    pass(150)
   }
 
   private fun lay(v: View, h: Int, mode: Int = View.MeasureSpec.EXACTLY) {

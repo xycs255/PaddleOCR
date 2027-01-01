@@ -342,6 +342,7 @@
   <string name="setting_t_start">开始测试</string>
   <string name="setting_t_stop">停止</string>
   <string name="setting_t_result">结果</string>
+  <string name="setting_t_done">测试已完成</string>
   <string name="setting_t_copy">复制</string>
   <string name="setting_t_share">分享</string>
   <string name="setting_t_progress">进度</string>
@@ -454,6 +455,7 @@
   <string name="setting_gap_quick_sub">计算、内存、文件、网络</string>
   <string name="setting_gap_full">全套</string>
   <string name="setting_gap_full_sub">增加应用启动、滑动、绘图和触摸，临时安装测试应用</string>
+  <string name="setting_gap_line">%1$s；标准 %2$s</string>
   <string name="setting_gap_note">标准线为灵卓设定的目标</string>
   <string name="setting_gap_ledger">帧记录</string>
   <string name="setting_gap_ledger_sub">记录画面变慢的原因 · 1 分钟</string>

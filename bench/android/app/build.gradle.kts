@@ -197,10 +197,8 @@ dependencies {
   // blur 的 minSdk 是 33（AndroidManifest 里 overrideLibrary）：安卓 13 以下一律走实底，见 ui/Glass.kt 的 canBlur
   val miuix = "0.9.5-rc08"
   implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuix")
-  implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuix")
   implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuix")
   implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuix")
-  implementation("top.yukonga.miuix.kmp:miuix-squircle-android:$miuix")
   implementation("androidx.activity:activity-compose:1.13.1")
   // 界面截图测试（Robolectric 原生绘图，云端没有能跑 arm64 安卓的模拟器）：./gradlew testDebugUnitTest，图在 app/build/ui-shots
   testImplementation("junit:junit:4.13.2")

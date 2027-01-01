@@ -278,8 +278,6 @@
   <string name="system_st_copy">正在复制文件</string>
   <string name="system_stopping">正在停止</string>
   <string name="system_result">检查结果</string>
-  <string name="system_rom_sub">仅检查，不开机</string>
-  <string name="system_rom_at">正在检查 %1$s%%</string>
   <string name="system_pick">选择文件</string>
   <string name="system_pick_sub">GSI、system.img 或完整 OTA 包</string>
   <string name="system_cancelled_sub">已取消，未导入任何内容</string>
@@ -407,7 +405,6 @@
   <string name="system_try_killed">被本机系统关闭，不计入次数</string>
   <string name="system_try_not">未进入桌面</string>
   <string name="system_try_boot">开机过程中</string>
-  <string name="system_try_step">第 %1$s 步，共 6 步</string>
   <string name="system_see_log">查看日志</string>
   <string name="system_try_note">请保持亮屏，切换到其他应用会暂停</string>
   <string name="system_try_picture">%1$s，正在自动尝试</string>
@@ -428,6 +425,7 @@
   <string name="system_try_killed_many">多次被本机系统关闭</string>
   <string name="system_try_problems">仍有 %1$s 个问题</string>
   <string name="system_nothing">无</string>
+  <string name="system_no_changes">无需更改设置</string>
   <string name="system_see">查看</string>
   <string name="system_try_report">复制尝试报告</string>
   <string name="system_try_report_note">包含机型、系统版本和组件名称</string>
@@ -491,7 +489,7 @@
   <string name="system_gpu_vk">使用 Vulkan 绘制界面</string>
   <string name="system_gpu_tile">自动分块渲染</string>
   <string name="system_gpu_tile_sub">文字花屏或画面缺块时关闭</string>
-  <string name="system_gpu_tile_over">已由驱动调试选项指定</string>
+  <string name="system_gpu_tile_over">已由 GPU 调试参数指定</string>
   <string name="system_gpu_cannot">无法启用 GPU 直通</string>
   <string name="system_gpu_pinned">启动参数中已指定其他 cohost 模式</string>
   <string name="system_gpu_ask">启用 GPU 直通？</string>

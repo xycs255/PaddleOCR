@@ -65,10 +65,10 @@
   <string name="setting_memgive">Free memory automatically</string>
   <string name="setting_memgive_sub">In background when memory is low</string>
   <string name="setting_memgive_off">Turned off after a crash</string>
-  <string name="setting_lean">Slim vendor system</string>
+  <string name="setting_lean">Slim manufacturer system</string>
   <string name="setting_lean_sub">Fewer animations and background apps · After restart</string>
   <string name="setting_crash">Stop services that keep crashing</string>
-  <string name="setting_crash_sub">Vendor systems only · After restart</string>
+  <string name="setting_crash_sub">Manufacturer systems only · After restart</string>
   <string name="setting_now">Applies now</string>
   <string name="setting_after_app">After reopening Numen</string>
 
@@ -126,7 +126,7 @@
   <string name="setting_dev_test_sub">Performance, network, kernel features</string>
   <string name="setting_dev_cache">Error handling and caches</string>
   <string name="setting_dev_buffers">Buffers and timing</string>
-  <string name="setting_dev_maker_hz">Vendor system refresh rate</string>
+  <string name="setting_dev_maker_hz">Manufacturer system refresh rate</string>
   <string name="setting_dev_maker_hz_head">OnePlus, OPPO and realme · After restart</string>
   <string name="setting_dev_record">Diagnostic records</string>
   <plurals name="setting_dev_items">
@@ -138,11 +138,11 @@
   <string name="setting_dev_empty">None</string>
   <string name="setting_dev_turn_on">Turn on</string>
   <string name="setting_dev_start">Start</string>
-  <string name="setting_dev_maker">Vendor systems</string>
+  <string name="setting_dev_maker">Manufacturer systems</string>
   <string name="setting_dev_failed_off">Turned off after a failed start</string>
   <string name="setting_dev_no_vm">Create a VM first</string>
   <string name="setting_dev_not_running">Start a VM first</string>
-  <string name="setting_dev_running_vm">Stop the VM first</string>
+  <string name="setting_dev_running_vm">Shut down the VM first</string>
   <string name="setting_dev_busy">Another task is running</string>
   <string name="setting_dev_testing">Testing…</string>
 
@@ -184,8 +184,8 @@
   <string name="setting_dev_accel_contig">Allocate memory in blocks</string>
   <string name="setting_dev_accel_huge">Huge pages for kernel</string>
   <string name="setting_dev_accel_note">Tested on OnePlus 13 only. On other phones, run the tests first</string>
-  <string name="setting_dev_accel_all">Turn on all</string>
-  <string name="setting_dev_accel_none">Turn off all</string>
+  <string name="setting_dev_accel_all">Turn all on</string>
+  <string name="setting_dev_accel_none">Turn all off</string>
   <string name="setting_dev_guard">Acceleration was turned off</string>
   <string name="setting_dev_guard_sub">Error at %1$s</string>
   <string name="setting_dev_typed">Boot arguments set cohost=%1$s</string>
@@ -195,7 +195,7 @@
   <string name="setting_dev_common">General</string>
   <string name="setting_dev_tune">General tuning</string>
   <string name="setting_dev_tune_sub">Stock Android and GSI</string>
-  <string name="setting_dev_boost">Vendor system boost</string>
+  <string name="setting_dev_boost">Manufacturer system boost</string>
   <string name="setting_dev_boost_sub">Each level includes the ones below</string>
   <string name="setting_dev_boost_need">Level 2 needs “%1$s”</string>
   <string name="setting_dev_boost_flow">Level 4 was turned off after a crash. Select again to turn on</string>
@@ -306,7 +306,7 @@
   <string name="setting_dev_kcheck_sub">Android 10–17</string>
   <string name="setting_dev_disk">Disk encryption speed</string>
   <string name="setting_dev_disk_sub">About 1.5 min</string>
-  <string name="setting_dev_rom">Vendor package check</string>
+  <string name="setting_dev_rom">Manufacturer package check</string>
   <string name="setting_dev_rom_sub">Read-only</string>
   <string name="setting_dev_m0">Benchmark</string>
   <string name="setting_dev_m0_sub">VM and this phone</string>
@@ -345,6 +345,7 @@
   <string name="setting_t_start">Start test</string>
   <string name="setting_t_stop">Stop</string>
   <string name="setting_t_result">Results</string>
+  <string name="setting_t_done">Test finished</string>
   <string name="setting_t_copy">Copy</string>
   <string name="setting_t_share">Share</string>
   <string name="setting_t_progress">Progress</string>
@@ -460,6 +461,7 @@
   <string name="setting_gap_quick_sub">Compute, memory, files, network</string>
   <string name="setting_gap_full">Full</string>
   <string name="setting_gap_full_sub">Adds app launch, scrolling, drawing and touch. Installs a test app temporarily</string>
+  <string name="setting_gap_line">%1$s; target %2$s</string>
   <string name="setting_gap_note">Targets are set by Numen</string>
   <string name="setting_gap_ledger">Frame record</string>
   <string name="setting_gap_ledger_sub">Records what slows frames · 1 min</string>
@@ -524,11 +526,11 @@
   <string name="setting_st_no_vm">No VMs</string>
   <string name="setting_st_snap_of">%1$s: %2$d</string>
   <string name="setting_st_snap_which">Open snapshots of</string>
-  <string name="setting_st_stock">Android 14 (built-in)</string>
+  <string name="setting_st_stock">Android 14 (stock)</string>
   <string name="setting_st_stock_no">Not downloaded</string>
   <string name="setting_st_other">Other systems</string>
   <string name="setting_st_again">Download system again</string>
-  <string name="setting_st_cache_open">Stop the VM to clear</string>
+  <string name="setting_st_cache_open">Shut down the VM to clear</string>
   <string name="setting_st_cache_what">Shared folder and temporary files</string>
   <string name="setting_st_clean">Clear</string>
   <string name="setting_st_clean_say">Clear cache</string>
@@ -644,7 +646,7 @@
   <string name="setting_h_many">Multiple VMs</string>
   <string name="setting_h_many_1">Only one VM can run at a time</string>
   <string name="setting_h_many_2">Switching shuts down the current VM</string>
-  <string name="setting_h_many_3">Duplicates include apps and files</string>
+  <string name="setting_h_many_3">Copies include apps and files</string>
   <string name="setting_h_limit">Child process limit</string>
   <string name="setting_h_limit_1">In this phone’s Settings › Developer options</string>
   <string name="setting_h_limit_2">Turn on Disable child process restrictions</string>
@@ -661,10 +663,10 @@
   <string name="setting_h_land_1">Use Tools › Landscape</string>
   <string name="setting_h_land_2">Portrait-only apps stay centered</string>
   <string name="setting_h_land_3">Returns to portrait when you leave</string>
-  <string name="setting_h_rec">Screen recording and small window</string>
+  <string name="setting_h_rec">Screen recording and mini window</string>
   <string name="setting_h_rec_1">Recordings are saved to Movies/%1$s without sound</string>
   <string name="setting_h_rec_2">Recording stops in background, when locked or when rotated</string>
-  <string name="setting_h_rec_3">The small window is view-only. Expand it to interact</string>
+  <string name="setting_h_rec_3">The mini window is view-only. Expand it to interact</string>
   <string name="setting_h_apps">Install apps</string>
   <string name="setting_h_apps_1">Supports APK, APKS, XAPK and APKM</string>
   <string name="setting_h_apps_2">Select several at once. 64-bit apps only</string>
@@ -676,7 +678,7 @@
   <string name="setting_h_priv_1">Location, camera and sensors are off by default</string>
   <string name="setting_h_priv_2">Location can be set, approximate or precise</string>
   <string name="setting_h_priv_3">An image can replace the camera. Requires Android 14 or later</string>
-  <string name="setting_h_cap">Block screen capture</string>
+  <string name="setting_h_cap">Block screenshots</string>
   <string name="setting_h_cap_1">In VM settings › Screen</string>
   <string name="setting_h_cap_2">Blocks this phone’s screenshots, recording and casting</string>
   <string name="setting_h_cap_3">Screenshots and recording in Tools still work</string>

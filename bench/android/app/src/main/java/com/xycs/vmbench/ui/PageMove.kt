@@ -118,7 +118,7 @@ internal class PhoneSpot {
 internal class NameSpot {
   var at: LayoutCoordinates? = null
   var text = ""
-  var ts = Ty.HomeName
+  var ts = Ty.Name
   var flying by mutableStateOf(false)
 }
 
@@ -488,9 +488,15 @@ internal class PageMoves {
     return (e?.route as? Route.Screen)?.id
   }
 
+  /** 等刚挂上的那页排好，才知道手机图在哪：这一帧里先轮到我们、后排版，所以多半要等到下一帧。有的页没有手机图，不一直等 */
+  private suspend fun until(e: PageEntry, vm: String?) {
+    withFrameNanos { }
+    if (vm != null && e.route !is Route.Screen && rect(e.phones[vm]?.at) == null) withFrameNanos { }
+  }
+
   suspend fun run(m: Move, density: Float) {
     if (m.hold) LastFrame.grab()
-    withFrameNanos { }  // 新的那页这时排好了，才知道手机图在哪
+    until(if (m.forward) m.to else m.back, if (m.kind == MoveKind.Shared || m.kind == MoveKind.Zoom) m.vm else null)
     aim(m, density)
     if (m.hold) {
       m.hold = false
@@ -620,7 +626,7 @@ internal class PageMoves {
     peek = k
     scope?.launch {
       if (LastFrame.can()) LastFrame.grab()
-      withFrameNanos { }  // 下面那页排好了，才知道手机图在哪
+      until(under, k.vm)
       if (peek !== k) return@launch
       picture(k.vm, under, density)?.let {
         k.img = it.first

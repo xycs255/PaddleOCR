@@ -1,7 +1,6 @@
 package com.xycs.vmbench
 
 import android.net.Uri
-import android.os.Looper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -12,11 +11,9 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
-import java.time.Duration
 
 /** 快照、备份的界面流程（点了以后真的做没做、拦没拦） */
 @RunWith(RobolectricTestRunner::class)
@@ -38,7 +35,7 @@ class SnapshotUiTest {
   private fun idle(ms: Long = 600) {
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms / 6))
+      pass(ms / 6)
       Thread.sleep(20)  // 读列表在 IO 线程
     }
   }
@@ -218,7 +215,7 @@ class SnapshotUiTest {
           assertTrue(said.toString(), said.any { "重新打开后自动开机" in it })
         } else {  // 会打断下载的还是要问
           assertEquals(1, again.size)
-          assertEquals("要重开 App", AppState.dialog!!.title)
+          assertEquals("重新打开灵卓？", AppState.dialog!!.title)
           assertTrue(said.toString(), said.any { it == "已创建快照" })
         }
       }

@@ -137,7 +137,7 @@ private fun NewHead(f: NewFacts) {
     // 复制的那台是什么系统、几核，照它的写
     val line = rememberOff("", d.cloneFrom, d.system, d.cpus, d.memMb, Words.zh()) {
       val src = d.cloneFrom?.let { store.find(it) }
-      if (src != null) shortSystem(systemLine(src)).substringBefore(" · ") + " · " + newVmHwLine(src.cpus, src.memMb, src.system)
+      if (src != null) shortSystem(store.systemName(src)) + " · " + newVmHwLine(src.cpus, src.memMb, src.system)
       else if (d.cloneFrom != null) "" else (f.systems.firstOrNull { it.key == d.system }?.let { shortSystem(it.title) + " · " } ?: "") + newVmHwLine(d.cpus, d.memMb, d.system)
     }
     if (line.isNotEmpty()) Txt(line, Ty.Value, p.grey)
@@ -197,8 +197,8 @@ private fun SystemTile(title: String, sub: String, on: Boolean?, onClick: () -> 
   val shape = RoundedCornerShape(20.dp)
   Column(
     modifier.heightIn(min = 118.dp).tap(onClick, role = if (on == null) Role.Button else Role.RadioButton, ring = 20.dp).semantics { if (on != null) selected = on }
-      .then(if (on == true) Modifier.border(2.dp, p.accent, shape) else Modifier).padding(horizontal = 4.dp, vertical = 10.dp),
-    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+      .then(if (on == true) Modifier.border(2.dp, p.accent, shape) else Modifier).padding(horizontal = 4.dp, vertical = 12.dp),
+    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp),
   ) {
     icon()
     Txt(title, Ty.Tag, if (on == true) p.accentText else p.ink, Modifier.padding(top = 6.dp), align = TextAlign.Center)
@@ -213,7 +213,7 @@ private fun OtherSystemNow() {
   val x = g.entry
   if (x != null) GlassGroup {
     GlassRow(
-      stringResource(R.string.phone_new_downloading, x.title()), value = if (g.total > 0) "${(g.done * 100 / g.total).coerceIn(0, 100)}%" else null, lead = { VersionTile(x.android, 36.dp) },
+      stringResource(R.string.phone_new_downloading, sysName(x.title())), value = if (g.total > 0) "${(g.done * 100 / g.total).coerceIn(0, 100)}%" else null, lead = { VersionTile(x.android, 36.dp) },
       onClick = { AppState.go(Route.DownloadSystem) },
     )
   } else if (engine.importingSys) GlassGroup { GlassRow(stringResource(R.string.phone_said_importing), tile = Tile(Ic.Upload, TileColor.Blue), onClick = ::importFile) }
@@ -226,11 +226,11 @@ private fun PowerCard(f: NewFacts) {
   val d = AppState.draft
   val auto = f.auto[d.system] ?: f.auto.values.first()
   GlassCard(gap = 8.dp) {
-    val mem = memPicks(f.totalMb, d.memMb, auto.toInt()).map { it.first }
+    val mem = memPicks(f.totalMb, d.memMb, auto.toInt())
     SegHead(stringResource(R.string.phone_mem), stringResource(R.string.phone_new_mem_auto, VmStore.memText(auto)), onClick = { AppState.sheet = memSheet(f.totalMb, auto) })
     Seg(mem.map { if (it == 0) stringResource(R.string.phone_hz_auto) else VmStore.memText(it.toLong()) }, mem.indexOf(d.memMb), { d.memMb = mem[it] }, label = stringResource(R.string.phone_mem))
     memNote(d.memMb, auto, f.totalMb, f.systems.firstOrNull { it.key == d.system }?.maker == true)?.let { Txt(stringResource(it), Ty.Sub, LocalPal.current.grey) }
-    val cpus = cpuPicks(f.maxCpus, f.cores, d.cpus).map { it.first }
+    val cpus = cpuPicks(f.maxCpus, d.cpus)
     SegHead(stringResource(R.string.phone_cpu), stringResource(R.string.phone_new_cores, f.cores), Modifier.padding(top = 10.dp))
     Seg(cpus.map { stringResource(R.string.phone_cores, it) }, cpus.indexOf(d.cpus), { d.cpus = cpus[it] }, label = stringResource(R.string.phone_cpu))
   }

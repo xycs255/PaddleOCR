@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
@@ -10,13 +9,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 剪贴板那张卡的几种状态、工具面板、「输入文字」弹窗的截图（图在 app/build/ui-shots，clip- 开头），看布局用 */
 @RunWith(RobolectricTestRunner::class)
@@ -36,7 +33,7 @@ class ClipShotTest {
     AppState.refresh()
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     val w = 1233
     val h = 2673
@@ -81,9 +78,9 @@ class ClipShotTest {
     AppState.reset(Route.Detail(c.id))
     shot(v, "5-detail")
     typeText()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+    pass(300)
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+    pass(300)
     ShadowDialog.getLatestDialog()?.window?.decorView?.let { shot(it, "6-type") }
     AppState.dialog = null
     a.setContent { AppTheme(false) { ToolsSheetHost(c, mutableStateOf(true), false) } }

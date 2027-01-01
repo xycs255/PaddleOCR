@@ -53,9 +53,7 @@ object Ic {
   val Chevron = icon("m9.5 6 6 6-6 6")
   val Down = icon("m6 9.5 6 6 6-6")
   val Plus = icon("M12 5v14M5 12h14")
-  val Settings = icon("M4 8h8M17 8h3M4 16h3M12 16h8", circle(14.5f, 8f, 2.3f), circle(9.5f, 16f, 2.3f))
   val Power = icon("M12 3.5v8M7 6.7a7.5 7.5 0 1 0 10 0")
-  val More = icon(heavy("M5.5 12h.01M12 12h.01M18.5 12h.01", 3f))
   val MoreV = icon(heavy("M12 5.5h.01M12 12h.01M12 18.5h.01", 3f))
   val Home = icon("M4.5 11L12 4.5l7.5 6.5v8.5h-15z")
   val Recents = icon(rect(5f, 5f, 14f, 14f, 3.5f))
@@ -76,7 +74,6 @@ object Ic {
   val Warn = icon("M12 4 2.8 19.5h18.4zM12 10v4.5M12 17h.01")
   val Share = icon(circle(6f, 12f, 2.5f), circle(17f, 5.5f, 2.5f), circle(17f, 18.5f, 2.5f), "m8.2 10.7 6.6-3.9M8.2 13.3l6.6 3.9")
   val Copy = icon("M9 9h10v12H9z", "M5 15V3h10")
-  val Send = icon("M4 12l16-8-6 16-2.5-6.5z")
   val Bell = icon("M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5zM10 20.5h4")
   val Info = icon(circle(12f, 12f, 8.5f), "M12 11v5M12 8h.01")
   val Stop = icon("M7 7h10v10H7z")
@@ -109,23 +106,15 @@ object Ic {
   val Grid = icon("M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z")
   val Record = icon(circle(12f, 12f, 8.5f), solid(circle(12f, 12f, 3.5f)))
   val Close = icon("m6 6 12 12M18 6 6 18")
-  val Mic = icon(rect(9f, 3f, 6f, 11f, 3f), "M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3")
   val Image = icon("M4 5h16v14H4z", circle(9f, 10f, 1.8f), "M20 16l-5-5-8 8")
   /** 画中画：大框里一个小框 */
   val Window = icon(rect(3f, 5f, 18f, 14f, 2f), solid(rect(12f, 11.5f, 6f, 4.5f, 0.8f)))
   val Up = icon("m6 14.5 6-6 6 6")
 
   // ---- v147 样稿里新有的（一个意思只用一个图标） ----
-  /** 隐私权限；没在读 */
-  val Eye = icon("M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z", circle(12f, 12f, 3f))
   /** 定位 */
-  val Location = icon("M12 21c4.5-4.6 6.8-8 6.8-11A6.8 6.8 0 0 0 5.2 10c0 3 2.3 6.4 6.8 11z", circle(12f, 10f, 2.4f))
   /** 传感器 */
   val Sensors = icon("M8 4.5h8a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5H8A1.5 1.5 0 0 1 6.5 18V6A1.5 1.5 0 0 1 8 4.5zM3 9v6M21 9v6")
-  /** 照片和通讯录 */
-  val People = icon(circle(9f, 8.5f, 3.5f), "M2.5 20c.3-3.7 2.9-5.8 6.5-5.8s6.2 2.1 6.5 5.8M15.5 5.3a3.5 3.5 0 0 1 0 6.4M18 14.8c2 .9 3.3 2.7 3.5 5.2")
-  /** 防截屏和录屏 */
-  val NoCapture = icon(rect(6f, 2.5f, 12f, 19f, 2.5f), "M3 3l18 18")
   /** 停止录屏 */
   val StopRecord = icon(circle(12f, 12f, 8.5f), solid(rect(9f, 9f, 6f, 6f, 1f)))
   /** 屏幕刷新率（屏幕加转圈箭头） */
@@ -140,10 +129,6 @@ object Ic {
   val Pen = icon("M4.5 19.5 5.5 15 15.8 4.7a1.7 1.7 0 0 1 2.4 0l1.1 1.1a1.7 1.7 0 0 1 0 2.4L9 18.5zM14 6.5l3.5 3.5")
   /** 模块 */
   val Puzzle = icon("M4.5 7.5H9a2.3 2.3 0 1 1 4.5 0H18V12a2.3 2.3 0 1 0 0 4.5V20.5H4.5z")
-  /** 主题色 */
-  val Theme = icon("M12 3.5c4 4.3 6 7.5 6 10.3a6 6 0 0 1-12 0c0-2.8 2-6 6-10.3z", "M9 14a3 3 0 0 0 3 3")
-  /** 留在后台 */
-  val KeepAlive = icon("M12 2.5H7.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2V15.5M9.5 18.5h3", "M15 2.5h6M16.2 2.5v4L14.5 9h7l-1.7-2.5v-4M18 9v4")
   /** 使用说明 */
   val Help = icon(circle(12f, 12f, 8.5f), "M9.7 9.7a2.4 2.4 0 1 1 3.5 2.1c-.8.5-1.2 1-1.2 1.9M12 16.5h.01")
   val Play = icon("M8 5l11 7-11 7z")
@@ -159,8 +144,6 @@ object Ic {
   val Install = icon(rect(4f, 4f, 16f, 16f, 5f), "M12 8v7M9 12.5l3 3 3-3")
   /** 暂停下载 */
   val Pause = icon(heavy("M9 6v12M15 6v12", 2.6f))
-  /** 外观（浅色 / 深色） */
-  val Appearance = icon(circle(12f, 12f, 8.5f), solid("M12 3.5a8.5 8.5 0 0 1 0 17z"))
   /** 后台运行：两张叠着的卡 */
   val Cards = icon(rect(7.5f, 7.5f, 13f, 13f, 3.5f), "M16.500 3.500h-10a3 3 0 0 0-3 3v10")
   val Battery = icon(rect(3f, 8f, 16f, 9f, 2.5f), "M21.500 11.500v2M6.500 11v3M10 11v3")

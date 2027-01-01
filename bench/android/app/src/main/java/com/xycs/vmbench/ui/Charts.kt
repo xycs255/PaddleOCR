@@ -5,19 +5,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,7 +17,6 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -42,8 +33,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -111,8 +100,8 @@ fun SegmentBar(
         failedAt != null && i == failedAt -> p.red
         i == current && failedAt == null -> currentColor.copy(alpha = blink?.value ?: 1f)
         i < done -> doneColor
-        failedAt != null -> p.edge
-        else -> p.tonal
+        failedAt != null -> p.grey
+        else -> p.track
       }
       drawRoundRect(col, Offset(i * (w + g), 0f), Size(w, size.height), r)
     }
@@ -120,62 +109,6 @@ fun SegmentBar(
 }
 
 // ---------------- 步骤 ----------------
-
-enum class StepState { Done, Current, Pending, Failed }
-
-/** 步骤圆点：完成 = 绿的对勾，进行中 = 紫底数字，还没到 = 灰环 + 数字，停在这一步 = 红的警告 */
-@Composable
-fun StepNode(state: StepState, number: Int, size: Dp = 22.dp) {
-  val p = LocalPal.current
-  Box(
-    Modifier.size(size).clip(CircleShape).then(
-      when (state) {
-        StepState.Done, StepState.Failed -> Modifier
-        StepState.Current -> Modifier.background(p.violet)
-        StepState.Pending -> Modifier.border(1.5.dp, p.edge, CircleShape)
-      },
-    ),
-    contentAlignment = Alignment.Center,
-  ) {
-    if (state == StepState.Done) AppIcon(Ic.Check, null, p.green, size)
-    else if (state == StepState.Failed) AppIcon(Ic.Warn, "停在这一步", p.red, size)
-    else Txt(number.toString(), Ts(12, 16, FontWeight.SemiBold), if (state == StepState.Current) p.onViolet else p.grey, maxLines = 1)
-  }
-}
-
-/**
- * 竖向步骤列表的一行：左边圆点 + 竖线（first / last 决定上下半截线要不要画），右边标题、右侧小字 trailing（用时）、说明、可选内容。
- * 竖线：走过的是深绿，没走的灰。
- */
-@Composable
-fun StepItem(
-  state: StepState,
-  number: Int,
-  title: String,
-  trailing: String? = null,
-  detail: String? = null,
-  first: Boolean = false,
-  last: Boolean = false,
-  gutter: Dp = 22.dp,
-  content: (@Composable ColumnScope.() -> Unit)? = null,
-) {
-  val p = LocalPal.current
-  val here = state == StepState.Current || state == StepState.Failed
-  Row(Modifier.padding(bottom = if (last) 0.dp else 24.dp)) {
-    Box(Modifier.width(Dim.IconRow).height(lineHeight(Ty.Row)), contentAlignment = Alignment.Center) { StepNode(state, number) }
-    Column(Modifier.weight(1f).padding(start = Dim.IconGap)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(title, if (here) Ts(16, 22, FontWeight.Bold) else Ty.Row, if (state == StepState.Pending) p.grey else p.ink, Modifier.weight(1f))
-        if (trailing != null) {
-          Spacer(Modifier.width(8.dp))
-          Txt(trailing, if (here) Ty.Link else Ty.Value, if (state == StepState.Failed) p.red else if (here) p.violetText else p.grey, align = TextAlign.End)
-        }
-      }
-      if (detail != null) Txt(detail, Ty.Small, p.grey)
-      if (content != null) content()
-    }
-  }
-}
 
 // ---------------- 折线 ----------------
 
@@ -270,23 +203,3 @@ fun Sparkline(
 }
 
 // ---------------- 指标块 ----------------
-
-/** 数字块（运行中的处理器、内存、空间）：名字、右边的说明、大数字（+ 单位）、可选的图（折线 / 进度条放 viz） */
-@Composable
-fun MetricTile(label: String, value: String, unit: String? = null, hint: String? = null, viz: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier) {
-  val p = LocalPal.current
-  Column(
-    modifier.glass().padding(horizontal = 16.dp, vertical = 14.dp),
-    verticalArrangement = Arrangement.spacedBy(6.dp),
-  ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt(label, Ty.Sub, p.grey, maxLines = 1, modifier = Modifier.weight(1f, fill = hint == null))
-      if (hint != null) {
-        Spacer(Modifier.width(6.dp))
-        Txt(hint, Ty.Tab, p.grey, maxLines = 1)
-      }
-    }
-    MonoUnit(value, unit, 22, 12)
-    if (viz != null) viz()
-  }
-}

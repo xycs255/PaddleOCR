@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsNode
@@ -10,7 +9,6 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,7 +21,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -84,7 +81,7 @@ class QuickStartUiTest {
     while (i++ < 3000 && !ok()) {
       Thread.sleep(5)
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+      pass(20)
     }
     assertTrue("${AppState.top} ${engine.stage} ${engine.status} ${AppState.dialog?.title}", ok())
   }
@@ -99,7 +96,7 @@ class QuickStartUiTest {
     repeat(4) {
       lay(h + it % 2)
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     lay(h)
   }

@@ -3,7 +3,6 @@ package com.xycs.vmbench
 import android.app.ActivityManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -14,7 +13,6 @@ import com.xycs.vmbench.rom.RomReport
 import com.xycs.vmbench.rom.RomSamples
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,7 +26,6 @@ import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowStatFs
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /**
  * 系统、下载、系统详情、导入、检查结果、虚拟机设置（备份与重置、高级、Wi-Fi）、设备信息（其他参数）、Root（手动安装）：
@@ -138,11 +135,11 @@ class SystemPagesTest {
     repeat(5) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       Thread.sleep(12)
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     lay(h + 2)
     lay(h)
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+    pass(50)
     lay(h)
   }
 

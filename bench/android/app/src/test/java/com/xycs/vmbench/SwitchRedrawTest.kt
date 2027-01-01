@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -16,11 +15,9 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
-import java.time.Duration
 
 /**
  * 开关点了当场要变。真出过的毛病：开发者选项里点了没反应，退出去再进来才显示开着——设置当场就存好了，只是那一行没有重画
@@ -55,7 +52,7 @@ class SwitchRedrawTest {
 
   private fun idle() = repeat(3) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+    pass(150)
   }
 
   /** 纸要够长，不然屏幕外的行没有。重画会把窗口排回手机的大小，所以每点一下都要再排；只排版，不会让哪一行重画 */

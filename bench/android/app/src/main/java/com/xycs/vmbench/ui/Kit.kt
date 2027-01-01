@@ -32,6 +32,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -71,6 +72,9 @@ import androidx.compose.ui.unit.dp
 // 文字、数字由页面传进来，零件里不写死；只管样子的都不读引擎。
 
 // ---------------- 卡片、分组 ----------------
+
+/** 列表行左右再缩进多少：放在 [GlassGroup]、卡片里是 16，面板里面板自己留了是 0 */
+internal val LocalRowInset = staticCompositionLocalOf { 16.dp }
 
 /** 玻璃卡片（圆角 26、里面空 16）。整张能点时给 onClick，desc 是读屏念的（不给就念里面的字） */
 @Composable
@@ -338,7 +342,7 @@ fun MainButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
 fun GlassButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, busy: String? = null, red: Boolean = false, desc: String? = null) {
   val p = LocalPal.current
   val on = enabled && busy == null
-  Press(onClick, modifier, on, 26.dp, Modifier.glass(26.dp), Dim.ButtonBig, desc) { Txt(busy ?: text, Ty.Btn, if (!on) p.grey else if (red) p.red else p.ink, align = TextAlign.Center) }
+  Press(onClick, modifier, on, 26.dp, Modifier.glass(26.dp), Dim.ButtonBig, desc, side = 10.dp) { Txt(busy ?: text, Ty.Btn, if (!on) p.grey else if (red) p.red else p.ink, align = TextAlign.Center) }
 }
 
 /** 小按钮（高 44，灰底）：行尾、卡片里、对话框里。main = 蓝底，red = 红字（删除） */
@@ -352,10 +356,10 @@ fun SmallButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun Press(onClick: () -> Unit, modifier: Modifier, enabled: Boolean, ring: Dp, look: Modifier, high: Dp, desc: String?, content: @Composable () -> Unit) {
+private fun Press(onClick: () -> Unit, modifier: Modifier, enabled: Boolean, ring: Dp, look: Modifier, high: Dp, desc: String?, side: Dp = 16.dp, content: @Composable () -> Unit) {
   Box(
     modifier.heightIn(min = high).tap(onClick, enabled, ring = ring).then(if (desc != null) Modifier.semantics { contentDescription = desc } else Modifier)
-      .then(look).padding(horizontal = 16.dp, vertical = 6.dp),
+      .then(look).padding(horizontal = side, vertical = 6.dp),
     contentAlignment = Alignment.Center,
   ) { content() }
 }

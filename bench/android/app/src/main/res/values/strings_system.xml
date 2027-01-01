@@ -248,7 +248,7 @@
   <string name="system_c_hal_known">Supported interfaces</string>
   <string name="system_c_hal_refs">Referenced manufacturer interfaces</string>
   <string name="system_c_gap_self">Filled in automatically</string>
-  <string name="system_c_gap_boot">Confirmed after starting</string>
+  <string name="system_c_gap_boot">Confirmed after startup</string>
   <string name="system_c_gap_none">Can’t be filled in</string>
   <string name="system_c_props">Device properties</string>
   <string name="system_c_prop_path">Property paths</string>
@@ -285,8 +285,6 @@
   <string name="system_st_copy">Copying file</string>
   <string name="system_stopping">Stopping</string>
   <string name="system_result">Check result</string>
-  <string name="system_rom_sub">Check only, without starting</string>
-  <string name="system_rom_at">Checking %1$s%%</string>
   <string name="system_pick">Choose file</string>
   <string name="system_pick_sub">GSI, system.img, or full OTA package</string>
   <string name="system_cancelled_sub">Canceled. Nothing was imported</string>
@@ -343,7 +341,7 @@
   <string name="system_copy">Copy</string>
   <string name="system_copy_report">Copy report</string>
   <string name="system_fate_self">Automatic</string>
-  <string name="system_fate_boot">Confirm after starting</string>
+  <string name="system_fate_boot">Confirm after startup</string>
   <string name="system_fate_no">Not supported</string>
   <string name="system_all_checks">All checks</string>
   <string name="system_g_package">Package</string>
@@ -415,7 +413,6 @@
   <string name="system_try_killed">Closed by this phone. Not counted</string>
   <string name="system_try_not">Didn’t reach the home screen</string>
   <string name="system_try_boot">startup</string>
-  <string name="system_try_step">step %1$s of 6</string>
   <string name="system_see_log">View log</string>
   <string name="system_try_note">Keep the screen on. Switching apps pauses it</string>
   <string name="system_try_picture">%1$s, trying fixes</string>
@@ -436,6 +433,7 @@
   <string name="system_try_killed_many">Closed by this phone several times</string>
   <string name="system_try_problems">%1$s problems remain</string>
   <string name="system_nothing">None</string>
+  <string name="system_no_changes">No changes needed</string>
   <string name="system_see">View</string>
   <string name="system_try_report">Copy report</string>
   <string name="system_try_report_note">Includes model, system version, and component names</string>
@@ -501,7 +499,7 @@
   <string name="system_gpu_vk">Draw interface with Vulkan</string>
   <string name="system_gpu_tile">Automatic tiled rendering</string>
   <string name="system_gpu_tile_sub">Turn off if text or parts of the picture are broken</string>
-  <string name="system_gpu_tile_over">Set by the driver debug options</string>
+  <string name="system_gpu_tile_over">Set by GPU debug options</string>
   <string name="system_gpu_cannot">Can’t turn on GPU passthrough</string>
   <string name="system_gpu_pinned">The startup parameters set a different cohost mode</string>
   <string name="system_gpu_ask">Turn on GPU passthrough?</string>
@@ -542,7 +540,7 @@
   <string name="system_wifi">Wi-Fi</string>
   <string name="system_eth">Ethernet</string>
   <string name="system_auto_boot">Start when the app opens</string>
-  <string name="system_enter">Open the screen after starting</string>
+  <string name="system_enter">Open screen after startup</string>
   <string name="system_system">System</string>
   <string name="system_backup">Backup and reset</string>
   <string name="system_backup_sub">Export, copy, factory reset, delete</string>
@@ -590,7 +588,7 @@
   <string name="system_mode_sub">Shared by all VMs</string>
   <string name="system_mode_fast">Fast mode</string>
   <string name="system_mode_safe">Safe mode</string>
-  <string name="system_after_boot">Available after starting</string>
+  <string name="system_after_boot">Available after startup</string>
   <string name="system_sel_strict">Enforcing</string>
   <string name="system_sel_loose">Permissive</string>
   <string name="system_sel_default">Permissive (default)</string>
@@ -762,7 +760,7 @@
   <string name="system_root_safe">Safe mode</string>
   <string name="system_root_safe_sub">All modules are off</string>
   <string name="system_root_skipped_sub">Turned off by automatic recovery</string>
-  <string name="system_after_boot_on">Active after starting</string>
+  <string name="system_after_boot_on">Active after startup</string>
   <string name="system_ib_patched">Patched</string>
   <string name="system_ib_stock">Original</string>
   <string name="system_manager">Manager</string>

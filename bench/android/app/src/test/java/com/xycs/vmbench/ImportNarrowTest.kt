@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
 import android.os.CancellationSignal
-import android.os.Looper
 import android.view.View
 import com.xycs.vmbench.rom.RomLook
 import com.xycs.vmbench.rom.RomReport
@@ -12,7 +11,6 @@ import com.xycs.vmbench.rom.RomSamples
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.time.Duration
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -20,7 +18,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -79,12 +76,12 @@ class ImportNarrowTest {
     repeat(5) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       Thread.sleep(15)
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     lay(h + 2)
     lay(h)
     // 列表里挪了位置的那几行，要再过一帧才到新地方
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+    pass(50)
     lay(h)
     val b = Bitmap.createBitmap(720, h, Bitmap.Config.ARGB_8888)
     val k = Canvas(b)

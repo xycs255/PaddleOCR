@@ -40,6 +40,7 @@ public final class Say {
     String s = made.get(key);
     if (s == null) {
       s = new Say1(cn).all(zh);
+      if (!cn) s = s.replaceAll("(?<=[ -~])、(?=[ -~])", ", ");  // 空位里原样带过来的「16、17」
       made.put(key, s);
     }
     return s;
@@ -99,7 +100,7 @@ public final class Say {
   }
 
   private static boolean number(String s) {
-    for (int i = 0; i < s.length(); i++) if ("0123456789.,+-–".indexOf(s.charAt(i)) < 0) return false;
+    for (int i = 0; i < s.length(); i++) if ("0123456789.,+-–−".indexOf(s.charAt(i)) < 0) return false;
     return true;
   }
 

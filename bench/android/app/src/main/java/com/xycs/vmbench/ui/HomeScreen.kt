@@ -86,8 +86,10 @@ data class HomeVm(
 /** vms 按建的先后；first = 先停在哪台：开着的那台，没有就是最近用过的 */
 data class HomeModel(val vms: List<HomeVm>, val first: Int)
 
-/** 「Android 17 原版」在首页写成「Android 17」 */
-internal fun shortSystem(s: String) = s.removeSuffix(" 原版")
+/** 首页、详情页写的系统名：「Android 14 原版」只写「Android 14」，别的照 [sysName] */
+internal fun shortSystem(s: String): String = if (s.endsWith(STOCK)) s.removeSuffix(STOCK) else sysName(s)
+
+private const val STOCK = " 原版"
 
 /** 只读内存里的东西（引擎的字段、列表），可以在 derivedStateOf 里调 */
 internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts): HomeModel {
@@ -297,7 +299,7 @@ private fun HomeActions(v: HomeVm) {
         { store.find(v.id)?.let { openPower(it) } }, size = 52.dp,
       )
     }
-    if (v.why != null) NoteText(v.why, center = true)
+    if (v.why != null) NoteText(said(v.why), center = true)
   }
 }
 
@@ -359,15 +361,15 @@ internal fun openMore(id: String) {
   val c = store.find(id) ?: return
   AppState.sheet = SheetSpec(c.name) { close ->
     val rows = listOf(
-      Triple(R.string.phone_details, Tile(Ic.Phone, TileColor.Blue), Route.Detail(id)), Triple(R.string.phone_privacy, Tile(Ic.ShieldCheck, TileColor.Teal), Route.Privacy(id)),
-      Triple(R.string.phone_settings, Tile(Ic.Settings, TileColor.Grey), Route.VmSettings(id)), Triple(R.string.phone_snaps, Tile(Ic.History, TileColor.Purple), Route.Snapshots(id)),
-      Triple(R.string.phone_files, Tile(Ic.Folder, TileColor.Green), Route.Transfer(id)), Triple(R.string.phone_trouble, Tile(Ic.Pulse, TileColor.Pink), Route.Trouble(id)),
+      Triple(R.string.phone_details, Tile(Ic.Phone, TileColor.Purple), Route.Detail(id)), Triple(R.string.phone_privacy, Tile(Ic.ShieldCheck, TileColor.Blue), Route.Privacy(id)),
+      Triple(R.string.phone_settings, Tile(Ic.Gear, TileColor.Grey), Route.VmSettings(id)), Triple(R.string.phone_snaps, Tile(Ic.History, TileColor.Indigo), Route.Snapshots(id)),
+      Triple(R.string.phone_files_clip, Tile(Ic.Folder, TileColor.Teal), Route.Transfer(id)), Triple(R.string.phone_trouble, Tile(Ic.Pulse, TileColor.Pink), Route.Trouble(id)),
     )
     for ((t, k, to) in rows) GlassRow(stringResource(t), tile = k, onClick = {
       close()
       AppState.go(to)
     })
-    GlassRow(stringResource(R.string.phone_rename), tile = Tile(Ic.Pen, TileColor.Indigo), onClick = {
+    GlassRow(stringResource(R.string.phone_rename), tile = Tile(Ic.Pen, TileColor.Green), onClick = {
       close()
       store.find(id)?.let { renameVm(it) }
     })

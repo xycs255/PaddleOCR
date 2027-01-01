@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import android.os.Looper
 import java.io.File
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -12,7 +11,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /** 「跳过开机引导」从点那一行到放回去：内核是 sh 脚本，进虚拟机的脚本真跑，pm、settings 这些是假的 */
@@ -70,7 +68,7 @@ class SkipGuideUiTest {
     if (e.running()) e.forceStop()
     until("停下") { !e.running() && !e.busy }
     Thread.sleep(200)
-    shadowOf(Looper.getMainLooper()).idle()
+    pass(0)
   }
 
   private fun script(f: File, body: String) {
@@ -82,7 +80,7 @@ class SkipGuideUiTest {
     for (i in 0 until 2000) {
       if (ok()) return
       Thread.sleep(10)
-      shadowOf(Looper.getMainLooper()).idle()
+      pass(0)
     }
     throw AssertionError("$what：$said")
   }

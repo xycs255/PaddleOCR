@@ -29,7 +29,7 @@ private fun CohostRunCard(c: VmConfig) {
   Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
     RunCard(
       stringResource(R.string.setting_each_sub, CohostCheck.STEPS.size), stringResource(R.string.setting_dev_each_sub), why,
-      if (e.cohostBusy) Running(engineText(e.cohostLabel) ?: jobStep(), jobFrac(), stringResource(R.string.setting_each_hold), e.jobCancelable) else null,
+      if (e.cohostBusy) Running(engineNote(e.cohostLabel) ?: jobStep(), jobFrac(), stringResource(R.string.setting_each_hold), e.jobCancelable) else null,
     ) { e.cohostCheckRun(c) }
     LimitNote(!e.cohostBusy)
   }

@@ -4,11 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Looper
 import android.view.View
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -59,7 +57,7 @@ class GsiShotTest {
     for (i in 0 until 400) {
       if (ok()) return
       Thread.sleep(5)
-      shadowOf(Looper.getMainLooper()).idle()
+      pass(0)
     }
     assertTrue("等不到", ok())
   }
@@ -77,7 +75,7 @@ class GsiShotTest {
     for (i in 0 until 8) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       Thread.sleep(20)
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
     root.layout(0, 0, 1233, h)
@@ -475,6 +473,7 @@ class GsiShotTest {
     stock()
     wifi(true)
     engine.gsi.agree(x)
+    engine.gsi.net = GsiDownloads.Net { _, from -> FakeImage(zip).apply { hangAfter = 0 }.open(from) }  // 停在下载里，看得清首页怎么写
     // 暂停了再接着下：还记着要建
     AppState.reset(Route.Library)
     startGsi(x, true)
@@ -496,7 +495,7 @@ class GsiShotTest {
       assertTrue(c.isGsi() && c.net && c.name == "虚拟手机")
       assertNull(Make.id)
       assertNull(engine.gsi.doneId)
-      assertTrue(said.toString(), said.any { it.contains("没有安卓版内核") })  // 去开机了；测试里没有内核
+      assertTrue(said.toString(), said.any { it.contains("安装包中缺少内核") })  // 去开机了；测试里没有内核
       repeat(3) { labels() }
       assertEquals("只建一台", 1, store.list().size)
     }

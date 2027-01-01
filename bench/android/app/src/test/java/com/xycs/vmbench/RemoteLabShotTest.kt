@@ -4,7 +4,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -24,12 +23,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 假的 :lab 控制接口：状态和设置由测试设，调用记在 log 里。令牌和密钥全是编的金丝雀。 */
 class FakeLabControl : LabControl {
@@ -142,7 +139,7 @@ class RemoteLabShotTest {
   private fun idle(ms: Long = 1200) {
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms / 6))
+      pass(ms / 6)
     }
   }
 

@@ -70,16 +70,5 @@ private fun TroubleRows(c: VmConfig) {
   }
 }
 
-/** 按钮 + 存在哪、里面可能有什么（没开起来的那一页用） */
-@Composable
-internal fun ShareLogs(c: VmConfig, kind: PillKind, modifier: Modifier = Modifier) {
-  Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    val text = stringResource(R.string.setting_log_share)
-    val busy = if (logBusy) stringResource(R.string.setting_log_busy) else null
-    if (kind == PillKind.Primary) MainButton(text, { shareDigestFile(c) }, Modifier.fillMaxWidth(), busy = busy) else GlassButton(text, { shareDigestFile(c) }, Modifier.fillMaxWidth(), busy = busy)
-    NoteText(stringResource(R.string.setting_log_note), center = true)
-  }
-}
-
 /** 没地方写那句话的（日志页顶上的提示）：先弹出来说一遍 */
 internal fun askShareLogs(c: VmConfig) = AppState.confirm(Words.get(R.string.setting_log_ask), Words.get(R.string.setting_log_note), Words.get(R.string.setting_t_share)) { shareDigestFile(c) }

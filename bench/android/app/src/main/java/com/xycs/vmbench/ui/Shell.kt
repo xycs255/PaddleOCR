@@ -1,8 +1,6 @@
 package com.xycs.vmbench
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,15 +25,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -48,11 +42,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
@@ -65,10 +56,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
@@ -96,9 +85,9 @@ internal fun wideInset(): Dp = ((LocalConfiguration.current.screenWidthDp.dp - D
 /**
  * 页面骨架：光晕、状态栏留白、固定的 header、可滚动的内容、可选的固定底栏。新页面不直接用它，用 [SubPage]、[TabPage]。
  * reserveNav = 三个导航页（底下是浮着的底栏）；imeSafe = 键盘弹出时整页上移（带输入框的底栏用）。
- * float = 浮在内容上面的底部滑出条（[SlideBar]），出现时内容底下自动多留出它的高度；jumps = 标题栏下面有分段跳转条（[JumpTabs]）时传进来。
+ * float = 浮在内容上面的底部滑出条（[SlideBar]），出现时内容底下自动多留出它的高度。
  * 退回来时停在离开时的地方；AppState.jump 跳过来时滚到那一项（每一项都要有 key）。listState 只在页面自己要滚的时候才传。
- * side、gap = 内容左右的边和每一项之间的空；旧页面是 0，零件自己带着（待删）
+ * 内容左右的边（16）和每一项之间的空（12）都在这里留，零件自己不带
  */
 @Composable
 fun AppPage(
@@ -108,17 +97,13 @@ fun AppPage(
   reserveNav: Boolean = false,
   imeSafe: Boolean = false,
   float: (@Composable () -> Unit)? = null,
-  jumps: JumpList? = null,
-  side: Dp = 0.dp,
-  gap: Dp = 0.dp,
   content: LazyListScope.() -> Unit,
 ) {
   val hasBar = bottomBar !== NoBar
   val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-  val state = listState ?: jumps?.state ?: rememberLazyListState()
+  val state = listState ?: rememberLazyListState()
   val list = remember(state) { PageList(state) }
   if (listState == null) KeepPlace(state)
-  if (jumps != null) jumps.find = { indexOfKey(content, it) }
   JumpFollower(list) { indexOfKey(content, it) }
   var floatH by remember { mutableIntStateOf(0) }
   val page = remember { arrayOfNulls<LayoutCoordinates>(1) }
@@ -135,15 +120,15 @@ fun AppPage(
       { state.canScrollBackward },
     )
     Box(Modifier.weight(1f).fillMaxWidth()) {
-      CompositionLocalProvider(LocalPageList provides list, LocalEdge provides if (side > 0.dp) 0.dp else Dim.Edge, LocalRowInset provides 16.dp) {
+      CompositionLocalProvider(LocalPageList provides list, LocalRowInset provides 16.dp) {
         LazyColumn(
           Modifier.fillMaxSize().onGloballyPositioned { list.box = it }.then(fade), state = state,
-          contentPadding = PaddingValues(start = wide + side, end = wide + side, bottom = when {
+          contentPadding = PaddingValues(start = wide + Dim.Edge, end = wide + Dim.Edge, bottom = when {
             reserveNav -> LocalNavInset.current
             hasBar -> 16.dp
             else -> 24.dp + navBottom
           } + with(LocalDensity.current) { floatH.toDp() }),
-          verticalArrangement = Arrangement.spacedBy(gap),
+          verticalArrangement = Arrangement.spacedBy(Dim.Gap),
         ) { content() }
       }
       if (float != null) Box(
@@ -163,17 +148,17 @@ fun AppPage(
 @Composable
 fun SubPage(
   title: String, sub: String? = null, who: String? = null, onBack: () -> Unit = { AppState.back() }, actions: (@Composable RowScope.() -> Unit)? = null,
-  bottom: (@Composable ColumnScope.() -> Unit)? = null, float: (@Composable () -> Unit)? = null, jumps: JumpList? = null, listState: LazyListState? = null,
+  bottom: (@Composable ColumnScope.() -> Unit)? = null, float: (@Composable () -> Unit)? = null, listState: LazyListState? = null,
   imeSafe: Boolean = false, head: Boolean = true, content: LazyListScope.() -> Unit,
 ) {
-  val state = listState ?: jumps?.state ?: rememberLazyListState()
+  val state = listState ?: rememberLazyListState()
   if (listState == null) KeepPlace(state)
   val past by remember(state) { derivedStateOf { state.firstVisibleItemIndex > 0 } }
   val bar: @Composable () -> Unit = {
     Column(Modifier.fillMaxWidth().padding(start = Dim.Edge, end = Dim.Edge, top = 10.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = bottom ?: {})
   }
   AppPage(
-    { SubBar(if (past && head) title else who, onBack, actions) }, if (bottom == null) NoBar else bar, state, imeSafe = imeSafe, float = float, jumps = jumps, side = Dim.Edge, gap = Dim.Gap,
+    { SubBar(if (past && head) title else who, onBack, actions) }, if (bottom == null) NoBar else bar, state, imeSafe = imeSafe, float = float,
   ) {
     if (head) item(HEAD) { PageTitle(title, sub) }
     content()
@@ -205,7 +190,7 @@ fun PageTitle(title: String, sub: String? = null) {
 /** 三个主页：左上角标题 24 + 右边的圆按钮；底下是浮着的底栏 */
 @Composable
 fun TabPage(title: String, actions: @Composable RowScope.() -> Unit = {}, float: (@Composable () -> Unit)? = null, listState: LazyListState? = null, content: LazyListScope.() -> Unit) =
-  AppPage({ TabBar(title, actions) }, listState = listState, reserveNav = true, float = float, side = Dim.Edge, gap = Dim.Gap, content = content)
+  AppPage({ TabBar(title, actions) }, listState = listState, reserveNav = true, float = float, content = content)
 
 @Composable
 internal fun TabBar(title: String, actions: @Composable RowScope.() -> Unit = {}) {
@@ -235,52 +220,6 @@ fun AppMark(size: Dp) {
       scale(0.8f, 0.8f, Offset.Zero)
     }) { drawPath(MARK, Color.White) }
   }
-}
-
-// ---------------- 待删：旧页面的标题栏 ----------------
-
-/** 待删：旧二级页的标题栏，标题在中间。新页面用 [SubPage] */
-@Composable
-fun BackHeader(
-  title: String,
-  onBack: (() -> Unit)? = { AppState.back() },
-  badge: String? = null,
-  sub: String? = null,
-  who: String? = null,
-  link: Pair<String, () -> Unit>? = null,
-  trailing: @Composable RowScope.() -> Unit = {},
-) {
-  val p = LocalPal.current
-  Row(
-    Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = Dim.Edge, vertical = 6.dp),
-    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    if (onBack != null) RoundButton(Ic.Back, stringResource(R.string.base_back), onBack)
-    Column(Modifier.weight(1f).padding(start = 4.dp)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(title, Ty.Title, modifier = Modifier.weight(1f, fill = false).semantics { heading() }, maxLines = 2)
-        if (badge != null) {
-          Spacer(Modifier.width(8.dp))
-          Badge(badge)
-        }
-      }
-      if (sub != null) Txt(sub, Ty.Sub, p.grey)
-    }
-    if (who != null) Txt(who, Ty.Value, p.grey, Modifier.widthIn(max = 120.dp), maxLines = 1)
-    if (link != null) LinkButton(link.first, link.second)
-    trailing()
-  }
-}
-
-/** 待删：旧的「这台的页面」标题栏：返回 + 右边的按钮，没有标题 */
-@Composable
-fun PhoneBar(onBack: () -> Unit = { AppState.back() }, trailing: @Composable RowScope.() -> Unit = {}) = SubBar(null, onBack, trailing)
-
-/** 待删：旧的导航页标题栏。新页面用 [TabPage] */
-@Composable
-fun TopHeader(title: String, trailing: @Composable RowScope.() -> Unit = {}, leading: (@Composable () -> Unit)? = null) = TabBar(title) {
-  leading?.invoke()
-  trailing()
 }
 
 // ---------------- 底栏 ----------------

@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -10,7 +9,6 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -19,7 +17,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -38,7 +35,7 @@ class GpuShotTest {
     for (i in 0 until 8) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       Thread.sleep(30)  // 结果在后台线程里读
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
     root.layout(0, 0, 1233, h)
@@ -91,7 +88,7 @@ class GpuShotTest {
       return v is android.view.ViewGroup && (0 until v.childCount).any { views(v.getChildAt(it)) }
     }
     assertTrue("点不到「$s」", views(root))
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    pass(200)
   }
 
   @Test fun shots() {
@@ -161,7 +158,7 @@ class GpuShotTest {
     shot(root, "0")  // 真的离开一次，回来才重新读结果
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8-result")
-    assertTrue(texts(root), texts(root).contains("先别打开「${GpuPass.TITLE}」；点「复制」把结果发给开发者"))
+    assertTrue(texts(root), texts(root).contains(Say.of("先别打开「${GpuPass.TITLE}」；点「复制」把结果发给开发者")))
     // 字形图三分钟：自己一张卡、自己的结果
     val g = GpuCheck.Report(System.currentTimeMillis(), r.app, r.vm, true)
     g.end = CohostCheck.Report.DONE
@@ -177,8 +174,8 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8b-glyph")
-    assertTrue("结论和那一步都要说", texts(root).split("画坏了：离屏层（分块）").size >= 3)
-    assertTrue(texts(root), texts(root).contains("约 3 分钟") && texts(root).split("分块渲染\n").size >= 3 && texts(root).contains("虚拟机里画坏了：离屏层（分块），换成 noubwc 重跑没坏"))
+    assertTrue("结论和那一步都要说", texts(root).split("绘制出错：离屏图层（分块）").size >= 3)
+    assertTrue(texts(root), texts(root).contains("约 3 分钟") && texts(root).split("分块渲染\n").size >= 3 && texts(root).contains("虚拟机绘制出错：离屏图层（分块），改用 noubwc 后正常"))
     // v176 起的结果：改好了，下一步怎么试也写着
     for (i in 0..1) {
       val j = GpuCheck.Judge(i, true)
@@ -191,7 +188,7 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8c-glyph-ok")
-    assertTrue(texts(root), texts(root).contains("改好了。手机上和虚拟机里都先故意留下了会画坏的值") && texts(root).contains("分块画」留在「自动」"))
+    assertTrue(texts(root), texts(root).contains("已修复。在本机和虚拟机中写入错误值后") && texts(root).contains("“自动分块渲染”保持开启即可"))
     // 分块快不快：只有手机上那一步
     val s = GpuCheck.Report(System.currentTimeMillis(), r.app, "没开虚拟机", GpuCheck.SPEED)
     s.end = CohostCheck.Report.DONE
@@ -207,7 +204,7 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8d-speed")
-    assertTrue(texts(root), texts(root).contains("约 1 分钟") && texts(root).split("分块渲染速度\n").size >= 3 && texts(root).contains("分块画：列表快 31%，半透明叠层差不多，模糊慢 12%") && texts(root).contains("不看画得对不对"))
+    assertTrue(texts(root), texts(root).contains("约 1 分钟") && texts(root).split("分块渲染速度\n").size >= 3 && texts(root).contains("分块渲染：列表快 31%，半透明叠层差不多，模糊慢 12%") && texts(root).contains("仅测试速度，不检查画面和耗电"))
     File(c.logs(), "keep1").renameTo(File(c.logs(), GpuCheck.FILE))
     File(c.logs(), "keep2").renameTo(File(c.logs(), GpuCheck.GLYPH_FILE))
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说

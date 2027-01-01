@@ -2,14 +2,16 @@ package com.xycs.vmbench
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
 
 /**
  * 路由表：栈顶的 Route → 那一页的入口。各页的入口签名是固定的，页面自己的文件里只改入口里面的内容。
  * 平时只组合栈顶这一页，换页时两页（见 PageMove.kt 的 Pages）。
  */
 @Composable
-fun RouteHost(r: Route) {
+fun RouteHost(r: Route) = key(LocalConfiguration.current.locales.toLanguageTags()) {  // 换了语言整页重来：Words.get、Say.of 取的字才会跟着换
   when (r) {
     Route.Home -> HomeScreen()
     Route.Library -> LibraryScreen()

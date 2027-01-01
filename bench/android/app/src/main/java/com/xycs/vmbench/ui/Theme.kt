@@ -85,7 +85,7 @@ class Pal(val dark: Boolean, accentIdx: Int = ACCENT_BLUE) {
   val thumbText get() = if (dark) ink else accentText
   /** 底部面板和对话框的底（后面不模糊，所以是实的，不透出下面的字）；panel 是盖在虚拟机画面上的工具面板，两个主题都是深的 */
   val sheet = c(0xFF1A1F2F, 0xFFF6F8FE)
-  val panel = Color(0xE0182032)
+  val panel = Color(0xF6182032)
   /** 面板和对话框后面 */
   val scrim = c(0x80060810, 0x570A1022)
 
@@ -113,19 +113,7 @@ class Pal(val dark: Boolean, accentIdx: Int = ACCENT_BLUE) {
   val frame = Color(0xFF0B0D14)
   val frameRim = Color(0xFF5A6172)
 
-  // ---- 待删：旧页面还在用的名字，新页面不要用 ----
-  val surface = c(0xFF1C202E, 0xFFFFFFFF)
-  val tonal = track
-  val line = c(0x1FFFFFFF, 0x1F1E326E)
-  val edge = grey
-  val violet = accent
-  val onViolet = onAccent
-  val violetWash = accentWash
-  val violetText = accentText
-  val selected = thumb
-  val amber = orange
-  val onAmber = Color(0xFF2B1400)
-  val thumbBg = frame
+  /** 控制台（深底）里的灰字 */
   val onScreen = Color(0xFF9AA2B8)
 }
 
@@ -156,20 +144,20 @@ private fun navSolid(dark: Boolean) = Color(if (dark) 0xFF1D2233 else 0xFFFBFCFF
 @Composable
 fun AppTheme(dark: Boolean, content: @Composable () -> Unit) {
   val pal = palOf(dark)
-  // miuix 的控件（底栏、关于页、下拉）跟着换成我们的色
+  // miuix 的控件（底栏）跟着换成我们的色
   val colors = remember(pal) {
     if (dark) darkColorScheme(
       primary = pal.accent, onPrimary = pal.onAccent, primaryVariant = pal.accent, onPrimaryVariant = pal.accentText,
       background = pal.bg, onBackground = pal.ink, onBackgroundVariant = pal.grey,
-      surface = pal.bg, onSurface = pal.ink, surfaceVariant = pal.surface, surfaceContainer = navSolid(dark),
-      surfaceContainerHigh = pal.tonal, surfaceContainerHighest = pal.tonal, outline = pal.line, dividerLine = pal.line,
-      secondary = pal.tonal, secondaryVariant = pal.tonal, secondaryContainer = pal.tonal, sliderKeyPointForeground = pal.accent,
+      surface = pal.bg, onSurface = pal.ink, surfaceVariant = navSolid(dark), surfaceContainer = navSolid(dark),
+      surfaceContainerHigh = pal.track, surfaceContainerHighest = pal.track, outline = pal.track, dividerLine = pal.track,
+      secondary = pal.track, secondaryVariant = pal.track, secondaryContainer = pal.track, sliderKeyPointForeground = pal.accent,
     ) else lightColorScheme(
       primary = pal.accent, onPrimary = pal.onAccent, primaryVariant = pal.accent, onPrimaryVariant = pal.accentText,
       background = pal.bg, onBackground = pal.ink, onBackgroundVariant = pal.grey,
-      surface = pal.bg, onSurface = pal.ink, surfaceVariant = pal.surface, surfaceContainer = navSolid(dark),
-      surfaceContainerHigh = pal.tonal, surfaceContainerHighest = pal.tonal, outline = pal.line, dividerLine = pal.line,
-      secondary = pal.tonal, secondaryVariant = pal.tonal, secondaryContainer = pal.tonal, sliderKeyPointForeground = pal.accent,
+      surface = pal.bg, onSurface = pal.ink, surfaceVariant = navSolid(dark), surfaceContainer = navSolid(dark),
+      surfaceContainerHigh = pal.track, surfaceContainerHighest = pal.track, outline = pal.track, dividerLine = pal.track,
+      secondary = pal.track, secondaryVariant = pal.track, secondaryContainer = pal.track, sliderKeyPointForeground = pal.accent,
     )
   }
   MiuixTheme(colors = colors) {
@@ -199,16 +187,10 @@ object Dim {
   val RSheet = 34.dp
   val RDialog = 28.dp
 
-  // ---- 待删 ----
-  val Button = 48.dp
+  /** 输入框 / 行和选项被按着时的圆角 / 行里的图标 */
   val RGroup = 22.dp
   val ROption = 18.dp
-  val RAmber = 10.dp
   val IconRow = 22.dp
-  val IconButton = 22.dp
-  val IconDisc = 20.dp
-  val IconLink = 18.dp
-  val IconGap = 12.dp
 }
 
 /** 一种字：字号 / 行高（sp）/ 字重。用 [Txt] 画 */
@@ -240,16 +222,11 @@ object Ty {
   val Body = Ts(14, 20, FontWeight.Normal)
   val Tiny = Ts(12, 17, FontWeight.Normal)
 
-  // ---- 待删：旧页面的名字 ----
-  val Say = H1
+  /** 详情页、欢迎页正中间的状态 / 面板标题 / 对话框里选中的一行 */
   val PhoneName = Ts(28, 38, FontWeight.Medium)
-  val HomeName = Name
   val Title = Ts(20, 28, FontWeight.Medium)
-  val DialogTitle = Ts(20, 28, FontWeight.Medium)
-  val Bar = Bar1
-  val Section = Card
   val Note = Ts(16, 22, FontWeight.Medium)
-  val Option = Button
+  /** 小胶囊按钮 / 滑块两头 / 行里的小标签 */
   val Link = Ts(14, 20, FontWeight.Medium)
   val Tab = Ts(12, 16, FontWeight.Normal)
   val Tag = Ts(12, 18, FontWeight.Medium)
@@ -257,24 +234,6 @@ object Ty {
 
 /** 日志、命令、代码用等宽字体。普通的数字用系统字体的等宽数字（Txt / T 自带），不用它 */
 val Mono = FontFamily.Monospace
-
-enum class Tone { Neutral, Accent, Success, Warn, Danger }
-
-fun Tone.fg(p: Pal): Color = when (this) {
-  Tone.Neutral -> p.grey
-  Tone.Accent -> p.violetText
-  Tone.Success -> p.green
-  Tone.Warn -> p.ink
-  Tone.Danger -> p.red
-}
-
-fun Tone.bg(p: Pal): Color = when (this) {
-  Tone.Neutral -> p.tonal
-  Tone.Accent -> p.violetWash
-  Tone.Success -> p.tonal
-  Tone.Warn -> p.tonal
-  Tone.Danger -> p.tonal
-}
 
 // ---------------- 动效 ----------------
 
@@ -304,7 +263,6 @@ object Motion {
   const val BAR = 180
   /** 展开收起 / 列表里多一行少一行 / 选中框滑过去 / 开关拨过去 / 颜色换过去 */
   const val EXPAND = 180
-  const val LIST = 220
   const val OPTION = 160
   const val SWITCH = 120
   const val COLOR = 140

@@ -2,11 +2,9 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,7 +15,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -44,16 +41,16 @@ class BootOptsShotTest {
     engine.current = null
     engine.stage = 0
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+    pass(500)
     ctl?.pause()?.stop()?.destroy()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+    pass(500)
   }
 
   private fun shot(a: VmActivity, name: String, h: Int = 1500, dialog: Boolean = false) {
     AppState.refresh()
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
       Thread.sleep(30)
     }
     val root: View = if (dialog) org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView else a.window.decorView

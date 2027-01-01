@@ -12,10 +12,8 @@
   <string name="base_got_it">知道了</string>
   <string name="base_done">完成</string>
   <string name="base_delete">删除</string>
-  <string name="base_edit">更改</string>
   <string name="base_restart">重启</string>
   <string name="base_undo">撤销</string>
-  <string name="base_search">搜索</string>
   <string name="base_more">更多</string>
   <string name="base_all">全部</string>
   <string name="base_on">已开启</string>

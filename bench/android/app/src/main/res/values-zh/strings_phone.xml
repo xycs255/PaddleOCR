@@ -32,7 +32,6 @@
   <string name="phone_details">虚拟机详情</string>
   <string name="phone_settings">虚拟机设置</string>
   <string name="phone_snaps">快照</string>
-  <string name="phone_files">文件</string>
   <string name="phone_trouble">故障排查</string>
   <string name="phone_rename">重命名</string>
   <string name="phone_empty">没有虚拟机</string>
@@ -119,7 +118,7 @@
 
   <!-- 使用记录 -->
   <string name="phone_usage">使用记录</string>
-  <string name="phone_usage_note">仅保存最近 7 天，仅存于本机</string>
+  <string name="phone_usage_note">仅在本机保存最近 7 天</string>
   <string name="phone_usage_empty">没有使用记录</string>
   <string name="phone_usage_clear">清除记录</string>
   <string name="phone_usage_clear_ask">清除使用记录？</string>
@@ -321,8 +320,6 @@
   <string name="phone_way_undo">恢复原方式</string>
   <string name="phone_way_undo_next">下次开机使用原方式</string>
   <string name="phone_way_safe_note">“%1$s”将以安全模式开机，可在详情页中恢复原方式</string>
-  <string name="phone_mode_fast">快速模式</string>
-  <string name="phone_mode_safe">安全模式</string>
   <string name="phone_no_root">未安装 Root</string>
   <string name="phone_today_at">今天 %1$s</string>
   <string name="phone_yesterday_at">昨天 %1$s</string>
@@ -712,4 +709,44 @@
   <string name="phone_make_replace_yes">替换</string>
   <string name="phone_make_src_gone">要复制的虚拟机已删除，请重新创建</string>
   <string name="phone_make_sys_gone">所选系统已删除，请重新创建</string>
+
+  <!-- 各页共用的动作和提示（Actions、Shots、VmActivity） -->
+  <string name="phone_reopen_ask">重新打开灵卓？</string>
+  <string name="phone_reopen_ask_sub">画面设置与上次打开的虚拟机不同，重新打开后自动开机</string>
+  <string name="phone_reopen_yes">重新打开并开机</string>
+  <string name="phone_reopening">正在重新打开</string>
+  <string name="phone_reopen_later">返回灵卓后请重试</string>
+  <string name="phone_force_ask">强制停止？</string>
+  <string name="phone_force_ask_sub">未保存的内容将丢失</string>
+  <string name="phone_stop_ask">停止开机？</string>
+  <string name="phone_stop_ask_sub">下次将重新开机</string>
+  <string name="phone_stop_yes">停止</string>
+  <string name="phone_stop_no">继续开机</string>
+  <string name="phone_off_ask">将“%1$s”关机？</string>
+  <string name="phone_install_busy">正在安装其他应用</string>
+  <string name="phone_type_sub">先在虚拟机中点按输入框。中文和表情符号通过虚拟机的剪贴板输入</string>
+  <string name="phone_type_go">发送</string>
+  <string name="phone_type_bad">输入失败：%1$s</string>
+  <string name="phone_act_bad">操作失败：%1$s</string>
+  <string name="phone_shot_old">Android 9 及更早版本不支持截图</string>
+  <string name="phone_shot_none">未显示虚拟机画面</string>
+  <string name="phone_shot_bad">截图失败</string>
+  <string name="phone_shot_ram">内存不足，截图失败</string>
+  <string name="phone_shot_done">已保存到相册：%1$s</string>
+  <string name="phone_doc_full">文件已存在</string>
+  <string name="phone_doc_full_sub">请更换名称或位置</string>
+  <string name="phone_gpu_hold">上次使用 GPU 直通时应用意外关闭，未自动开机</string>
+  <string name="phone_picker_bad">无法打开文件选择器</string>
+  <string name="phone_share_file">内容较长，将以文件分享</string>
+  <string name="phone_share_tail">内容过长，仅分享末尾部分</string>
+  <string name="phone_share_bad">分享失败</string>
+  <string name="phone_copied">已复制</string>
+  <string name="phone_copied_tail">内容过长，仅复制了末尾部分</string>
+  <string name="phone_copy_bad">复制失败</string>
+  <string name="phone_save_old">Android 9 及更早版本不支持保存文件</string>
+  <string name="phone_save_bad">保存失败：%1$s</string>
+  <string name="phone_url_bad">无法打开 %1$s</string>
+  <string name="phone_set_bad">无法打开系统设置</string>
+  <string name="phone_dev_bad">请先在本机的“关于手机”中连续点按版本号，开启开发者选项</string>
+  <string name="phone_pip_old">Android 7 及更早版本不支持画中画</string>
 </resources>

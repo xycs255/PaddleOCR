@@ -29,7 +29,7 @@ internal fun jobFailed(title: String): VmEngine.Failed = VmEngine.Failed { why -
   if (why != "已取消" && AppState.dialog == null) AppState.alert(title, said(why, R.string.phone_op_failed))
 }
 
-internal fun rootShort(root: String): String = VmStore.rootName(root).replace("官方 ", "")
+internal fun rootShort(root: String): String = rootText(root)
 
 /** 上次怎么关的，要不要提醒（创建快照、导出前写一句）。开着的只有 2 要写：1 是开着时本来就有的，关好就没了 */
 private fun fsNote(fs: Int): String = when (fs) {
@@ -111,7 +111,7 @@ internal fun restoreSnapshot(c: VmConfig, s: SnapshotStore.Snap) {
   val on = engine.isRunning(c)
   val sys = store.findSystem(s.system, s.info)
   if (sys == null) {
-    AppState.alert(Words.get(R.string.phone_snap_no_sys), Words.get(R.string.phone_snap_sys_gone, s.systemTitle))
+    AppState.alert(Words.get(R.string.phone_snap_no_sys), Words.get(R.string.phone_snap_sys_gone, sysName(s.systemTitle)))
     return
   }
   // 放不下再拷一份：直接把这份快照换上去，不占新空间（代价是恢复完它就不在列表里了）
@@ -227,7 +227,7 @@ private fun openOut(cr: ContentResolver, uri: Uri): OutputStream {
     return cr.openOutputStream(uri, m) ?: continue
   } catch (e: Exception) {
   }
-  throw IOException("那个位置不让写，换一个试试")  // 不带系统给的原话：里面有文件名，会进日志
+  throw IOException(Words.get(R.string.phone_tr_no_save))  // 不带系统给的原话：里面有文件名，会进日志
 }
 
 private fun dropDoc(cr: ContentResolver, uri: Uri) {

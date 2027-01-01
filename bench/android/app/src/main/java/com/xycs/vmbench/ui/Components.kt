@@ -2,15 +2,12 @@ package com.xycs.vmbench
 
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -21,37 +18,20 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -60,8 +40,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -146,7 +124,7 @@ internal fun Modifier.feel(src: MutableInteractionSource, enabled: Boolean = tru
       if (focused.value) {
         val w = 2.dp.toPx()
         val o = 3.dp.toPx()  // 间隔 2 + 线宽的一半
-        drawRoundRect(p.violet, Offset(-o, -o), Size(size.width + 2 * o, size.height + 2 * o), CornerRadius(ring.toPx() + o), style = Stroke(w))
+        drawRoundRect(p.accent, Offset(-o, -o), Size(size.width + 2 * o, size.height + 2 * o), CornerRadius(ring.toPx() + o), style = Stroke(w))
       }
     }
 }
@@ -189,52 +167,6 @@ fun rememberBlink(periodMs: Int = 1200, delayMs: Int = 0): State<Float> {
 }
 
 // ---------------- 状态字 / 标签 / 徽章 ----------------
-
-/** 状态字的几种（按钮的样子叫 PillKind） */
-enum class PillKind2 { Running, Booting, Failed, Stopped, ShuttingDown, InUse }
-
-/** 状态字：8 的圆点 + 14/600。运行中绿实心，已关机灰空心，开机中、正在关机紫实心，没开起来红实心 */
-@Composable
-fun StatusPill(kind: PillKind2, text: String) {
-  val p = LocalPal.current
-  val c = when (kind) {
-    PillKind2.Running, PillKind2.InUse -> p.green
-    PillKind2.Booting, PillKind2.ShuttingDown -> p.violetText
-    PillKind2.Failed -> p.red
-    PillKind2.Stopped -> p.grey
-  }
-  Row(Modifier.heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-    Box(Modifier.size(8.dp).drawBehind {
-      if (kind == PillKind2.Stopped) drawCircle(c, size.minDimension / 2 - 1.dp.toPx(), style = Stroke(2.dp.toPx())) else drawCircle(c)
-    })
-    Spacer(Modifier.width(6.dp))
-    Txt(text, Ty.Link, c)
-  }
-}
-
-/** 小徽章（「以后」「Beta」「推荐」「正在用」） */
-@Composable
-fun Badge(text: String, tone: Tone = Tone.Accent, height: Dp = 20.dp) {
-  val p = LocalPal.current
-  Box(
-    Modifier.heightIn(min = height).clip(RoundedCornerShape(10.dp)).background(tone.bg(p)).padding(horizontal = 8.dp),
-    contentAlignment = Alignment.Center,
-  ) {
-    Txt(text, Ty.Tag, tone.fg(p), maxLines = 1)
-  }
-}
-
-/** 数字徽章（日志标签上的出错条数）：红 = 要注意，中性 = 灰 */
-@Composable
-fun CountBadge(n: Int, tone: Tone = Tone.Danger) {
-  val p = LocalPal.current
-  Box(
-    Modifier.heightIn(min = 18.dp).widthIn(min = 18.dp).clip(RoundedCornerShape(9.dp)).background(tone.bg(p)).padding(horizontal = 5.dp),
-    contentAlignment = Alignment.Center,
-  ) {
-    Txt(if (n > 99) "99+" else n.toString(), Ty.Tab, tone.fg(p), maxLines = 1)
-  }
-}
 
 /** 字很大（系统里把字调大了）：并排放不下的改成上下放 */
 @Composable

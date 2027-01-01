@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,12 +23,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 玻璃零件（ui/Kit.kt）全摆出来：浅色、深色、字 1.5 倍、320 宽。图在 app/build/ui-shots/parts-*.png。顺便量：能点的都不小于 44 */
 @RunWith(RobolectricTestRunner::class)
@@ -113,7 +110,7 @@ class KitShotTest {
     a.setContent { AppTheme(k.uiMode and 0x30 == 0x20) { page() } }
     repeat(3) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
     }
     val w = k.screenWidthDp * 2
     val h = 2400

@@ -1,7 +1,5 @@
 package com.xycs.vmbench
 
-import android.location.Location
-import android.provider.Settings
 import android.view.View
 import android.view.Window
 import androidx.compose.foundation.background
@@ -80,7 +78,7 @@ private fun InUse(c: VmConfig, close: () -> Unit) {
     InUseBar(icon, usingText(what), if (since > 0) spanText(now - since) else null, { close(); AppState.go(Route.Privacy(c.id)) }, end = if (big) null else ({ SmallButton(word, off, desc = desc) }))
     if (big) SmallButton(word, off, Modifier.fillMaxWidth(), desc = desc)
   }
-  if (r.loc != LocRead.None) one(Ic.Location, Reading(loc = r.loc, locSince = r.locSince)) { engine.setLocation(c, DevHub.OFF, c.lat, c.lng) }
+  if (r.loc != LocRead.None) one(Ic.Pin, Reading(loc = r.loc, locSince = r.locSince)) { engine.setLocation(c, DevHub.OFF, c.lat, c.lng) }
   if (r.camera) one(Ic.Camera, Reading(camera = true, cameraSince = r.cameraSince)) { engine.setCamera(c, CamHub.OFF) }
   if (r.sensors) one(Ic.Sensors, Reading(sensors = true, sensorsSince = r.sensorsSince)) { engine.setSensors(c, false) }
 }

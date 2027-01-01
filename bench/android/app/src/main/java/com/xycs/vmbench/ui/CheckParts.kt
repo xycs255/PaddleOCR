@@ -29,7 +29,7 @@ import java.util.Date
 import java.util.Locale
 
 // 几个测试页（自检、内核能力、逐项测试、GPU 测试…）共用的块：开始的卡、一项一行的结果、等宽字的输出。
-// 报告里的字（结论、每一项的名字和原因）是引擎写的，给我们看的，一直是中文；外壳上的字都在 strings_setting.xml。
+// 报告里的字（结论、每一项的名字和原因）是引擎写的中文，显示时套 Say.of；复制、分享出去给我们看的正文一直是中文。外壳上的字都在 strings_setting.xml。
 
 /** 时刻：今天 14:02 / 昨天 14:02 / 5月3日 */
 internal fun whenText(ms: Long): String {
@@ -45,8 +45,8 @@ internal fun whenText(ms: Long): String {
   return SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(loc, "MMMd"), loc).format(Date(ms))
 }
 
-/** 引擎写的一段中文：界面是中文时照样显示，别的语言时不显示 */
-internal fun engineText(s: String?): String? = if (Words.zh()) s?.ifEmpty { null } else null
+/** 引擎写的一段话换成现在的语言；英文里换不全的不显示 */
+internal fun engineNote(s: String?): String? = s?.ifEmpty { null }?.let { Say.of(it).removeSuffix(".") }?.takeUnless(::halfDone)
 
 /** 引擎说的「现在为什么不能测」对到资源上；认不出来的给一句通用的。次序有讲究：先认具体的 */
 internal fun whyText(why: String): String {
@@ -169,7 +169,7 @@ internal fun ResultTitle(title: String, copy: (() -> String)?, share: Pair<Strin
 /** 什么时候、哪个版本测的；env = 引擎写的别的几样 */
 internal fun testedText(time: Long, app: String, env: String = ""): String {
   val s = Words.get(R.string.setting_t_when, whenText(time), app)
-  return if (env.isEmpty()) s else Words.get(R.string.base_dot, s, env)
+  return engineNote(env)?.let { Words.get(R.string.base_dot, s, it) } ?: s
 }
 
 /** 结果的卡：结论、什么时候测的、是不是旧版本测的 */
@@ -177,7 +177,7 @@ internal fun testedText(time: Long, app: String, env: String = ""): String {
 internal fun ResultCard(summary: String, meta: String, old: Boolean = false, more: (@Composable ColumnScope.() -> Unit)? = null) {
   val p = LocalPal.current
   GlassCard(gap = 4.dp) {
-    Txt(summary, Ty.Card)
+    Txt(engineNote(summary) ?: stringResource(R.string.setting_t_done), Ty.Card)
     Txt(meta, Ty.Small, p.grey)
     if (old) Txt(stringResource(R.string.setting_t_old), Ty.Small)
     more?.invoke(this)
@@ -193,10 +193,10 @@ internal fun ResultRow(mark: String, title: String, why: String = "", notes: Lis
   Column(Modifier.fillMaxWidth().tap(onClick, area = true).heightIn(min = 58.dp).padding(horizontal = LocalRowInset.current, vertical = 9.dp), verticalArrangement = Arrangement.Center) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       Column(Modifier.weight(1f)) {
-        Txt(title, Ty.Row)
+        Txt(Say.of(title), Ty.Row)
         if (bigText()) Mark(say, good)
-        if (why.isNotEmpty()) Txt(why, Ty.Sub, p.grey)
-        for (n in notes) Txt(stringResource(R.string.setting_t_note, n), Ty.Sub, p.ink)
+        engineNote(why)?.let { Txt(it, Ty.Sub, p.grey) }
+        for (n in notes) engineNote(n)?.let { Txt(stringResource(R.string.setting_t_note, it), Ty.Sub, p.ink) }
       }
       if (!bigText()) Mark(say, good)
       if (onClick != null) AppIcon(Ic.Chevron, null, p.grey, 16.dp)
@@ -218,10 +218,4 @@ internal fun RawBox(text: String, modifier: Modifier = Modifier) {
   Box(modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.RInner)).background(p.console).horizontalScroll(rememberScrollState()).padding(12.dp)) {
     CodeText(text, 12, p.onConsole)
   }
-}
-
-/** 页面最下面、列表下面的一句说明 */
-@Composable
-internal fun FootNote(text: String, modifier: Modifier = Modifier) {
-  Txt(text, Ty.Small, LocalPal.current.grey, modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp))
 }

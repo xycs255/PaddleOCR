@@ -80,13 +80,8 @@ fun lastFailStage(c: VmConfig): Int? {
 /** 状态字：开完机以后才停的叫「意外停止」，没开完的叫「开机失败」 */
 internal fun failWord(stage: Int?): String = Words.get(if (stage != null && stage >= VmEngine.DONE) R.string.phone_crashed else R.string.phone_failed)
 
-fun lastFailWord(c: VmConfig): String = failWord(lastFailStage(c))
-
 /** 引擎报的原因，去掉前面的「开机失败：」「意外停止：」 */
 fun failReason(status: String): String = status.removePrefix("开机失败：").removePrefix("意外停止：")
-
-/** 开机 10 步的短名（下标 = VmEngine 的 stage） */
-val STEP_SHORT = arrayOf("内核", "挂载分区", "安卓 init 启动", "servicemanager", "/data 已挂载", "APEX", "zygote 启动", "图形服务", "开机动画", "启动完成")
 
 /** 给人看的六步（首页、开机页、没开起来页的圆环和分段条都用它） */
 val BOOT_STEPS: Array<String> get() = STEPS.map { Words.get(it) }.toTypedArray()
@@ -103,12 +98,16 @@ fun bootStep6(stage: Int): Int = when {
   else -> 1
 }
 
-/** 快速模式（同址内核）还是 Beta */
-fun runModeIsBeta(): Boolean = (if (engine.running()) engine.bootMode() else engine.runMode()) == 1
+/** 「KernelSU」「SukiSU-Nova」「未安装 Root」 */
+internal fun rootText(root: String): String = when (root) {
+  VmConfig.ROOT_OFFICIAL -> "KernelSU"
+  VmConfig.ROOT_NOVA -> "SukiSU-Nova"
+  else -> Words.get(R.string.phone_no_root)
+}
 
-/** 「Android 14 原版 · KernelSU」 */
+/** 「Android 14 · KernelSU」 */
 fun systemLine(c: VmConfig): String {
-  val root = if (c.hasRoot()) VmStore.rootName(c.root).replace("官方 ", "") else Words.get(R.string.phone_no_root)
+  val root = rootText(c.root)
   return Words.get(R.string.base_dot, shortSystem(store.systemName(c)), root)
 }
 

@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.ui.node.RootForTest
@@ -23,12 +22,10 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import java.util.function.BooleanSupplier
 
 /** 这台的设置 → 性能 →「优化应用」：每种状态画什么，点了当场变（中间不调 AppState.refresh()），搜得到。引擎那边的线程不起，状态直接摆。图是 app/build/ui-shots/opt-* */
@@ -80,7 +77,7 @@ class AppCompileUiTest {
 
   private fun idle() = repeat(3) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+    pass(150)
   }
 
   private val root get() = a.window.decorView

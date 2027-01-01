@@ -3,7 +3,6 @@ package com.xycs.vmbench
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -14,7 +13,6 @@ import androidx.compose.ui.text.AnnotatedString
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -33,7 +31,6 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -108,7 +105,7 @@ class JourneyWalkTest {
 
   private fun idle(k: Int = 3) = repeat(k) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+    pass(150)
   }
 
   private val wide get() = (a.resources.configuration.screenWidthDp * a.resources.displayMetrics.density).toInt()
@@ -402,7 +399,7 @@ class JourneyWalkTest {
     has("项结果", "锁定刷新率")  // 搜的词还在
     tap("清空")
     type("刷机包")
-    tap("导入系统")
+    tap("导入文件")
     assertEquals(Route.Import, AppState.top)
     AppState.back()
     settle()
@@ -551,7 +548,7 @@ class JourneyWalkTest {
       tap("开始测试")
       until("自检做完") { VmEngine.selfCheckReport(c) != null && !engine.checkBusy }
       seen("结果画出来") { "Wi-Fi 连接" in text() }
-      has("连着，地址 192.168.127.2，不按流量计费")
+      has("已连接，地址 192.168.127.2，不按流量计费")
       shot("check", 2000)
     }
 

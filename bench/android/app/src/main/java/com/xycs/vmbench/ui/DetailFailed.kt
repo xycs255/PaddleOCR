@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import android.provider.Settings
 import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement

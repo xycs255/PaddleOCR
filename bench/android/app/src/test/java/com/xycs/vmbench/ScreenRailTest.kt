@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
@@ -22,7 +21,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowToast
@@ -106,7 +104,7 @@ class ScreenRailTest {
     while (left > 0) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       val d = minOf(16, left)
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(d.toLong()))
+      pass(d.toLong())
       left -= d
     }
   }

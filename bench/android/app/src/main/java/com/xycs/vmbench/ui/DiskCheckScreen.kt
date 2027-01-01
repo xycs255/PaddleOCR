@@ -45,7 +45,7 @@ private fun DiskResult(c: VmConfig) {
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
     ResultTitle(stringResource(R.string.setting_t_result), { rep.full() + "\n" + e.deviceLine() })
     val lines = rep.lines()
-    ResultCard(lines.first(), testedText(rep.time, rep.app, rep.env), rep.old) { for (l in lines.drop(1)) Txt(l, Ty.Value, LocalPal.current.grey) }
+    ResultCard(lines.first(), testedText(rep.time, rep.app, rep.env), rep.old) { for (l in lines.drop(1).mapNotNull(::engineNote)) Txt(l, Ty.Value, LocalPal.current.grey) }
     if (rep.raw().isNotEmpty()) RawBox(rep.raw().joinToString("\n"))
     for ((phase, l) in rep.items().groupBy { it.phase }) {
       val n = l.first().rounds()

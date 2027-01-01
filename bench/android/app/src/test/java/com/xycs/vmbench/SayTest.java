@@ -43,7 +43,6 @@ public class SayTest {
     eq("正在重启", "重启中……");
     eq("需要先关机", "先关机");
     eq("开机失败：本机内存不足", "开机失败：手机内存不够。");
-    eq("“小明的手机”意外停止", "「小明的手机」意外停止了");
     eq("导入失败：无权读写此文件", "导入失败：系统不让读写这个文件");
     eq("正在下载“Android 14”，同时只能下载一个", "正在下载「Android 14」，一次只下一个");
   }
@@ -67,6 +66,7 @@ public class SayTest {
   public void joined() {
     eq("12 passed, 1 failed, 2 with warnings", "通过 12 项，没过 1 项，留意 2 项");
     eq("Connection lost. Retrying in 15s (attempt 3).", "网络断了，15 秒后自动重试（第 3 次）");
+    eq("Android 16, 17 lacks required kernel features and probably won’t start", "安卓 16、17 缺开机必需的内核能力，多半开不了机");
     eq("Shut down 小明的手机 first", "「小明的手机」还开着，先关掉它");
     eq("From the VM: Vibrated\n\nThis phone: Muted", "第一下，从虚拟手机里发的：已经叫手机振。\n\n手机这边：手机静音着");
     eq("Fast mode failed to start (startup timed out)", "快速模式没开成（开了很久没到桌面）");
@@ -104,7 +104,7 @@ public class SayTest {
     Set<String> joined = new HashSet<>(Arrays.asList("系统的服务", "系统的一个服务没启动成功", "系统的一个服务反复退出", "开了很久没开到桌面", "虚拟机里的程序要求重启或关机",
         "或者请复制诊断摘要发给开发者", "在手机的 Download/灵卓 里", "原版系统带着第", "只看了不到", "虚拟机的时间快", "虚拟机的时间慢", "抽样有很多种颜色",
         "它要的库都在系统这一边", "个核心程序要的库都在系统这一边", "重开 App就好", "虚拟机关机再开就好", "手机上的 App 自己能解析", "手机上的 App 自己也解析不了",
-        "网络程序没在运行", "网络程序还没说过解析的结果", "但安卓还没确认能上网"));
+        "% 到", "倍或多", "手机上没画错", "虚拟机里画坏了", "手机没让清掉缓存", "网络程序没在运行", "网络程序还没说过解析的结果", "但安卓还没确认能上网"));
     List<String> lost = new ArrayList<>();
     for (SayTable.Row r : SayTable.ROWS) {
       for (String p : r.zh.split("\\{\\w?\\}|[，。；：、（）「」]| ?\\d+ ?")) {

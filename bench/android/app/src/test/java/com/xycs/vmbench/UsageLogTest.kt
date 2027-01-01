@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import android.os.Looper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,7 +8,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 
@@ -57,7 +55,7 @@ class UsageLogTest {
     UsageLog.begin(b.id, C, t)
     assertEquals(listOf(Use(L, t - 5000, t)), UsageLog.list(a.id))
     assertEquals(listOf(Use(C, t, 0)), UsageLog.list(b.id))
-    shadowOf(Looper.getMainLooper()).idle()
+    pass(0)
     assertTrue(UsageLog.rev > 0)
     val dir = File(RuntimeEnvironment.getApplication().noBackupFilesDir, "usage")
     assertEquals(setOf(a.id, b.id), dir.list()!!.toSet())

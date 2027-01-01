@@ -28,6 +28,8 @@ final class FakeImage implements AndroidImage.Net {
   boolean portal;
   /** 发到这么多以后卡住，直到连接被断开（网络没断但不来数据） */
   int hangAfter = -1;
+  /** 说自己有多长；负数 = 照实说 */
+  long says = -1;
 
   /** 同一个假服务器，发别的文件（下载 GSI 的测试） */
   FakeImage(byte[] body) {
@@ -112,7 +114,7 @@ final class FakeImage implements AndroidImage.Net {
     boolean[] closed = {false};
     return new AndroidImage.Conn() {
       @Override public int code() { return code; }
-      @Override public long length() { return body.length; }
+      @Override public long length() { return says < 0 ? body.length : says; }
       @Override public void close() {
         synchronized (closed) {
           closed[0] = true;

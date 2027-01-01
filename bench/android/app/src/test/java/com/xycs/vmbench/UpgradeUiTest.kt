@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -15,11 +14,9 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
-import java.time.Duration
 
 /** 从旧版更新上来：旧的 config.json、快照、下到一半的系统、没建完的那台、改过的开关，新界面里都还在 */
 @RunWith(RobolectricTestRunner::class)
@@ -43,7 +40,7 @@ class UpgradeUiTest {
   private fun settle() = repeat(3) {
     for (h in listOf(8990, 9000)) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+      pass(200)
       root.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
       root.layout(0, 0, 720, h)
     }

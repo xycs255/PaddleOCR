@@ -152,7 +152,7 @@ private fun Phones(d: StoreData?) {
   GlassGroup {
     if (d == null) return@GlassGroup GlassRow(stringResource(R.string.setting_log_loading))
     if (d.vms.isEmpty()) return@GlassGroup GlassRow(stringResource(R.string.setting_st_no_vm))
-    for (r in d.vms) GlassRow(r.name, sub = r.system ?: "Android 14", value = s(r.bytes), lead = { WallAvatar(r.id, release(r.api, r.system == null), 40.dp) }, onClick = { AppState.go(Route.Detail(r.id)) })
+    for (r in d.vms) GlassRow(r.name, sub = r.system?.let(::sysName) ?: "Android 14", value = s(r.bytes), lead = { WallAvatar(r.id, release(r.api, r.system == null), 40.dp) }, onClick = { AppState.go(Route.Detail(r.id)) })
     val snaps = d.vms.filter { it.snaps > 0 }
     val each = snaps.take(3).map { stringResource(R.string.setting_st_snap_of, it.name, it.snaps) }
     if (snaps.isNotEmpty()) GlassRow(
@@ -171,7 +171,7 @@ private fun Systems(d: StoreData?) {
       onClick = { AppState.go(Route.Library) },
     )
     if (d != null && (d.gsiNames.isNotEmpty() || d.gsiBytes > 0)) GlassRow(
-      stringResource(R.string.setting_st_other), sub = d.gsiNames.take(2).joinToString(if (Words.zh()) "、" else ", ").plus(if (d.gsiNames.size > 2) "…" else "").ifEmpty { null }, value = s(d.gsiBytes),
+      stringResource(R.string.setting_st_other), sub = d.gsiNames.take(2).joinToString(if (Words.zh()) "、" else ", ", transform = ::sysName).plus(if (d.gsiNames.size > 2) "…" else "").ifEmpty { null }, value = s(d.gsiBytes),
       lead = { TileBox(Tile(Ic.Layers, TileColor.Indigo), 40.dp) }, onClick = { AppState.go(Route.Library) },
     )
     GlassRow(

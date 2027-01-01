@@ -78,7 +78,7 @@ internal fun ToolCell(icon: ImageVector, text: String, onClick: () -> Unit, modi
   val p = LocalPal.current
   Column(
     modifier.heightIn(min = 74.dp).tap(onClick, enabled, ring = 18.dp).padding(horizontal = 2.dp, vertical = 4.dp),
-    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
   ) {
     Box(Modifier.size(42.dp).clip(CircleShape).background(if (on) p.accent else p.track), contentAlignment = Alignment.Center) {
       AppIcon(icon, null, if (on) p.onAccent else if (enabled) p.ink else p.grey, 22.dp)

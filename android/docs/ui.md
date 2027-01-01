@@ -32,7 +32,7 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 - 里面是一个 `LazyColumn`：每块一个 `item("key")`，左右 16、上下隔 12 都已经留好，不要再加。没东西写就不要放 `item`，空的也占 12。
 - 顶栏在滚动时把后面的内容淡掉，页面不用管。
 - 横屏、平板上内容最宽 600，居中，`SubPage` 管。
-- 旧页面走 `AppPage` 和 `OldKit.kt`，左右的边是零件自己带的（`LocalEdge`）。一页里**不要新旧混用**。
+- `AppPage` 是上面两个的骨架，页面不直接用。旧零件（`OldKit.kt`）在 v181 已经全删了。
 
 从搜索、首页跳到某一行：那一行（或那张卡外面的 `Column`）带 `Modifier.flash("项 key/行名")`，用 `AppState.jump(路由, "项 key/行名")`。
 
@@ -63,7 +63,7 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 | 确认框 | `AppState.dialog = DialogSpec(…)`、`AppState.alert(…)` |
 | 底部面板 | `AppState.sheet = SheetSpec(title) { close -> … }`；里面直接放 `GlassRow`，左右的边面板管 |
 
-颜色、字号、圆角都从 `LocalPal.current`、`Ty`、`Dim` 拿，页面里不写数值；动效时长在 `Motion`。标着「待删」的名字新页面不要用。
+颜色、字号、圆角都从 `LocalPal.current`、`Ty`、`Dim` 拿，页面里不写数值；动效时长在 `Motion`。
 
 图标块颜色（`TileColor`）：同一样东西在哪一页都一个颜色。蓝：虚拟机、位置、系统、下载；青：隐私权限、传感器；紫：相机、外观、快照；绿：文件、存储；粉：通知、故障排查；靛：编辑、Root；灰：设置、关于、开发者选项。
 
@@ -89,10 +89,11 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 | `strings_setting.xml` | `setting_` | 设置、存储、帮助、关于、搜索 |
 | `strings_engine.xml` | `engine_` | 通知、引擎给人看的话、开发者选项和测试页 |
 
-- 两个语言的键、顺序、占位符要一样，占位符带编号（`%1$s`、`%2$d`）。`TextTest` 盯着；它也不许英文里有中文、不许中文以句号结尾。
+- 两个语言的键、顺序、占位符要一样，占位符带编号（`%1$s`、`%2$d`）。`TextTest` 盯着；它也不许英文里有中文、不许中文以句号结尾、不许 `ui/` 里有写死的中文。认引擎的话用的字（`in`、`==`、`startsWith`、`when` 左边这些）它自己认得，日志、文件名这种不显示的要写进它的白名单，写明为什么。
 - 页面里用 `stringResource`。页面外面（点了按钮以后、服务、通知、引擎、Java）用 `Words.get(R.string.x, …)`，有单复数用 `Words.count`。**不要把取出来的字存进 `object`、`companion`、静态字段、`remember`（不带语言的 key）和文件**：换了语言会停在旧的。存 `R.string` 的编号。
 - 引擎里拿来判断的字、日志、诊断摘要、存盘的记录、发给我们看的报告都是中文，不动。引擎给的那句中文要显示时套一层 `Say.of(那句)`：按 `SayTable` 对到资源，几句连在一起的会拆开，认不得的那句照原样显示。只在显示的那一下套，不要拿翻完的去比较、存盘、写日志。
   - 引擎里加了或改了给人看的话，在 `SayTable` 里加一行（左边是引擎的原文，变的地方用空位，写法见文件开头），两份 `strings_engine.xml` 各加一条。`SayTest` 查左边的字在引擎里还有没有、空位和占位符对不对得上。
+  - 界面里引擎的话常见的几种有现成的：不能开机、不能改的原因用 `said`，导入和备份的用 `sayWhy`，测试页的 `RunCard` 自己套 `whyText`，结果卡和结果行自己套 `Say.of`。英文里可能换不全的用 `engineText`（换成一句笼统的）或 `engineNote`（不显示）。系统的名字用 `sysName`。
   - 用户自己起的名字（虚拟机、快照、备份）和虚拟机里的原文不要套。
   - 主进程以外的进程先 `Words.init(ctx)` 再用。
 - 给虚拟机定语言用 `Words.phone(ctx)`，跟手机走，不跟 App 里选的走。
@@ -114,9 +115,10 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 - 截图测试（照 `PrivacyTest.look*`）：浅色、深色、320 宽加 1.5 倍字、横屏、英文，自己看图，和样稿对着看。
 - 能点的不小于 44（`KitShotTest` 有现成的量法），图标按钮有读屏说明。字没截断、没叠在一起、英文界面里没有中文，`SettingPagesTest.check` 有现成的量法。
 - `robolectric.properties` 里默认是 `zh-rCN`。类或方法上写 `@Config(qualifiers = …)` 时前面要带 `+`（`"+w320dp-h640dp"`），不带就把中文冲掉了。英文写 `"+en"`。
+- 测试里等时间用 `pass(毫秒)`（`ComposeFix.kt`），不要直接 `idleFor`：Robolectric 不画，里面的列表不补排一次就一直是空的。
 - 截图是软件画的：没有模糊，底栏是实底，中文字体没有粗体。这几样只能在手机上看。
 
-## 7. 分工
+## 7. 哪个文件归哪一块
 
 | 谁 | 文件（`ui/`） | 样稿 |
 | --- | --- | --- |
@@ -128,4 +130,4 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 
 - 两块都要用的新零件写进 `Kit.kt`，不要在自己的页面里复制一份。改现成零件的样子要先和打底的人说，它在每一页都变。
 - `Routes.kt`、`Ui.kt`、`SettingsSearch.kt`、`strings_base.xml` 谁都会碰：只加自己那几行，不要重排。
-- 一个旧零件没有人用了就从 `OldKit.kt` 删掉，全空了删文件；`Shell.kt`、`Theme.kt` 里标「待删」的也一样。
+- 零件、图标、文字没有人用了就当场删。没人用的文字 `TextTest.everyTextIsUsed` 会报。

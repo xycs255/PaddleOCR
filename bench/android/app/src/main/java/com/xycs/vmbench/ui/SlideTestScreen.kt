@@ -44,7 +44,7 @@ private fun SlideRunCard() {
         AppState.go(Route.Screen(it.id))
       }
     }
-    t.why?.let { w -> NoteText(stringResource(R.string.setting_slide_fail) + (engineText(w)?.let { " · $it" } ?: "")) }
+    t.why?.let { w -> NoteText(stringResource(R.string.setting_slide_fail) + (engineNote(w)?.let { " · $it" } ?: "")) }
   }
 }
 
@@ -61,7 +61,7 @@ private fun itemName(x: SlideCompare.Item) = Words.get(
 private fun itemSides(x: SlideCompare.Item) = when (x) {
   SlideCompare.PICK -> Words.get(R.string.setting_slide_old) + " / " + Words.get(R.string.setting_slide_new)
   SlideCompare.MARGIN -> Words.get(R.string.setting_slide_3ms) + " / " + Words.get(R.string.setting_slide_auto)
-  else -> x.name[0] + " / " + x.name[1]
+  else -> Say.of(x.name[0]) + " / " + Say.of(x.name[1])
 }
 
 /** 设置对比：一行一样，点了去画面里开始 */
@@ -90,9 +90,9 @@ private fun SlideCompareCard() {
     }
     NoteText(if (no != null) whyText(no) else stringResource(R.string.setting_slide_vs_sub))
     d?.let { r ->
-      ResultTitle(r.title, { r.copy(e.deviceLine()) })
-      ResultCard(r.verdict, whenText(r.time) + " · " + r.set) { for (n in r.notes) Txt(n, Ty.Small, LocalPal.current.grey) }
-      GlassGroup { for (x in r.rows) GlassRow(x[0], sub = x[1], arrow = false) }
+      ResultTitle(Say.of(r.title), { r.copy(e.deviceLine()) })
+      ResultCard(r.verdict, whenText(r.time) + (engineNote(r.set)?.let { " · $it" } ?: "")) { for (n in r.notes) Txt(Say.of(n), Ty.Small, LocalPal.current.grey) }
+      GlassGroup { for (x in r.rows) GlassRow(Say.of(x[0]), sub = Say.of(x[1]), arrow = false) }
     }
   }
 }
@@ -114,7 +114,7 @@ private fun SlideResult() {
   val old = d?.old
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
     ResultTitle(stringResource(R.string.setting_t_result), { d?.text.orEmpty() })
-    ResultCard(r.verdict(), testedText(r.time, r.app, r.set)) { if (old != null) Txt(SlideTest.compare(r, old), Ty.Small) }
+    ResultCard(r.verdict(), testedText(r.time, r.app, r.set)) { if (old != null) Txt(Say.of(SlideTest.compare(r, old)), Ty.Small) }
     SlideTable(r)
     if (old != null) {
       GroupLabel(stringResource(R.string.setting_slide_prev))
@@ -127,7 +127,7 @@ private fun SlideResult() {
 @Composable
 private fun SlideTable(r: SlideTest.Result) {
   val rows = remember(r) { r.table() }
-  GlassGroup { for (x in rows) GlassRow(x[0], sub = x[1], arrow = false) }
+  GlassGroup { for (x in rows) GlassRow(Say.of(x[0]), sub = Say.of(x[1]), arrow = false) }
 }
 
 /** 从滑动测试进来的，画面底下一条「开始」；倒数完就收起来，不挡着、也不给画面添重画。盖在活的画面上，所以是实底，不做模糊 */

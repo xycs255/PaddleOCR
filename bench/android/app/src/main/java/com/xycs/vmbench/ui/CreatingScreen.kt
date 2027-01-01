@@ -61,8 +61,8 @@ private fun loadCreate(): CreateFacts {
   return CreateFacts(
     Setup.ready(), store.image.ready(), when {
       Setup.downloadOnly -> VmStore.sizeText(AndroidImage.ZIP_SIZE)
-      src != null -> shortSystem(systemLine(src).substringBefore(" · ")) + " · " + newVmHwLine(src.cpus, src.memMb, src.system)
-      else -> listOfNotNull(if (d.system == VmConfig.STOCK) "Android 14" else store.gsis().firstOrNull { VmConfig.gsi(it.id()) == d.system }?.title(), newVmHwLine(d.cpus, d.memMb, d.system)).joinToString(" · ")
+      src != null -> shortSystem(store.systemName(src)) + " · " + newVmHwLine(src.cpus, src.memMb, src.system)
+      else -> listOfNotNull(if (d.system == VmConfig.STOCK) "Android 14" else store.gsis().firstOrNull { VmConfig.gsi(it.id()) == d.system }?.let { sysName(it.title()) }, newVmHwLine(d.cpus, d.memMb, d.system)).joinToString(" · ")
     },
   )
 }

@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.SemanticsActions
@@ -23,12 +22,10 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 开关总表（DevTable.kt）、开发者选项、设置里的搜索、三项底栏。图在 app/build/ui-shots/dev-*.png，宽 360 */
 @RunWith(RobolectricTestRunner::class)
@@ -65,7 +62,7 @@ class DevTableTest {
 
   private fun idle(n: Int = 3) = repeat(n) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+    pass(150)
   }
 
   /** 同样大小再排一次，Robolectric 会跳过，里面刚换的内容就没有位置：先排成高一点的 */
@@ -231,8 +228,8 @@ class DevTableTest {
     lay(9000)
     val t = texts()
     for (x in listOf("送显缓冲", "前台应用优先", "固定虚拟机核心", "合成余量")) assertTrue("$x：$t", x in t)
-    assertTrue("$t", "应用优先用核" in t && t.any { it.startsWith("「4096」更顺：") } && t.any { it == "需先启动虚拟机" })
-    assertTrue("$t", t.any { "默认的设置没有改" in it })
+    assertTrue("$t", t.any { it.startsWith("“4096”更流畅：") } && t.any { it == "需先启动虚拟机" })
+    assertTrue("$t", t.any { "默认设置未更改" in it })
     shot("slide-compare")
   }
 
@@ -329,7 +326,7 @@ class DevTableTest {
     first("优化应用", "应用优化")
     has("编译", "应用优化")
     has("启动慢", "应用优化")
-    first("刷机包", "导入系统")
+    first("刷机包", "导入文件")
     first("开发者选项", "开发者选项")
     has("开发与测试", "开发者选项")
     has("内存", "内存", "自动释放内存")

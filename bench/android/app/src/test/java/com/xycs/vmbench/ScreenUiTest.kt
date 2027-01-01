@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.provider.MediaStore
 import android.view.View
 import org.junit.After
@@ -17,7 +16,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -25,7 +23,6 @@ import org.robolectric.shadows.ShadowToast
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.time.Duration
 
 /** 画面页的工具：截图不闪退、存图失败不留空条目、小窗时只剩画面、工具面板和小窗说明页的样子（图在 app/build/ui-shots） */
 @RunWith(RobolectricTestRunner::class)
@@ -82,7 +79,7 @@ class ScreenUiTest {
   private fun idle(ms: Long = 1200) {
     for (i in 0 until 6) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms / 6))
+      pass(ms / 6)
     }
   }
 
@@ -210,7 +207,7 @@ class ScreenUiTest {
       ShadowToast.reset()
       a.screenshot(v)
       idle()
-      assertTrue(ShadowToast.getTextOfLatestToast(), ShadowToast.getTextOfLatestToast().contains("没有画面"))
+      assertTrue(ShadowToast.getTextOfLatestToast(), ShadowToast.getTextOfLatestToast().contains("未显示虚拟机画面"))
     }
   }
 
@@ -222,7 +219,7 @@ class ScreenUiTest {
     assertFalse(old.isAttachedToWindow)
     assertNull(liveView())  // 弱引用还指着它，但不能拿去截
     a.screenshot(old)
-    assertTrue(ShadowToast.getTextOfLatestToast().contains("没有画面"))
+    assertTrue(ShadowToast.getTextOfLatestToast().contains("未显示虚拟机画面"))
   }
 
   @Test fun detailThumbnailIsTheLivePicture() {

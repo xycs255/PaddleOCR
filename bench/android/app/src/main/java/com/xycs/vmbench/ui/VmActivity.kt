@@ -20,10 +20,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
 
 /**
@@ -56,7 +56,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     } catch (e: Exception) {
       0L
     }
-    if (size > 0) AppState.alert("那个文件里已经有东西", "没有动它。请换一个名字或位置再存。") else cb(uri)
+    if (size > 0) AppState.alert(Words.get(R.string.phone_doc_full), Words.get(R.string.phone_doc_full_sub)) else cb(uri)
   }
   private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
   private var locationCb: ((Int) -> Unit)? = null
@@ -136,7 +136,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       else -> store.autoBootVm()?.let { c ->
         if (engine.takeGpuHold(c)) {  // 手机可能刚因为它重启过：别一打开 App 又来一次
           AppState.reset(Route.Detail(c.id))
-          toast("上次开着 GPU 直通时 App 没了，这次没有自动开机")
+          toast(Words.get(R.string.phone_gpu_hold))
         } else if (engine.cannotStart(c) == null && !engine.needsRelaunch(c)) {
           AppState.reset(Route.Detail(c.id))
           AppState.autoEnterOnce = null
@@ -174,8 +174,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       }
     }
     AppTheme(dark) {
-      // 外面这层 miuix 的 Scaffold 只给还没换掉的旧页面（下拉、弹出层要有它）；新页面和弹窗都不用，旧页面全换掉后可以去掉
-      top.yukonga.miuix.kmp.basic.Scaffold(containerColor = Color.Transparent) {
+      Box(Modifier.fillMaxSize()) {
         // 面板开着时，下面的页面读屏读不到
         Box(if (AppState.sheet == null) Modifier else Modifier.clearAndSetSemantics { }) { Pages() }
         SheetHost()
@@ -253,7 +252,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun onToast(msg: String) = toast(Say.of(msg))
 
   override fun onResult(title: String, text: String) {
-    AppState.dialog = DialogSpec(title, text, "复制", cancel = "关闭", onConfirm = { copy(text) })
+    AppState.dialog = DialogSpec(Say.of(title), text, Words.get(R.string.phone_fail_copy), cancel = Words.get(R.string.base_close), onConfirm = { copy(text) })
   }
 
   override fun onBooted(c: VmConfig) {
@@ -305,7 +304,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       picker.launch(mimes)
     } catch (e: Exception) {
-      toast("打不开文件选择器：${e.message}")
+      toast(Words.get(R.string.phone_picker_bad))
     }
   }
 
@@ -314,7 +313,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       pickerMany.launch(mimes)
     } catch (e: Exception) {
-      toast("打不开文件选择器：${e.message}")
+      toast(Words.get(R.string.phone_picker_bad))
     }
   }
 
@@ -323,14 +322,14 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       creator.launch(name)
     } catch (e: Exception) {
-      toast("打不开文件选择器：${e.message}")
+      toast(Words.get(R.string.phone_picker_bad))
     }
   }
 
   override fun share(text: String, title: String) {
     // 跨进程传的东西有 1 MB 上限，整段日志塞进去会直接闪退：太长就存成文件再分享
     if (text.length > MAX_TEXT && Build.VERSION.SDK_INT >= 29) {
-      toast("内容太长，正在存成文件再分享…")
+      toast(Words.get(R.string.phone_share_file))
       Thread({
         val name = "vmlab-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date()) + ".txt"
         val uri = saveText(name, text) ?: return@Thread  // 存不了的原因已经提示了
@@ -338,21 +337,21 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       }, "share-text").start()
       return
     }
-    if (text.length > MAX_TEXT) toast("内容太长，只分享最后一段")
+    if (text.length > MAX_TEXT) toast(Words.get(R.string.phone_share_tail))
     try {
       val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, textTail(text))
       startActivity(Intent.createChooser(i, title))
     } catch (e: Exception) {
-      toast("分享不了：${e.message}")
+      toast(Words.get(R.string.phone_share_bad))
     }
   }
 
   override fun copy(text: String) {
     try {
       (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("vm", textTail(text)))
-      toast(if (text.length > MAX_TEXT) "太长，只复制了最后一段；要完整的请用「分享」" else "已复制")
+      toast(Words.get(if (text.length > MAX_TEXT) R.string.phone_copied_tail else R.string.phone_copied))
     } catch (e: Exception) {
-      toast("复制不了：${e.message}")
+      toast(Words.get(R.string.phone_copy_bad))
     }
   }
 
@@ -361,7 +360,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   /** 存到 Download（MediaStore，不用存储权限）。可以在后台线程调：提示都切回界面线程 */
   override fun saveFile(name: String, mime: String, subDir: String?, write: (java.io.OutputStream) -> Unit): Uri? {
     if (Build.VERSION.SDK_INT < 29) {
-      runOnUiThread { toast("安卓 10 以下存不了文件，请用「复制摘要」") }
+      runOnUiThread { toast(Words.get(R.string.phone_save_old)) }
       return null
     }
     var uri: Uri? = null
@@ -372,8 +371,8 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         if (subDir != null) put(MediaStore.Downloads.RELATIVE_PATH, "Download/$subDir")
         put(MediaStore.Downloads.IS_PENDING, 1)
       }
-      uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw Exception("Download 不让写")
-      (contentResolver.openOutputStream(uri) ?: throw Exception("Download 不让写")).use { o ->
+      uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw Exception(Words.get(R.string.system_ib_save))
+      (contentResolver.openOutputStream(uri) ?: throw Exception(Words.get(R.string.system_ib_save))).use { o ->
         java.io.BufferedOutputStream(o, 1 shl 16).use { write(it) }
       }
       contentResolver.update(uri, android.content.ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
@@ -384,7 +383,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       } catch (ignored: Exception) {
       }
       if (e is GuestShell.Cancelled) throw e  // 取消不是出错，让调用方去说
-      runOnUiThread { toast("存文件失败：${e.message}") }
+      runOnUiThread { toast(Words.get(R.string.phone_save_bad, engineText(e.message ?: e.javaClass.simpleName))) }
       null
     }
   }
@@ -396,7 +395,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       i.clipData = ClipData.newRawUri(title, uri)
       startActivity(Intent.createChooser(i, title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     } catch (e: Exception) {
-      toast("分享不了：${e.message}")
+      toast(Words.get(R.string.phone_share_bad))
     }
   }
 
@@ -413,7 +412,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun relaunch(bootId: String?) {
     if (relaunching || relaunchBlocked()) return
     relaunching = true
-    toast("正在重开 App…")
+    toast(Words.get(R.string.phone_reopening))
     if (engine.running() || engine.busy) engine.forceStop()
     val h = Handler(Looper.getMainLooper())
     val t0 = android.os.SystemClock.elapsedRealtime()
@@ -426,7 +425,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         startActivity(RelaunchActivity.intent(this, android.os.Process.myPid(), bootId))
       } else {
         pendingRelaunch = bootId
-        if (bootId == null) toast("回到灵卓后再点一次重开")
+        if (bootId == null) toast(Words.get(R.string.phone_reopen_later))
       }
     }
     h.post(object : Runnable {
@@ -442,7 +441,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     } catch (e: Exception) {
-      toast("打不开：$url")
+      toast(Words.get(R.string.phone_url_bad, url))
     }
   }
 
@@ -472,7 +471,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null)))
     } catch (e: Exception) {
-      toast("打不开：到手机的「设置 → 应用」里找这个 App")
+      toast(Words.get(R.string.phone_set_bad))
     }
   }
 
@@ -480,7 +479,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
     } catch (e: Exception) {
-      toast("打不开：到手机的设置里打开「定位」")
+      toast(Words.get(R.string.phone_set_bad))
     }
   }
 
@@ -488,15 +487,15 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     try {
       startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
     } catch (e: Exception) {
-      toast("打不开开发者选项：先在「关于手机」里连点版本号打开它")
+      toast(Words.get(R.string.phone_dev_bad))
     }
   }
 
   override fun screenshot(view: android.view.View?) = Shots.take(this, view, ::toast)
 
   override fun pipBlocked(): String? = when {
-    Build.VERSION.SDK_INT < 26 -> "安卓 8 以下没有画中画"
-    !packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) -> "这台手机的系统没有画中画"
+    Build.VERSION.SDK_INT < 26 -> Words.get(R.string.phone_pip_old)
+    !packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) -> Words.get(R.string.phone_pip_none)
     else -> null
   }
 

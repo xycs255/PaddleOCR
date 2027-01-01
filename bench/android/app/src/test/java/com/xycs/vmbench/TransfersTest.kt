@@ -5,7 +5,6 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import org.junit.After
@@ -20,7 +19,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -160,7 +158,7 @@ class TransfersTest {
     while (e.job != null && n++ < 3000) Thread.sleep(10)
     assertNull(e.job)
     Thread.sleep(50)
-    shadowOf(Looper.getMainLooper()).idle()
+    pass(0)
     assertNull(Transfers.now)
     assertFalse(e.importing)
     assertEquals("共享目录要收拾干净", 0, File(e.shareDir(), ".run").list()?.size ?: 0)

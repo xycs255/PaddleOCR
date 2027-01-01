@@ -1,6 +1,5 @@
 package com.xycs.vmbench
 
-import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.ui.node.RootForTest
@@ -20,11 +19,9 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
-import java.time.Duration
 
 /** 设置页里的 Wi-Fi 一节：写的字对不对，改了当场变、也真存下了。中间不调 AppState.refresh() */
 @RunWith(RobolectricTestRunner::class)
@@ -57,7 +54,7 @@ class WifiUiTest {
 
   private fun idle() = repeat(3) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+    pass(150)
   }
 
   /** 在后台读的那几样要等一会儿 */

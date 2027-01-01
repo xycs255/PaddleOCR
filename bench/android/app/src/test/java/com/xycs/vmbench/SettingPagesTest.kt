@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -23,17 +22,15 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /**
  * 设置这一块的每一页：设置、更多设置、存储、开发者选项和子页、各种测试页、日志、故障排查、使用说明、关于、远程测试。
  * 中英文、深浅色、320 宽字 1.5 倍、横屏各画一遍，图在 app/build/ui-shots/set-*.png（长页面整页画出来）。
- * 每一页都量：字没被截断、没叠在一起，能点的不小于 44，没伸到屏幕外面；英文界面里没有中文（测试结果、引擎说的话、日志正文除外）。
+ * 每一页都量：字没被截断、没叠在一起，能点的不小于 44，没伸到屏幕外面；英文界面里没有中文（日志、对比表的正文除外）。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -97,7 +94,7 @@ class SettingPagesTest {
   private fun idle(n: Int = 4) = repeat(n) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
     Thread.sleep(10)
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    pass(200)
   }
 
   private fun nodes(): List<SemanticsNode> {
@@ -141,7 +138,7 @@ class SettingPagesTest {
 
   private val han = Regex("[\\u4e00-\\u9fff]")
 
-  /** report = 正文里本来就有中文（测试结果、日志） */
+  /** report = 正文里本来就有中文（日志） */
   private fun check(name: String, h: Int, report: Boolean) {
     class T(val s: String, val b: androidx.compose.ui.geometry.Rect)
     val seen = ArrayList<T>()
@@ -158,7 +155,7 @@ class SettingPagesTest {
       val r = ArrayList<TextLayoutResult>()
       n.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(r)
       r.firstOrNull()?.let { x -> if (x.didOverflowHeight || (0 until x.lineCount).any(x::isLineEllipsized)) bad += "$tag-$name：「$t」没显示全" }
-      if (!Words.zh() && !report && han.containsMatchIn(t) && "灵卓" !in t && t !in setOf("简体中文", "跟随系统")) bad += "$tag-$name：英文界面里有「$t」"
+      if (!Words.zh() && !report && han.containsMatchIn(t) && "灵卓" !in t && t !in setOf("简体中文", "跟随系统") && !t.startsWith("两种模式对比") && !t.startsWith("项目  ")) bad += "$tag-$name：英文界面里有「$t」"
       seen += T(t, b)
     }
     // 顶栏压着滚动内容是正常的，只在整页画出来时比
@@ -275,13 +272,13 @@ class SettingPagesTest {
     has(R.string.setting_lab_result, R.string.setting_lab_overall, R.string.setting_lab_syscall, R.string.setting_dev_cmp)
     tap(R.string.setting_mode_safe)
     tap(R.string.setting_lab_history)
-    shot("m0-history", report = true)
+    shot("m0-history")
     SelfCheck.Report(now, ver, listOf(
       SelfCheck.Item("shell", "命令通道", SelfCheck.OK, "root 身份，安卓 14，来回 0.4 秒"),
       SelfCheck.Item("sound", "声音", SelfCheck.FAIL, "虚拟机里放了，手机这边没收到（虚拟机的声音服务没用上这张声卡？）"),
       SelfCheck.Item("net", "网络", SelfCheck.SKIP, "这台没开网络"),
     )).save(File(c.logs(), SelfCheck.FILE))
-    go("check", *dev, Route.SelfCheck(c.id), report = true)
+    go("check", *dev, Route.SelfCheck(c.id))
     CohostCheck.Report(now, ver, "6 核 4096 MB").apply {
       end = CohostCheck.Report.DONE
       results.forEachIndexed { i, x ->
@@ -295,7 +292,7 @@ class SettingPagesTest {
         lines = mutableListOf("Kernel panic - not syncing: cohost: borrower host pid 24011 is gone under a live task")
       }
     }.save(File(c.logs(), CohostCheck.FILE))
-    go("each", *dev, Route.CohostCheck(c.id), report = true)
+    go("each", *dev, Route.CohostCheck(c.id))
     KernelCheck.Report(now, ver, "安全模式，6 核 4096 MB").let {
       it.end = KernelCheck.Report.ENDED
       VmEngine.kernelCheckLog(c).writeText(it.headLine() + "\nKC begin api=0 rows=2\nKC run sys.memfd_ashmem_size\n" +
@@ -303,13 +300,13 @@ class SettingPagesTest {
         "KC run sched.uclamp\nKC miss part sched.uclamp api=31-99 sched_setattr uclamp errno=95 | 按任务调频提示\n" +
         "KC done api=0 ok=0 fatal=1 part=1 skip=0 stuck=0 ms=1\nvinit: kcheck exit 0\n" + it.tailLine() + "\n")
     }
-    go("kcheck", *dev, Route.KernelCheck(c.id), report = true)
+    go("kcheck", *dev, Route.KernelCheck(c.id))
     DiskCheck.Report(now, ver, "安全模式，6 核 1024 MB").let {
       it.end = KernelCheck.Report.ENDED
       VmEngine.diskCheckLog(c).writeText(it.headLine() + "\n" + DiskCheckTest.rows(12, 0.95, 1.16, 0.02) + DiskCheckTest.GOOD + DiskCheckTest.DONE +
         "DISK-FILE plain ok\nDISK-FILE merged ok\nDISK-FILE enc ok\n" + it.tailLine() + "\n")
     }
-    go("disk", *dev, Route.DiskCheck(c.id), report = true)
+    go("disk", *dev, Route.DiskCheck(c.id))
     assertEquals(bad.joinToString("\n"), 0, bad.size)
   }
 
@@ -325,11 +322,11 @@ class SettingPagesTest {
     }.build()
     fake.info = info(SessionInfo.Phase.OFF)
     local.submit("lab.ping", emptyMap())
-    go("remote", Route.Developer, Route.RemoteLab, report = true)
+    go("remote", Route.Developer, Route.RemoteLab)
     tap(R.string.setting_rl_open)
-    shot("remote-panel", report = true)
+    shot("remote-panel")
     fake.push(info(SessionInfo.Phase.ON))
-    shot("remote-on", report = true)
+    shot("remote-on")
     go("remote-entry", Route.Developer)
     AppState.reset(Route.Developer)
     idle()

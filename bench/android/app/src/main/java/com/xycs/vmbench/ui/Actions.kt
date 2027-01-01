@@ -24,13 +24,12 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
   }
   val why = engine.cannotStart(c)
   if (why != null) {
-    AppState.host.toast(why)
+    AppState.host.toast(said(why))
     return
   }
   if (engine.needsRelaunch(c) || engine.gfxModeStale()) {
     if (relaunchBlocked()) return
-    AppState.confirm("要重开 App",
-      "画面的分辨率、图形方式和渲染方式在 App 打开期间定死了，这台和刚才开过的不一样。重开 App 后自动开这台。" + relaunchNote(), "重开并开机") {
+    AppState.confirm(Words.get(R.string.phone_reopen_ask), listOf(Words.get(R.string.phone_reopen_ask_sub), relaunchNote()).filter { it.isNotEmpty() }.joinToString("\n"), Words.get(R.string.phone_reopen_yes)) {
       AppState.host.relaunch(c.id)
     }
     return
@@ -48,14 +47,14 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
 fun stopVm(c: VmConfig) {
   if (engine.trialOn(c)) return stopTrial()
   if (engine.shuttingDown) {
-    AppState.confirm("强制停止？", "相当于拔电源，没保存的内容会丢，已经存好的一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
+    AppState.confirm(Words.get(R.string.phone_force_ask), Words.get(R.string.phone_force_ask_sub), Words.get(R.string.phone_force), danger = true) { engine.forceStop() }
     return
   }
   if (!engine.booted()) {
-    AppState.dialog = DialogSpec("停止开机？", "下次要从头开。", "停止", danger = true, cancel = "继续开机", onConfirm = { engine.shutdown() })
+    AppState.dialog = DialogSpec(Words.get(R.string.phone_stop_ask), Words.get(R.string.phone_stop_ask_sub), Words.get(R.string.phone_stop_yes), danger = true, cancel = Words.get(R.string.phone_stop_no), onConfirm = { engine.shutdown() })
     return
   }
-  AppState.confirm("关掉${c.name}？", "没保存的内容会丢。", "关机") { engine.shutdown() }
+  AppState.confirm(Words.get(R.string.phone_off_ask, c.name), Words.get(R.string.phone_unsaved), Words.get(R.string.phone_turn_off)) { engine.shutdown() }
 }
 
 fun newVm() {
@@ -100,7 +99,7 @@ fun sendFileToVm() {
 
 /** 装应用：可以多选，也认 .apks / .xapk / .apkm。类型不限：文件管理器给拆分包报的类型五花八门，按内容认 */
 fun importApk() {
-  if (engine.importing) return AppState.host.toast("上一个还在安装")
+  if (engine.importing) return AppState.host.toast(Words.get(R.string.phone_install_busy))
   if (refuseGuest()) return
   AppState.host.pickMany(arrayOf("*/*")) { uris -> Transfers.install(engine, uris, null) }
 }
@@ -108,7 +107,7 @@ fun importApk() {
 /** 现在不能往虚拟机里送东西就提示原因并返回 true */
 fun refuseGuest(): Boolean {
   val why = engine.guestBusy() ?: return false
-  AppState.host.toast(why)
+  AppState.host.toast(said(why))
   return true
 }
 
@@ -118,21 +117,19 @@ fun refuseGuest(): Boolean {
 fun typeText() {
   val e = engine
   e.guestBusy()?.let {
-    AppState.host.toast(it)
+    AppState.host.toast(said(it))
     return
   }
-  val msg = "发到虚拟机当前的输入框，先在虚拟机里点一下要输入的地方。中文、表情会借用虚拟机的剪贴板粘贴，用完放回原来的内容；" +
-    "剪贴板同步没开着时，第一次要多等几秒。"
-  AppState.ask("输入文字", unsentText, "要输入的文字", msg, confirm = "发送") { s ->
+  AppState.ask(Words.get(R.string.phone_type), unsentText, "", Words.get(R.string.phone_type_sub), confirm = Words.get(R.string.phone_type_go)) { s ->
     unsentText = ""
     if (s.isEmpty()) return@ask
     Thread({
       val r = try {
         e.guestBusy()?.let { throw java.io.IOException(it) }
-        VmInput.type(e.guest, e.clip, s)
+        Say.of(VmInput.type(e.guest, e.clip, s))
       } catch (x: Exception) {
         unsentText = s
-        "没输进去：" + (x.message ?: x.javaClass.simpleName)
+        Words.get(R.string.phone_type_bad, said(x.message ?: x.javaClass.simpleName))
       }
       android.os.Handler(android.os.Looper.getMainLooper()).post { AppState.host.toast(r) }
     }, "type-text").start()
@@ -167,7 +164,7 @@ fun tailLines(f: File, maxBytes: Long = 400_000): List<String> {
       String(b, Charsets.UTF_8).split('\n')
     }
   } catch (e: Exception) {
-    listOf("（读不了：${e.message}）")
+    listOf("（${Words.get(R.string.phone_tr_unread)}：${e.message}）")
   }
 }
 
@@ -188,7 +185,7 @@ fun <T> logJob(work: () -> T, done: (T) -> Unit) {
     }
     android.os.Handler(android.os.Looper.getMainLooper()).post {
       logBusy = false
-      r.onSuccess(done).onFailure { AppState.host.toast("没做成：${it.message ?: it.javaClass.simpleName}") }
+      r.onSuccess(done).onFailure { AppState.host.toast(Words.get(R.string.phone_act_bad, engineText(it.message ?: it.javaClass.simpleName))) }
     }
   }, "log-job").start()
 }
@@ -228,17 +225,17 @@ fun copyDigest(c: VmConfig) = logJob({ engine.digestNow(c) }) { AppState.host.co
 fun shareDigest(c: VmConfig) {
   val mine = engine.current?.id == c.id
   logJob({ engine.crashText(c) + if (mine) engine.exportLog() else tailLines(File(c.logs(), "last.log")).takeLast(6000).joinToString("\n") }) {
-    AppState.host.share(it, "分享日志")
+    AppState.host.share(it, Words.get(R.string.phone_fail_share))
   }
 }
 
 /** 摘要 + 完整日志存成手机 Download 里的文件 */
 fun saveDigestFile(c: VmConfig, zip: Boolean) =
-  logJob({ saveLogFile(c, zip) }) { (uri, name) -> if (uri != null) AppState.host.toast("已存到 Download：$name") }
+  logJob({ saveLogFile(c, zip) }) { (uri, name) -> if (uri != null) AppState.host.toast(Words.get(R.string.setting_log_file_saved, name)) }
 
 /** 摘要 + 完整日志存成压缩包后用系统分享发出去 */
 fun shareDigestFile(c: VmConfig) =
-  logJob({ saveLogFile(c, true) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, "分享日志压缩包", ZIP) }
+  logJob({ saveLogFile(c, true) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, Words.get(R.string.phone_fail_share), ZIP) }
 
 // ---------------- 虚拟机：改名、删除、恢复出厂、换系统 ----------------
 

@@ -33,7 +33,7 @@ private fun KPerfRunCard(state: Int) {
   val why = rememberOff<String?>(null, AppState.tick) { k.cannot() }
   RunCard(
     stringResource(R.string.setting_kperf_sub), stringResource(R.string.setting_t_hold), why,
-    if (k.busy) Running(engineText(k.now)?.let { jobStep() + " · " + it } ?: jobStep(), jobFrac(), stringResource(R.string.setting_t_hold), engine.jobCancelable) else null,
+    if (k.busy) Running(engineNote(k.now)?.let { jobStep() + " · " + it } ?: jobStep(), jobFrac(), stringResource(R.string.setting_t_hold), engine.jobCancelable) else null,
   ) { k.start(false, state) }
 }
 

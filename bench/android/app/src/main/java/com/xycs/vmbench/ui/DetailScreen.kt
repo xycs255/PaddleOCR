@@ -1,17 +1,16 @@
 package com.xycs.vmbench
 
 import android.os.SystemClock
-import android.provider.Settings
 import android.util.Log
 import android.view.Window
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -25,13 +24,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -94,10 +91,6 @@ internal fun rememberFact(c: VmConfig): State<VmFact> {
 @Composable
 internal fun DetailMore(c: VmConfig) = RoundButton(Ic.MoreV, stringResource(R.string.base_more), { showDetailMenu(c) })
 
-/** 还没换新样子的「自动尝试」页用的顶栏 */
-@Composable
-internal fun DetailHeader(c: VmConfig) = SubBar(null, { AppState.back() }) { DetailMore(c) }
-
 private fun showDetailMenu(c: VmConfig) {
   AppState.sheet = SheetSpec(c.name) { close ->
     GlassRow(stringResource(R.string.phone_rename), tile = Tile(Ic.Pen, TileColor.Indigo), onClick = {
@@ -132,19 +125,6 @@ internal fun rememberAvailRamMb(): State<Long?> = produceState<Long?>(null) {
   while (true) {
     value = withContext(UiIo.dispatcher) { store.availRamMb() }
     delay(3000)
-  }
-}
-
-/** 手机图 + 右边的字（「自动尝试」页用；新页面用 [PhoneBeside]） */
-@Composable
-internal fun PhoneHead(width: Dp, gap: Dp, right: Dp, picture: @Composable (Dp) -> Unit, info: @Composable (Modifier) -> Unit) {
-  val fs = LocalDensity.current.fontScale
-  BoxWithConstraints(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp).fillMaxWidth()) {
-    val pw = (maxWidth - gap - right * fs).coerceIn(minOf(96.dp, width), width)
-    Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-      picture(pw)
-      info(Modifier.weight(1f).heightIn(min = pw * PHONE_RATIO))
-    }
   }
 }
 
@@ -219,9 +199,9 @@ private fun PhoneButtons(c: VmConfig, t: PhoneTop, canStart: Boolean) {
       }
       t.on -> {
         MainButton(stringResource(R.string.phone_open), { AppState.go(Route.Screen(c.id)) }, wide)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-          GlassButton(stringResource(R.string.base_restart), { restartVm(c) }, Modifier.weight(1f))
-          GlassButton(stringResource(R.string.phone_turn_off), { stopVm(c) }, Modifier.weight(1f))
+        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          GlassButton(stringResource(R.string.base_restart), { restartVm(c) }, Modifier.weight(1f).fillMaxHeight())
+          GlassButton(stringResource(R.string.phone_turn_off), { stopVm(c) }, Modifier.weight(1f).fillMaxHeight())
         }
       }
       t.other != null -> SwitchHereButton(t.name, t.other, t.waiting, wide) { startVm(c) }

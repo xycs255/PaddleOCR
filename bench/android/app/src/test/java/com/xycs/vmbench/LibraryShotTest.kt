@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Looper
 import android.view.View
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -30,7 +29,6 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowStatFs
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 系统库、新建、正在创建、导入、下载、欢迎、存储（v147 样稿 FLibrary、FNew、FWelcome）。图在 app/build/ui-shots/lib-*.png，和样稿一样 390×844；字放大时看整页 */
 @RunWith(RobolectricTestRunner::class)
@@ -116,7 +114,7 @@ class LibraryShotTest {
     a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
     Importing.clear()
     Make.set(null)
-    engine.gsi.net = GsiDownloads.Net { _, _ -> FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(0) }
+    engine.gsi.net = GsiDownloads.Net { _, _ -> FakeImage(ByteArray(1000)).apply { hangAfter = 0; says = engine.gsi.entry?.size ?: -1 }.open(0) }  // 长度要对，不然当成登录页，马上就出错
   }
 
   private fun entry(id: String) = GsiCatalog.get(app).find(id)!!
@@ -164,7 +162,7 @@ class LibraryShotTest {
 
   private fun idle() = repeat(4) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    pass(200)
   }
 
   private fun lay(v: View, h: Int, mode: Int = View.MeasureSpec.EXACTLY) {
@@ -556,7 +554,7 @@ class LibraryShotTest {
     has(t, "其他系统", "下载或导入", "处理器", "自动为 4 GB", "2 GB", "6 GB", "8 GB", "名称", "屏幕", "Root", "机型", "联网", "复制已有虚拟机",
       "位置、相机、传感器默认关闭", "创建并开机", "从备份导入")
     not(t, "Bootloader", "上锁")
-    tap("Android 17 QPR2 GSI")
+    tap("Android 17 QPR2")
     assertEquals(VmConfig.gsi(g.id()), AppState.draft.system)
     tap("2 GB")
     assertEquals(2048, AppState.draft.memMb)
@@ -602,7 +600,7 @@ class LibraryShotTest {
     page()
     AppState.draft.cpus = 3
     tap("其他系统")
-    has(page(), "导入本机文件", "可以下载", "全部可下载系统")
+    has(page(), "导入本机文件", "全部可下载系统")
     Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
     Importing.began = true
     Importing.gsiId = "g9"
@@ -634,14 +632,14 @@ class LibraryShotTest {
   }
 
   @Test fun picksFollowThePhone() {
-    assertEquals(listOf(2 to "省电", 4 to "推荐", 6 to "多开应用", 8 to "全部核心"), cpuPicks(8, 8, 4))
-    assertEquals(listOf(2, 3, 4), cpuPicks(4, 4, 3).map { it.first })
-    assertEquals(listOf(1 to "全部核心"), cpuPicks(1, 1, 1))
-    assertEquals(listOf(0 to "4 GB，推荐", 2048 to "最省", 6144 to "手机会偏紧", 8192 to "容易被关掉"), memPicks(12288, 0))
+    assertEquals(listOf(2, 4, 6, 8), cpuPicks(8, 4))
+    assertEquals(listOf(2, 3, 4), cpuPicks(4, 3))
+    assertEquals(listOf(1), cpuPicks(1, 1))
+    assertEquals(listOf(0, 2048, 6144, 8192), memPicks(12288, 0))
     // 小手机：自动就是最小的，大的只到 3 GB（和滑块的头一样）
-    assertEquals(listOf(0 to "2 GB，推荐", 3072 to "容易被关掉"), memPicks(3900, 0))
+    assertEquals(listOf(0, 3072), memPicks(3900, 0))
     // 滑块上拖出来的值也看得到
-    assertEquals(listOf(0, 2048, 5120, 6144, 8192), memPicks(12288, 5120).map { it.first })
+    assertEquals(listOf(0, 2048, 5120, 6144, 8192), memPicks(12288, 5120))
     assertEquals("362 / 863 MB", haveText(362L shl 20, 863L shl 20))
     assertEquals("380 MB / 1.1 GB", haveText(380L shl 20, 1126L shl 20))
     assertEquals("13", versionOf(null, "Android 13 模拟器镜像"))
@@ -692,7 +690,7 @@ class LibraryShotTest {
     vm("主力机", VmConfig.gsi(g.id()))
     AppState.reset(Route.AppSettings, Route.Storage)
     val t = page()
-    has(t, "11.1", "本机可用 57.0 GB", "虚拟机 5.3 GB", "Android 17 QPR2 GSI", "重新下载系统", "清理缓存", "删除全部数据")
+    has(t, "11.1", "本机可用 57.0 GB", "虚拟机 5.3 GB", "Android 17 QPR2", "重新下载系统", "清理缓存", "删除全部数据")
     tap("删除全部数据")
     has(AppState.dialog!!.title, "删除全部数据？")
   }

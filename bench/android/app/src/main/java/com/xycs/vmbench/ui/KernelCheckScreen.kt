@@ -50,18 +50,18 @@ private fun KernelResult(c: VmConfig) {
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
     ResultTitle(stringResource(R.string.setting_t_result), { rep.full() + "\n" + e.deviceLine() })
     val lines = rep.lines()
-    ResultCard(lines.first(), testedText(rep.time, rep.app, rep.env), rep.old) { for (l in lines.drop(1)) Txt(l, Ty.Value, LocalPal.current.grey) }
+    ResultCard(lines.first(), testedText(rep.time, rep.app, rep.env), rep.old) { for (l in lines.drop(1).mapNotNull(::engineNote)) Txt(l, Ty.Value, LocalPal.current.grey) }
     if (rep.kernel.isNotEmpty()) RawBox(rep.kernel.joinToString("\n"))
     for (g in rep.groups()) {
       if (!g.off) {
-        GroupLabel(g.title)
+        GroupLabel(Say.of(g.title))
         KernelMisses(g.list)
         continue
       }
       // 有意不做的：平时收着，免得看成缺了一堆
       var open by remember(rep) { mutableStateOf(false) }
       Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Txt(stringResource(R.string.setting_t_group, g.title, g.list.size), Ty.Label, LocalPal.current.grey, Modifier.weight(1f))
+        Txt(stringResource(R.string.setting_t_group, Say.of(g.title), g.list.size), Ty.Label, LocalPal.current.grey, Modifier.weight(1f))
         TextButton(stringResource(if (open) R.string.setting_t_collapse else R.string.setting_t_expand), { open = !open })
       }
       if (open) KernelMisses(g.list)
@@ -72,5 +72,5 @@ private fun KernelResult(c: VmConfig) {
 
 @Composable
 private fun KernelMisses(l: List<KernelCheck.Miss>) {
-  if (l.isNotEmpty()) GlassGroup { for (m in l) GlassRow(m.what, sub = "${m.range()} · ${m.id} · ${m.err}", arrow = false) }
+  if (l.isNotEmpty()) GlassGroup { for (m in l) GlassRow(engineNote(m.what) ?: m.id, sub = "${Say.of(m.range())} · ${m.id} · ${m.err}", arrow = false) }
 }

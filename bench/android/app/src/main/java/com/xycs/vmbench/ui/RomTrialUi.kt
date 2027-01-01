@@ -121,17 +121,17 @@ private val CLEAR_ACT = Regex("清空属性 (\\S+)")
 /** 一条改动的名字 */
 private fun actTitle(t: String): String =
   STOP_ACT.matchEntire(t)?.let { Words.get(R.string.system_act_stop, it.groupValues[1]) } ?: PROP_ACT.matchEntire(t)?.let { it.groupValues[1] + " = " + it.groupValues[2] }
-    ?: CLEAR_ACT.matchEntire(t)?.let { Words.get(R.string.system_act_clear, it.groupValues[1]) } ?: if (Words.zh()) t else Words.get(R.string.system_act_other)
+    ?: CLEAR_ACT.matchEntire(t)?.let { Words.get(R.string.system_act_clear, it.groupValues[1]) } ?: engineText(t, R.string.system_act_other)
 
 private fun tryLast(s: String): String = when {
   s.startsWith("到了桌面") -> Words.get(if ("变差了" in s) R.string.system_try_worse else R.string.system_try_desk)
   s.startsWith("停在「") -> Words.get(R.string.system_try_at, stepName(s.substringAfter('「').substringBefore('」')))
   s.startsWith("被手机关掉") -> Words.get(R.string.system_try_killed)
-  else -> if (Words.zh()) s.trimEnd('。') else Words.get(R.string.system_try_not)
+  else -> engineText(s, R.string.system_try_not)
 }
 
 /** 开机停在哪一步（引擎给的是中文名） */
-private fun stepName(s: String): String = if (Words.zh()) s else VmEngine.STAGES.indexOfFirst { it[1] == s }.let { if (it < 0) Words.get(R.string.system_try_boot) else Words.get(R.string.system_try_step, bootStep6(it).coerceAtMost(5) + 1) }
+private fun stepName(s: String): String = engineText(s, R.string.system_try_boot)
 
 @Composable
 internal fun DetailTrying(c: VmConfig, fact: State<VmFact>) {
@@ -234,7 +234,7 @@ internal fun TrialDoneCard(c: VmConfig, modifier: Modifier = Modifier) {
     Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
       Txt(stringResource(runWord(v.state)), Ty.Card)
       v.say()?.let { Txt(it, Ty.Value, LocalPal.current.grey) }
-      Txt(if (n > 0) plural(R.plurals.system_n_changes, n) else stringResource(R.string.system_nothing), Ty.Value, LocalPal.current.grey)
+      Txt(if (n > 0) plural(R.plurals.system_n_changes, n) else stringResource(R.string.system_no_changes), Ty.Value, LocalPal.current.grey)
       if (v.mine) Txt(TRY_ONCE, Ty.Sub, LocalPal.current.grey, Modifier.padding(top = 4.dp))
     }
     Two(bigText(), { m -> SmallButton(stringResource(R.string.base_got_it), { engine.trialRead(c) }, m) }, { m -> SmallButton(stringResource(R.string.system_see), { AppState.go(Route.Adapt(c.id)) }, m, main = true) })

@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Looper
 import android.view.View
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -25,12 +24,10 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Duration
 
 /** 工具面板、传输、悬浮窗（设置那一块在 SettingPagesTest）。图在 app/build/ui-shots/pages-*.png，宽 390，长页面整页画出来 */
 @RunWith(RobolectricTestRunner::class)
@@ -96,7 +93,7 @@ class PagesShotTest {
 
   private fun idle() = repeat(4) {
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    pass(200)
   }
 
   /** h = 0：先按很高的纸排一遍，画到最后一行有字的地方 */

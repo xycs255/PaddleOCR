@@ -24,22 +24,22 @@ internal object Shots {
 
   fun take(act: Activity, view: View?, say: (String) -> Unit) {
     if (Build.VERSION.SDK_INT < 29) {
-      say("安卓 10 以下截不了：没有往相册存的权限")
+      say(Words.get(R.string.phone_shot_old))
       return
     }
     val sv = view as? VmScreen
     if (sv == null || !sv.isAttachedToWindow || sv.holder.surface?.isValid != true) {
-      say("现在没有画面，截不了：先进入画面")
+      say(Words.get(R.string.phone_shot_none))
       return
     }
     val now = SystemClock.elapsedRealtime()
     if (busySince != 0L && now - busySince < 3000) return
     busySince = now
     val ui = Handler(Looper.getMainLooper())
-    val fail = { why: String ->
+    val fail = { why: Int ->
       busySince = 0
       sv.endFullSize()
-      say("截图失败：$why")
+      say(Words.get(why))
     }
     fun shot(tries: Int) {
       try {
@@ -54,13 +54,13 @@ internal object Shots {
             }
             // 刚换了 surface 尺寸，新的一帧还没送到
             r == PixelCopy.ERROR_SOURCE_NO_DATA && tries < 5 -> ui.postDelayed({ shot(tries + 1) }, 100)
-            else -> fail("系统没给出画面（$r）")
+            else -> fail(R.string.phone_shot_bad)
           }
         }, ui)
       } catch (e: IllegalArgumentException) {  // surface 在这中间没了
-        fail("画面刚刚关了")
+        fail(R.string.phone_shot_none)
       } catch (e: OutOfMemoryError) {
-        fail("手机内存不够")
+        fail(R.string.phone_shot_ram)
       }
     }
     sv.fullSize { shot(0) }
@@ -72,9 +72,9 @@ internal object Shots {
       MediaOut.save(act.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, name, "image/png", "Pictures/灵卓") { o ->
         if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, o)) throw IOException("图片写不进去")
       }
-      "已存到相册：Pictures/灵卓/$name"
+      Words.get(R.string.phone_shot_done, "Pictures/灵卓/$name")
     } catch (e: Exception) {
-      "截图没存成：${e.message}"
+      Words.get(R.string.phone_shot_bad)
     }
     bmp.recycle()
     ui.post { say(msg) }
