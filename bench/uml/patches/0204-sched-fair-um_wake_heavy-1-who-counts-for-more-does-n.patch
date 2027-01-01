@@ -1,0 +1,48 @@
+Subject: [PATCH] sched/fair: um_wake_heavy=1 -- who counts for more does not wait for a slice to end
+
+With RUN_TO_PARITY the running task keeps its CPU until its slice (2.8 ms with 8 CPUs)
+is used up, no matter who wakes up. In the first half minute of Android every CPU has
+somebody in the queue: 12% of the waits from 20 to 30 s took over a millisecond, those of
+the real-time threads 2%. A frame at 120 Hz has 8.3 ms, and the main thread and the
+RenderThread have to wake up one after the other for it.
+
+With um_wake_heavy=1 a wakee with twice the weight of the running entity or more cancels
+that protection, as one with a shorter slice does already (PREEMPT_SHORT). Nothing else
+changes: it has to be eligible and to have the earlier deadline, so it gets no more than
+its weight says and nobody starves. Equals keep their slices, and do not switch more often.
+
+Twice, since the weights of groups of the same size differ from CPU to CPU. nice -4
+against 0 is enough; an app on top needs its group to count for more (vm.topshare).
+
+Off by default, the App sets it. Writable. Only built, no phone has run it yet.
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -9765,6 +9765,14 @@
+ }
+ 
+ /*
++ * um_wake_heavy=1: a wakee that counts for at least twice as much as the running
++ * entity does not wait for the end of its slice. Both still have to be eligible,
++ * and the earlier deadline wins: who gets how much stays the same.
++ */
++static int um_wake_heavy __read_mostly;
++core_param(um_wake_heavy, um_wake_heavy, int, 0644);
++
++/*
+  * Preempt the current task with a newly woken task if needed:
+  */
+ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_flags)
+@@ -9857,6 +9865,11 @@
+ 	if ((wake_flags & WF_FORK) || pse->sched_delayed)
+ 		return;
+ 
++	if (READ_ONCE(um_wake_heavy) && pse->load.weight / 2 >= se->load.weight) {
++		preempt_action = PREEMPT_WAKEUP_SHORT;
++		goto pick;
++	}
++
+ 	/* Prefer picking wakee soon if appropriate. */
+ 	if (sched_feat(NEXT_BUDDY) &&
+ 	    set_preempt_buddy(cfs_rq, wake_flags, pse, se)) {

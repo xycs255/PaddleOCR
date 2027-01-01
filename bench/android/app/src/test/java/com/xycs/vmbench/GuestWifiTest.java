@@ -238,8 +238,9 @@ public class GuestWifiTest {
     g.set.joined = true;
     g.set.had = g.set.ssid;
     g.upAt = 6000;
+    g.later.put(50_000L, () -> g.alive = false);
     assertEquals(GuestWifi.State.OK, boot(g).state);
-    assertEquals(0, g.connects);
+    assertEquals("只进去看一遍", "[看]", kinds(g).toString());
   }
 
   @Test public void aSavedNetworkThatDoesNotIsConnectedByUs() throws Exception {
@@ -555,11 +556,11 @@ public class GuestWifiTest {
   /** 等「能上网」：完整的只看头尾两遍，中间三次只问一句；关掉开关和以前一样看六遍 */
   @Test public void waitingForTheInternetIsLight() throws Exception {
     Guest g = confirming(true, 0, null);
-    assertEquals("[看, 连, 看, 看, 轻, 轻, 轻, 看]", kinds(g).toString());
-    assertEquals("连的那几步不让，连上以后的都让", "[3, 4, 5, 6, 7]", g.low.toString());
+    assertEquals("[看, 连, 看, 轻, 轻, 轻, 看]", kinds(g).toString());
+    assertEquals("连的那几步不让，连上以后的都让", "[3, 4, 5, 6]", g.low.toString());
     assertEquals(1, g.kept);
     Guest old = confirming(false, 0, null);
-    assertEquals("[看, 连, 看, 看, 看, 看, 看, 看, 看]", kinds(old).toString());
+    assertEquals("[看, 连, 看, 看, 看, 看, 看, 看]", kinds(old).toString());
     assertEquals(1, old.kept);
   }
 
@@ -568,7 +569,7 @@ public class GuestWifiTest {
       Guest g = confirming(easy, 9_000, x -> x.valid = true);
       assertEquals(0, g.kept);
       assertFalse(g.said.toString(), g.said.toString().contains("没有互联网"));
-      if (easy) assertEquals("[看, 连, 看, 看, 轻, 轻]", kinds(g).toString());
+      if (easy) assertEquals("[看, 连, 看, 轻, 轻]", kinds(g).toString());
     }
   }
 
@@ -578,7 +579,7 @@ public class GuestWifiTest {
       Guest g = confirming(easy, 9_000, x -> x.up = false);
       assertEquals(0, g.kept);
       assertEquals(1, g.connects);
-      if (easy) assertEquals("[看, 连, 看, 看, 轻, 轻, 看]", kinds(g).toString());
+      if (easy) assertEquals("[看, 连, 看, 轻, 轻, 看]", kinds(g).toString());
     }
     // 断了马上又连上：完整看一眼是好的，就接着等，不当场动手
     Guest g = new Guest();
@@ -588,7 +589,7 @@ public class GuestWifiTest {
     g.later.put(50_000L, () -> g.alive = false);
     g.back = true;
     w.run();
-    assertEquals("[看, 连, 看, 看, 轻, 轻, 看, 轻, 看]", kinds(g).toString());
+    assertEquals("[看, 连, 看, 轻, 轻, 看, 轻, 看]", kinds(g).toString());
     assertEquals(1, g.kept);
   }
 
@@ -610,7 +611,7 @@ public class GuestWifiTest {
     g.valid = g.light = false;
     g.later.put(50_000L, () -> g.alive = false);
     boot(g);
-    assertEquals("[看, 连, 看, 看, 轻, 看, 轻, 看, 轻, 看]", kinds(g).toString());
+    assertEquals("[看, 连, 看, 轻, 看, 轻, 看, 轻, 看]", kinds(g).toString());
     assertEquals(1, g.kept);
   }
 

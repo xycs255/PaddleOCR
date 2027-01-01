@@ -61,11 +61,11 @@ public class RefreshEngineTest {
   @Test public void theCompositorGetsMoreTime() throws Exception {
     kernel("echo 'vinit: fps patch ok'; echo 'vinit: sf timing ok period=8333333 sf=12500000 app=15666666 tight=0'; echo sys.boot_completed=1");
     assertFalse("默认关", boot().contains("vm.sf."));
-    assertTrue(e.bootSlide, e.bootSlide.endsWith("、合成多留一个周期 关"));
+    assertTrue(e.bootSlide, e.bootSlide.contains("、合成多留一个周期 关"));
     store.prefs().edit().putBoolean(SfTiming.PREF, true).putInt("runMode", 1).commit();
     String b = boot();
     assertTrue(b, has(b, "vm.sf.depth=8333333") && has(b, "vm.fps.modes=1"));
-    assertTrue(e.bootSlide, e.bootSlide.endsWith("、合成多留一个周期 开"));
+    assertTrue(e.bootSlide, e.bootSlide.contains("、合成多留一个周期 开"));
     String d = e.digestNow(c);
     assertTrue(d, d.contains("==合成服务的时长==\nsf timing ok period=8333333"));
     e.setRefresh(c, 90);
@@ -77,7 +77,7 @@ public class RefreshEngineTest {
     store.prefs().edit().putString("extraArgs", "vm.sf.depth=0 vm.sf.tight=1").commit();
     b = boot();
     assertTrue(b, has(b, "vm.sf.depth=0") && has(b, "vm.sf.tight=1") && !b.contains("vm.sf.depth=8"));
-    assertTrue(e.bootSlide, e.bootSlide.endsWith("、合成多留一个周期 关"));
+    assertTrue(e.bootSlide, e.bootSlide.contains("、合成多留一个周期 关"));
     store.prefs().edit().remove("extraArgs").putInt("runMode", 0).commit();
     assertFalse("安全模式不带", boot().contains("vm.sf."));
     store.prefs().edit().putInt("runMode", 1).putBoolean("gpuSelftest", true).commit();

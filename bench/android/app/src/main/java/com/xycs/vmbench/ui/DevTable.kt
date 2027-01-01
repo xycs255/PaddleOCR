@@ -159,8 +159,8 @@ internal val DEV: List<DevSection> = listOf(
     toggle(CommonTune.PREF, CommonTune.TITLE, true, "原版 gsi 卡顿 java 堆 内存 后台 commontune", trial = true, put = { engine.tune.set(it) }) { engine.tune.desc() },
     DevPick(MakerBoost.PREF, MakerBoost.TITLE, "一加 oppo realme 卡顿 新加速 压缩内存 zram", MakerBoost.NAME, { engine.boost.level() }, { engine.boost.set(it) }, { engine.boost.desc() }, choices = { MakerBoost.choices() }),
     toggle(MakerBoost.STOCK_PREF, MakerBoost.STOCK_TITLE, false, "原版 gsi 压缩内存 zram stockboost", trial = true, put = { engine.boost.setStock(it) }) { engine.boost.stockDesc() },
-    toggle(VmEngine.TOP_SHARE_PREF, VmEngine.TOP_SHARE_TITLE, false, "卡顿 滑动 topshare cpu.shares 抢核 后台", trial = true, put = { makerSwitch(VmEngine.TOP_SHARE_PREF, it) }) {
-      "处理器不够用时，正在用的应用多分几倍。画面合成和系统服务会相对变慢，所以也可能更卡：先在「滑动测试」里比一比。只在同址模式里带；安卓 10、11 没有这个分组，不起作用。下次开机生效" + engine.extras.note()
+    toggle(VmEngine.TOP_SHARE_PREF, VmEngine.TOP_SHARE_TITLE, true, "卡顿 滑动 topshare cpu.shares 抢核 后台 调度 时钟 um_sched_clock um_wake_heavy", trial = true, put = { makerSwitch(VmEngine.TOP_SHARE_PREF, it) }) {
+      "处理器不够用时（刚到桌面那半分钟最明显），正在用的应用先用，后台的排后面，但不会停。处理器有空时没有区别。觉得更卡就关掉。只在同址模式里带。下次开机生效" + engine.extras.note()
     },
   )),
   DevSection(DevPart.Accel, "each", null, listOf(
@@ -183,9 +183,6 @@ internal val DEV: List<DevSection> = listOf(
       "新进程少调几次手机的内核" + if (pref(RunMode.ACCEL[1].pref)) "。「${RunMode.ACCEL[1].title}」已经带上它了" else ""
     },
     toggle("cohostTest", "同址模式测试", false, "cohost 自检") { "开机时加上 ${VmEngine.COHOST_TEST_ARGS}" },
-    toggle(VmEngine.SCHED_CLOCK_PREF, VmEngine.SCHED_CLOCK_TITLE, false, "调度 时钟 um_sched_clock 卡顿 抢占", trial = true, put = { makerSwitch(VmEngine.SCHED_CLOCK_PREF, it) }) {
-      "内核算每个线程用了多久处理器，从 4 毫秒一格变成准的。分得更公平，但换线程会变多，不知道会更顺还是更卡。只在同址模式里带，下次开机生效" + engine.extras.note()
-    },
   ), fold = "默认就好"),
   // ---------------- 内存 ----------------
   DevSection(DevPart.Memory, "direct", null, listOf(

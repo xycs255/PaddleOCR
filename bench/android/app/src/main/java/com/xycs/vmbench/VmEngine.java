@@ -2936,10 +2936,12 @@ public final class VmEngine {
     return l;
   }
 
-  /** 让正在用的应用先排上核（vinit 写 top-app 的 cpu.shares，原来是 1024）、内核用准的调度时钟（补丁 0200）。都默认关：没有手机上的数 */
-  static final String TOP_SHARE_PREF = "topShare", TOP_SHARE_TITLE = "应用优先用核", TOP_SHARE_ARG = "vm.topshare",
-      SCHED_CLOCK_PREF = "schedClock", SCHED_CLOCK_TITLE = "准的调度时钟", SCHED_CLOCK_ARG = "um_sched_clock";
-  static final int TOP_SHARE = 4096;
+  /**
+   * 正在用的应用先排上核，默认开。三样少一样都不成：vinit 给 top-app 四倍的份额；内核让份额大的一醒就能接手，不等别人那一片跑完（补丁 0204）；
+   * 一片是 2.8 毫秒，调度时钟原来 4 毫秒才走一格，要换成准的（补丁 0200）。核没排满时谁也不让谁
+   */
+  static final String TOP_SHARE_PREF = "topShare", TOP_SHARE_TITLE = "应用优先用核", TOP_SHARE_ARG = "vm.topshare";
+  static final List<String> TOP_SHARE_ARGS = Arrays.asList(TOP_SHARE_ARG + "=4096", "um_wake_heavy=1", "um_sched_clock=1");
 
   /** 「这次带没带」那一行（{@link Carried}）。cmd 是最后的命令行，看它有没有；没有的说为什么 */
   private String carried(VmConfig c, boolean maker, boolean selftest, boolean gfx, int accels, String noBuzz, List<String> cmd) {
@@ -2965,8 +2967,7 @@ public final class VmEngine {
     l.add(GuestDefaults.BATTERY_TITLE, RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG), !wantsBattery() ? "开关没开" : Carried.first(sw, d.off.contains(BootDoctor.Remedy.BATTERY) ? back : null, leftOut(GuestDefaults.BATTERY_ARG) ? "启动参数太长" : "读不到手机的电量"));
     l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
     String trying = Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, "启动参数太长");
-    l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, false) ? "开关没开" : trying);
-    l.add(SCHED_CLOCK_TITLE, "1".equals(RunMode.knobValue(cmd, SCHED_CLOCK_ARG)), !p.getBoolean(SCHED_CLOCK_PREF, false) ? "开关没开" : trying);
+    l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, true) ? "开关没开" : trying);
     l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
     l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
@@ -3101,19 +3102,10 @@ public final class VmEngine {
         && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)), guestApi, SfTiming.top(refresh.view(true)));
     if (depth != null && retry) note(SfTiming.TITLE + "：这次在自动恢复，不带它。这样能开、平常又开不了，就把它关掉");
     else if (depth != null) opt.add(depth);
-    // 「应用优先用核」（vinit 写 top-app 的份额）、「准的调度时钟」（内核补丁 0200）：默认都关，和上面那个一样的规矩
-    if (everyday && (rom == null || extras.allowed()) && "all".equals(RunMode.finalPolicy(cmd, ex))) {
-      List<String> neu = new ArrayList<>(), said = new ArrayList<>();
-      if (store.prefs().getBoolean(TOP_SHARE_PREF, false)) {
-        neu.add(TOP_SHARE_ARG + "=" + TOP_SHARE);
-        said.add(TOP_SHARE_TITLE);
-      }
-      if (store.prefs().getBoolean(SCHED_CLOCK_PREF, false)) {
-        neu.add(SCHED_CLOCK_ARG + "=1");
-        said.add(SCHED_CLOCK_TITLE);
-      }
-      if (!retry) opt.addAll(neu);
-      else if (!neu.isEmpty()) note(String.join("、", said) + "：这次在自动恢复，不带。这样能开、平常又开不了，就关掉");
+    // 「应用优先用核」：默认开，带不带和上面那个一样的规矩
+    if (store.prefs().getBoolean(TOP_SHARE_PREF, true) && everyday && (rom == null || extras.allowed()) && "all".equals(RunMode.finalPolicy(cmd, ex))) {
+      if (!retry) opt.addAll(TOP_SHARE_ARGS);
+      else note(TOP_SHARE_TITLE + "：这次在自动恢复，不带。这样能开、平常又开不了，就关掉");
     }
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
@@ -3154,7 +3146,7 @@ public final class VmEngine {
     }
     if (rom != null) extras.begin(c, !switches ? 0 : (vsyncGiven || !RunMode.hasKey(cmd, VSYNC_KEY) ? 0 : MakerExtras.VSYNC)
         | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF)
-        | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP) | (RunMode.hasKey(ex, SCHED_CLOCK_ARG) || !RunMode.hasKey(cmd, SCHED_CLOCK_ARG) ? 0 : MakerExtras.CLOCK)
+        | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP)
         | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
     String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
@@ -3210,7 +3202,7 @@ public final class VmEngine {
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
     bootSlide = SlideTest.bootSet(cmd, rom != null, boost.now(), refresh.view(true).pin, bootLean, bootExtra) + SfTiming.note(cmd)
-        + (RunMode.hasKey(cmd, TOP_SHARE_ARG) ? "、" + TOP_SHARE_TITLE + " " + RunMode.knobValue(cmd, TOP_SHARE_ARG) : "") + (RunMode.hasKey(cmd, SCHED_CLOCK_ARG) ? "、" + SCHED_CLOCK_TITLE + " " + RunMode.knobValue(cmd, SCHED_CLOCK_ARG) : "");
+        + (RunMode.hasKey(cmd, TOP_SHARE_ARG) ? "、" + TOP_SHARE_TITLE + " " + RunMode.knobValue(cmd, TOP_SHARE_ARG) : "");
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);
