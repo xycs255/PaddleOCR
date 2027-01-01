@@ -473,6 +473,7 @@ public final class VmStore {
     c.applyNext();
     if (c.userdata().exists() && !c.userdata().delete()) throw new IOException("删不掉 /data");
     BootDoctor.Memory.forget(c.dir);
+    new File(c.dir, GpuGuard.REACHED).delete();
     adaptData(c.dir, c.dir);
     if (c.ident != null && !c.ident.nameDone.isEmpty()) {  // 编号不变，和真手机一样；写进去的设备名跟着 /data 没了
       c.ident.nameDone = "";

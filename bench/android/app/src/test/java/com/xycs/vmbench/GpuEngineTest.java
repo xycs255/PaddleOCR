@@ -645,7 +645,7 @@ public class GpuEngineTest {
     c.save();
     open();
     assertTrue(store.isMaker(c));
-    assertTrue("正式开机还是兼容图形", e.gpuBlockedWhy(c).contains("厂商系统"));
+    assertNull("正式开机也走直通", e.gpuBlockedWhy(c));
     assertNull(e.cannotGpuCheck(c));
     assertTrue(e.gpuCheckRun(c, true));
     idle();

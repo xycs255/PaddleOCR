@@ -44,6 +44,11 @@ final class CrashBlame {
       + "|(?:lib)?surfaceflinger.*|.*composer.*|android\\.hardware\\.graphics\\..*|libOpenglSystemCommon.*|lib_renderControl.*|libnativewindow\\.so|libminigbm.*|libgbm.*|.*turnip.*|.*freedreno.*");
   private static final Pattern JAVA_GFX = Pattern.compile("SurfaceControl|SurfaceFlinger|GraphicBuffer|HardwareRenderer|ThreadedRenderer|android\\.opengl|\\bEGL|gralloc");
 
+  /** 这一次是不是停在图形的库里 */
+  static boolean graphics(Tombstones.Crash c) {
+    return of(c).where == Where.GRAPHICS;
+  }
+
   /** 服务 → 它跑的进程（墓碑里的名字）。zygote 是因为 system_server 没了才退出的 */
   private static boolean runs(String service, String process) {
     String base = process.substring(process.lastIndexOf('/') + 1);

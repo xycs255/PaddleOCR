@@ -74,7 +74,7 @@ final class BootDoctor {
   private String crashed = "";
   /** 实验室、测速对比开的：要的就是这种开法，不自动换方式再开，也不往记录里写 */
   boolean measured;
-  /** 厂商系统：还在试，开不成就停下看日志，不自动换方式再开；没开成照样记下来。停掉崩的那个组件再开是 {@link com.xycs.vmbench.rom.RomTrial} 的事，次数也归它数 */
+  /** 厂商系统：还在试，开不成就停下看日志，不自动换方式再开（带着 GPU 直通没开成的例外，见 {@link #gpuOnce}）；没开成照样记下来。停掉崩的那个组件再开是 {@link com.xycs.vmbench.rom.RomTrial} 的事，次数也归它数 */
   boolean trial;
   /** 这一路用的附加内核参数；已经不带参数的，是被去掉的那些 */
   String args = "";
@@ -97,6 +97,14 @@ final class BootDoctor {
    */
   boolean noRetry() {
     return measured || trial;
+  }
+
+  /**
+   * 厂商系统唯一会自动换的一样：带着 GPU 直通没开到桌面，换成兼容图形再开一次。直通是用户自己打开的，开不成就卡在那儿的话，他不知道该关哪一样；
+   * 兼容图形那次没有直通可换，所以只有一次，再不行照厂商系统的规矩停下。看得出和图形没关系的不换。
+   */
+  private Remedy gpuOnce(BootVerdict v, Set<Remedy> on) {
+    return trial && !measured && boots < MAX && on.contains(Remedy.GPU) && !tried.contains(Remedy.GPU) && !v.notGpu() ? Remedy.GPU : null;
   }
 
   /** m = 这台记着的办法，没有是 null */
@@ -185,7 +193,7 @@ final class BootDoctor {
     crashed = crash ? v.blame().key : "";
     note(v, at);
     if (v.systemFault()) {
-      Remedy r = noRetry() ? null : faultRemedy(v, on, boots < MAX);
+      Remedy r = noRetry() ? gpuOnce(v, on) : faultRemedy(v, on, boots < MAX);
       if (v.blame().memory) resume();
       if (r != null && boots < MAX) return more(v, r);
       String t = tried.isEmpty() ? "" : tried.equals(EnumSet.of(Remedy.AGAIN)) ? "原样再开过一次，还是不行。" : "试过" + String.join("、", names(tried)) + "，还是不行。";
@@ -193,7 +201,7 @@ final class BootDoctor {
     }
     // 只崩过一次，不一定是它弄停的：先原样再开一次看看，什么都不怪；下次崩在别处或者没崩，照样一样样换
     if (crash && fresh && !noRetry() && boots < MAX) return more(v, Remedy.AGAIN);
-    Remedy r = noRetry() ? null : pick(v, on, at);
+    Remedy r = noRetry() ? gpuOnce(v, on) : pick(v, on, at);
     if (r != null && boots < MAX) return more(v, r);
     String t = fresh ? "" : "试过" + String.join("、", names(tried)) + "，还是不行。";
     if (noRetry()) t += trial ? "厂商的系统还在试，不自动换方式再开。" : "这次是测试开的机，不自动换方式再开。";
@@ -248,20 +256,20 @@ final class BootDoctor {
   String loopText(BootVerdict v, Set<Remedy> on) {
     Remedy r = !v.systemFault() || noRetry() ? null : faultRemedy(v, on, false);
     // 带着直通、还不知道崩在哪儿：查出来是图形的，App 会马上自己换兼容图形重启，先别说没救了
-    boolean looking = !v.blame().known() && on.contains(Remedy.GPU) && !noRetry() && boots < MAX && !tried.contains(Remedy.GPU);
+    boolean looking = !v.blame().known() && on.contains(Remedy.GPU) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
     return v.cause() + (looking ? "。App 还在查崩在哪儿，过一两分钟还是这样就可以关机了。" : "。再等也开不到桌面，可以关机了。") + (v.systemFault() ? faultText(r) + (r == null ? "" : "关掉再开机时会先用：" + r.title + "。") : noRetry() ? "" : MAYBE) + ASK;
   }
 
-  /** 图形的库反复崩、又带着 GPU 直通：换成兼容图形走的是另一套驱动，值得马上重启换一次 */
+  /** 图形的库反复崩、又带着 GPU 直通：换成兼容图形走的是另一套驱动，值得马上重启换一次。直通还没到过桌面的，崩在哪儿都先换 */
   boolean gpuFirst(BootVerdict v) {
-    return v.looping() && v.blame().where == CrashBlame.Where.GRAPHICS && !noRetry() && boots < MAX && !tried.contains(Remedy.GPU);
+    return (v.graphicsLoop() || v.gpuNew && v.looping() && !v.notGpu()) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
   }
 
   /** 开了很久没到桌面、或者反复崩溃，被用户停掉的：不自动再开，只定下次先换哪一样。没有可换的是 null */
   Remedy stalled(BootVerdict v, Set<Remedy> on, String at) {
     boolean data = v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST;
     note(v, at);
-    Remedy r = data || trial ? null : v.systemFault() ? faultRemedy(v, on, false) : pick(v, on, at);
+    Remedy r = data ? null : trial ? gpuOnce(v, on) : v.systemFault() ? faultRemedy(v, on, false) : pick(v, on, at);
     if (v.systemFault() && v.blame().memory) resume();
     if (r != null) use(r);
     return r;

@@ -441,6 +441,26 @@ public class AppExitTest {
     }
   }
 
+  /** 厂商系统的直通还没到过桌面就卡住，用户等了很久把 App 划掉：也是自己停的，算没成；手机清理的、到过桌面的不算 */
+  @Test public void swipingAwayAFrozenNewPassthroughCounts() throws Exception {
+    SystemImport g = StoreFixture.gsi(store, "厂商包");
+    StoreFixture.put(new File(g.dir, "ROM"), "vmrom-facts 1\nend".getBytes(StandardCharsets.UTF_8));
+    c.system = VmConfig.gsi(g.id());
+    c.save();
+    assertTrue(store.isMaker(c));
+    Object[][] all = {{30_000, 10, 22, false}, {120_000, 13, 24, false}, {120_000, 10, 22, true}};
+    for (Object[] a : all) {
+      long t = System.currentTimeMillis() - 400_000;
+      org.robolectric.shadows.ShadowActivityManager.reset();
+      died(t + (Integer) a[0], (Integer) a[1], (Integer) a[2], 0, "x");
+      left(t);
+      store.prefs().edit().putString("gpuBooting", c.id).commit();
+      open();
+      assertEquals(a[0] + " " + a[1], a[3], e.gpuFailure(c) != null);
+    }
+    assertEquals("头一次带直通，等了 120 秒没到桌面", e.gpuFailure(c).text);
+  }
+
   /** 一加的 o-kill 没写原因：还没到桌面的照样换稳妥的开法，不然次次都一样被关；到过桌面的不怪直通 */
   @Test public void theMakersKillerWhileBootingStillFallsBack() throws Exception {
     long t = System.currentTimeMillis() - 300_000;

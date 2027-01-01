@@ -153,6 +153,22 @@ public class CrashLoopTest {
     assertEquals("libdemo.so 的 demo::Map::abortOnMismatch", CrashBlame.of(f, "").text);
   }
 
+  /** 厂商系统的直通还没到过桌面：system_server 崩在系统自己的库里，也先换一次兼容图形；没停和停了都一样，只一次 */
+  @Test public void newGpuPassIsDroppedForASystemCrash() throws IOException {
+    for (boolean gpuNew : new boolean[] {true, false}) {
+      BootVerdict v = loop(4);
+      v.gpuNew = gpuNew;
+      v.crashes(found(4, "system_server", SYS));
+      BootDoctor d = new BootDoctor(null);
+      d.trial = true;
+      assertEquals(gpuNew, d.gpuFirst(v));
+      v.end(99, 8, false);
+      BootDoctor.Plan p = d.next(v, false, true, EnumSet.of(Remedy.GPU), "zygote");
+      assertEquals(p.text, gpuNew, p.again && p.remedy == Remedy.GPU);
+      assertFalse(d.next(v, false, true, EnumSet.noneOf(Remedy.class), "zygote").again);
+    }
+  }
+
   @Test public void graphicsUnknownAndOtherProcesses() throws IOException {
     assertEquals(Where.GRAPHICS, CrashBlame.of(found(4, "system_server", GFX), "zygote").where);
     assertEquals(Where.GRAPHICS, CrashBlame.of(found(4, "/system/bin/surfaceflinger", "0000000000001000  /system/bin/surfaceflinger (main+4)"), "surfaceflinger").where);

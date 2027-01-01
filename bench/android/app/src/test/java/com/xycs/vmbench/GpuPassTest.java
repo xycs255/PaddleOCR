@@ -678,13 +678,13 @@ public class GpuPassTest {
 
   @Test public void theGuestSaysNo() {
     GpuGuard g = new GpuGuard();
-    assertEquals(GpuGuard.NONE, g.line("vinit: 第一阶段开始", false));
+    assertEquals(GpuGuard.NONE, g.line("vinit: 第一阶段开始", 1, false));
     assertFalse(g.retry());
-    assertEquals(GpuGuard.FAIL, g.line("[    1.234567] " + BAD, false));
+    assertEquals(GpuGuard.FAIL, g.line("[    1.234567] " + BAD, 1, false));
     assertTrue(g.retry() && g.failed());
     assertEquals("渲染器没有回答画面缓冲的请求（vmbuf errno=5）", g.why());
     // 只记一次，后面的结束、超时都不改原因
-    assertEquals(GpuGuard.NONE, g.line(BAD, false));
+    assertEquals(GpuGuard.NONE, g.line(BAD, 1, false));
     assertEquals(GpuGuard.NONE, g.ended(false, "内核"));
     assertEquals(GpuGuard.NONE, g.slow());
     assertTrue(g.why().contains("errno=5"));
@@ -693,25 +693,67 @@ public class GpuPassTest {
   @Test public void somethingElseSaysNo() {
     GpuGuard g = new GpuGuard();
     // 控制台回显、别的程序打的，不在行首
-    assertEquals(GpuGuard.NONE, g.line("grep 'vinit: VMGPU FAIL x' log", false));
-    assertEquals(GpuGuard.NONE, g.line(BAD, true));
+    assertEquals(GpuGuard.NONE, g.line("grep 'vinit: VMGPU FAIL x' log", 1, false));
+    assertEquals(GpuGuard.NONE, g.line(BAD, 1, true));
     g.booted();
-    assertEquals(GpuGuard.NONE, g.line(BAD, false));
+    assertEquals(GpuGuard.NONE, g.line(BAD, 1, false));
     assertFalse(g.failed() || g.retry());
   }
 
   @Test public void graphicsServiceDiesTwice() {
     GpuGuard g = new GpuGuard();
-    assertEquals(GpuGuard.NONE, g.line(SF, false));
-    assertEquals(GpuGuard.NONE, g.line("init: Service 'zygote' (pid 1) received signal 9", false));
-    assertEquals(GpuGuard.FAIL, g.line("init: Service 'vendor.hwcomposer-3' (pid 9) exited with status 1", false));
+    assertEquals(GpuGuard.NONE, g.line(SF, 1, false));
+    assertEquals(GpuGuard.NONE, g.line("init: Service 'zygote' (pid 1) received signal 9", 1, false));
+    assertEquals(GpuGuard.FAIL, g.line("init: Service 'vendor.hwcomposer-3' (pid 9) exited with status 1", 1, false));
     assertFalse("安卓还在跑，不自己重开", g.retry());
     GpuGuard ok = new GpuGuard();
-    ok.line(SF, false);
+    ok.line(SF, 1, false);
     ok.booted();
-    assertEquals("开完机以后的不算", GpuGuard.NONE, ok.line(SF, false));
+    assertEquals("开完机以后偶尔一次不算", GpuGuard.NONE, ok.line(SF, 1, false));
     assertEquals(GpuGuard.NONE, ok.ended(false, "完成"));
     assertEquals(GpuGuard.NONE, ok.slow());
+  }
+
+  /** 到了桌面以后：五分钟里自己崩三次才算；被谁停掉的（软重启、killall）、隔得远的都不算 */
+  @Test public void graphicsKeepsDyingOnTheDesktop() {
+    GpuGuard g = new GpuGuard();
+    g.line(SF, 20, false);
+    g.booted();
+    for (int i = 0; i < 9; i++) {
+      assertEquals(GpuGuard.NONE, g.line("init: Service 'surfaceflinger' (pid 20" + i + ") received signal 9", 40 + i, false));
+      assertEquals(GpuGuard.NONE, g.line("init: Service 'surfaceflinger' (pid 21" + i + ") exited with status 0", 40 + i, false));
+    }
+    for (double s : new double[] {100, 300, 450, 700}) assertEquals(GpuGuard.NONE, g.line(SF, s, false));
+    assertEquals("关机时的不算", GpuGuard.NONE, g.line(SF, 710, true));
+    assertEquals(GpuGuard.FAIL, g.line("init: Service 'vendor.hwcomposer-3' (pid 9) received SIGSEGV", 720, false));
+    assertTrue("马上换兼容图形再开", g.retry() && g.reached());
+    assertEquals("到了桌面以后，图形服务 vendor.hwcomposer-3 在 5 分钟里自己退出了 3 次", g.why());
+    assertFalse(LogDigest.isCrash(GpuGuard.failText("一加", g.why(), true)));
+    assertEquals(GpuGuard.NONE, g.line(SF, 721, false));
+  }
+
+  private static Tombstones.Crash crash(String process, String thread, String frame, long at) {
+    Tombstones.Crash c = new Tombstones.Crash();
+    c.process = process;
+    c.thread = thread;
+    c.at = at;
+    c.signal = "signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0";
+    c.frames.add(frame);
+    return c;
+  }
+
+  /** 系统界面的画图线程反复崩，图形服务自己没事：看崩溃记录。应用自己的、和画图无关的、到桌面以前的不算 */
+  @Test public void theSystemUiKeepsDying() {
+    String vk = "#00 pc 0000000000123456  /vendor/lib64/hw/vulkan.ranchu.so (tu_x+4)", other = "#00 pc 0000000000123456  /system/lib64/libfoo.so (foo+4)";
+    String ui = "com.android.systemui";
+    List<Tombstones.Crash> l = new ArrayList<>(Arrays.asList(crash(ui, "RenderThread", vk, 1290), crash("com.game", "RenderThread", vk, 1280), crash(ui, "main", other, 1270),
+        crash("com.android.launcher", "RenderThread", vk, 1260), crash(ui, "RenderThread", vk, 1030)));
+    GpuGuard g = new GpuGuard();
+    assertEquals(GpuGuard.NONE, g.crashes(new Tombstones.Found(5, 1000, l), 60));
+    g.booted();
+    assertEquals("到桌面以前的那次不算", GpuGuard.NONE, g.crashes(new Tombstones.Found(5, 1000, l), 60));
+    assertEquals(GpuGuard.FAIL, g.crashes(new Tombstones.Found(5, 1000, l), 20));
+    assertTrue(g.why(), g.why().contains("com.android.systemui 这些系统界面的程序在 5 分钟里有 3 次") && g.retry());
   }
 
   /** 自己停的：等了很久还没到桌面的才提一句；到过桌面、已经记过原因、不是自己停的都不提 */
@@ -723,15 +765,15 @@ public class GpuPassTest {
     g.booted();
     assertFalse(!g.reached() || g.hung(true, GpuGuard.HUNG_MS));
     g = new GpuGuard();
-    g.line(BAD, false);
+    g.line(BAD, 1, false);
     assertFalse(g.reached() || g.hung(true, GpuGuard.HUNG_MS));
     assertTrue(GpuGuard.leftText(true).contains("手机重启过") && !GpuGuard.leftText(false).contains("重启"));
   }
 
   @Test public void stoppingIsNotAFailure() {
     GpuGuard g = new GpuGuard();
-    assertEquals(GpuGuard.NONE, g.line(SF, true));
-    assertEquals(GpuGuard.NONE, g.line(SF, true));
+    assertEquals(GpuGuard.NONE, g.line(SF, 1, true));
+    assertEquals(GpuGuard.NONE, g.line(SF, 1, true));
     assertEquals(GpuGuard.NONE, g.ended(true, "内核"));
     assertFalse(g.failed());
     assertEquals(GpuGuard.FAIL, new GpuGuard().ended(false, "内核"));
@@ -744,7 +786,7 @@ public class GpuPassTest {
     List<String> codes = new ArrayList<>();
     java.util.regex.Matcher m = java.util.regex.Pattern.compile("gpu_fail\\(\"(\\w+)\"|printf\\(\"(\\w+) errno=").matcher(src);
     while (m.find()) codes.add(m.group(1) != null ? m.group(1) : m.group(2));
-    assertTrue(codes.toString(), codes.containsAll(Arrays.asList("nodriver", "nokgsl", "novmbuf", "open", "getprop", "vmbuf", "timeout", "probe", "nohal", "install")));
+    assertTrue(codes.toString(), codes.containsAll(Arrays.asList("nodriver", "nokgsl", "novmbuf", "open", "getprop", "vmbuf", "timeout", "probe", "nohal", "noangle", "install")));
     for (String c : codes) assertFalse(c, GpuGuard.reason(c, "").startsWith("虚拟机里走不通"));
     assertTrue(GpuGuard.reason("new", "a==b").equals("虚拟机里走不通（new a= =b）"));
   }
@@ -1059,10 +1101,10 @@ public class GpuPassTest {
   @Test public void guardCountsOwnDeathsOnly() {
     for (String[] w : new String[][] {{"signal 11", "signal 9"}, {"SIGSEGV", "SIGKILL"}}) {
       GpuGuard g = new GpuGuard();
-      assertEquals(GpuGuard.NONE, g.line("init: Service 'vendor.hwcomposer-3' (pid 310) received " + w[0], false));
-      assertEquals(GpuGuard.NONE, g.line("init: Sending " + w[1] + " to service 'surfaceflinger' (pid 320) process group...", false));
-      assertEquals(GpuGuard.NONE, g.line("init: Service 'surfaceflinger' (pid 320) received " + w[1], false));
-      assertEquals("又自己崩了一次", GpuGuard.FAIL, g.line("init: Service 'surfaceflinger' (pid 420) received " + w[0], false));
+      assertEquals(GpuGuard.NONE, g.line("init: Service 'vendor.hwcomposer-3' (pid 310) received " + w[0], 1, false));
+      assertEquals(GpuGuard.NONE, g.line("init: Sending " + w[1] + " to service 'surfaceflinger' (pid 320) process group...", 1, false));
+      assertEquals(GpuGuard.NONE, g.line("init: Service 'surfaceflinger' (pid 320) received " + w[1], 1, false));
+      assertEquals("又自己崩了一次", GpuGuard.FAIL, g.line("init: Service 'surfaceflinger' (pid 420) received " + w[0], 1, false));
     }
   }
 }
