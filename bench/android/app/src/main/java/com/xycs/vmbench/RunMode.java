@@ -86,6 +86,11 @@ final class RunMode {
    */
   static final List<String> TUNE_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=1");
   /**
+   * 文件名的两张表改小（v181，没在手机上跑过）：内核按内存大小给了 104 万格、52 万格，12 MB，开机就占着、从不还；改成 26 万、13 万格，3 MB。
+   * 和上面那组分开：启动参数太长时只少这两个，不连累上面的。
+   */
+  static final List<String> TABLE_ARGS = Arrays.asList("dhash_entries=262144", "ihash_entries=131072");
+  /**
    * 交接时不原地空转（v162，厂商系统；v170 起原版也是，自己打开了「少睡多等」的原版不换）。一加 13 上的探针：换一次人平均 60 → 26.7 微秒，最慢的百分之一 371 → 84。
    * 比「少睡多等」里的 cohost_park_us=150 优先，它的另外两样（um_idle_poll_us、cohost_prewake）照带；附加内核参数里写了的还是听它的。
    */
@@ -161,14 +166,14 @@ final class RunMode {
   }
 
   /**
-   * 补上 {@link #TUNE_ARGS}，把 {@link #TUNE_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
+   * 补上 {@link #TUNE_ARGS}、{@link #TABLE_ARGS}，把 {@link #TUNE_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
    * 返回补了几个。
    */
   static int injectTune(List<String> cmd, List<String> extra) {
     if (!"all".equals(finalPolicy(cmd, extra))) return 0;
     String k = argKey(TUNE_PARK);
     if (!hasKey(extra, k)) cmd.removeIf(a -> k.equals(argKey(a)));
-    return injectKnobs(true, TUNE_ARGS, cmd, extra) + injectKnobs(true, Arrays.asList(TUNE_PARK), cmd, extra);
+    return injectKnobs(true, TUNE_ARGS, cmd, extra) + injectKnobs(true, TABLE_ARGS, cmd, extra) + injectKnobs(true, Arrays.asList(TUNE_PARK), cmd, extra);
   }
 
   // ---- 压缩内存（vinit 的 vm.zram、内核里的 zram，默认关） ----

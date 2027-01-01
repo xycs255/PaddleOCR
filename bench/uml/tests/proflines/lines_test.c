@@ -100,6 +100,10 @@ static struct zone zones[2];
 #define IS_ENABLED(x) x
 #define CONFIG_ZSMALLOC 1
 #define CONFIG_SWAP 1
+struct um_stackwin_stat { int slots, kept; unsigned long held; };
+static bool stackwin;
+static bool um_stackwin_on(void) { return stackwin; }
+static void um_stackwin_stat(struct um_stackwin_stat *s) { *s = (struct um_stackwin_stat){ 3184, 201, 118UL << 20 }; }
 static atomic_long_t cohost_stat_held; static int nr_threads; static long total_swap_pages, swap_left;
 static unsigned long ram, phys, percpu;
 static long get_nr_swap_pages(void) { return swap_left; }
@@ -247,6 +251,8 @@ static void lines(void)
 	/* what is in swap has been given back, its compressed form has not; more than there is, or no swap at all, is no huge number */
 	/* 40 of them are mapped and in the swap cache, which is in the file pages as well */
 	node[NR_ANON_MAPPED] = 994 << 8; node[NR_FILE_PAGES] += 40 << 8; node[NR_SWAPCACHE] = 40 << 8; zst[NR_FREE_PAGES] = 789 << 8; zst[NR_ZSPAGES] = 375 << 8;
+	stackwin = true; memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v); stackwin = false;
+	if (!strstr(t.line[0], "; lru_gen 1; stackwin slots 3184 kept 201 res 118")) die("mem2: %s", t.line[0]);
 	memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v);
 	if (!strstr(t.line[0], " other 31;") || !strstr(t.line[0], " zs 375 ")) die("mem2: %s", t.line[0]);
 	ram = 100 << 8; total_swap_pages = 0; swap_left = 0; memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v);

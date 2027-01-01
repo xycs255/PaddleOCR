@@ -1,0 +1,994 @@
+Subject: [PATCH] um: um_stackwin=1 -- entry stacks and host TLS take what they use
+
+Every co-hosted thread has an entry stack of 64 kB and a host TLS of 32 kB, in one piece each, in
+the guest's memory. Few stacks were ever deeper than 20 kB, none than 24.7, and of the TLS most
+threads write to less than a page. With the 3000 to 4400 threads of a phone's system that is 300 to
+400 MB, mostly for nothing, and runs of pages that a clone has to reclaim for when there are none.
+
+So: a window of 1 GB at the end of the kernel's region (cut off as um_direct's is, before the first
+borrower), mapped from a sparse file of the host's, "um-stacks". A thread has a slot of 128 kB in
+it, and the host has what was touched: 24 to 36 kB. The state and the top 16 kB are touched when the
+slot is taken, where nothing is locked; more comes when a stack gets there. Without a slot, or
+without room for the window, all is as before.
+
+The guest then has 128 MB less RAM if it was given 4 GB: what the stacks took becomes page cache
+there, and the phone would pay for the file on top. Only if the window is really there.
+
+In a slot the TLS is packed: slots, static TLS and pthread_internal_t (errno) share the first page,
+bionic_tls begins with the next. android/tools/check-bionic-tls.sh has the size that has to fit. A
+slot that is free has its TLS and its state cleared, the stack not. Which pages there are is asked
+with lseek(SEEK_DATA), which, unlike mincore(), knows those that are swapped out. 256 free ones
+keep their memory, the others are punched out of the file.
+
+Stack depth is in whole pages there, and the deepest of the slot's owners. The canary is now the last
+word of the state's page, for all: the lowest of the stack would be a page of its own.
+
+A slot has no struct page. virt_to_page() of a stack was never allowed.
+
+"cohost: profile mem2" ends with "; stackwin slots N kept N res N" (MB), /proc/cohost has a line
+"stackwin". Default 0, off.
+
+A fault at an address in the window is reported as the slot that it is in. If the window is there but
+nothing is co-hosted, or the host TLS does not fit (seen only later, in sw_init()), the 128 MB are gone
+all the same; the line "um_stackwin: off:" says how many.
+
+bench/uml/tests/stackwin runs both files as they are, tests/stackpool has the clones. Only built, no
+phone has run it yet.
+
+diff --git a/arch/um/include/asm/um_stackwin.h b/arch/um/include/asm/um_stackwin.h
+new file mode 100644
+index 0000000..e48f56c
+--- /dev/null
++++ b/arch/um/include/asm/um_stackwin.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* um_stackwin=1: entry stacks and host TLS in a file of their own, kernel/stackwin.c */
++#ifndef __ASM_UM_STACKWIN_H
++#define __ASM_UM_STACKWIN_H
++
++#include <linux/sizes.h>
++
++/*
++ * A slot, from below: the host TLS; a gap, where a stack that runs over its end
++ * goes, behind its state and the canary in it; the entry stack, COHOST_ENTRY_ORDER,
++ * aligned to its size.
++ */
++#define UM_STACKWIN_SLOT	SZ_128K
++#define UM_STACKWIN_TLS		SZ_32K
++#define UM_STACKWIN_ENTRY	SZ_64K
++
++struct um_stackwin_stat {
++	int slots, kept;		/* in use; free, with their memory */
++	unsigned long held;		/* bytes of the host's memory in the file */
++};
++
++extern void um_stackwin_early(void);
++extern bool um_stackwin_on(void);
++extern int um_stackwin_get(void);
++extern void um_stackwin_put(int slot);
++extern void um_stackwin_flush(void);
++extern void *um_stackwin_tls(int slot);
++extern void *um_stackwin_entry(int slot);
++extern long um_stackwin_used(int slot);
++extern int um_stackwin_find(unsigned long addr, unsigned long *off);
++extern void um_stackwin_stat(struct um_stackwin_stat *s);
++
++#endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 755df97..63fc6f6 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -388,6 +388,7 @@ extern int os_kern_sync_depth(int delta);
+ extern void os_cohost_set_entry_stack(void *base, unsigned long size);
+ /* 0059: its deepest use in bytes (-1: overflowed, 0: never set up), of how many */
+ extern long os_cohost_entry_used(void *base);
++extern int os_cohost_entry_alive(void *base);	/* -1, 0 as above, or 1 */
+ extern unsigned long os_cohost_entry_room(void);
+ /* 0060: host limits, one line; the guest's range empty and reserved in the kernel process */
+ extern void os_cohost_host_limits(char *buf, int len);
+@@ -555,7 +556,7 @@ extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
+ /* C2: guest threads, each a host thread of its borrower */
+ extern unsigned long os_cohost_thread_tls_size(void);
+ extern int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
+-				   unsigned long tls_size, int *ctid);
++				   unsigned long tls_size, int clear, int *ctid);
+ extern int os_cohost_thread_gone(struct os_cohost_home *home, int *ctid);
+ extern void os_signals_thread_reset(void);
+ extern int os_drop_memory(void *addr, int length);
+diff --git a/arch/um/include/shared/stackwin_host.h b/arch/um/include/shared/stackwin_host.h
+new file mode 100644
+index 0000000..0211988
+--- /dev/null
++++ b/arch/um/include/shared/stackwin_host.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* um_stackwin: what the host does for it, arch/um/os-Linux/stackwin.c */
++#ifndef __UM_STACKWIN_HOST_H
++#define __UM_STACKWIN_HOST_H
++
++extern int os_stackwin_map(unsigned long addr, unsigned long len);
++extern long os_stackwin_data(int fd, unsigned long off);
++extern void os_stackwin_zero(int fd, unsigned long base, unsigned long from, unsigned long to);
++extern unsigned long os_stackwin_held(int fd);
++
++#endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 342c4cc..f1c6625 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -20,7 +20,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+ obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o \
+-	maps_count.o launch_stat.o fork_copy.o
++	maps_count.o launch_stat.o fork_copy.o stackwin.o
+ 
+ obj-$(CONFIG_UML_DIRECT) += direct.o
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 1995db4..f4dcf72 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -60,6 +60,7 @@
+ #include <asm/um_direct.h>
+ #include <asm/um_fault.h>
+ #include <asm/um_launch.h>
++#include <asm/um_stackwin.h>
+ #include <linux/smp-internal.h>
+ #include <arch.h>
+ #include <as-layout.h>
+@@ -481,7 +482,8 @@ static int __init cohost_pool_init(void)
+ {
+ 	unsigned long tls = os_cohost_thread_tls_size(), each;
+ 
+-	if (cohost_entry_pool <= 0 || !tls || !os_cohost_spawner_tid())
++	/* um_stackwin: no thread takes its stacks from here */
++	if (cohost_entry_pool <= 0 || !tls || !os_cohost_spawner_tid() || um_stackwin_on())
+ 		return 0;
+ 	cohost_tlses.order = get_order(tls);
+ 	each = (1UL << COHOST_ENTRY_ORDER) + (1UL << cohost_tlses.order);
+@@ -711,13 +713,11 @@ static void cohost_clone_failed(struct cohost_clone_try *t)
+  * An entry stack is about to be freed: how deep its task got, for the
+  * high-water mark in /proc/cohost, and whether its canary is alive. The
+  * ways back to the guest check that too (and stop the kernel), but a task
+- * killed inside the kernel never takes one. Returns that depth, for
+- * cohost_free_entry().
++ * killed inside the kernel never takes one. Returns that depth, which is
++ * what it is given, for cohost_free_entry().
+  */
+-static long cohost_entry_account(struct page *entry, int host_pid, int task_pid)
++static long cohost_entry_account(long used, int host_pid, int task_pid)
+ {
+-	long used = os_cohost_entry_used(page_address(entry));
+-
+ 	if (used < 0) {
+ 		atomic_inc(&cohost_entry_overflows);
+ 		pr_err("cohost: entry stack overflow: a stack of pid %d (host pid %d) ran over its end\n",
+@@ -1359,7 +1359,9 @@ int cohost_setup_entries(void)
+  */
+ struct cohost_child {
+ 	struct os_cohost_home home;
+-	struct page *stack, *entry;
++	struct page *stack;
++	void *entry;
++	int slot;			/* of um_stackwin: entry and tls are in it; -1: pages */
+ 	int pid;			/* its host process; 0: it has none (yet) */
+ 	int task_pid;			/* whose borrower: said if it dies badly */
+ 	unsigned long held;		/* bytes of the pages above, for /proc/cohost */
+@@ -1367,7 +1369,7 @@ struct cohost_child {
+ 	/* C2: a thread -- a host thread in its creator's borrower */
+ 	int thread;
+ 	int ctid;			/* the host clears it when the thread is gone */
+-	struct page *tls;		/* its host TLS */
++	void *tls;			/* its host TLS */
+ 	unsigned int tls_order;
+ };
+ 
+@@ -1375,7 +1377,40 @@ unsigned long cohost_entry_stack(struct task_struct *p)
+ {
+ 	struct cohost_child *c = READ_ONCE(p->thread.cohost_child);
+ 
+-	return c && c->entry ? (unsigned long) page_address(c->entry) : 0;
++	return c ? (unsigned long) c->entry : 0;
++}
++
++/* Its entry stack: a slot, or with none (left) pages. false: no memory */
++static bool cohost_child_entry(struct cohost_child *c, bool again)
++{
++	struct page *page;
++
++	c->slot = um_stackwin_get();
++	if (c->slot >= 0) {
++		c->entry = um_stackwin_entry(c->slot);
++		return true;
++	}
++	page = cohost_alloc_entry(again);
++	c->entry = page ? page_address(page) : NULL;
++	return page;
++}
++
++static long cohost_child_used(struct cohost_child *c)
++{
++	return c->slot >= 0 ? um_stackwin_used(c->slot) : os_cohost_entry_used(c->entry);
++}
++
++/* used: cohost_child_used(), only for pages. What is punched goes with um_stackwin_flush() */
++static void cohost_child_put(struct cohost_child *c, long used)
++{
++	if (c->slot >= 0) {
++		um_stackwin_put(c->slot);
++		return;
++	}
++	if (c->entry)
++		cohost_free_entry(virt_to_page(c->entry), used);
++	if (c->tls)
++		cohost_free_tls(virt_to_page(c->tls), c->tls_order);
+ }
+ 
+ static int cohost_child_main(void *p)
+@@ -1388,7 +1423,7 @@ static int cohost_child_main(void *p)
+ 
+ 	local_irq_enable();
+ 	cohost_kill_arm();
+-	os_cohost_set_entry_stack(page_address(c->entry), PAGE_SIZE << COHOST_ENTRY_ORDER);
++	os_cohost_set_entry_stack(c->entry, PAGE_SIZE << COHOST_ENTRY_ORDER);
+ 	err = cohost_setup_entries();
+ 	if (err) {
+ 		cohost_lost("start", err);
+@@ -1458,9 +1493,7 @@ static struct cohost_child *cohost_child_alloc(struct cohost_clone_try *t)
+ 	for (;;) {
+ 		if (!c->stack)
+ 			c->stack = cohost_alloc_stack(NULL, BORROW_STACK_ORDER, 0, t->nap);
+-		if (c->stack)
+-			c->entry = cohost_alloc_entry(t->nap);
+-		if (c->entry)
++		if (c->stack && cohost_child_entry(c, t->nap))
+ 			break;
+ 		t->lack = c->stack ? "its entry stack" : "its kernel stack";
+ 		if (cohost_clone_again(t))
+@@ -1472,7 +1505,9 @@ static struct cohost_child *cohost_child_alloc(struct cohost_clone_try *t)
+ 		return NULL;
+ 	}
+ 	cohost_clone_got(t);
+-	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
++	c->held = PAGE_SIZE << BORROW_STACK_ORDER;
++	if (c->slot < 0)
++		c->held += PAGE_SIZE << COHOST_ENTRY_ORDER;
+ 	atomic_long_add(c->held, &cohost_stat_held);
+ 	return c;
+ }
+@@ -1480,12 +1515,10 @@ static struct cohost_child *cohost_child_alloc(struct cohost_clone_try *t)
+ /* A borrower's or a host thread's memory, when no host code can use it any more */
+ static void cohost_child_free(struct cohost_child *c)
+ {
+-	cohost_free_entry(c->entry, cohost_entry_account(c->entry, c->pid, c->task_pid));
++	cohost_child_put(c, cohost_entry_account(cohost_child_used(c), c->pid, c->task_pid));
+ 	atomic_long_sub(c->held, &cohost_stat_held);
+ 	if (c->stack)
+ 		__free_pages(c->stack, BORROW_STACK_ORDER);
+-	if (c->tls)
+-		cohost_free_tls(c->tls, c->tls_order);
+ 	kfree(c);
+ }
+ 
+@@ -1633,6 +1666,7 @@ int cohost_thread_create(struct task_struct *p)
+ 	unsigned long need = os_cohost_thread_tls_size();
+ 	struct cohost_clone_try t = { };
+ 	struct cohost_child *c;
++	struct page *page;
+ 	int err;
+ 
+ 	if (!need)
+@@ -1643,14 +1677,17 @@ int cohost_thread_create(struct task_struct *p)
+ 	c->thread = 1;
+ 	c->tls_order = get_order(need);
+ 	for (;;) {
+-		if (!c->entry)
+-			c->entry = cohost_alloc_entry(t.nap);
+-		if (c->entry && !c->tls)
+-			c->tls = cohost_alloc_stack(&cohost_tlses, c->tls_order, 0, t.nap);
++		if (!c->entry && cohost_child_entry(c, t.nap) && c->slot >= 0)
++			c->tls = um_stackwin_tls(c->slot);
++		if (c->entry && !c->tls) {
++			page = cohost_alloc_stack(&cohost_tlses, c->tls_order, 0, t.nap);
++			c->tls = page ? page_address(page) : NULL;
++		}
+ 		if (c->tls) {
+-			err = os_cohost_thread_create(&c->home, page_address(c->entry),
+-						      page_address(c->tls),
+-						      PAGE_SIZE << c->tls_order, &c->ctid);
++			/* a slot's TLS is zero, sw_init() saw that it is large enough */
++			err = os_cohost_thread_create(&c->home, c->entry, c->tls,
++						      c->slot < 0 ? PAGE_SIZE << c->tls_order :
++						      UM_STACKWIN_TLS, c->slot < 0, &c->ctid);
+ 			if (!err)
+ 				break;
+ 			t.lack = NULL;
+@@ -1667,7 +1704,8 @@ int cohost_thread_create(struct task_struct *p)
+ 	cohost_clone_got(&t);
+ 	c->pid = c->home.pid;
+ 	c->task_pid = task_tgid_nr(current);	/* p has no pid yet */
+-	c->held = (PAGE_SIZE << COHOST_ENTRY_ORDER) + (PAGE_SIZE << c->tls_order);
++	if (c->slot < 0)
++		c->held = (PAGE_SIZE << COHOST_ENTRY_ORDER) + (PAGE_SIZE << c->tls_order);
+ 	atomic_long_add(c->held, &cohost_stat_held);
+ 	/* released (arch_release_task_struct) even if the clone fails later */
+ 	p->thread.cohost_home = &c->home;
+@@ -1681,9 +1719,7 @@ int cohost_thread_create(struct task_struct *p)
+ 	pr_err_ratelimited("cohost: no host thread for a new thread of pid %d (%s): %d\n",
+ 			   task_pid_nr(current), current->comm, err);
+ 	if (c->entry)
+-		cohost_free_entry(c->entry, os_cohost_entry_used(page_address(c->entry)));
+-	if (c->tls)
+-		cohost_free_tls(c->tls, c->tls_order);
++		cohost_child_put(c, cohost_child_used(c));
+ 	kfree(c);
+ 	return err;
+ }
+@@ -1750,6 +1786,7 @@ static void cohost_reap(struct work_struct *w)
+ 		atomic_inc(c->thread ? &cohost_stat_threads_reaped : &cohost_stat_reaped);
+ 		cohost_child_free(c);
+ 	}
++	um_stackwin_flush();
+ 	if (again)
+ 		queue_delayed_work(system_dfl_wq, &cohost_reap_work, 1);
+ }
+@@ -1791,6 +1828,13 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 	seq_printf(m, "%sthreads live %d total %d\n", prefix,
+ 		   threads > threads_reaped ? threads - threads_reaped : 0, threads);
+ 	seq_printf(m, "%sheld_bytes %ld\n", prefix, atomic_long_read(&cohost_stat_held));
++	if (um_stackwin_on()) {		/* not in held_bytes: in use, free with memory; bytes of the host's */
++		struct um_stackwin_stat s;
++
++		um_stackwin_stat(&s);
++		seq_printf(m, "%sstackwin slots %d kept %d held_bytes %lu\n", prefix, s.slots,
++			   s.kept, s.held);
++	}
+ 	/*
+ 	 * 0059: the stack allocations that needed their second try and
+ 	 * the clones that failed for want of one; the entry stacks freed
+@@ -2444,7 +2488,7 @@ static int cohost_proc_show(struct seq_file *m, void *v)
+ 
+ 		if (!c || !READ_ONCE(t->thread.cohost_home))
+ 			continue;
+-		used = os_cohost_entry_used(page_address(c->entry));
++		used = cohost_child_used(c);
+ 		live++;
+ 		if (used < 0)
+ 			over++;
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 9346223..6d72a62 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -87,6 +87,7 @@
+ #include <asm/um_fault.h>
+ #include <asm/um_gfas.h>
+ #include <asm/um_launch.h>
++#include <asm/um_stackwin.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+ 
+@@ -1655,6 +1656,14 @@ static void prof_put_mem2(struct prof_text *t, const long *v)
+ 		  prof_mb(swap - min_t(unsigned long, swap, max(get_nr_swap_pages(), 0L))),
+ 		  prof_mb(zs));
+ 	prof_item(t, " refault anon %ld; lru_gen %d", v[PROF_REFAULT_ANON], lru_gen_enabled());
++	/* um_stackwin: none of this is the guest's memory, nor in "stacks" */
++	if (um_stackwin_on()) {
++		struct um_stackwin_stat s;
++
++		um_stackwin_stat(&s);
++		prof_item(t, "; stackwin slots %d kept %d res %lu", s.slots, s.kept,
++			  s.held >> 20);
++	}
+ }
+ 
+ /*
+diff --git a/arch/um/kernel/crash.c b/arch/um/kernel/crash.c
+index de48c69..5205032 100644
+--- a/arch/um/kernel/crash.c
++++ b/arch/um/kernel/crash.c
+@@ -27,6 +27,7 @@
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+ #include <asm/sections.h>
++#include <asm/um_stackwin.h>
+ #include <as-layout.h>
+ #include <crash.h>
+ #include <os.h>
+@@ -137,6 +138,7 @@ int um_crash_addr(char *b, int len, unsigned long addr)
+ {
+ 	unsigned long top = cohost_guest_top();
+ 	char sym[KSYM_SYMBOL_LEN];
++	unsigned long off;
+ 	int n;
+ 
+ 	if (addr < PAGE_SIZE)
+@@ -168,6 +170,13 @@ int um_crash_addr(char *b, int len, unsigned long addr)
+ 				 addr, page_to_pfn(page), page_ref_count(page),
+ 				 page->flags.f);
+ 	}
++	n = um_stackwin_find(addr, &off);
++	if (n >= 0)
++		return scnprintf(b, len, "%#lx: um_stackwin slot %d, %#lx into it: %s", addr, n, off,
++				 off < UM_STACKWIN_TLS ? "the host TLS" :
++				 off < UM_STACKWIN_ENTRY ? "the gap below an entry stack" :
++				 off < UM_STACKWIN_ENTRY + PAGE_SIZE ? "the state of an entry stack" :
++				 "an entry stack");
+ 	if (addr >= (1UL << 48))
+ 		return scnprintf(b, len, "%#lx: no address at all", addr);
+ 	return scnprintf(b, len, "%#lx: outside the guest and the kernel (the host's?)", addr);
+diff --git a/arch/um/kernel/stackwin.c b/arch/um/kernel/stackwin.c
+new file mode 100644
+index 0000000..4ce6ae8
+--- /dev/null
++++ b/arch/um/kernel/stackwin.c
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_stackwin=1: the entry stack and the host TLS of a co-hosted thread take what
++ * they use.
++ *
++ * In the guest's memory they are 64 and 32 kB in one piece each, for the 20 kB and
++ * 8 kB that most threads ever touch of them: 300 to 400 MB with the 3000 to 4400
++ * threads of a phone's system, and runs of pages that are hard to come by. Here each
++ * thread has a slot in a window of 1 GB of addresses instead, mapped from a sparse
++ * file of the host's: what nobody touched is not there. The stacks are ordinary
++ * memory for the host, so it can add a page below a signal frame at any time.
++ *
++ * The window is cut off the end of the kernel's region before the first borrower is
++ * forked, which is how all of them have it; vmalloc ends before it. It has no struct
++ * page: virt_to_page() of a stack was never allowed (VMAP_STACK), and is wrong here.
++ *
++ * What the stacks took of the guest's memory fills up with page cache, and the phone
++ * would pay for the file on top of it: so the guest gets SW_LESS less RAM, which is
++ * about the file, if it has 4 GB.
++ *
++ * A slot that is free is zero in its TLS and its state. The stack itself keeps what was
++ * on it: how deep a stack got is told by the pages it has, also those of an earlier
++ * owner. SW_KEEP free ones keep their memory, more are punched out of the file, by
++ * the reaper.
++ */
++#include <linux/bitmap.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/sched.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <asm/cohost.h>
++#include <asm/pgtable.h>
++#include <asm/sections.h>
++#include <asm/um_stackwin.h>
++#include <as-layout.h>
++#include <init.h>
++#include <os.h>
++#include <stackwin_host.h>
++
++#define SW_SIZE		SZ_1G
++#define SW_SLOTS	(SW_SIZE / UM_STACKWIN_SLOT)	/* 8192; with none left, the old way */
++#define SW_KEEP		256
++#define SW_TOUCH	4	/* pages from the top: what most threads use */
++#define SW_LESS		SZ_128M
++
++static int sw_want __initdata;		/* um_stackwin= */
++static const char *sw_off __initdata;	/* why it is not on */
++static int sw_err __initdata;
++static bool sw_less __initdata;
++
++static unsigned long sw_base;		/* where the window is; 0: there is none */
++static int sw_fd = -1;
++static bool sw_on __read_mostly;	/* slots are handed out */
++
++/* under sw_lock; process context only, nothing sleeps under it */
++static DEFINE_SPINLOCK(sw_lock);
++static DECLARE_BITMAP(sw_taken, SW_SLOTS);	/* in use, kept, or to be punched: not zero */
++static DECLARE_BITMAP(sw_full, SW_SLOTS);	/* to be punched */
++static unsigned short sw_kept[SW_KEEP];		/* the last one put is the next one got */
++static int sw_nkept, sw_nused, sw_nfull;
++static unsigned long sw_low;			/* all below are taken */
++
++static int __init sw_setup(char *line, int *add)
++{
++	*add = 0;
++	if (kstrtoint(line, 10, &sw_want) || sw_want < 0 || sw_want > 1) {
++		os_warn("um_stackwin=%s: expected 0 or 1\n", line);
++		sw_want = 0;
++	}
++	return 0;
++}
++__uml_setup("um_stackwin=", sw_setup,
++"um_stackwin=<0|1>\n"
++"    Entry stacks and host TLS of co-hosted threads in a sparse file of the\n"
++"    host's, not in the guest's memory. Default 0: off.\n\n");
++
++/* From linux_main(), on the host's stack, after um_direct_early(), which is at the end */
++void __init um_stackwin_early(void)
++{
++	unsigned long base;
++	int fd;
++
++	if (!sw_want)
++		return;
++	sw_off = "it needs cohost_layout=1 and 4 kB pages";
++	if (!cohost_layout_is_on() || PAGE_SIZE != SZ_4K)
++		return;
++	sw_off = "no room in the kernel's region";
++	base = (unsigned long) __binary_start + physmem_size + SZ_4G;	/* and some for vmalloc */
++	if (um_vmalloc_end < SW_SIZE + SZ_4M || um_vmalloc_end - SW_SIZE - SZ_4M < base)
++		return;
++	base = ALIGN_DOWN(um_vmalloc_end - SW_SIZE, SZ_2M);
++	sw_off = "cannot map its file";
++	fd = os_stackwin_map(base, SW_SIZE);
++	if (fd < 0) {
++		sw_err = fd;
++		return;
++	}
++	sw_off = NULL;
++	sw_fd = fd;
++	sw_base = base;
++	um_vmalloc_end = base - SZ_2M;
++	if (physmem_size >= SZ_4G) {
++		physmem_size -= SW_LESS;
++		sw_less = true;
++	}
++}
++
++static int __init sw_init(void)
++{
++	unsigned long tls = os_cohost_thread_tls_size();
++
++	BUILD_BUG_ON(UM_STACKWIN_SLOT - UM_STACKWIN_ENTRY != PAGE_SIZE << COHOST_ENTRY_ORDER);
++	BUILD_BUG_ON(SW_SLOTS > USHRT_MAX + 1);
++	if (sw_base && !os_cohost_spawner_tid())
++		sw_off = "nothing is co-hosted";
++	else if (sw_base && (!tls || tls > UM_STACKWIN_TLS))
++		sw_off = "the host TLS has another size";
++	if (sw_off) {
++		/* found out too late to have the RAM back */
++		pr_warn("um_stackwin: off: %s (%d), %d MB less RAM\n", sw_off, sw_err,
++			sw_less ? SW_LESS / SZ_1M : 0);
++	} else if (sw_base) {
++		sw_on = true;
++		pr_info("um_stackwin: %lu slots of %u kB at %#lx, %d MB less RAM for it\n",
++			(unsigned long) SW_SLOTS, UM_STACKWIN_SLOT / SZ_1K, sw_base,
++			sw_less ? SW_LESS / SZ_1M : 0);
++	}
++	return 0;
++}
++late_initcall(sw_init);		/* before cohost_pool_init(), which has nothing to do then */
++
++bool um_stackwin_on(void)
++{
++	return sw_on;
++}
++
++static unsigned long sw_at(int slot)
++{
++	return (unsigned long) slot * UM_STACKWIN_SLOT;
++}
++
++void *um_stackwin_tls(int slot)
++{
++	return (void *) (sw_base + sw_at(slot));
++}
++
++void *um_stackwin_entry(int slot)
++{
++	return (void *) (sw_base + sw_at(slot) + UM_STACKWIN_ENTRY);
++}
++
++/* For the report of a fault: the slot that addr is in, and where in it, or -1. Takes nothing */
++int um_stackwin_find(unsigned long addr, unsigned long *off)
++{
++	if (!sw_base || addr < sw_base || addr - sw_base >= SW_SIZE)
++		return -1;
++	*off = (addr - sw_base) % UM_STACKWIN_SLOT;
++	return (addr - sw_base) / UM_STACKWIN_SLOT;
++}
++
++/*
++ * A slot, or -1: none. The pages that every thread needs are asked of the host
++ * here, where nobody waits for a lock of ours meanwhile: the state and the
++ * top of the stack. Those below may come at any time, and do in few threads.
++ */
++int um_stackwin_get(void)
++{
++	unsigned long slot, at;
++	char *entry;
++
++	if (!sw_on)
++		return -1;
++	spin_lock(&sw_lock);
++	if (sw_nkept) {
++		slot = sw_kept[--sw_nkept];
++	} else {
++		slot = find_next_zero_bit(sw_taken, SW_SLOTS, sw_low);
++		sw_low = slot;
++		if (slot < SW_SLOTS)
++			__set_bit(slot, sw_taken);
++	}
++	if (slot < SW_SLOTS)
++		sw_nused++;
++	spin_unlock(&sw_lock);
++	if (slot >= SW_SLOTS)
++		return -1;
++	entry = um_stackwin_entry(slot);
++	WRITE_ONCE(*(long *) entry, 0);
++	for (at = 1; at <= SW_TOUCH; at++)
++		WRITE_ONCE(*(long *) (entry + UM_STACKWIN_SLOT - UM_STACKWIN_ENTRY - at * PAGE_SIZE), 0);
++	return slot;
++}
++
++/* as a hole, but for the stack */
++static void sw_clean(int slot)
++{
++	os_stackwin_zero(sw_fd, sw_base, sw_at(slot), sw_at(slot) + UM_STACKWIN_TLS);
++	memset(um_stackwin_entry(slot), 0, PAGE_SIZE);
++}
++
++/* No host code is on it any more */
++void um_stackwin_put(int slot)
++{
++	bool keep = READ_ONCE(sw_nkept) < SW_KEEP;
++
++	if (keep)
++		sw_clean(slot);
++	spin_lock(&sw_lock);
++	sw_nused--;
++	if (keep && sw_nkept < SW_KEEP) {
++		sw_kept[sw_nkept++] = slot;
++	} else {
++		__set_bit(slot, sw_full);
++		WRITE_ONCE(sw_nfull, sw_nfull + 1);
++	}
++	spin_unlock(&sw_lock);
++}
++
++/*
++ * After a few of um_stackwin_put(): the memory of those that were too many goes
++ * back to the host, neighbours in one call: each goes through the page tables of all
++ * borrowers.
++ */
++void um_stackwin_flush(void)
++{
++	static DEFINE_MUTEX(mutex);
++	unsigned long from, to, i;
++
++	if (!READ_ONCE(sw_nfull))
++		return;
++	mutex_lock(&mutex);
++	for (;;) {
++		spin_lock(&sw_lock);
++		from = find_first_bit(sw_full, SW_SLOTS);
++		to = find_next_zero_bit(sw_full, SW_SLOTS, from);
++		if (from < SW_SLOTS) {
++			bitmap_clear(sw_full, from, to - from);
++			WRITE_ONCE(sw_nfull, sw_nfull - (to - from));
++		}
++		spin_unlock(&sw_lock);
++		if (from >= SW_SLOTS)
++			break;
++		if (os_falloc_punch(sw_fd, sw_at(from), sw_at(to - from)))
++			for (i = from; i < to; i++)
++				sw_clean(i);
++		spin_lock(&sw_lock);
++		bitmap_clear(sw_taken, from, to - from);
++		sw_low = min(sw_low, from);
++		spin_unlock(&sw_lock);
++		cond_resched();
++	}
++	mutex_unlock(&mutex);
++}
++
++/*
++ * As os_cohost_entry_used(), in whole pages, since the slot's memory is new. It
++ * touches the state only: to look at the stack would be to fill it.
++ */
++long um_stackwin_used(int slot)
++{
++	unsigned long top = sw_at(slot) + UM_STACKWIN_SLOT;
++	int alive = os_cohost_entry_alive(um_stackwin_entry(slot));
++	long at;
++
++	if (alive <= 0)
++		return alive;
++	at = os_stackwin_data(sw_fd, sw_at(slot) + UM_STACKWIN_ENTRY + PAGE_SIZE);
++	return at < 0 || at >= top ? 0 : top - at;
++}
++
++/* reads, and one call to the host: also on the watchdog's host thread */
++void um_stackwin_stat(struct um_stackwin_stat *s)
++{
++	s->slots = READ_ONCE(sw_nused);
++	s->kept = READ_ONCE(sw_nkept);
++	s->held = sw_on ? os_stackwin_held(sw_fd) : 0;
++}
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index 9e116e3..52ebe5f 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -25,6 +25,7 @@
+ #include <asm/processor.h>
+ #include <asm/sections.h>
+ #include <asm/um_direct.h>
++#include <asm/um_stackwin.h>
+ #include <asm/setup.h>
+ #include <asm/text-patching.h>
+ #include <as-layout.h>
+@@ -334,7 +335,7 @@ bool cohost_layout_is_on(void)
+ 
+ unsigned long brk_start;
+ 
+-/* where the kernel's own region ends in co-hosted mode: vmalloc, and the store of um_direct after it */
++/* where the kernel's own region ends in co-hosted mode: vmalloc, and after it um_stackwin's file and the store of um_direct */
+ unsigned long um_kern_end;
+ 
+ #define MIN_VMALLOC (32 * 1024 * 1024)
+@@ -511,6 +512,7 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 
+ 	um_kern_end = um_vmalloc_end + 2 * PAGE_SIZE;
+ 	um_direct_early();
++	um_stackwin_early();
+ 
+ 	os_info("Address space: host top 0x%lx, stub at 0x%lx, guest TASK_SIZE 0x%lx\n",
+ 		stub_start + STUB_SIZE, stub_start, task_size);
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index d87ac26..0db0c5d 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -8,7 +8,7 @@ KCOV_INSTRUMENT                := n
+ 
+ obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o lock_nap.o main.o \
+ 	direct.o \
+-	mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
++	mem.o populate.o process.o registers.o sigio.o signal.o stackwin.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+ CFLAGS_signal.o += -Wframe-larger-than=4096
+@@ -21,7 +21,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ obj-$(CONFIG_SMP) += smp.o
+ 
+ USER_OBJS := $(user-objs-y) close.o cohost.o crash.o direct.o elf_aux.o execvp.o file.o helper.o irq.o \
+-	lock_nap.o main.o mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o \
++	lock_nap.o main.o mem.o populate.o process.o registers.o sigio.o signal.o stackwin.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index f142f42..1ea3adb 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1351,8 +1351,9 @@ static inline __attribute__((always_inline)) struct cohost_perproc *entry_pp(voi
+  * runs, with the host's signal frames (a timer tick, an IPI, a shootdown,
+  * a fault in kernel code, each several KiB and more where SVE is) nested
+  * on top. Nothing stops it below: the state above sits there, and below
+- * that whatever kernel page comes first. So its lowest word holds a
+- * canary, looked at on every way back to the guest -- one load, the state
++ * that whatever kernel page comes first. So the word right below it, the last
++ * of the state's page, holds a canary (not a word of the stack: that could be a
++ * page of its own, um_stackwin), looked at on every way back to the guest -- one load, the state
+  * pointer is at hand -- and once more when the stack is freed, where the
+  * deepest use is measured too (os_cohost_entry_used(); the kernel hands
+  * out zeroed stacks for that). A dead canary on the way to the guest
+@@ -1360,7 +1361,7 @@ static inline __attribute__((always_inline)) struct cohost_perproc *entry_pp(voi
+  * breaks next would be far from the cause.
+  */
+ #define COHOST_CANARY		0x5ac0de57ac0ca9a7UL
+-#define cohost_canary(pp)	(((unsigned long *) (pp))[COHOST_PP_SPACE / sizeof(long)])
++#define cohost_canary(pp)	(((unsigned long *) (pp))[COHOST_PP_SPACE / sizeof(long) - 1])
+ 
+ static __attribute__((__noinline__)) void cohost_canary_dead(struct cohost_perproc *pp)
+ {
+@@ -1382,6 +1383,16 @@ unsigned long os_cohost_entry_room(void)
+ 	return COHOST_ENTRY_SIZE - COHOST_PP_SPACE;
+ }
+ 
++/* 0: the stack at base was never set up, -1: its canary is dead, it overflowed; else 1 */
++int os_cohost_entry_alive(void *base)
++{
++	struct cohost_perproc *pp = base;
++
++	if (!cohost_canary(pp) && !pp->host_tp)
++		return 0;
++	return cohost_canary(pp) == COHOST_CANARY ? 1 : -1;
++}
++
+ /*
+  * The deepest the entry stack at base ever got, in bytes from its top, as
+  * far as the words it left behind tell (a stack handed out zeroed): the
+@@ -1391,16 +1402,14 @@ unsigned long os_cohost_entry_room(void)
+  */
+ long os_cohost_entry_used(void *base)
+ {
+-	struct cohost_perproc *pp = base;
+-	unsigned long *w = &cohost_canary(pp);
++	unsigned long *w = (unsigned long *) ((char *) base + COHOST_PP_SPACE);
+ 	unsigned long *top = (unsigned long *) ((char *) base + COHOST_ENTRY_SIZE);
++	int alive = os_cohost_entry_alive(base);
+ 
+-	if (!*w && !pp->host_tp)
+-		return 0;
+-	if (*w != COHOST_CANARY)
+-		return -1;
+-	for (w++; w < top && !*w; w++)
+-		;
++	if (alive <= 0)
++		return alive;
++	while (w < top && !*w)
++		w++;
+ 	return (char *) top - (char *) w;
+ }
+ 
+@@ -1642,7 +1651,7 @@ _Static_assert(offsetof(struct uml_pt_regs, gp) == 0 && HOST_X0 == 0 && HOST_X8
+ /* It lives in the space below the entry stack, behind struct cohost_perproc */
+ #define COHOST_SVC_OFF		0x800UL
+ _Static_assert(sizeof(struct cohost_perproc) <= COHOST_SVC_OFF &&
+-	       COHOST_SVC_OFF + sizeof(struct os_cohost_svc) <= COHOST_PP_SPACE,
++	       COHOST_SVC_OFF + sizeof(struct os_cohost_svc) <= COHOST_PP_SPACE - sizeof(long),
+ 	       "the state below the entry stack");
+ 
+ static inline struct os_cohost_svc *svc_of(struct cohost_perproc *pp)
+@@ -5631,6 +5640,7 @@ int os_cohost_reap(struct os_cohost_home *home, int *status)
+  */
+ #define BIONIC_TLS_SPACE	(16UL << 10)	/* slot -1: struct bionic_tls */
+ #define BIONIC_THREAD_SPACE	(8UL << 10)	/* slot 1: pthread_internal_t */
++#define BIONIC_THREAD_NEAR	(2UL << 10)	/* the same, where pages are counted: behind the static TLS */
+ static unsigned long bionic_tls_space = BIONIC_TLS_SPACE;
+ static unsigned long bionic_thread_space = BIONIC_THREAD_SPACE;
+ 
+@@ -5659,6 +5669,9 @@ static void bionic_measure(void) { }
+ #endif
+ 
+ static unsigned long tls_pre, tls_post;	/* the static TLS block around tp */
++#ifdef __BIONIC__
++static unsigned long tls_align = 64;	/* of tp */
++#endif
+ 
+ #ifndef __BIONIC__
+ static int tls_module(struct dl_phdr_info *info, size_t size, void *data)
+@@ -5696,6 +5709,7 @@ unsigned long os_cohost_thread_tls_size(void)
+ 				unsigned long a = ph[i].p_align > 64 ? ph[i].p_align : 64;
+ 
+ 				post = ((8 * sizeof(long) + a - 1) & ~(a - 1)) + ph[i].p_memsz;
++				tls_align = a;
+ 			}
+ 		tls_pre = sizeof(long);
+ 		tls_post = (post + 15) & ~15UL;
+@@ -5887,13 +5901,19 @@ static void cohost_thread_main(void *p)
+  * new guest thread, parked on home. entry: its entry stack
+  * (COHOST_ENTRY_SIZE, aligned), tls: os_cohost_thread_tls_size() bytes,
+  * page-aligned; all three in kernel memory. *ctid goes to 0 when the host
+- * thread is gone. Returns 0 or -errno.
++ * thread is gone. clear: tls has to be cleared; else it is zero, and a page that
++ * is not written does not exist (um_stackwin), so all that every thread needs is
++ * in the first.
++ * Returns 0 or -errno.
+  */
+ int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
+-			    unsigned long tls_size, int *ctid)
++			    unsigned long tls_size, int clear, int *ctid)
+ {
+ 	struct cohost_perproc *pp = entry;
+ 	unsigned long tp, ntp, *sp;
++#ifdef __BIONIC__
++	unsigned long near;
++#endif
+ 	sigset_t async, old;
+ 	long tid;
+ 
+@@ -5904,11 +5924,17 @@ int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
+ 		return -EINVAL;
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (tp));
+ #ifdef __BIONIC__
+-	ntp = (unsigned long) tls + COHOST_PAGE;
+-	memset(tls, 0, tls_size);
++	ntp = (unsigned long) tls + (clear || tls_align > COHOST_PAGE ? COHOST_PAGE : tls_align);
++	if (clear)
++		memset(tls, 0, tls_size);
+ 	memcpy((void *) (ntp - tls_pre), (void *) (tp - tls_pre), tls_pre + tls_post);
+-	((unsigned long *) ntp)[-1] = ntp + COHOST_ROUND(tls_post);		/* bionic_tls */
+-	((unsigned long *) ntp)[1] = ntp + COHOST_ROUND(tls_post) + bionic_tls_space;
++	sp = (unsigned long *) COHOST_ROUND(ntp + tls_post);
++	((unsigned long *) ntp)[-1] = (unsigned long) sp;			/* bionic_tls */
++	((unsigned long *) ntp)[1] = (unsigned long) sp + bionic_tls_space;
++	/* errno is in the latter, which makes it the one that every thread writes to */
++	near = (ntp + tls_post + 63) & ~63UL;
++	if (!clear && near + BIONIC_THREAD_NEAR <= (unsigned long) sp)
++		((unsigned long *) ntp)[1] = near;
+ #else
+ 	ntp = (unsigned long) tls + COHOST_ROUND(tls_pre);
+ 	memcpy((void *) (ntp - tls_pre), (void *) (tp - tls_pre), tls_pre + tls_post);
+diff --git a/arch/um/os-Linux/stackwin.c b/arch/um/os-Linux/stackwin.c
+new file mode 100644
+index 0000000..33a1cc3
+--- /dev/null
++++ b/arch/um/os-Linux/stackwin.c
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: GPL-2.0
++/* um_stackwin: the host's side of the stacks' file, see kernel/stackwin.c */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <errno.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <stackwin_host.h>
++
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE	0x100000
++#endif
++#ifndef MADV_NOHUGEPAGE
++#define MADV_NOHUGEPAGE		15
++#endif
++
++/* A file without a page in it, at an address where there is nothing yet: its fd, or -errno */
++int os_stackwin_map(unsigned long addr, unsigned long len)
++{
++	int fd = memfd_create("um-stacks", MFD_CLOEXEC), err;
++	void *p;
++
++	if (fd < 0)
++		return -errno;
++	if (ftruncate(fd, len) < 0) {
++		err = -errno;
++		goto close;
++	}
++	p = mmap((void *) addr, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
++	if (p == MAP_FAILED) {
++		err = -errno;
++		goto close;
++	}
++	if (p != (void *) addr) {
++		munmap(p, len);
++		err = -EEXIST;
++		goto close;
++	}
++	/* a host that has huge pages for every such file would give 2 MB for the first stack */
++	madvise(p, len, MADV_NOHUGEPAGE);
++	return fd;
++close:
++	close(fd);
++	return err;
++}
++
++/*
++ * The first page at or after off that the host has, in memory or swapped out.
++ * To look at a page that it does not have would make it have one, and mincore()
++ * tells a page that is swapped out from none just as little. -ENXIO: no more.
++ */
++long os_stackwin_data(int fd, unsigned long off)
++{
++	off_t at = lseek(fd, off, SEEK_DATA);
++
++	return at < 0 ? -errno : at;
++}
++
++/* [from, to) of the file, mapped at base, is zero again; the holes in it stay holes */
++void os_stackwin_zero(int fd, unsigned long base, unsigned long from, unsigned long to)
++{
++	unsigned long page = getpagesize();
++	long at;
++
++	while (from < to) {
++		at = os_stackwin_data(fd, from);
++		if (at == -ENXIO || at >= (long) to)
++			return;
++		if (at < 0) {		/* it cannot say: all of it */
++			memset((void *) (base + from), 0, to - from);
++			return;
++		}
++		memset((void *) (base + at), 0, page);
++		from = at + page;
++	}
++}
++
++/* Bytes the host has in it */
++unsigned long os_stackwin_held(int fd)
++{
++	struct stat st;
++
++	return fstat(fd, &st) < 0 ? 0 : st.st_blocks * 512UL;
++}

@@ -53,6 +53,19 @@ public class PhoneMemTest {
     gone[0] = true;
     assertEquals(-1, m.heldMb());
     assertTrue(m.line(400), m.line(400).endsWith("虚拟机主进程占 2048 MB；App 重要性 400"));
+    // 线程栈另有一个文件：按占了的块加进去，它那 1 GB 不算
+    put("77/fd/4", "");
+    PhoneMem two = new PhoneMem(tmp.getRoot(), 77) {
+      @Override String link(String p) {
+        return p.endsWith("/9") ? "/memfd:uml-physmem (deleted)" : p.endsWith("/4") ? "/memfd:um-stacks (deleted)" : "/dev/null";
+      }
+
+      @Override long[] sizes(String p) {
+        return p.endsWith("/9") ? new long[] {4000L << 20, 4480L << 20} : new long[] {110L << 20, 1L << 30};
+      }
+    };
+    for (int i = 0; i < 2; i++) assertTrue(two.line(100), two.line(100).contains("虚拟机要走了 4110 MB（给了 4590 MB，"));
+    assertEquals(4110, two.heldMb());
     // 什么都读不到也不出错
     assertEquals("可用 ? MB / 共 ? MB，交换区剩 ? / ? MB；虚拟机主进程占 ? MB；App 在前台", new PhoneMem(new File(tmp.getRoot(), "none"), 0).line(100));
     assertTrue(PhoneMem.trim(20).contains(LogDigest.HIDDEN));

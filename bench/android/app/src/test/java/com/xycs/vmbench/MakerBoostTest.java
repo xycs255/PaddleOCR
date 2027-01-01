@@ -51,7 +51,8 @@ public class MakerBoostTest {
     for (int i = 1; i <= 3; i++) assertTrue(MakerBoost.args(i).containsAll(MakerBoost.args(i - 1)) && MakerBoost.args(i).size() > MakerBoost.args(i - 1).size());
     // 碰内存的不能混进第 1 档；没在推荐单子里的一个也不带
     assertEquals("[cohost_pin=1, binder.wake_here=1]", MakerBoost.args(1).toString());
-    assertEquals("[cohost_pin=1, binder.wake_here=1, um_mremap_lazy=1, um_file_order=4]", MakerBoost.args(MakerBoost.MAX).toString());
+    assertEquals("[cohost_pin=1, binder.wake_here=1, um_mremap_lazy=1, um_file_order=4, um_stackwin=1]", MakerBoost.args(MakerBoost.MAX).toString());
+    assertEquals("随时归还那一档自己没有参数", MakerBoost.args(3), MakerBoost.args(4));
     for (int i = 0; i <= MakerBoost.MAX; i++) {
       b.set(i);
       assertEquals(i, b.level());
@@ -107,6 +108,10 @@ public class MakerBoostTest {
     assertTrue(t, t.contains("cohost_pin=2 ") && t.contains("第 2 档那一样不起作用"));
     b.set(1);
     assertFalse(b.boot(true, true, new ArrayList<>(Arrays.asList("cohost=all")), NONE).contains("不起作用"));
+    b.set(MakerBoost.MAX);
+    l = cmd();
+    t = b.boot(true, true, l, Arrays.asList("um_stackwin=0"));
+    assertTrue("单独退线程栈那一样：" + l, !l.contains("um_stackwin=1") && l.contains("um_file_order=4") && t.contains(" um_stackwin=0，加上随时归还、压缩内存）"));
   }
 
   @Test public void twoBadBootsInARow() {

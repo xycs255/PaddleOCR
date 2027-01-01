@@ -279,6 +279,9 @@ P=$(pidof system_server | cut -d' ' -f1)
   S 现在的窗口
   $T dumpsys window 2>&1 | grep -E 'mCurrentFocus|mFocusedApp|mSystemBooted|mDisplayEnabled|find service' | head -8 | cut -c1-200
   for k in 'global device_provisioned' 'secure user_setup_complete'; do echo "$k=$($T settings get $k 2>&1 | head -1)"; done
+  # 标准布局关掉了相机和网页内核的（RomSlot.standardProps），这里不该再有
+  S 系统服务锁在内存里的文件
+  $T dumpsys pinner 2>&1 | head -n 40 | cut -c1-200
   S 库和类找不到
   $T logcat -d -b main,system,crash -v threadtime | grep -F -e 'CANNOT LINK' -e 'dlopen failed' -e UnsatisfiedLinkError -e NoClassDefFoundError | tail -20 | cut -c1-300
   S 崩溃
