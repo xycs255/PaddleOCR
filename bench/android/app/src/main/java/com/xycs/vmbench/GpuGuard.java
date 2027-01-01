@@ -6,7 +6,7 @@ import java.util.regex.Pattern;
 
 /**
  * GPU 直通开机的看护（android/docs/gpu-turnip.md §7）：没到桌面，或者图形服务在开完机之前崩了两次，就记下原因，这台下次开机自动用
- * 兼容图形，直到用户清掉。用户自己停的不算。
+ * 兼容图形，直到用户清掉。用户自己停的不算，厂商系统的直通还没到过桌面时例外（{@link #waited}）。
  *
  * <p>到了桌面以后还看着：图形服务、系统界面反复崩（{@link #LATE}），也记下原因，换兼容图形再开。
  *
@@ -35,6 +35,11 @@ final class GpuGuard {
   static final int LATE = 3;
   static final long LATE_MS = 300_000;
 
+  /** 记着这台的厂商系统带着直通到过桌面：vms/编号/ 里的文件，内容是哪个系统。没到过的，开不成先怪直通（{@link BootVerdict#gpuNew}） */
+  static final String REACHED = "gpu-reached";
+
+  /** 停在半路不动，App 自己重启它、好换成兼容图形 */
+  volatile boolean gaveUp;
   private boolean done, retry;
   private int deaths;
   private final java.util.ArrayDeque<Double> late = new java.util.ArrayDeque<>();
@@ -126,6 +131,13 @@ final class GpuGuard {
     return asked && !done && why == null && ms >= HUNG_MS;
   }
 
+  /**
+   * 厂商系统的直通头一次就卡住，用户等了很久自己停的：算没成。它是升级以后突然生效的，照「自己停的不算」下次还带着，就一直开不了机
+   */
+  synchronized int waited(long ms) {
+    return done ? NONE : fail(waitedText(ms));
+  }
+
   synchronized boolean failed() {
     return why != null;
   }
@@ -167,6 +179,10 @@ final class GpuGuard {
   static String failText(String vm, String why, boolean retry) {
     return "「" + vm + "」用 GPU 直通没成：" + why + "。" + (retry ? "这就换成兼容图形再开一次" : "下次开机用兼容图形")
         + "；想再试直通，到这台的设置里点「再试一次」";
+  }
+
+  static String waitedText(long ms) {
+    return "头一次带直通，等了 " + ms / 1000 + " 秒没到桌面";
   }
 
   static String hungText(long ms, String stage) {

@@ -241,6 +241,119 @@ public class RomTrialEngineTest {
     assertEquals("不再重启", 2, boots().length);
   }
 
+  /** 厂商系统默认开着的两个开关也带上，这台还没带着它们到过桌面 */
+  private void gpuWithSwitches() throws Exception {
+    gpuOn();
+    e.store.prefs().edit().putBoolean("topShare", true).putBoolean(PhoneVsync.PREF, true).commit();
+  }
+
+  private void dropped(String why) throws Exception {
+    until("换成兼容图形就到了", () -> boots().length == 2 && e.booted());
+    assertTrue(turnip(0) && !turnip(1));
+    for (String b : boots()) assertTrue("那两个开关一直带着：" + b, b.contains(" " + PhoneVsync.ARG + "1") && b.contains(" vm.topshare"));
+    assertTrue(e.gpuFailure(c).text, e.gpuFailure(c).text.contains(why));
+    assertTrue("不怪厂商系统那几个开关", e.extras.allowed());
+    assertEquals("别的加速也不记", 0, e.store.prefs().getInt("makerBoostBad", 0));
+  }
+
+  /** 直通还没到过桌面、那两个开关也是头一次：先怪直通，只再开一次，开关留着 */
+  @Test public void newGpuPassIsBlamedBeforeTheSwitches() throws Exception {
+    gpuWithSwitches();
+    e.boost.set(1);
+    kernel("case \"$*\" in *vm.gpu=turnip*) exit 3;; esac; " + UP + "fine; " + DESK + SIT);
+    e.start(c);
+    dropped("还没开完机虚拟机就停了");
+    e.shutdown();
+    off();
+    e.start(c);
+    until("以后", () -> boots().length == 3 && e.booted());
+    assertFalse(turnip(2));
+    assertTrue("以后也带着", boots()[2].contains(" " + PhoneVsync.ARG + "1") && boots()[2].contains(" vm.topshare"));
+    e.shutdown();
+    off();
+    // 直通和那两个开关都不行：一样样去掉，到此为止
+    e.gpuTryAgain(c);
+    e.extras.forget();
+    e.store.prefs().edit().remove("makerExtrasOk").commit();
+    kernel("exit 3");
+    e.start(c);
+    off();
+    assertEquals(3, boots().length);
+    assertTrue(turnip(0) && !turnip(1) && boots()[1].contains(" vm.topshare") && !boots()[2].contains(" vm.topshare"));
+  }
+
+  /** 虚拟机没死、系统自己反复崩：直通还没到过桌面就先换掉它，不用等用户 */
+  @Test public void newGpuPassIsBlamedForALoop() throws Exception {
+    gpuWithSwitches();
+    kernel("case \"$*\" in *vm.gpu=turnip*) " + UP + LOOP + SIT + "exit 0;; esac; " + UP + "fine; " + DESK + SIT);
+    e.start(c);
+    dropped("zygote");
+  }
+
+  /** 没崩，停在半路：十分钟、又三分钟没动静，App 自己重启一次，换成兼容图形。虚拟机理不理重启命令都一样 */
+  @Test public void aFrozenNewGpuPassIsDroppedByItself() throws Exception {
+    gpuWithSwitches();
+    for (String hang : new String[] {SIT + "exit 0", "exec sleep 60"}) {
+      e.gpuTryAgain(c);
+      new File(c.dir, GpuGuard.REACHED).delete();
+      kernel("case \"$*\" in *vm.gpu=turnip*) " + UP + hang + ";; esac; " + UP + "fine; " + DESK + SIT);
+      e.start(c);
+      until("起来了", () -> boots().length == 1 && e.stage >= 1);
+      pass(CohostGuard.SLOW_MS - 60_000);
+      assertEquals(1, boots().length);
+      pass(60_000 + SelinuxMode.STILL_MS + 40_000);
+      dropped("开机超过 10 分钟");
+      e.shutdown();
+      off();
+    }
+  }
+
+  /** 头一次带直通就卡住、用户等了一分半以上自己停的：下次用兼容图形。一会儿就停的不算；到过桌面以后照原版的规矩，停掉的不算 */
+  @Test public void stoppingAFrozenNewGpuPassCounts() throws Exception {
+    gpuWithSwitches();
+    e.boost.set(1);
+    String hang = "case \"$*\" in *vm.gpu=turnip*) " + UP + "exec sleep 60;; esac; " + UP + "fine; " + DESK + SIT;
+    kernel(hang);
+    stopAfter(30);
+    assertNull(e.gpuFailure(c));
+    kernel(hang);
+    stopAfter(100);
+    String why = e.gpuFailure(c).text;
+    assertTrue(why, why.startsWith("头一次带直通，等了 10") && why.endsWith(" 秒没到桌面"));
+    assertEquals("停掉的不自己再开", 1, boots().length);
+    assertNull(e.gpuSoft(c));
+    e.start(c);
+    dropped(why);
+    e.shutdown();
+    off();
+    // 再试一次，这回到了桌面：以后停掉的不算
+    e.gpuTryAgain(c);
+    kernel(UP + "fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面，记了一笔", () -> e.booted() && new File(c.dir, GpuGuard.REACHED).isFile());
+    assertTrue(turnip(0));
+    e.shutdown();
+    off();
+    kernel(hang);
+    stopAfter(100);
+    assertTrue(turnip(0));
+    assertNull(e.gpuFailure(c));
+    assertNotNull(e.gpuSoft(c));
+    e.store.factoryReset(c);
+    assertFalse("清了数据就重新算", new File(c.dir, GpuGuard.REACHED).exists());
+    stopAfter(100);
+    assertNotNull(e.gpuFailure(c));
+  }
+
+  private void stopAfter(int secs) throws Exception {
+    int n = boots().length;
+    e.start(c);
+    until("起来了", () -> boots().length == n + 1 && e.stage >= 1);
+    org.robolectric.shadows.ShadowSystemClock.advanceBy(Duration.ofSeconds(secs));
+    e.forceStop();
+    off();
+  }
+
   /** 「自己试」时先用兼容图形，试的是系统里的程序 */
   @Test public void theTrialUsesPlainGraphics() throws Exception {
     gpuOn();

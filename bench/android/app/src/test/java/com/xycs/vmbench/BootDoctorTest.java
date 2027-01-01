@@ -292,6 +292,29 @@ public class BootDoctorTest {
     assertFalse(d.next(v(Kind.PANIC, ""), false, false, ALL, LATE).again);
   }
 
+  /** 直通还没到过桌面：系统自己反复崩的也先换一次兼容图形；数据、自检出事的照旧不换。到过桌面就照原来的 */
+  @Test public void newGpuPassIsDroppedForSystemCrashesToo() {
+    for (boolean gpuNew : new boolean[] {true, false}) {
+      BootVerdict v = new BootVerdict();
+      v.gpuNew = gpuNew;
+      for (int i = 1; i <= 5; i++) v.line("[   " + i + "0.0] init: Service 'zygote' (pid 1" + i + ") exited with status 1", i * 10);
+      assertTrue(v.looping());
+      BootDoctor d = new BootDoctor(null);
+      d.trial = true;
+      assertEquals(gpuNew, d.gpuFirst(v));
+      v.booted();
+      assertFalse(v.gpuNew);
+    }
+    for (Kind k : new Kind[] {Kind.DATA_ERROR, Kind.WIPE_REQUEST}) {
+      BootVerdict v = v(k, "");
+      v.gpuNew = true;
+      assertTrue(k.name(), v.notGpu());
+    }
+    BootVerdict v = v(Kind.SERVICE, "bpfloader");
+    v.gpuNew = true;
+    assertTrue(v.notGpu());
+  }
+
   /** 开了很久没动静、用户停掉的：不自动开，只定下次先换哪一样；接着又停，再换下一样 */
   @Test public void stalled() {
     BootVerdict s = v(Kind.STALLED, "");

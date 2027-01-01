@@ -2264,7 +2264,7 @@ public final class VmEngine {
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       ctxRelief.stopped();
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
-      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || (wifiRan != null || extras.active() || quickBoot(c, doctor)) && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
+      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || (wifiRan != null || extras.active() || quickBoot(c, doctor) || verdict != null && verdict.gpuNew) && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
       BootDoctor d = doctor;
       guardEnded(c, asked);
       boostEnded(asked, lastExit == 137 || lastExit == 9 || hostKilled);
@@ -2323,7 +2323,7 @@ public final class VmEngine {
       crashEnd();
       if (romLogs) romLog.settle(store);
       // 严格模式没开成的那次不看：崩的多半是它弄的
-      if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !wifiBlamed && !extrasBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
+      if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !wifiBlamed && !extrasBlamed && !gpuBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
       if (failed || kind == END_CRASHED || asked && gaveUp()) keepFailedLog(c, stage < DONE ? d : null);
       if (tried && failed && kind == END_OFF) notFailed(c);
       if (kind == END_CRASHED) {
@@ -2561,7 +2561,7 @@ public final class VmEngine {
         boostEnded(verdict.kind == BootVerdict.Kind.ASKED, hostKilled);
         ctxRelief.stopped();
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
-        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || wifiBlamed || extrasBlamed || quickBlamed);
+        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed);
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
@@ -3064,7 +3064,7 @@ public final class VmEngine {
     // 跟着手机的 vsync（开发者选项，默认开）：自动恢复、自检、测速那几次、安全模式不带；自己写了 vm.vsync= 的听他的
     boolean vsyncGiven = false;
     for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
-    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && switches && doctor.off.isEmpty()
+    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && switches && asUsual(doctor.off, rom != null)
         && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(PhoneVsync.PREF, true)) cmd.add(PhoneVsync.ARG + "1");
     // 新加速、压缩内存、随时归还：选了档就管厂商系统，原版的要另外打开
     final boolean boosted = !noAccel && (rom != null || boost.stock());
@@ -3102,7 +3102,7 @@ public final class VmEngine {
     // 给合成服务多留一个周期（开发者选项，默认关）。原版和厂商系统都带，厂商系统没开成就先放下（MakerExtras）；自己试、自检、测速、自动恢复和安全模式不带。
     // 「原样再开」那次也不带（它只记在 tried 里）：合成服务要是因为这个中止，自动恢复就只会原样再开一次
     sf.boot();
-    boolean retry = !doctor.off.isEmpty() || !doctor.tried.isEmpty();
+    boolean retry = !asUsual(doctor.off, rom != null) || !asUsual(doctor.tried, rom != null);
     String depth = SfTiming.arg(store.prefs().getBoolean(SfTiming.PREF, false) && everyday && (rom == null || extras.allowed())
         && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)), guestApi, SfTiming.top(refresh.view(true)));
     if (depth != null && retry) note(SfTiming.TITLE + "：这次在自动恢复，不带它。这样能开、平常又开不了，就把它关掉");
@@ -3382,7 +3382,7 @@ public final class VmEngine {
 
   /** 还在试的几样，一次只怪一个：带着系统文件直接映射的先怪它（最新），然后是新加速、同址加速（{@link CohostGuard} 自己看），都没带才怪通用加速 */
   private void boostEnded(boolean asked, boolean host) {
-    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed || extrasBlamed || quickBlamed, mapped = direct.used(), boosted = boost.active();
+    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed, mapped = direct.used(), boosted = boost.active();
     directOff(direct.ended(stage >= DONE, asked, crash, innocent));
     String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped), u = tune.ended(stage >= DONE, asked, crash && lastExit != 0, innocent || mapped || boosted || accelerated);
     if (t != null) note(MakerBoost.TAG + t);
@@ -3467,17 +3467,21 @@ public final class VmEngine {
     extrasGiveUp = null;
     quickMoving = false;
     loopSaid = "";
-    verdict = new BootVerdict();
+    BootVerdict v = new BootVerdict();
+    v.gpuNew = gg != null && doctor.trial && !doctor.measured && !gpuReached(c);
+    verdict = v;
     trialAt = SystemClock.elapsedRealtime();
     trialLooking = false;
     if (trialBoot) trialTick(c, p, g);
     ui.postDelayed(() -> {
       if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
-      if (quickSlow(c, p) || selSlow(c, p) || trialing(c) != null || extrasSlow(p)) return;
+      if (quickSlow(c, p) || selSlow(c, p) || trialing(c) != null) return;
+      boolean first = gpuCanRestart(verdict);  // 先怪直通，不怪厂商系统那几个开关，也不怪 Wi-Fi
+      if (first ? gpuSlow(c, p, gg) : extrasSlow(p)) return;
       note(BootDoctor.TAG + BootDoctor.slowText());
       toast(BootDoctor.slowText());
-      if (gg != null && wifi == null) gpuAct(c, gg, gg.slow(), false);  // 带着 Wi-Fi 的先怪 Wi-Fi
+      if (gg != null && wifi == null && !first) gpuAct(c, gg, gg.slow(), false);  // 带着 Wi-Fi 的先怪 Wi-Fi
     }, CohostGuard.SLOW_MS);
   }
 
@@ -3660,7 +3664,7 @@ public final class VmEngine {
 
   /**
    * 一次开机结束了：要不要把厂商系统的三个开关放下。放下就马上不带它们再开一次：厂商系统没开成平常是停下来等用户的，可这几样是升级以后
-   * 突然生效的，不能让人卡在开不了机。只有这一次，再不行照平常的规矩停下。gpu = 这次带着 GPU 直通，而且更该怪它（它们以前带着到过桌面，或者崩在图形里）
+   * 突然生效的，不能让人卡在开不了机。只有这一次，再不行照平常的规矩停下。gpu = 这次带着 GPU 直通，而且更该怪它（直通还没到过桌面、它们以前带着到过桌面，或者崩在图形里）
    */
   private BootDoctor.Plan extrasEnded(BootVerdict v, boolean reached, boolean asked, boolean gpu) {
     boolean gave = extrasGiveUp != null && !reached;  // App 自己重启它的：不管它最后是怎么停的
@@ -3773,7 +3777,7 @@ public final class VmEngine {
     if (v != verdict || !v.looping() || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0 || v.ours || bootTest) return;
     BootDoctor d = doctor;
     if (d == null || quickLoop(c, v) || selLoop(c, v) || trialing(c) != null) return;  // 自己试的由 trialTick 看
-    boolean gpu = gpuGuard != null && d.gpuFirst(v);  // 崩在图形的库里：先怪直通，不怪厂商系统那几个开关
+    boolean gpu = gpuGuard != null && d.gpuFirst(v);  // 崩在图形的库里，或者直通还没到过桌面：先怪直通，不怪厂商系统那几个开关
     if (!gpu && extrasCanRestart(v)) {
       extrasRestart(v, v.cause());
       return;
@@ -3821,7 +3825,7 @@ public final class VmEngine {
    * 由 {@link GpuGuard} 记下来，一次只怪一样。asked = 用户让它停 / 重启的：不算没成，也不用什么办法。
    */
   private void guardEnded(VmConfig c, boolean asked) {
-    selBlamed = wifiBlamed = extrasBlamed = quickBlamed = false;
+    selBlamed = wifiBlamed = extrasBlamed = gpuBlamed = quickBlamed = false;
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
@@ -3838,9 +3842,12 @@ public final class VmEngine {
     BootDoctor d = doctor;
     BootVerdict v = verdict;
     if (asked) v.ours = true;
+    long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
+    boolean waited = asked && v.gpuNew && !bootTest && !hostKilled && gg != null && gg.hung(true, ms);  // 直通头一次就卡住，用户等了很久才停的
+    if (waited) bootSlow = true;
     Tombstones.Record cr = c.id.equals(crashVm) ? crashes : null;
     if (!reached && cr != null && cr.found != null) v.crashes(cr.found);
-    v.end(lastExit, stage, bootSlow && (asked || selGaveUp() || quickGiveUp != null || extrasGiveUp != null));
+    v.end(lastExit, stage, bootSlow && (asked || selGaveUp() || quickGiveUp != null || extrasGiveUp != null || gg != null && gg.gaveUp));
     boolean late = gpuLate && reached;
     gpuLate = false;
     if (bootTest || late) v.kind = BootVerdict.Kind.ASKED;  // 测完就关机，没到桌面是对的；到了桌面以后 App 自己重启的，也不是又出了错
@@ -3854,11 +3861,12 @@ public final class VmEngine {
       wifiRan = null;
       wifiSkipped = false;
     } else {
+      boolean byGpu = gg != null && !reached && (gg.failed() || v.gpuNew && !v.notGpu());  // 已经看出是直通的错，或者直通还没到过桌面
       se = selEnded(c, v, reached, asked);  // 严格模式先退回宽容：不算自动恢复的次数，也不怪别的
       selBlamed = se != null && !reached;
-      BootDoctor.Plan air = wifiEnded(c, d, v, reached, asked, gg != null && gg.failed());  // 然后是 Wi-Fi，规矩一样
+      BootDoctor.Plan air = wifiEnded(c, d, v, reached, asked, byGpu);  // 然后是 Wi-Fi，规矩一样
       if (se == null) se = air;
-      BootDoctor.Plan ex = extrasEnded(v, reached, asked, gg != null && !reached && (!extras.first() || gg.failed() || v.blame().where == CrashBlame.Where.GRAPHICS));  // 厂商系统头一次带上的几个开关，也一样
+      BootDoctor.Plan ex = extrasEnded(v, reached, asked, byGpu || gg != null && !reached && (!extras.first() || v.blame().where == CrashBlame.Where.GRAPHICS));  // 厂商系统头一次带上的几个开关，也一样
       if (se == null) se = ex;
     }
     if (asked) {
@@ -3867,6 +3875,7 @@ public final class VmEngine {
         recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, r == null && v.systemFault() ? v.cause() + "。" + BootDoctor.faultText(null) + BootDoctor.ASK : v.cause());
         if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + r.title);
         if (gg != null && r == BootDoctor.Remedy.GPU && v.kind == BootVerdict.Kind.LOOP) gpuAct(c, gg, gg.loop(v.cause()), false);
+        else if (waited && r == BootDoctor.Remedy.GPU) gpuAct(c, gg, gg.waited(ms), false);
       }
       doctor = null;  // 下一次是新的一次，从头数
     } else if (trialStep != null || trialing(c) != null) {
@@ -3893,8 +3902,8 @@ public final class VmEngine {
     if (!asked && se == null && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
     boolean plainAgain = pl != null && pl.again && pl.remedy == BootDoctor.Remedy.AGAIN;  // 还要带着它原样再开：这次先不怪
     gpuAct(c, gg, gg.ended(asked || se != null || plainAgain || v.notGpu(), at), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
+    gpuBlamed = !reached && se == null && v.gpuNew && gg.failed();
     android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
-    long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
     if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
     else if (se == null && !bootMeasured && !v.stuck() && !v.systemFault() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
     ed.apply();
@@ -5017,6 +5026,50 @@ public final class VmEngine {
   private volatile String gpuVm, gpuWhy;
   /** 到了桌面以后直通反复崩，App 正在替用户重启它 */
   private volatile boolean gpuLate;
+  /** 刚结束的这次怪的是还没到过桌面的直通：别的都不算没开好 */
+  private boolean gpuBlamed;
+
+  private static File gpuReachedFile(VmConfig c) {
+    return new File(c.dir, GpuGuard.REACHED);
+  }
+
+  private String gpuReachedKey(VmConfig c) {
+    return c.system + "|" + store.infoOf(c);
+  }
+
+  /** 这台现在的系统带着直通到过桌面。换了系统就不算；恢复快照、恢复出厂时删掉。要读文件 */
+  private boolean gpuReached(VmConfig c) {
+    try {
+      return new String(java.nio.file.Files.readAllBytes(gpuReachedFile(c).toPath()), StandardCharsets.UTF_8).equals(gpuReachedKey(c));
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  /** 直通还没到过桌面、正停在半路的这次：能不能替用户重启，换成兼容图形 */
+  private boolean gpuCanRestart(BootVerdict v) {
+    return v != null && v.gpuNew && !v.ours && !v.notGpu() && !bootTest && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
+  }
+
+  /** 开了很久没到桌面，直通又没到过：停住了就换兼容图形，还在往前走就过一会儿再看，和 {@link #extrasSlow} 一样。true = 重启了 */
+  private boolean gpuSlow(VmConfig c, Process p, GpuGuard g) {
+    BootVerdict v = verdict;
+    if (!gpuCanRestart(v)) return false;
+    selStep();
+    long left = SelinuxMode.STILL_MS - (SystemClock.elapsedRealtime() - selStageAt);
+    if (left <= 0) {
+      g.gaveUp = v.ours = true;
+      gpuAct(c, g, g.slow(), true);
+      setStatus(SelinuxMode.slowText(STAGES[stage][1]) + "。这就重启一次：" + BootDoctor.Remedy.GPU.title, WORK);
+      failedGone();
+      rebootOurs(false);
+      return true;
+    }
+    ui.postDelayed(() -> {
+      if (vm == p && verdict == v) gpuSlow(c, p, g);
+    }, left);
+    return false;  // 「等了很久」那句照说
+  }
 
   private File nativeLib(String name) {
     return new File(ctx.getApplicationInfo().nativeLibraryDir, name);
@@ -5156,6 +5209,11 @@ public final class VmEngine {
     String id = store.prefs().getString(GPU_BOOT, null);
     if (id == null) return false;
     if (x != null && x.innocentBoot()) {  // 和用户自己停的一样：不算没成，等了很久的才提一句
+      VmConfig c = store.find(id);
+      if (x.kind == AppExit.Kind.USER && x.ms() >= GpuGuard.HUNG_MS && c != null && store.isMaker(c) && !gpuReached(c)) {  // 划掉 App 也是自己停的
+        gpuFail(id, GpuGuard.waitedText(x.ms()));
+        return true;
+      }
       android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT);
       if (x.ms() >= GpuGuard.HUNG_MS) ed.putString(GPU_SOFT + id, new CohostGuard.Note(System.currentTimeMillis(), id, GpuGuard.closedText(x.ms(), x.words)).toText());
       ed.commit();
@@ -5587,8 +5645,15 @@ public final class VmEngine {
         tune.reached();
         extras.reached();
         BootVerdict v = verdict;
-        if (v != null) v.booted();
         GpuGuard gg = gpuGuard;
+        if (v != null && v.gpuNew && gg != null && !gg.failed()) {
+          try {
+            SparseFiles.writeAtomic(gpuReachedFile(c), gpuReachedKey(c).getBytes(StandardCharsets.UTF_8));
+          } catch (IOException e) {
+            note("注意：记不下直通到过桌面（" + e.getMessage() + "）");
+          }
+        }
+        if (v != null) v.booted();
         if (gg != null) {
           gg.booted();
           store.prefs().edit().remove(GPU_BOOT).putString(GPU_RUN, c.id + " " + System.currentTimeMillis()).commit();
@@ -8226,6 +8291,12 @@ public final class VmEngine {
    */
   private boolean everyday(BootDoctor d, boolean selftest) {
     return !selftest && !trialBoot && !d.measured;
+  }
+
+  /** 自动恢复没去掉什么。厂商系统只把直通换成兼容图形的不算：以前一直这么开，不能因为试过直通，就一直不带跟着手机刷新、应用优先用核 */
+  private static boolean asUsual(java.util.Set<BootDoctor.Remedy> off, boolean maker) {
+    for (BootDoctor.Remedy r : off) if (!maker || r != BootDoctor.Remedy.GPU) return false;
+    return true;
   }
 
   /** 两种模式对比的第二次开机：要测的就是那种模式，自动恢复不插手 */

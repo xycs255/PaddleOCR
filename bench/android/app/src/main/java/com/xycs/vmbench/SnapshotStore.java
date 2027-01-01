@@ -267,6 +267,7 @@ final class SnapshotStore {
     SparseFiles.syncDir(c.dir);
     if (!from.isEmpty()) VmStore.deleteTree(src);  // 只剩 meta.json 了
     BootDoctor.Memory.forget(c.dir);
+    new File(c.dir, GpuGuard.REACHED).delete();
     VmStore.adaptData(c.dir, c.dir);
     if (!jf.delete()) throw new IOException("删不掉 restore.json");
     SparseFiles.syncDir(c.dir);

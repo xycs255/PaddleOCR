@@ -37,6 +37,8 @@ final class BootVerdict {
   boolean ours;
   /** 只崩过一次就停了的（{@link Kind#CRASH}），上一次没开成也崩在同一处：由 {@link BootDoctor} 填，这里只看得到一次开机 */
   boolean again;
+  /** 厂商系统带着 GPU 直通，直通在这台上还没到过桌面：系统自己反复崩的也先怪它，换一次兼容图形 */
+  volatile boolean gpuNew;
   private boolean ext4;
   private String hint;
   /** init 自己上一句说的，它停下时就是原因 */
@@ -94,6 +96,7 @@ final class BootVerdict {
 
   /** 到桌面了：之前退过几次都不算 */
   synchronized void booted() {
+    gpuNew = false;
     loops.booted();
   }
 
@@ -159,9 +162,9 @@ final class BootVerdict {
     return stuck;
   }
 
-  /** 原因很清楚，和图形方式没关系：不记到 GPU 直通头上，也不用换兼容图形。看到过系统自己反复崩溃的，后来怎么停的都一样 */
+  /** 原因很清楚，和图形方式没关系：不记到 GPU 直通头上，也不用换兼容图形。看到过系统自己反复崩溃的，后来怎么停的都一样；直通还没到过桌面的（{@link #gpuNew}）这一条不算数，说得太早 */
   synchronized boolean notGpu() {
-    return selfTest() || stuck || systemFault() || loops.looping() && blame.where == CrashBlame.Where.SYSTEM || kind == Kind.ASKED || kind == Kind.WIPE_REQUEST || kind == Kind.DATA_ERROR;
+    return selfTest() || stuck || !gpuNew && (systemFault() || loops.looping() && blame.where == CrashBlame.Where.SYSTEM) || kind == Kind.ASKED || kind == Kind.WIPE_REQUEST || kind == Kind.DATA_ERROR;
   }
 
   /** 给人看的一句。会写进 last.log：不能出现摘要当成崩溃的字样 */

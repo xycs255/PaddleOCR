@@ -40,8 +40,9 @@ internal fun GpuModeCards(c: VmConfig) {
       Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp), label = "图形",
     )
     Txt(
-      if (on) "虚拟机里直接用手机的 GPU 画，不再一条条转发。只支持高通 Adreno，在骁龙 8 至尊版的手机上开到过桌面，别的手机没试过。没开成会自动改回兼容图形；你自己中途停掉的不算。" +
-        (if (maker) "厂商系统也能用，还没在手机上开过；没开成、或者到了桌面以后反复崩，会自动换回兼容图形再开一次。" else "") +
+      if (on) "虚拟机里直接用手机的 GPU 画，不再一条条转发。只支持高通 Adreno，在骁龙 8 至尊版的手机上开到过桌面，别的手机没试过。没开成会自动改回兼容图形" + (if (maker) "。" else "；你自己中途停掉的不算。") +
+        (if (maker) "厂商系统也能用，还没在手机上开过；没开成、或者到了桌面以后反复崩，会自动换回兼容图形再开一次；头一次等了一分半以上还没到桌面、你自己停掉的，下次也用兼容图形。" else "") +
+        "画面黑、花、缺块时 App 看不出来，不会自动换：关机后在这里选兼容图形，也可以先关「界面用 Vulkan 画」再试。" +
         if (now) "现在开着的就是直通。" else ""
       else "画面转给手机的 GPU 来画。直通是虚拟机直接用 GPU，只支持高通 Adreno，要配快速模式。",
       Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),
@@ -109,7 +110,7 @@ internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
     (if (last != null && last.bad() && !last.old) "${relTime(last.time)}的「${GpuCheck.TITLE}」没过：${last.summary()}。现在打开多半也不行。\n\n" else "") +
       GPU_WARN + "，出错时可能让整个手机卡住或重启。\n\n" +
       (if (cohost) "" else "它只能在快速模式（同址模式）下用，会一起换过去；运行方式对所有虚拟手机生效。\n\n") +
-      "下次开机生效。没开成会自动改回兼容图形（你自己中途停掉的不算），数据不受影响。建议先做一遍「开发与测试 → 测试 → ${GpuCheck.TITLE}」。",
+      "下次开机生效。没开成会自动改回兼容图形（你自己没等多久就停掉的不算），数据不受影响。建议先做一遍「开发与测试 → 测试 → ${GpuCheck.TITLE}」。",
     if (cohost) "打开" else "打开并换模式", danger = true,
   ) {
     if (!cohost) setRunModeUi(1)

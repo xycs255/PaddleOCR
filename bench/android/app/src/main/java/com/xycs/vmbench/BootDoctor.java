@@ -193,7 +193,7 @@ final class BootDoctor {
     crashed = crash ? v.blame().key : "";
     note(v, at);
     if (v.systemFault()) {
-      Remedy r = noRetry() ? null : faultRemedy(v, on, boots < MAX);
+      Remedy r = noRetry() ? gpuOnce(v, on) : faultRemedy(v, on, boots < MAX);
       if (v.blame().memory) resume();
       if (r != null && boots < MAX) return more(v, r);
       String t = tried.isEmpty() ? "" : tried.equals(EnumSet.of(Remedy.AGAIN)) ? "原样再开过一次，还是不行。" : "试过" + String.join("、", names(tried)) + "，还是不行。";
@@ -260,9 +260,9 @@ final class BootDoctor {
     return v.cause() + (looking ? "。App 还在查崩在哪儿，过一两分钟还是这样就可以关机了。" : "。再等也开不到桌面，可以关机了。") + (v.systemFault() ? faultText(r) + (r == null ? "" : "关掉再开机时会先用：" + r.title + "。") : noRetry() ? "" : MAYBE) + ASK;
   }
 
-  /** 图形的库反复崩、又带着 GPU 直通：换成兼容图形走的是另一套驱动，值得马上重启换一次 */
+  /** 图形的库反复崩、又带着 GPU 直通：换成兼容图形走的是另一套驱动，值得马上重启换一次。直通还没到过桌面的，崩在哪儿都先换 */
   boolean gpuFirst(BootVerdict v) {
-    return v.graphicsLoop() && !measured && boots < MAX && !tried.contains(Remedy.GPU);
+    return (v.graphicsLoop() || v.gpuNew && v.looping() && !v.notGpu()) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
   }
 
   /** 开了很久没到桌面、或者反复崩溃，被用户停掉的：不自动再开，只定下次先换哪一样。没有可换的是 null */
