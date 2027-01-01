@@ -219,7 +219,7 @@ struct FakeDecoder : Decoder {
             Color color;
             {
                 std::lock_guard<std::mutex> g(gPhone.m);
-                depth = gPhone.depth, delay = gPhone.delay, lag = gPhone.lag, w = gPhone.w, h = gPhone.h, silent = gPhone.silent.count(spec.name), color = gPhone.color;
+                depth = isVpx(spec.codec) ? 0 : gPhone.depth, delay = gPhone.delay, lag = gPhone.lag, w = gPhone.w, h = gPhone.h, silent = gPhone.silent.count(spec.name), color = gPhone.color;
             }
             int64_t out = -1;
             bool end = false, room = false;
@@ -280,6 +280,7 @@ struct Kernel {
     uint32_t next = 1;
     int paintFail = 0, paintMs = 0;
     bool noCanvas = false;
+    Hooks hooks;  // bench/uml/tests/gfmedia/both_test.cpp 拿去接真的内核那一半
     std::unique_ptr<Service> s;
 
     struct FakeFence : Fence {
@@ -367,6 +368,7 @@ struct Kernel {
             std::lock_guard<std::mutex> l(m);
             lines.push_back(line);
         };
+        hooks = h;
         s = std::make_unique<Service>(std::move(h), t);
         CHECK(s->set(names) == 0);
         s->connected(gen);
