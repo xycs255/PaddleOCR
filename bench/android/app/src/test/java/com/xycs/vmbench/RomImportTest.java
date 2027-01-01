@@ -462,6 +462,7 @@ public class RomImportTest {
   @Test public void twoFailedBootsTurnTheBoostOff() throws Exception {
     stock();
     VmConfig c = vm(install());
+    e.store.prefs().edit().putBoolean("topShare", false).commit();  // 它没开成会自己多开一次
     e.boost.set(1);
     e.setRunMode(1);
     kernel("exit 3");
@@ -484,6 +485,7 @@ public class RomImportTest {
   @Test public void aStrictFailureIsNotTheBoostsFault() throws Exception {
     stock();
     VmConfig c = vm(install());
+    e.store.prefs().edit().putBoolean("topShare", false).commit();  // 它没开成会自己多开一次
     e.boost.set(1);
     e.setRunMode(1);
     e.setSelinux(c, SelinuxMode.STRICT);

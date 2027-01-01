@@ -249,7 +249,7 @@ final class GuestWifi {
   /** 开到桌面以后在后台线程里跑，直到虚拟机停下 */
   void run() throws InterruptedException {
     set(State.JOINING);
-    if (join()) after(false);
+    if (join()) after(false, last);
     long from = io.now(), next = from + LATER[0];
     int i = 0;
     // 换成以太网的不用再看；没连着的别的几种（你关的、飞行模式……）不去动它，可是你打开以后要认得
@@ -262,7 +262,7 @@ final class GuestWifi {
         io.nap(hold);
         continue;
       }
-      if (moved && state == State.OK) after(true);
+      if (moved && state == State.OK) after(true, null);
       else if (moved || asked || now >= next) {
         boolean low = !asked;  // 设置页开着的，有人在等
         asked = false;
@@ -279,7 +279,7 @@ final class GuestWifi {
       Look l = Look.of((low ? io.low(GLANCE, CMD) : io.run(GLANCE, CMD)).outText());
       lastAt = io.now();
       if (!l.good()) return false;
-      if (owed && !l.vpn()) after(false);
+      if (owed && !l.vpn()) after(false, null);
       return true;
     } catch (IOException e) {
       return true;  // 命令通道正忙，说明不了什么
@@ -291,7 +291,7 @@ final class GuestWifi {
     Look l = look(low);
     if (l == null || !io.alive()) return;
     if (l.good()) {
-      if (done()) after(false);
+      if (done()) after(false, last);
       return;
     }
     if (state == State.LOST) return;
@@ -301,7 +301,7 @@ final class GuestWifi {
       return;
     }
     set(State.JOINING);
-    if (join()) after(false);
+    if (join()) after(false, last);
   }
 
   private void set(State s) {
@@ -370,6 +370,11 @@ final class GuestWifi {
   /** 连上了、或者用户不要，就返回；没连上就换以太网 */
   private boolean join() throws InterruptedException {
     long t0 = io.now();
+    // 连上过的，系统自己会连，手机这边看得到它拿没拿到地址：拿到以前不进去看，看一遍要起十几个进程，正赶上刚到桌面
+    if (set.joined && set.had.equals(set.ssid) && !io.leased()) {
+      while (io.alive() && !io.leased() && io.now() - t0 < AUTOJOIN) io.nap(500);
+      if (io.leased()) io.nap(POLL);  // 让系统改走它
+    }
     Look l = look();
     if (l == null) {
       l = wake(t0 + FIRST);
@@ -495,13 +500,13 @@ final class GuestWifi {
     }
     set(State.JOINING);
     io.note(TAG + "断开了，再连一次");
-    if (join()) after(false);
+    if (join()) after(false, last);
   }
 
-  /** 连上以后：按流量计费的标记对不对；安卓认定「没有互联网」的，让它留着。fix = 看到断了就再连（手机刚换过网络） */
-  private void after(boolean fix) throws InterruptedException {
+  /** 连上以后：按流量计费的标记对不对；安卓认定「没有互联网」的，让它留着。fix = 看到断了就再连（手机刚换过网络）；l = 刚看过的那一眼，没有就看 */
+  private void after(boolean fix, Look l) throws InterruptedException {
     if (state != State.OK || !io.alive()) return;
-    Look l = look(true);
+    if (l == null) l = look(true);
     if (l == null) return;
     if (!l.good()) {
       if (fix) back(true);

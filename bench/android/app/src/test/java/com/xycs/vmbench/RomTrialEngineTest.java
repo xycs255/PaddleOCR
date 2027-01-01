@@ -50,6 +50,7 @@ public class RomTrialEngineTest {
     VmGfx.setForTest(0, null);
     VmService.visible = true;
     open();
+    e.store.prefs().edit().putBoolean("topShare", false).commit();  // 默认开着，没开成会多开一次；它自己的测试在最后
     e.store.image.dir.mkdirs();
     for (String p : AndroidImage.PARTS) StoreFixture.img(e.store.image.part(p), 1, false);
     StoreFixture.put(new File(e.store.image.dir, "READY"), (byte) '1');
@@ -1147,17 +1148,17 @@ public class RomTrialEngineTest {
     return new String(Files.readAllBytes(new File(lib, name).toPath()), StandardCharsets.UTF_8).trim();
   }
 
-  /** 两个还在试的内核参数：默认不带，平常开机按开关带，安全模式、自己试、自动恢复不带；厂商系统头一次没开成就放下，用户再动才重新试 */
-  @Test public void theTwoNewKernelArguments() throws Exception {
-    String two = " vm.topshare=4096 um_sched_clock=1 ";
+  /** 「应用优先用核」的三个参数：默认带，关掉就都不带；安全模式、自己试、自动恢复不带；厂商系统头一次没开成就放下，用户再动才重新试 */
+  @Test public void theForegroundFirstArguments() throws Exception {
+    String three = " vm.topshare=4096 um_wake_heavy=1 um_sched_clock=1 ";
     kernel(UP + "exit 3");
-    e.store.prefs().edit().putInt("runMode", 1).commit();
+    e.store.prefs().edit().putInt("runMode", 1).putBoolean("topShare", false).commit();
     inUse();
     e.start(c);
     off();
-    assertFalse("默认关", boots()[0].contains("topshare") || boots()[0].contains("um_sched_clock"));
-    assertTrue(carried(), carried().contains(VmEngine.TOP_SHARE_TITLE + "、" + VmEngine.SCHED_CLOCK_TITLE) && carried().contains("（开关没开）"));
-    e.store.prefs().edit().putBoolean("topShare", true).putBoolean("schedClock", true).putInt("runMode", 0).commit();
+    assertFalse("关掉", boots()[0].contains("topshare") || boots()[0].contains("um_sched_clock"));
+    assertTrue(carried(), carried().contains(VmEngine.TOP_SHARE_TITLE) && carried().contains("（开关没开）"));
+    e.store.prefs().edit().remove("topShare").putInt("runMode", 0).commit();
     kernel(UP + "exit 3");
     e.start(c);
     off();
@@ -1166,9 +1167,9 @@ public class RomTrialEngineTest {
     kernel(UP + "case \"$*\" in *vm.topshare*) exit 3;; esac; fine; " + DESK + SIT);
     e.start(c);
     until("自己再开一次就到了", () -> boots().length == 2 && e.booted());
-    assertTrue(boots()[0], (boots()[0] + " ").contains(two));
+    assertTrue(boots()[0], (boots()[0] + " ").contains(three));
     assertFalse(boots()[1], boots()[1].contains("topshare") || boots()[1].contains("um_sched_clock"));
-    assertTrue(e.extras.note(), e.extras.note().contains("「应用优先用核」、「准的调度时钟」头一次带着就没开好"));
+    assertTrue(e.extras.note(), e.extras.note().contains("「应用优先用核」头一次带着就没开好"));
     assertTrue(carried(), carried().contains("上次带着没开好，厂商系统先不带"));
     e.shutdown();
     off();
@@ -1178,9 +1179,9 @@ public class RomTrialEngineTest {
     kernel(UP + "case \"$*\" in *vm.topshare*) exit 3;; esac; " + DESK + SIT);
     e.start(c);
     until("原版自动再开", () -> boots().length == 2 && e.booted());
-    assertTrue(boots()[0], (boots()[0] + " ").contains(two));
+    assertTrue(boots()[0], (boots()[0] + " ").contains(three));
     assertFalse(boots()[1], boots()[1].contains("topshare") || boots()[1].contains("um_sched_clock"));
-    assertTrue(log(), log().contains("应用优先用核、准的调度时钟：这次在自动恢复，不带"));
+    assertTrue(log(), log().contains("应用优先用核：这次在自动恢复，不带"));
     e.shutdown();
     off();
     e.store.prefs().edit().putString("extraArgs", "vm.topshare=2048 um_sched_clock=0").commit();
@@ -1188,6 +1189,6 @@ public class RomTrialEngineTest {
     e.start(c);
     until("到桌面", () -> e.booted());
     assertTrue(boots()[0], boots()[0].contains("vm.topshare=2048") && boots()[0].contains("um_sched_clock=0") && !boots()[0].contains("topshare=4096") && !boots()[0].contains("um_sched_clock=1"));
-    assertTrue(e.bootSlide, e.bootSlide.endsWith("、应用优先用核 2048、准的调度时钟 0"));
+    assertTrue(e.bootSlide, e.bootSlide.endsWith("、应用优先用核 2048"));
   }
 }

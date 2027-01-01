@@ -1810,10 +1810,10 @@ static int top_share_owned(const char *dir, char *who, size_t sz) {
     return hit;
 }
 
-// 排队等核时，正在用的应用（top-app 组）多分一点：vm.topshare=<份额>，2048–8192，App 的「应用优先用核」带 4096，默认不带。
+// 排队等核时，正在用的应用（top-app 组）多分一点：vm.topshare=<份额>，2048–8192，App 的「应用优先用核」带 4096（默认开），和内核的 um_wake_heavy、um_sched_clock 一起。
 // init.rc 建了这些组，都没写份额，全是 1024：正在滑的应用和后台扫描一样排队。只动这一组，别的不碰：Flyme 自己会改 background 的。
 // 原版、厂商系统都走。安卓 10、11 的 init.rc 没有这一组；有哪个 rc 自己管这个文件也不加，免得和它抢。
-// 写在 on boot：组在 on init 里才建。还没在手机上比过，系统服务和画面合成会相对变慢，见 README 的 v174
+// 写在 on boot：组在 on init 里才建。还没在手机上比过，见 README 的 v177
 static void top_share(void) {
     static char rc[256 * 1024];
     char v[16] = "", src[128], who[200], add[100], *end;

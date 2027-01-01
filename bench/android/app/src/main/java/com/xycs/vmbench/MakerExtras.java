@@ -6,13 +6,13 @@ import java.util.List;
 
 /**
  * 厂商系统平常开机时带的三样开关：跟着手机的屏幕刷新、编译 bpf 程序、虚拟电池。v169 以前这三样在厂商系统里打开了也没带上，
- * 以前打开过的人升级以后会突然生效，而厂商系统没开成不会自动换方式再开，所以这里单独看着。「合成多留一个周期」写错会开不了机，也归这里管，后来的「应用优先用核」「准的调度时钟」一样：
+ * 以前打开过的人升级以后会突然生效，而厂商系统没开成不会自动换方式再开，所以这里单独看着。「合成多留一个周期」写错会开不了机，也归这里管，后来的「应用优先用核」一样：
  *
  * <p>这台带着同样几样还没到过桌面的，头一次没开成就都不带，并且马上自己再开一次；到过桌面的，连着 {@link BadBoots#MAX} 次才算。
  * 只是厂商系统不带，不改用户的开关（原版系统照带）；用户再动一次其中哪个开关就重新试。安全模式不带，所以那条退路和 v169 一样。
  */
 final class MakerExtras {
-  static final int VSYNC = 1, JIT = 2, BATTERY = 4, SF = 8, TOP = 16, CLOCK = 32;
+  static final int VSYNC = 1, JIT = 2, BATTERY = 4, SF = 8, TOP = 16;
   /** 日志里的开头 */
   static final String TAG = "厂商系统的几个开关：";
   private static final String PREF = "makerExtras", OK = PREF + "Ok", FIRST = PREF + "First";
@@ -87,7 +87,6 @@ final class MakerExtras {
     if ((with & BATTERY) != 0) l.add("「" + GuestDefaults.BATTERY_TITLE + "」");
     if ((with & SF) != 0) l.add("「" + SfTiming.TITLE + "」");
     if ((with & TOP) != 0) l.add("「" + VmEngine.TOP_SHARE_TITLE + "」");
-    if ((with & CLOCK) != 0) l.add("「" + VmEngine.SCHED_CLOCK_TITLE + "」");
     return String.join("、", l);
   }
 
