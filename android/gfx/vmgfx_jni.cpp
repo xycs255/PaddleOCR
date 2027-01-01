@@ -70,6 +70,25 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeCamStats(
     return env->NewStringUTF(vmgfx_cam_stats(buf, sizeof(buf)) < 0 ? "" : buf);
 }
 
+// 视频硬件解码，见 vmgfx.h
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeMediaSet(JNIEnv* env, jclass, jstring list) {
+    const char* s = list ? env->GetStringUTFChars(list, nullptr) : nullptr;
+    const int r = vmgfx_media_set(s);
+    if (s) env->ReleaseStringUTFChars(list, s);
+    return r;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeMediaState(JNIEnv* env, jclass) {
+    char buf[16384];  // 每种两行最长约 700 字节，每个开着的一行（名字最长 128）
+    return env->NewStringUTF(vmgfx_media_state(buf, sizeof(buf)) < 0 ? "" : buf);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeMediaLive(JNIEnv* env, jclass, jstring path) {
+    const char* s = path ? env->GetStringUTFChars(path, nullptr) : nullptr;
+    vmgfx_media_live(s);
+    if (s) env->ReleaseStringUTFChars(path, s);
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeShaderStats(JNIEnv* env, jclass) {
     char buf[2048];  // 两份，每份最长约 700 字节
     return env->NewStringUTF(vmgfx_shader_stats(buf, sizeof(buf)) < 0 ? "" : buf);

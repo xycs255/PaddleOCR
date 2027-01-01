@@ -69,6 +69,8 @@
 #include "camframe.h"
 #include "modem_at.h"
 #include "direct_present.h"
+#include "ahb_storage.h"
+#include "mediaphone.h"
 #include "post_async.h"
 #include "tap_probe.h"
 #include "vmgfx.h"
@@ -84,12 +86,15 @@ bool vmgfxSetDisplayModes(int w, int h, const int* fps, int count);     // 同�
 uint32_t vmgfxNewestHandle();                                           // 同上
 bool vmgfxSetDirectWindow(void* window, int w, int h, const char** why);  // 同上
 bool vmgfxAlsoWindowOnce();                                             // 同上
+int vmgfxFindAhb(uint32_t handle, std::shared_ptr<gl::AhbStorage>* out);  // 同上
+bool vmgfxYuvSize(uint32_t handle, int* width, int* height);            // 同上
+bool vmgfxPutYuv(uint32_t handle, int width, int height, void* pixels);  // 同上
 }
 }  // namespace gfxstream
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8, kFetch = 9, kVsync = 10 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8, kFetch = 9, kVsync = 10, kMedia = 11 };
 
 // 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
 struct SyncWait {
@@ -239,7 +244,7 @@ Guest guestFrom(const std::vector<char>& open) {
 }
 
 // 渲染器自己的上下文各是干什么的，下标是 ctxguard::Use；摘要和 VmGfx 的 CtxRelief 都用这几个名字
-constexpr const char* kOwnNames[] = {"", "shared", "sync", "readback", "window", "nowindow"};
+constexpr const char* kOwnNames[] = {"", "shared", "sync", "readback", "window", "nowindow", "video"};
 static_assert(std::size(kOwnNames) == gfxstream::host::ctxguard::kUses);
 
 // 现在谁占着几个，给人看的：「渲染器自己 6；虚拟机 26：ndroid.systemui 2、…」
@@ -1705,6 +1710,32 @@ void VsockStream::flush() {
     }
 }
 
+// 视频硬件解码（mediadec.h）：虚拟机里的解码组件经内核送来码流。第一次用到才建，以后一直在
+vmmedia::Service& media() {
+    static vmmedia::Service& s = *[] {
+        vmmedia::Hooks h;
+        h.open = vmmedia::openPhone;
+        h.canvas = vmmedia::openCanvas;
+        h.find = [](uint32_t id, std::shared_ptr<vmmedia::Target>* out) {
+            std::shared_ptr<gfxstream::host::gl::AhbStorage> a;
+            if (const int e = gfxstream::host::vmgfxFindAhb(id, &a)) return e;
+            if (a->bpp() != 4 || a->fourcc() != gfxstream::host::gl::AhbStorage::fourccOf(gfxstream::host::gl::AhbStorage::kRgba8888) || a->width() > 8192 || a->height() > 8192) return -EINVAL;
+            *out = std::make_shared<vmmedia::AhbTarget>(std::move(a));
+            return 0;
+        };
+        h.newest = gfxstream::host::vmgfxNewestHandle;
+        h.layout = gfxstream::host::vmgfxYuvSize;
+        h.upload = [](uint32_t id, int w, int hh, uint8_t* p, size_t) { return gfxstream::host::vmgfxPutYuv(id, w, hh, p); };
+        h.send = [](uint64_t gen, uint32_t id, uint32_t type, const void* p, uint32_t n) {
+            std::lock_guard<std::mutex> lock(gConnLock);
+            return gConn && (uint64_t)gConnGen == gen && gConn->send(id, type, p, n);
+        };
+        h.log = [](const char* line) { logf("%s", line); };
+        return new vmmedia::Service(std::move(h));
+    }();
+    return s;
+}
+
 void serve(int fd) {
     pthread_setname_np(pthread_self(), "vmgfx-serve");
     gThreadDumpArmed.store(true);
@@ -1714,6 +1745,7 @@ void serve(int fd) {
         gConn = &conn;
         gConnGen++;
     }
+    media().connected(gConnGen);  // 先说会解什么：内核要听到才让虚拟机的解码组件用
     applyModes();
     {
         std::lock_guard<std::mutex> lock(gPaceLock);
@@ -1769,6 +1801,8 @@ void serve(int fd) {
                 syncTimelineInc(w.timeline, 1);  // 渲染器还没就绪：直接放行，别让客户机卡住
         } else if (type == kVsock) {
             vsock.onPacket(buf.data(), len);
+        } else if (type == kMedia) {
+            media().message(gConnGen, id, (const uint8_t*)buf.data(), len);
         } else if (type == kOpen) {
             pipes.erase(id);
             pipes.emplace(std::piecewise_construct, std::forward_as_tuple(id),
@@ -1810,6 +1844,7 @@ void serve(int fd) {
         gConn = nullptr;
     }
     fetchStop();  // 关 pipe 以前：在等的渲染线程要先醒
+    media().disconnected();
     logf("虚拟机断开，清理 %zu 个 pipe", pipes.size());
     vsock.closeAll();
     for (auto& [id, p] : pipes)
@@ -2208,7 +2243,7 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz), gSlides.timer(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | VMGFX_CAP_TUNE; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | VMGFX_CAP_TUNE | VMGFX_CAP_MEDIA; }
 
 extern "C" int vmgfx_tune(const char* key, int value) {
     if (!key || value < -1) return -1;
@@ -2321,6 +2356,10 @@ extern "C" int vmgfx_cam_stats(char* out, int size) {
                       (unsigned long long)gFetchStats.late);
     return n < size ? n : -1;
 }
+
+extern "C" int vmgfx_media_set(const char* list) { return media().set(list); }
+extern "C" int vmgfx_media_state(char* out, int size) { return out && size > 0 ? media().state(out, size) : -1; }
+extern "C" void vmgfx_media_live(const char* path) { media().live(path); }
 
 extern "C" int vmgfx_shader_stats(char* out, int size) {
     if (!out || size <= 0) return -1;

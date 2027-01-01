@@ -23,7 +23,7 @@ public class CtxReliefTest {
   @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
   private static String table(int want, int live, String procs) {
-    return want + "save 1 live " + live + " peak 32 cap 32 guess 0 hits 3 saved 2 lost 1\nown shared 1 sync 4 readback 0 window 1 nowindow 0\n" + procs;
+    return want + "save 1 live " + live + " peak 32 cap 32 guess 0 hits 3 saved 2 lost 1\nown shared 1 sync 4 readback 0 window 1 nowindow 0 video 0\n" + procs;
   }
 
   @Test public void tableIsReadAndSorted() {
