@@ -154,7 +154,7 @@ int main(void)
 	struct um_stackwin_stat st;
 	unsigned int i, n;
 	static int s[SW_SLOTS];
-	unsigned long room;
+	unsigned long room, off;
 	pthread_t th[4];
 	pid_t kid[50];
 	void *hole;
@@ -171,12 +171,13 @@ int main(void)
 	um_stackwin_early();
 	sw_init();
 	OK(!sw_base && !um_stackwin_on() && um_stackwin_get() == -1 && !said[0] && um_vmalloc_end == room, "on without um_stackwin=1");
+	OK(um_stackwin_find(0, &off) == -1 && um_stackwin_find(room - 1, &off) == -1, "finds a slot without a window");
 	a = 0;
 	sw_setup("1", &a);
 	um_vmalloc_end = (unsigned long)__binary_start + physmem_size + (5UL << 30);
 	um_stackwin_early();
 	sw_init();
-	OK(!sw_base && !um_stackwin_on() && strstr(said, "no room") && physmem_size == 4608ULL << 20, "without room: %s", said);
+	OK(!sw_base && !um_stackwin_on() && strstr(said, "no room") && strstr(said, ", 0 MB less RAM") && physmem_size == 4608ULL << 20, "without room: %s", said);
 	um_vmalloc_end = room;
 	um_stackwin_early();
 	OK(sw_base && um_vmalloc_end < sw_base && sw_base + SW_SIZE <= room && !(sw_base % SZ_2M), "window at %#lx, vmalloc to %#lx", sw_base, um_vmalloc_end);
@@ -184,11 +185,17 @@ int main(void)
 	OK(um_stackwin_get() == -1, "a slot before sw_init()");
 	tls_need = 36 << 10;
 	sw_init();
-	OK(!um_stackwin_on() && strstr(said, "another size"), "TLS of 36 kB: %s", said);
+	OK(!um_stackwin_on() && strstr(said, "another size") && strstr(said, ", 128 MB less RAM"), "TLS of 36 kB: %s", said);
 	tls_need = 32 << 10, sw_off = NULL;
 	sw_init();
 	OK(um_stackwin_on() && os_stackwin_held(sw_fd) == 0, "on: %s", said);
 	OK(os_stackwin_map(sw_base, SW_SIZE) == -EEXIST, "maps over what is there");
+
+	/* a report of a fault names the slot */
+	OK(um_stackwin_find(sw_base - 1, &off) == -1 && um_stackwin_find(sw_base + SW_SIZE, &off) == -1, "finds a slot outside");
+	OK(um_stackwin_find(sw_base, &off) == 0 && off == 0, "the first byte");
+	OK(um_stackwin_find(sw_base + SW_SIZE - 1, &off) == SW_SLOTS - 1 && off == SZ_128K - 1, "the last byte");
+	OK(um_stackwin_find((unsigned long)um_stackwin_entry(77) + 5, &off) == 77 && off == SZ_64K + 5, "slot 77");
 
 	/* 2. what a slot costs, and how deep its stack was; looking costs nothing */
 	a = um_stackwin_get();

@@ -493,6 +493,7 @@ E2–E9 合成一个 App 内的原生小程序，**不开虚拟机**，一次跑
 
 - 腾出来的内存会被文件缓存填满（第 4 档「随时归还」默认只还空闲的，不丢缓存），所以给虚拟机的那份手机照付，新文件是另外多付的：魅族约 80–120 MB，一加开机时约 115–170 MB【推算】。少 128 MB 大致抵掉。
 - 由内核在文件真的建好以后自己减，只在给了 4 GB 以上时减。写 `um_stackwin=0`、地方不够、建不了文件，都不会白减。虚拟机里看到的内存因此比设置里少 128 MB。
+- 有两种情况会白减：文件建好以后才发现没有同址，或宿主 TLS 超过 32 KB。这时功能关掉，内存已经少了，要不回来，`um_stackwin: off:` 那行会写少了多少 MB。平时走不到：App 只在同址模式里带这个参数，TLS 太大打包时就被 `check-bionic-tls.sh` 拦住。
 
 | | 腾出来 | 新文件 | 虚拟机净多 | 手机那边 |
 |---|---|---|---|---|
@@ -510,8 +511,9 @@ E2–E9 合成一个 App 内的原生小程序，**不开虚拟机**，一次跑
 
 ### 10.5 怎么看、怎么退
 
-- 开机有一行 `um_stackwin: 8192 slots … less RAM for it`；没开起来是 `um_stackwin: off: 原因`，照老办法走。
-- `cohost: profile mem2` 行末尾 `; stackwin slots N kept N res N`：在用几格、留着几格、文件占多少 MB。`stacks` 里只剩内核栈。`/proc/cohost` 有 `stackwin` 一行，`entry_hwm` 超过 40960 就停下来查。
+- 开机有一行 `um_stackwin: 8192 slots … less RAM for it`；没开起来是 `um_stackwin: off: 原因 (错误号), N MB less RAM`，照老办法走，N 平时是 0。
+- `cohost: profile mem2` 行末尾 `; stackwin slots N kept N res N`：在用几格、留着几格、文件占多少 MB。每格占多少要拿 `res` 除以（`slots` 加 `kept`），留着的空格子也占内存；刚开机应在 40 KB 以内，用久了到 50 KB 左右也正常，因为栈的旧内容不清。`stacks` 里只剩内核栈。`/proc/cohost` 有 `stackwin` 一行，`entry_hwm` 超过 40960 就停下来查。
+- 崩溃现场里，地址落在窗口里会写成 `um_stackwin slot N, 偏移 into it: 哪一段`（宿主 TLS、栈下面的空地、状态页、入口栈）。
 - 开着时两个栈池不建，`pools entry 0 tls 0 of 0` 是对的。
 - 在「新加速」第 5 档里。只退这一样：附加内核参数写 `um_stackwin=0`。
 

@@ -28,15 +28,19 @@ A slot has no struct page. virt_to_page() of a stack was never allowed.
 "cohost: profile mem2" ends with "; stackwin slots N kept N res N" (MB), /proc/cohost has a line
 "stackwin". Default 0, off.
 
+A fault at an address in the window is reported as the slot that it is in. If the window is there but
+nothing is co-hosted, or the host TLS does not fit (seen only later, in sw_init()), the 128 MB are gone
+all the same; the line "um_stackwin: off:" says how many.
+
 bench/uml/tests/stackwin runs both files as they are, tests/stackpool has the clones. Only built, no
 phone has run it yet.
 
 diff --git a/arch/um/include/asm/um_stackwin.h b/arch/um/include/asm/um_stackwin.h
 new file mode 100644
-index 0000000..7519e6d
+index 0000000..e48f56c
 --- /dev/null
 +++ b/arch/um/include/asm/um_stackwin.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,33 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* um_stackwin=1: entry stacks and host TLS in a file of their own, kernel/stackwin.c */
 +#ifndef __ASM_UM_STACKWIN_H
@@ -66,6 +70,7 @@ index 0000000..7519e6d
 +extern void *um_stackwin_tls(int slot);
 +extern void *um_stackwin_entry(int slot);
 +extern long um_stackwin_used(int slot);
++extern int um_stackwin_find(unsigned long addr, unsigned long *off);
 +extern void um_stackwin_stat(struct um_stackwin_stat *s);
 +
 +#endif
@@ -378,12 +383,46 @@ index 9346223..6d72a62 100644
  }
  
  /*
+diff --git a/arch/um/kernel/crash.c b/arch/um/kernel/crash.c
+index de48c69..5205032 100644
+--- a/arch/um/kernel/crash.c
++++ b/arch/um/kernel/crash.c
+@@ -27,6 +27,7 @@
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+ #include <asm/sections.h>
++#include <asm/um_stackwin.h>
+ #include <as-layout.h>
+ #include <crash.h>
+ #include <os.h>
+@@ -137,6 +138,7 @@ int um_crash_addr(char *b, int len, unsigned long addr)
+ {
+ 	unsigned long top = cohost_guest_top();
+ 	char sym[KSYM_SYMBOL_LEN];
++	unsigned long off;
+ 	int n;
+ 
+ 	if (addr < PAGE_SIZE)
+@@ -168,6 +170,13 @@ int um_crash_addr(char *b, int len, unsigned long addr)
+ 				 addr, page_to_pfn(page), page_ref_count(page),
+ 				 page->flags.f);
+ 	}
++	n = um_stackwin_find(addr, &off);
++	if (n >= 0)
++		return scnprintf(b, len, "%#lx: um_stackwin slot %d, %#lx into it: %s", addr, n, off,
++				 off < UM_STACKWIN_TLS ? "the host TLS" :
++				 off < UM_STACKWIN_ENTRY ? "the gap below an entry stack" :
++				 off < UM_STACKWIN_ENTRY + PAGE_SIZE ? "the state of an entry stack" :
++				 "an entry stack");
+ 	if (addr >= (1UL << 48))
+ 		return scnprintf(b, len, "%#lx: no address at all", addr);
+ 	return scnprintf(b, len, "%#lx: outside the guest and the kernel (the host's?)", addr);
 diff --git a/arch/um/kernel/stackwin.c b/arch/um/kernel/stackwin.c
 new file mode 100644
-index 0000000..61c3f84
+index 0000000..4ce6ae8
 --- /dev/null
 +++ b/arch/um/kernel/stackwin.c
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,281 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * um_stackwin=1: the entry stack and the host TLS of a co-hosted thread take what
@@ -506,7 +545,9 @@ index 0000000..61c3f84
 +	else if (sw_base && (!tls || tls > UM_STACKWIN_TLS))
 +		sw_off = "the host TLS has another size";
 +	if (sw_off) {
-+		pr_warn("um_stackwin: off: %s (%d)\n", sw_off, sw_err);
++		/* found out too late to have the RAM back */
++		pr_warn("um_stackwin: off: %s (%d), %d MB less RAM\n", sw_off, sw_err,
++			sw_less ? SW_LESS / SZ_1M : 0);
 +	} else if (sw_base) {
 +		sw_on = true;
 +		pr_info("um_stackwin: %lu slots of %u kB at %#lx, %d MB less RAM for it\n",
@@ -535,6 +576,15 @@ index 0000000..61c3f84
 +void *um_stackwin_entry(int slot)
 +{
 +	return (void *) (sw_base + sw_at(slot) + UM_STACKWIN_ENTRY);
++}
++
++/* For the report of a fault: the slot that addr is in, and where in it, or -1. Takes nothing */
++int um_stackwin_find(unsigned long addr, unsigned long *off)
++{
++	if (!sw_base || addr < sw_base || addr - sw_base >= SW_SIZE)
++		return -1;
++	*off = (addr - sw_base) % UM_STACKWIN_SLOT;
++	return (addr - sw_base) / UM_STACKWIN_SLOT;
 +}
 +
 +/*

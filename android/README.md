@@ -2,7 +2,7 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
-## v181
+## v181（内存）
 
 **没在手机上跑过，下面的数都是拿真机日志推算的。** 给虚拟机多腾内存；滑动的帧率不会因此变。
 
@@ -22,7 +22,7 @@
 
 ### 请你看一件事
 
-照常开机，用几分钟，把日志发来。看 `cohost: profile mem2` 行末尾的 `stackwin slots … res …`：`res` 除以 `slots` 应该在 40 KB 以内。
+照常开机，用几分钟，把日志发来。看 `cohost: profile mem2` 行末尾的 `stackwin slots … kept … res …`：`res` 除以（`slots` 加 `kept`），刚开机时应该在 40 KB 以内，用久了涨到 50 KB 左右也正常。`kept` 是留着给下一个线程的空格子，也占着内存，别漏算。
 
 打包要重编内核和 App；`kernelsu-*.ko` 不用因为这个补丁重编（没改公共结构）。
 
