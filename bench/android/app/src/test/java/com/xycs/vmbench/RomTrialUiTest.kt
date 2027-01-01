@@ -194,7 +194,7 @@ class RomTrialUiTest {
   @Test fun fromTheQuestionToTheSwitches() {
     kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; fine; $desk")
     var t = page(Route.Detail(c.id))
-    has(t, "自动调整\n开机前 74 处")
+    has(t, "厂商系统适配\n开机前 74 处")
     tap("开机")
     val d = AppState.dialog!!
     assertEquals("自动尝试适配？", d.title)
@@ -217,9 +217,9 @@ class RomTrialUiTest {
     assertTrue("屏幕一直亮着", ctl.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
     shot("1-first")
     val n = note()
-    has(n.str(Notification.EXTRA_TITLE), "「一加」正在自己试")
-    assertEquals("第 1 次，最多 3 次 · 已用 0 分钟", n.str(Notification.EXTRA_TEXT))
-    assertEquals(listOf("停下"), n.actions.map { it.title.toString() })
+    has(n.str(Notification.EXTRA_TITLE), "“一加”正在自动适配")
+    assertEquals("第 1 次，最多 3 次 · 0 分钟", n.str(Notification.EXTRA_TEXT))
+    assertEquals(listOf("停止"), n.actions.map { it.title.toString() })
 
     pass(250_000)  // 四分钟没动静：算没成
     until { boots == 2 && engine.booted() }
@@ -243,7 +243,7 @@ class RomTrialUiTest {
     ctl.newIntent(android.content.Intent(ctl.get(), VmActivity::class.java).putExtra("open", "screen"))
     assertEquals("旧通知也进不去，到这台的页面看进度", Route.Detail(c.id), AppState.top)
     assertEquals("正在自己试，试完才能进画面", engine.slideTest.cannot())
-    has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在「", "这次：先不启动「DemoService」")
+    has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在“", "本次：禁止启动“DemoService”")
     t = page(Route.Home)
     has(t, "正在自动尝试", "查看进度")
     not(t, "打开")
@@ -269,7 +269,7 @@ class RomTrialUiTest {
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
     has(page(), "其他更改", "73 个")
     AppState.back()
-    has(page(), "没有试出要另外改的。", "自动调整\n开机前 73 处")
+    has(page(), "没有试出要另外改的。", "厂商系统适配\n开机前 73 处")
     tap("知道了")
     not(page(), "知道了", "可以使用")
 
@@ -289,7 +289,7 @@ class RomTrialUiTest {
     startTrial(c)
     until { !engine.busy && !engine.running() && engine.trialOver(c) }
     val t = page(Route.Detail(c.id))
-    has(t, "开机失败", "可用的自动调整均已尝试", "复制尝试报告", "重新开机", "自动调整")
+    has(t, "开机失败", "可用的自动调整均已尝试", "复制尝试报告", "重新开机", "厂商系统适配")
     val r = engine.trialView(c).report
     has(r, "PKX110 · ColorOS 16.0.7", "算数 2 次，一共开机 2 次", "第 1 次开机：停在「", "第 2 次开机：停在「", "不启动「DemoService」（com.oplus.demo）：撤掉了：停了以后还是一样", "结果：没开到桌面")
     has(t, "正常开机后不再自动尝试")

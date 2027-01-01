@@ -31,11 +31,16 @@ public final class Words {
 
   private Words() {}
 
-  /** VmStore 建的时候调；进程里只有一个 App，重复调没关系 */
-  static void init(Context c) {
+  /** VmStore 建的时候调；没有 VmStore 的进程（重新打开、远程测试）自己先调一次。一个进程只有一个 App，重复调没关系 */
+  public static void init(Context c) {
     Context a = c.getApplicationContext() != null ? c.getApplicationContext() : c;
     if (a != app) pair = null;
     app = a;
+  }
+
+  /** init 过没有：没有时拿不到文字 */
+  static boolean ready() {
+    return app != null;
   }
 
   /** 现在的语言的一段文字；没有占位符时不要传 args */

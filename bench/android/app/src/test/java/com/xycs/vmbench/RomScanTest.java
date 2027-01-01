@@ -131,7 +131,7 @@ public class RomScanTest {
     assertFalse(e.working());
     assertNull(s.start(Uri.fromFile(ota)));
     assertTrue(e.working());  // 前台服务、唤醒锁跟着它
-    assertTrue(VmService.running(RuntimeEnvironment.getApplication()).extras.getString("android.title").startsWith("正在做 ROM 检查"));
+    assertTrue(VmService.running(RuntimeEnvironment.getApplication()).extras.getString("android.title").startsWith("正在检查兼容性"));
     assertEquals("正在查，等它做完", s.start(uri));
     finish();
     assertNull(s.error, s.error);

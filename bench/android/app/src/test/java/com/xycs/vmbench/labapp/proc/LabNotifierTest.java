@@ -71,9 +71,9 @@ public class LabNotifierTest {
         assertTrue((n.flags & Notification.FLAG_ONGOING_EVENT) != 0);
         assertEquals(LabProtocol.CH_SESSION, n.getChannelId());
         assertEquals("远程测试已开启", n.extras.getCharSequence(Notification.EXTRA_TITLE).toString());
-        assertEquals("剩余 47 分钟 · 已执行 6 条 · 正在跑 gpu.g0c", n.extras.getCharSequence(Notification.EXTRA_TEXT).toString());
+        assertEquals("剩余 47 分钟 · 已执行 6 条 · 正在执行 gpu.g0c", n.extras.getCharSequence(Notification.EXTRA_TEXT).toString());
         assertEquals(1, n.actions.length);
-        assertEquals("立即关闭", n.actions[0].title.toString());
+        assertEquals("关闭", n.actions[0].title.toString());
         PendingIntent pi = n.actions[0].actionIntent;
         ShadowPendingIntent sp = shadowOf(pi);
         assertTrue(sp.isServiceIntent());
@@ -83,6 +83,18 @@ public class LabNotifierTest {
         assertNull("按钮 Intent 不带任何额外参数", i.getExtras());
         assertTrue((sp.getFlags() & PendingIntent.FLAG_IMMUTABLE) != 0);
         assertEquals(0, sp.getFlags() & PendingIntent.FLAG_MUTABLE);
+    }
+
+    @Test
+    @Config(qualifiers = "+en")
+    public void englishOnPhonesInOtherLanguages() {
+        Notification n = notifier.buildSession(on("T0", "TR"));
+        String t = n.extras.getCharSequence(Notification.EXTRA_TITLE) + "|" + n.extras.getCharSequence(Notification.EXTRA_TEXT) + "|" + n.actions[0].title;
+        assertFalse(t, t.matches("(?s).*[\\u4e00-\\u9fff].*"));
+        for (String id : Arrays.asList(LabProtocol.CH_SESSION, LabProtocol.CH_ENDED)) {
+            String name = nm.getNotificationChannel(id).getName().toString();
+            assertFalse(name, name.matches("(?s).*[\\u4e00-\\u9fff].*"));
+        }
     }
 
     @Test
@@ -102,14 +114,14 @@ public class LabNotifierTest {
     public void startingAndEndingTexts() {
         SessionInfo.Builder b = new SessionInfo.Builder();
         b.phase = SessionInfo.Phase.STARTING;
-        assertEquals("正在检查并连接…", LabNotifier.body(b.build()).toString());
+        assertEquals("正在检查并连接", LabNotifier.body(b.build()).toString());
         b.phase = SessionInfo.Phase.ENDING;
-        assertEquals("正在关闭…", LabNotifier.body(b.build()).toString());
+        assertEquals("正在关闭", LabNotifier.body(b.build()).toString());
         SessionInfo.Builder o = new SessionInfo.Builder();
         o.phase = SessionInfo.Phase.ON;
         o.remainingMs = 59_000;
         assertTrue(LabNotifier.body(o.build()).toString().contains("剩余 1 分钟"));
-        assertTrue(LabNotifier.body(o.build()).toString().contains("引擎未连上"));
+        assertTrue(LabNotifier.body(o.build()).toString().contains("引擎未连接"));
     }
 
     @Test
@@ -119,7 +131,7 @@ public class LabNotifierTest {
         assertTrue((n.flags & Notification.FLAG_AUTO_CANCEL) != 0);
         assertEquals(LabProtocol.CH_ENDED, n.getChannelId());
         assertEquals("远程测试已结束", n.extras.getCharSequence(Notification.EXTRA_TITLE).toString());
-        assertEquals("时间到了，已自动关闭", n.extras.getCharSequence(Notification.EXTRA_TEXT).toString());
+        assertEquals("已到时间，自动关闭", n.extras.getCharSequence(Notification.EXTRA_TEXT).toString());
         Notification d = notifier.buildEnded("fgs_failed", "ForegroundServiceStartNotAllowedException");
         assertTrue(d.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("ForegroundServiceStartNotAllowedException"));
     }
@@ -150,7 +162,7 @@ public class LabNotifierTest {
         SessionInfo.Builder b = new SessionInfo.Builder();
         b.phase = SessionInfo.Phase.ENDING;
         notifier.update(b.build(), false, 1_500);
-        assertEquals("正在关闭…", shadowOf(nm).getNotification(LabProtocol.NOTIF_SESSION).extras.getCharSequence(Notification.EXTRA_TEXT).toString());
+        assertEquals("正在关闭", shadowOf(nm).getNotification(LabProtocol.NOTIF_SESSION).extras.getCharSequence(Notification.EXTRA_TEXT).toString());
         b.phase = SessionInfo.Phase.ON;
         b.handled = 3;
         notifier.update(b.build(), true, 1_600);

@@ -353,8 +353,8 @@ class DevTableTest {
     has("refresh rate", "刷新率")
     has("Developer options", "开发者选项")
     has("dark mode", "深色模式和主题色")
-    assertTrue("不是厂商系统，没有这一页", all.none { it.title == "兼容性调整" })
-    assertEquals(listOf(Route.Adapt(c.id)), settingsIndex(c, true).find("停用名单").filter { it.title == "兼容性调整" }.map { it.route })
+    assertTrue("不是厂商系统，没有这一页", all.none { it.title == "厂商系统适配" })
+    assertEquals(listOf(Route.Adapt(c.id)), settingsIndex(c, true).find("停用名单").filter { it.title == "厂商系统适配" }.map { it.route })
     c.net = false
     assertTrue("没开上网，那几行也没有", settingsIndex(c).none { it.at == VmAt.LINK || it.at == VmAt.SSID })
     c.net = true

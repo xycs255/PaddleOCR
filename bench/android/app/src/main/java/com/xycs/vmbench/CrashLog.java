@@ -67,14 +67,15 @@ final class CrashLog {
     f.delete();
     if (s.isEmpty()) return;
     final String text = s;
+    Words.init(a);
     new AlertDialog.Builder(a)
-        .setTitle("上次闪退了")
-        .setMessage("下面是出错的位置，复制发给开发者就能查：\n\n" + text)
-        .setPositiveButton("复制", (d, w) -> {
+        .setTitle(Words.get(R.string.engine_crash_title))
+        .setMessage(Words.get(R.string.engine_crash_body) + "\n\n" + text)
+        .setPositiveButton(Words.get(R.string.engine_crash_copy), (d, w) -> {
           ((ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("crash", text));
-          android.widget.Toast.makeText(a, "已复制", android.widget.Toast.LENGTH_SHORT).show();
+          android.widget.Toast.makeText(a, Words.get(R.string.engine_crash_copied), android.widget.Toast.LENGTH_SHORT).show();
         })
-        .setNegativeButton("关闭", null)
+        .setNegativeButton(Words.get(R.string.engine_crash_close), null)
         .show();
   }
 

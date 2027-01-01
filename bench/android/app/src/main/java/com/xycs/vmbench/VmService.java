@@ -75,11 +75,13 @@ public class VmService extends Service {
     }
   }
 
+  /** 每次都建一遍：渠道已经有了时系统只更新名字，换了语言也跟得上 */
   private static void channels(Context c) {
+    Words.init(c);
     if (Build.VERSION.SDK_INT < 26) return;
     NotificationManager nm = c.getSystemService(NotificationManager.class);
-    nm.createNotificationChannel(new NotificationChannel(CH_RUN, "虚拟手机运行中", NotificationManager.IMPORTANCE_LOW));
-    nm.createNotificationChannel(new NotificationChannel(CH_DONE, "开机完成、下载完成", NotificationManager.IMPORTANCE_DEFAULT));
+    nm.createNotificationChannel(new NotificationChannel(CH_RUN, Words.get(R.string.engine_ch_run), NotificationManager.IMPORTANCE_LOW));
+    nm.createNotificationChannel(new NotificationChannel(CH_DONE, Words.get(R.string.engine_ch_done), NotificationManager.IMPORTANCE_DEFAULT));
   }
 
   /** 打开 App；toScreen = 直接进虚拟机画面（两种用不同的 requestCode，不然系统当成同一个） */
@@ -106,15 +108,15 @@ public class VmService extends Service {
       return;
     Notification n = builder(c, CH_DONE)
         .setSmallIcon(R.drawable.ic_stat_vm)
-        .setContentTitle("「" + vm.name + "」开机完成")
-        .setContentText("点这里进入画面")
+        .setContentTitle(Words.get(R.string.engine_done_boot, vm.name))
+        .setContentText(Words.get(R.string.engine_note_to_screen))
         .setContentIntent(open(c, true))
         .setAutoCancel(true)
         .build();
     c.getSystemService(NotificationManager.class).notify(ID_DONE, n);
   }
 
-  /** 下载这种长活做完了：人在 App 里自己看得到，只有在别处时才发 */
+  /** 下载这种长活做完了：人在 App 里自己看得到，只有在别处时才发。title、text 是引擎的中文原话，这里换成给人看的 */
   static void notifyDone(Context c, String title, String text) {
     android.app.ActivityManager.RunningAppProcessInfo me = new android.app.ActivityManager.RunningAppProcessInfo();
     android.app.ActivityManager.getMyMemoryState(me);
@@ -125,8 +127,8 @@ public class VmService extends Service {
       return;
     Notification n = builder(c, CH_DONE)
         .setSmallIcon(R.drawable.ic_stat_vm)
-        .setContentTitle(title)
-        .setContentText(text)
+        .setContentTitle(Say.of(title))
+        .setContentText(Say.of(text))
         .setContentIntent(open(c, false))
         .setAutoCancel(true)
         .build();
@@ -135,35 +137,32 @@ public class VmService extends Service {
 
   /** 开完机以后意外停了（被系统杀掉、内核崩溃）：App 可能在后台，弹提示看不到 */
   public static void notifyStopped(Context c, VmConfig vm, String why) {
-    notifyBad(c, vm, "」意外停止了", why);
+    notifyBad(c, Words.get(R.string.engine_bad_stopped, vm.name), why, ID_DONE);
   }
 
   /** 还开着，但看得出开不到桌面了：不用再等 */
   static void notifyFailed(Context c, VmConfig vm, String why) {
-    notifyBad(c, vm, "」开不到桌面", why);
+    notifyBad(c, Words.get(R.string.engine_bad_stuck, vm.name), why, ID_DONE);
   }
 
   static void cancelFailed(Context c) {
     c.getSystemService(NotificationManager.class).cancel(ID_DONE);
   }
 
-  /** 到桌面以后有东西反复崩：停了谁、没停谁、放回了谁（{@link CrashWatch}） */
+  /** 到桌面以后有东西反复崩：停了谁、没停谁、放回了谁（{@link CrashWatch}）。what 是标题里名字后面那半句，带着「」」 */
   static void notifyCrash(Context c, VmConfig vm, String what, String why) {
-    notifyBad(c, vm, what, why, ID_CRASH);
+    notifyBad(c, Say.of("「" + vm.name + what), why, ID_CRASH);
   }
 
-  private static void notifyBad(Context c, VmConfig vm, String what, String why) {
-    notifyBad(c, vm, what, why, ID_DONE);
-  }
-
-  private static void notifyBad(Context c, VmConfig vm, String what, String why, int id) {
+  private static void notifyBad(Context c, String title, String reason, int id) {
     channels(c);
+    String why = Say.of(reason);
     if (Build.VERSION.SDK_INT >= 33
         && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
       return;
     Notification n = builder(c, CH_DONE)
         .setSmallIcon(R.drawable.ic_stat_vm)
-        .setContentTitle("「" + vm.name + what)
+        .setContentTitle(title)
         .setContentText(why)
         .setStyle(new Notification.BigTextStyle().bigText(why))
         .setContentIntent(open(c, false))
@@ -172,41 +171,46 @@ public class VmService extends Service {
     c.getSystemService(NotificationManager.class).notify(id, n);
   }
 
-  private static String pct(long done, long all) {
-    return all > 0 && done >= 0 ? " " + Math.min(100, done * 100 / all) + "%" : "";
+  /** 在忙的事，后面带百分之几 */
+  private static String pct(String what, long done, long all) {
+    return all > 0 && done >= 0 ? Words.get(R.string.engine_note_pct, what, String.valueOf(Math.min(100, done * 100 / all))) : what;
   }
 
-  /** 常驻通知现在该是什么样：虚拟机开着时带「进入画面」「关机」；没开着就写在忙什么、到百分之几 */
+  /** 常驻通知现在该是什么样：虚拟机开着时带「打开画面」「关机」；没开着就写在忙什么、到百分之几 */
   static Notification running(Context x) {
     channels(x);
     VmEngine e = VmEngine.get(x);
     VmConfig c = e.active();
-    String name = c != null ? c.name : "虚拟手机";
+    String name = c != null ? c.name : Words.get(R.string.engine_vm);
     boolean vm = e.running() || e.busy, booted = e.booted(), closing = e.running() && e.shuttingDown;
     String[] t = vm && !closing ? e.trialLine(c) : null;  // 自己试：中间会重启，先不让进画面
     if (t != null) booted = false;
-    String title = t != null ? "「" + name + "」" + (e.running() ? "正在自己试" : "自己试：等着开下一次") : vm ? "「" + name + "」" + (closing ? "正在关机" : booted ? "运行中" : "开机中")
-        : e.downloading ? (e.canPause() ? "正在下载系统" : "正在" + e.dlWhat + "系统镜像") + pct(e.dlDone, e.dlTotal)
-        : e.gsi.active ? "正在" + e.gsi.what + "「" + e.gsi.name() + "」" + pct(e.gsi.done, e.gsi.total)
-        : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
-        : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll)
-        : e.gap.busy ? "正在" + Gap.TITLE
-        : e.direct.active() && !e.rom.busy() ? (e.direct.resting ? "过一两分钟准备「" + RunMode.DIRECT_TITLE + "」" : "正在准备「" + RunMode.DIRECT_TITLE + "」" + pct(e.direct.percent, 100))
-        : e.rom.busy() ? (e.rom.phase == RomScan.Phase.COPY ? "正在复制要检查的文件" + pct(e.rom.done, e.rom.all) : "正在做 " + RomScan.TITLE + pct(e.rom.percent, 100))
-        : "正在收尾";
+    String title = t != null ? Words.get(e.running() ? R.string.engine_note_trying : R.string.engine_note_try_wait, name)
+        : vm ? Words.get(closing ? R.string.engine_note_closing : booted ? R.string.engine_note_running : R.string.engine_note_booting, name)
+        : e.downloading ? pct(e.canPause() ? Words.get(R.string.engine_note_getting) : Words.get(R.string.engine_note_image, Say.of(e.dlWhat)), e.dlDone, e.dlTotal)
+        : e.gsi.active ? pct(Words.get(R.string.engine_note_gsi, e.gsi.name(), Say.of(e.gsi.what)), e.gsi.done, e.gsi.total)
+        : e.importingSys ? pct(Words.get(R.string.engine_note_importing), e.sysDone, e.sysAll)
+        : e.job != null ? pct(Words.get(R.string.engine_note_job, Say.of(e.job)), e.jobDone, e.jobAll)
+        : e.gap.busy ? Say.of(Gap.TITLE)
+        : e.direct.active() && !e.rom.busy() ? (e.direct.resting ? Words.get(R.string.engine_note_direct_wait, Say.of(RunMode.DIRECT_TITLE)) : pct(Words.get(R.string.engine_note_direct, Say.of(RunMode.DIRECT_TITLE)), e.direct.percent, 100))
+        : e.rom.busy() ? (e.rom.phase == RomScan.Phase.COPY ? pct(Words.get(R.string.engine_note_copy), e.rom.done, e.rom.all) : pct(Words.get(R.string.engine_note_check), e.rom.percent, 100))
+        : Words.get(R.string.engine_note_finishing);
+    String text = t != null ? Say.of(t[0]) : vm && booted && !closing ? Words.get(R.string.engine_note_to_screen)
+        : !vm && e.downloading && e.dlNote != null ? Say.of(e.dlNote) : !vm && !e.downloading && e.gsi.active && e.gsi.note != null ? Say.of(e.gsi.note)
+        : Words.get(R.string.engine_note_to_app);
     Notification.Builder b = builder(x, CH_RUN)
         .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle(title)
-        .setContentText(t != null ? t[0] : vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
-            : e.downloading && e.dlNote != null ? e.dlNote : e.gsi.active && e.gsi.note != null ? e.gsi.note : e.downloading ? "做完会自动消失，点这里看进度" : "做完会自动消失，点这里回到 App")
+        .setContentText(text)
         .setContentIntent(open(x, booted && !closing))
         .setOnlyAlertOnce(true)
         .setOngoing(true);
-    if (t != null) b.setStyle(new Notification.BigTextStyle().bigText(t[0] + "\n" + (t[1].isEmpty() ? "" : "上次：" + t[1] + "\n") + "这次：" + t[2]));
-    if (booted && !closing) b.addAction(action(x, android.R.drawable.ic_menu_view, "进入画面", open(x, true)));
+    if (t != null) b.setStyle(new Notification.BigTextStyle().bigText(text + "\n"
+        + (t[1].isEmpty() ? "" : Words.get(R.string.engine_note_last, Say.of(t[1])) + "\n") + Words.get(R.string.engine_note_now, Say.of(t[2]))));
+    if (booted && !closing) b.addAction(action(x, android.R.drawable.ic_menu_view, Words.get(R.string.engine_act_screen), open(x, true)));
     if (e.stoppable()) {
       Intent stop = new Intent(x, VmService.class).setAction(ACTION_STOP);
-      b.addAction(action(x, android.R.drawable.ic_lock_power_off, t != null ? "停下" : "关机",
+      b.addAction(action(x, android.R.drawable.ic_lock_power_off, Words.get(t != null ? R.string.engine_act_halt : R.string.engine_act_off),
           PendingIntent.getService(x, 2, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)));
     }
     return b.build();

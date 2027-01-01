@@ -961,7 +961,7 @@ public class RecoveryEngineTest {
       com.xycs.vmbench.labapp.engine.EngineFacade.Snap s = new com.xycs.vmbench.labapp.engine.RealEngineFacade(RuntimeEnvironment.getApplication()).snap();
       assertTrue(s.booting && !s.running);
       android.app.Notification n = VmService.running(RuntimeEnvironment.getApplication());
-      assertEquals("「主力机」开机中", n.extras.getString("android.title"));
+      assertEquals("“主力机”正在开机", n.extras.getString("android.title"));
       assertEquals("关机", n.actions[0].title);
       assertTrue("空档里也不让 CPU 睡", org.robolectric.shadows.ShadowPowerManager.getLatestWakeLock().isHeld());
       idle();
@@ -1101,7 +1101,7 @@ public class RecoveryEngineTest {
     assertNotNull(e.cannotDelete(o));
     assertNull("关好了的那台没事了", e.cannotDelete(c));
     assertFalse(e.runJob("复制", () -> {}, null));
-    assertEquals("「另一台」开机中", VmService.running(RuntimeEnvironment.getApplication()).extras.getString("android.title"));
+    assertEquals("“另一台”正在开机", VmService.running(RuntimeEnvironment.getApplication()).extras.getString("android.title"));
     assertTrue(org.robolectric.shadows.ShadowPowerManager.getLatestWakeLock().isHeld());
     idle();
     assertEquals(2, boots().length);
