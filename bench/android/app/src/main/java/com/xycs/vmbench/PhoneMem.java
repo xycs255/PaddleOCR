@@ -20,11 +20,13 @@ class PhoneMem {
    * 能看的是它回头读了几次（{@link #majflt}）。
    */
   private static final String MEMFD = "uml-physmem";
+  /** 线程的栈（内核补丁 0220，um_stackwin=1 才有）：也是虚拟机要走的，文件有 1 GB 大但多半是空的，只算有的那些块。它比上面那个先建好 */
+  private static final String STACKS = "um-stacks";
 
   private final File proc;
   private final int vmPid;
   /** 找到过就不再找 */
-  private String fd;
+  private String fd, stacks;
   /** 两行之间不到这么多毫秒就不数读盘缺页：系统提醒收内存的行会插进来，几秒里的次数看不出什么 */
   static final long FAULT_MS = 20_000;
   /** 上次数读盘缺页时主进程的样子、那是什么时候；null = 还没数过 */
@@ -50,28 +52,44 @@ class PhoneMem {
     return Os.readlink(path);
   }
 
+  /** 两个文件合起来：{要走了, 一共能要的}。栈占多少不定，「一共」里算现在有的 */
+  private long[] both() throws Exception {
+    long[] v = sizes(fd);
+    if (stacks == null) return v;
+    long s = sizes(stacks)[0];
+    return new long[] {v[0] + s, v[1] + s};
+  }
+
   /** {要走了, 一共}，字节；读不到是 null */
   private long[] vm() {
     if (vmPid <= 0) return null;
     String dir = proc + "/" + vmPid + "/fd";
     try {
-      if (fd != null) return sizes(fd);
+      if (fd != null) return both();
     } catch (Exception | LinkageError e) {
       return null;  // 虚拟机停了
     }
     String[] l = new File(dir).list();
     if (l == null) return null;
+    String ram = null, st = null;
     for (String n : l) {
       try {
-        if (!link(dir + "/" + n).contains(MEMFD)) continue;
-        long[] v = sizes(dir + "/" + n);
-        fd = dir + "/" + n;
-        return v;
+        String to = link(dir + "/" + n);
+        if (to.contains(MEMFD)) ram = dir + "/" + n;
+        else if (to.contains(STACKS)) st = dir + "/" + n;
       } catch (Exception | LinkageError ignored) {
         // 刚关掉的，或者不让看
       }
     }
-    return null;
+    if (ram == null) return null;
+    fd = ram;
+    stacks = st;
+    try {
+      return both();
+    } catch (Exception | LinkageError e) {
+      fd = null;  // 下次再找
+      return null;
+    }
   }
 
   /** 虚拟机要走了多少 MB，被手机压走的也算在里面；读不到是 -1 */

@@ -28,6 +28,7 @@ part() { # part <file> <first line's pattern> <last line's pattern>
 	part "$H" 'struct cohost_perproc {' '};'
 	part "$H" '#define COHOST_CANARY' '#define cohost_canary'
 	part "$H" 'unsigned long os_cohost_entry_room' '}'
+	part "$H" 'int os_cohost_entry_alive' '}'
 	part "$H" 'long os_cohost_entry_used' '}'
 	part "$H" 'void os_cohost_host_usage' '}'
 	part "$H" '#define COHOST_PAGE' '#define COHOST_ROUND'
@@ -39,6 +40,7 @@ part() { # part <file> <first line's pattern> <last line's pattern>
 	part "$K" 'struct cohost_child {' '};'
 	part "$K" 'static int cohost_fail_stack;' 'static long cohost_entry_account('
 	part "$K" 'static long cohost_entry_account(' '}' | tail -n +2
+	for f in 'static bool cohost_child_entry' 'static long cohost_child_used' 'static void cohost_child_put'; do part "$K" "$f" '}'; done
 	for f in 'static struct cohost_child \*cohost_child_alloc' 'static void cohost_child_free' 'int cohost_fork_prepare' 'int cohost_thread_create'; do part "$K" "$f" '}'; done
 } > "$OUT/cut.inc"
 build() { # build <name> <dir with cut.inc>
@@ -63,7 +65,7 @@ b refilled-not-cleared 's/if ((extra & __GFP_ZERO) \&\& !page_private(page))/if 
 b refilled-says-clear 's/set_page_private(page, used);/set_page_private(page, 1);/'
 b depth-not-cleared 's/^\t\t\tmemset(base + size - used, 0, used);//'
 b state-not-cleared 's/^\t\t\tmemset(base, 0, size - os_cohost_entry_room().*//'
-b canary-forgotten 's/os_cohost_entry_room() + sizeof(long)/os_cohost_entry_room()/'
+b canary-forgotten 's/size - os_cohost_entry_room() + sizeof(long)/size - os_cohost_entry_room() - sizeof(long)/'
 b run-over-not-cleared 's/^\t\t\tmemset(base, 0, size);//'
 b pool-without-end '/^static bool cohost_pool_put/,/^}/s/if (pool->free < cohost_pool_want)/if (1)/'
 b still-in-the-list '/^static struct page \*cohost_pool_get/,/^}/s/^\t\tlist_del.*//'
@@ -99,7 +101,10 @@ b drains-every-time 's/if (likely(page) || again)/if (likely(page))/'
 b fork-does-not-wait '/^static struct cohost_child \*cohost_child_alloc/,/^}/s/if (cohost_clone_again(t))/if (0)/'
 b host-taken-for-memory '/^int cohost_thread_create/,/^}/s/^\t\t\tt.lack = NULL;/\t\t\tt.lack = "its host TLS";/'
 b fork-counts-twice '/^static struct cohost_child \*cohost_child_alloc/,/^}/s/^\t\tcohost_clone_failed(t);/&atomic_inc(\&cohost_stack_fails);/'
-b tls-lost '/^int cohost_thread_create/,/^}/s/^\t\tcohost_free_tls.*/\t\t{ }/'
+b tls-lost '/^static void cohost_child_put/,/^}/s/^\t\tcohost_free_tls.*/\t\t{ }/'
+b slot-lost '/^static void cohost_child_put/,/^}/s/^\t\tum_stackwin_put.*//'
+b slot-not-told-from-pages '/^int cohost_thread_create/,/^}/s/UM_STACKWIN_TLS, c->slot < 0,/UM_STACKWIN_TLS, 1,/'
+b slot-counted-as-held '/^static struct cohost_child \*cohost_child_alloc/,/^}/s/^\tif (c->slot < 0)//'
 b tls-too-small-unseen '/^static void bionic_measure/,/^}/s/^\tif (tls - thread.*/\tif (0)/'
 [ ${#jobs[@]} = 0 ] || wait_jobs
 [ $bad = 0 ] || exit 1

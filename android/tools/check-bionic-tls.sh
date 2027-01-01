@@ -56,10 +56,12 @@ seg=$((seg)); align=$((align))
 page() { echo $((($1 + 4095) & ~4095)); }
 
 check() { # check <cohost.c>
-	local a b all
+	local a b near all
 	a="$(macro "$1" BIONIC_TLS_SPACE)" b="$(macro "$1" BIONIC_THREAD_SPACE)"
 	[ "$tls" -le "$a" ] || { echo "bionic_tls 要 $tls 字节，BIONIC_TLS_SPACE 只有 $a"; return 1; }
 	[ "$thread" -le "$b" ] || { echo "pthread_internal_t 要 $thread 字节，BIONIC_THREAD_SPACE 只有 $b"; return 1; }
+	near="$(macro "$1" BIONIC_THREAD_NEAR)"	# um_stackwin：它和静态 TLS 挤在第一页里，后面就是 bionic_tls
+	[ "$thread" -le "$near" ] || { echo "pthread_internal_t 要 $thread 字节，BIONIC_THREAD_NEAR 只有 $near"; return 1; }
 	all=$((4096 + $(page $(((64 + align - 1) / align * align + seg))) + a + b))
 	[ "$all" -le $((LIMIT_KB << 10)) ] || { echo "一个线程的宿主 TLS 要 $all 字节，超过 $LIMIT_KB KB"; return 1; }
 	echo "bionic_tls $tls / $a，pthread_internal_t $thread / $b，静态 TLS $seg，一个线程一共 $all 字节"
@@ -74,6 +76,7 @@ if [ -n "$SELF" ]; then
 	}
 	try "bionic_tls 的地方太小" 's/^\(#define BIONIC_TLS_SPACE[[:space:]]*(\)[0-9]*UL/\18UL/'
 	try "pthread_internal_t 的地方太小" 's/^\(#define BIONIC_THREAD_SPACE[[:space:]]*(\)[0-9]*UL/\10UL/'
+	try "pthread_internal_t 挤在第一页里放不下" 's/^\(#define BIONIC_THREAD_NEAR[[:space:]]*(\)[0-9]*UL/\10UL/'
 	try "加起来超过一块" 's/^\(#define BIONIC_TLS_SPACE[[:space:]]*(\)[0-9]*UL/\132UL/'
 	echo "check-bionic-tls: 自检通过"
 	exit 0

@@ -50,6 +50,11 @@ static unsigned long mem_total = 4608UL << 8, mem_used, drains, no_retry_tries, 
 
 unsigned long totalram_pages(void) { return mem_total; }
 void *page_address(struct page *p) { return arena + ((p - pages) << PAGE_SHIFT); }
+struct page *virt_to_page(void *p)
+{
+	OK((char *)p >= arena && (char *)p < arena + (PAGES << PAGE_SHIFT), "%p has no struct page", p);
+	return &pages[((char *)p - arena) >> PAGE_SHIFT];
+}
 void drain_all_pages(void *zone) { might_sleep(); __atomic_add_fetch(&drains, 1, __ATOMIC_SEQ_CST); }
 
 /* only the refill's worker is here, or the boot */
@@ -222,6 +227,32 @@ static void wq_flush(void)		/* waits for what is queued or running */
 }
 
 /* ---- the host ---- */
+/* um_stackwin: a few slots, no threads */
+#define SLOTS 4
+static char slot_mem[SLOTS][128 << 10] __attribute__((aligned(128 << 10)));
+static int slots, slot_used[SLOTS];
+
+bool um_stackwin_on(void) { return slots; }
+void *um_stackwin_tls(int i) { return slot_mem[i]; }
+void *um_stackwin_entry(int i) { return slot_mem[i] + (64 << 10); }
+long um_stackwin_used(int i) { return os_cohost_entry_used(um_stackwin_entry(i)); }
+int um_stackwin_get(void)
+{
+	int i;
+
+	for (i = 0; i < slots; i++)
+		if (!slot_used[i])
+			return slot_used[i] = 1, i;
+	return -1;
+}
+void um_stackwin_put(int i)
+{
+	OK(i >= 0 && i < slots && slot_used[i], "slot %d is put back, and was not given", i);
+	slot_used[i] = 0;
+	memset(slot_mem[i], 0, sizeof(slot_mem[i]));
+}
+static bool is_slot(void *p) { return (char *)p >= slot_mem[0] && (char *)p < slot_mem[SLOTS]; }
+
 static int host_err, host_err_n;	/* the next n clones fail with it (-1: all) */
 static unsigned long tls_size = 32UL << 10;
 static unsigned char in_use[PAGES];	/* by a thread, at the first page of the run */
@@ -233,6 +264,8 @@ int os_cohost_spawner_tid(void) { return 1; }
 
 static void take(void *p, const char *what)
 {
+	if (is_slot(p))
+		return;
 	OK(!__atomic_exchange_n(&in_use[((char *)p - arena) >> PAGE_SHIFT], 1, __ATOMIC_SEQ_CST), "%s is another thread's already", what);
 }
 static void check_zero(void *entry)
@@ -253,11 +286,12 @@ static void use_entry(void *entry, long depth)
 		memset((char *)entry + COHOST_ENTRY_SIZE - depth, 0x5a, depth);
 }
 
-int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls, unsigned long size, int *ctid)
+int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls, unsigned long size, int clear, int *ctid)
 {
 	long depth;
 
 	OK(!((unsigned long)entry & (COHOST_ENTRY_SIZE - 1)), "an entry stack that is not aligned");
+	OK(is_slot(tls) == is_slot(entry) && clear == !is_slot(tls), "a slot, or pages, and whether its TLS is to be cleared");
 	OK(size >= tls_size, "a host TLS block of %lu bytes", size);
 	if (entry != seen_entry)
 		check_zero(entry);
@@ -283,11 +317,10 @@ int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
 /* cohost_reap(), once the host thread is gone */
 static void reap(struct cohost_child *c)
 {
-	unsigned char *e = &in_use[c->entry - pages];
-
-	*e = 0;
-	if (c->tls)
-		in_use[c->tls - pages] = 0;
+	if (!is_slot(c->entry))
+		in_use[virt_to_page(c->entry) - pages] = 0;
+	if (c->tls && !is_slot(c->tls))
+		in_use[virt_to_page(c->tls) - pages] = 0;
 	cohost_child_free(c);
 }
 static struct cohost_child *new_thread(int *err)
@@ -304,10 +337,10 @@ static struct cohost_child *new_fork(int *err)
 
 	*err = cohost_fork_prepare(&p);
 	if (p.thread.cohost_child) {
-		take(page_address(p.thread.cohost_child->entry), "an entry stack");
-		check_zero(page_address(p.thread.cohost_child->entry));
+		take(p.thread.cohost_child->entry, "an entry stack");
+		check_zero(p.thread.cohost_child->entry);
 		if (rand_r(&seed) % 8)		/* else: killed before it ever ran */
-			use_entry(page_address(p.thread.cohost_child->entry), 16 + rand_r(&seed) % 2048 * 8);
+			use_entry(p.thread.cohost_child->entry, 16 + rand_r(&seed) % 2048 * 8);
 	}
 	return p.thread.cohost_child;
 }
@@ -535,14 +568,14 @@ int main(void)
 	/* 3. a stack that was run over is as clean as the rest the next time; so is one that was used to its end */
 	for (i = 0; i < 2; i++) {
 		c = new_thread(&err);
-		use_entry(page_address(c->entry), i ? (60 << 10) - 8 : 60 << 10);
-		memset(page_address(c->entry), 0x77, 4096);
+		use_entry(c->entry, i ? (60 << 10) - 8 : 60 << 10);
+		memset(c->entry, 0x77, 4096);
 		if (i)
-			cohost_canary((struct cohost_perproc *)page_address(c->entry)) = COHOST_CANARY;
-		n = c->entry - pages;
+			cohost_canary((struct cohost_perproc *)c->entry) = COHOST_CANARY;
+		n = virt_to_page(c->entry) - pages;
 		reap(c);
 		c = new_thread(&err);
-		OK(c->entry - pages == n, "what came back last does not go out first");
+		OK(virt_to_page(c->entry) - pages == n, "what came back last does not go out first");
 		reap(c);
 	}
 	OK(cohost_entry_overflows.v == 1, "%d stacks run over", cohost_entry_overflows.v);
@@ -838,7 +871,32 @@ int main(void)
 	pool_empty();
 	printf("ok: off is off; larger TLS blocks\n");
 
-	/* 9. the host's numbers; what bionic_measure() makes of a thread's layout */
+	/* 9. um_stackwin: slots while there are any, then pages; a clone that fails gives its slot back */
+	tls_size = 32 << 10;
+	slots = SLOTS;
+	cohost_pool_init();
+	OK(!cohost_pool_want && !cohost_entries.free, "um_stackwin, and pools of %d", cohost_pool_want);
+	for (i = 0; i < SLOTS + 2; i++)
+		OK((held[i] = i == 1 ? new_fork(&err) : new_thread(&err)) && is_slot(held[i]->entry) == (i < SLOTS), "thread %d: %d", i, err);
+	OK(cohost_stat_held.v == (16 << 10) + 2 * (96 << 10), "held_bytes %ld with four slots", cohost_stat_held.v);
+	OK(mem_used == 4 + 2 * 24, "%lu pages with four slots", mem_used);
+	reap(held[2]);
+	host_err = -EINVAL, host_err_n = 1;
+	OK(!new_thread(&err) && err == -EINVAL && !slot_used[2], "a clone that failed: %d, its slot %d", err, slot_used[2]);
+	mem_short = 1;
+	OK(!new_fork(&err) && err == -EAGAIN && !slot_used[2], "a fork without a kernel stack: %d, its slot %d", err, slot_used[2]);
+	mem_short = 0;
+	seen_entry = NULL;
+	OK((held[2] = new_thread(&err)) && held[2]->slot == 2, "the slot that is free is not taken");
+	for (i = 0; i < SLOTS + 2; i++)
+		reap(held[i]);
+	for (i = 0; i < SLOTS; i++)
+		OK(!slot_used[i], "slot %d is lost", i);
+	check_balance("with slots");
+	slots = 0;
+	printf("ok: um_stackwin's slots, and pages when they are used up\n");
+
+	/* 10. the host's numbers; what bionic_measure() makes of a thread's layout */
 	os_cohost_host_usage(&u);
 	OK(u.here == 2 && u.all > 2 && (u.nproc > 0 || u.nproc == -1), "the host: %ld threads, %ld here, limit %ld", u.all, u.here, u.nproc);
 	{

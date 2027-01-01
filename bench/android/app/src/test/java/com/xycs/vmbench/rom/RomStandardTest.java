@@ -116,7 +116,7 @@ public class RomStandardTest {
         + "prop pm.dexopt.boot-after-ota=skip\nprop pm.dexopt.boot-after-mainline-update=skip\n"
         + "prop dalvik.vm.heapstartsize=16m\nprop dalvik.vm.heapgrowthlimit=256m\nprop dalvik.vm.heaptargetutilization=0.5\nprop dalvik.vm.heapminfree=8m\nprop dalvik.vm.heapmaxfree=16m\n"
         + "prop ro.kernel.watermark_scale_factor=100\nprop ro.setupwizard.mode=DISABLED\nprop ro.hwui.use_vulkan=false\nprop debug.renderengine.backend=skiaglthreaded\n"
-        + "prop debug.sf.enable_hwc_vds=false\nprop ro.logd.size=4M\nprop debug.hwui.renderer=skiagl\n";
+        + "prop debug.sf.enable_hwc_vds=false\nprop ro.logd.size=4M\nprop debug.hwui.renderer=skiagl\nprop pinner.pin_camera=false\nprop pinner.pin_webview_size=0\n";
     // 魅族的三个组件，见 RomSlot.STANDARD_OFF
     String off = "file /product/etc/sysconfig/com.vm.components.xml <config><component-override package=\"com.meizu.earphone\"><component class=\"com.meizu.earphone.biz.devicecontrol.TWSControlService\" enabled=\"false\"/></component-override>"
         + "<component-override package=\"com.meizu.smarthome\"><component class=\"com.meizu.smarthome.AndroidDevicesService\" enabled=\"false\"/></component-override>"

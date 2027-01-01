@@ -28,6 +28,7 @@ final class RomFixes {
       {"ro.setupwizard.mode", "默认不联网，开机向导走不完"},
       {"ro.oplus.display.enable_skiavk", "兼容图形没有 Vulkan，一用就崩"},
       {"ro.hwui.use_vulkan", "兼容图形没有 Vulkan，一用就崩"},
+      {"pinner.pin_camera", "系统服务把相机应用锁在内存里，内存再紧也丢不掉"}, {"pinner.pin_webview_size", "系统服务把网页内核锁在内存里，内存再紧也丢不掉"},
       {"debug.hwui.renderer", "兼容图形没有 Vulkan，一用就崩。安卓先看这一条，再看 ro.hwui.use_vulkan"},
       {"debug.renderengine.backend", "兼容图形没有 Vulkan，一用就崩"},
       {"debug.sf.enable_hwc_vds", "虚拟屏不走硬件合成，底座的画面合成做不了"},

@@ -30,6 +30,7 @@ MUT = {
  'mem2_minus':     ('prof', 'totalram_pages() - min(known, totalram_pages())', 'totalram_pages() - known', 'lines'),
  'mem2_swapcache': ('prof', '	known -= global_node_page_state(NR_SWAPCACHE);', '	;', 'lines'),
  'mem2_zs':        ('prof', 'pcpu_nr_pages() + zs;', 'pcpu_nr_pages();', 'lines'),
+ 'mem2_stackwin':  ('prof', '			  s.held >> 20);', '			  s.held >> 10);', 'lines'),
  'maps_twice':     ('maps', '	WRITE_ONCE(mm->context.maps_counted, 1);\n', '', 'maps'),
  'maps_no_end':    ('maps', '	if (atomic_dec_return(&maps_left) < 0)\n', '	if (0)\n', 'maps'),
  'maps_lock_left': ('maps', '	if (got)\n		mmap_read_unlock(c->mm);\n', '', 'maps'),

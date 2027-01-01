@@ -701,7 +701,7 @@ public final class RomSlot {
    */
   static final String[] STANDARD_LEAN = {"ro.radio.noril=true", "log.tag.CompositionEngine=W"};
 
-  /** 标准布局要写的属性：{@link #PROPS} 里安卓自己的那些，再加一条 */
+  /** 标准布局要写的属性：{@link #PROPS} 里安卓自己的那些，再加几条 */
   static List<String> standardProps() {
     List<String> l = new ArrayList<>();
     for (String p : PROPS) {
@@ -711,6 +711,10 @@ public final class RomSlot {
     }
     // 厂商自己写死了走 Vulkan 的话，上面的 ro.hwui.use_vulkan 不算数：安卓先看这一条，没有才看那一条
     l.add("debug.hwui.renderer=skiagl");
+    // 系统服务把相机、网页内核整个锁在内存里，内存再紧也丢不掉：Flyme 上锁着 110 MB（v174 真机日志的 Mlocked）。一加那边只有 1 MB，不用写。
+    // 关掉以后它们照样在文件缓存里，只是不够时可以先丢。两个都是安卓自己的 PinnerService 认的；要退回在附加内核参数里写 vm.prop.同名=true、=-1
+    l.add("pinner.pin_camera=false");
+    l.add("pinner.pin_webview_size=0");
     return l;
   }
 }
