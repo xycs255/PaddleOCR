@@ -234,7 +234,7 @@ public class RomGuardTest {
     loop("com.meizu.setup", "com.meizu.setup", "com.meizu.setup.SomeService", 5, 3);
     assertTrue(RomGuard.due(g, b, k, a).isEmpty());
     assertEquals("{com.meizu.setup=5 分钟里崩了 5 回。" + RomGuard.GUIDE + "}", hint());
-    assertTrue(RomGuard.GUIDE.contains("设置 → 系统 → 跳过开机引导"));
+    assertTrue(RomGuard.GUIDE.contains("虚拟机设置 → 高级 → 跳过开机引导"));
     assertEquals(hint(), RomGuard.hints(g, new Boot(), k, null).toString());
     assertTrue(RomGuard.guideLoops(g));
     g = new RomGuard.Log();

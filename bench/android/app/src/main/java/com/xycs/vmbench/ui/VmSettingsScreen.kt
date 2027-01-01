@@ -1,253 +1,146 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.MutableIntState
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
 
-// 这台的「设置」：屏幕、性能、系统、连接、数据五段，顶上一排点着跳过去。
-// 硬件、图形、上网开着也能改：先放着，下次开机才用（VmPending），底下滑出「重启后生效」，能撤销。换系统和数据那几样要先关机。
-// 名字这些 c 的字段是普通变量，改完用 rev 通知界面重画；要等重启的走 setNext，它自己会通知。
+// 虚拟机设置（样稿 GVmSet）：性能、屏幕、网络与启动、系统；不常用的在「备份与重置」和「高级」两页，Wi-Fi 的几项在 WifiRows.kt。
+// 硬件、图形、上网开着也能改：先放着，重启才用（VmPending），底下滑出「重启后生效」，能撤销。换系统和数据那几样要先关机。
+// 名字这些 c 的字段是普通变量，改完用 AppState.refresh() 通知界面重画。
+// 各行的地方（Modifier.flash）和 SettingsSearch.kt 的 VmAt 一样；挪了行，改那边和下面的 [vmPage]。
 
-private const val OFF_FIRST = "先关机"
+/** VmAt 里的一项在哪一页 */
+internal fun vmPage(id: String, at: String): Route = when (at.substringBefore('/')) {
+  "wifi" -> Route.VmWifi(id)
+  "data" -> Route.VmBackup(id)
+  "more", "gpu", "adb", "apps" -> Route.VmAdvanced(id)
+  else -> Route.VmSettings(id)
+}
 
-private val PARTS = listOf("屏幕" to "screen", "性能" to "perf", "系统" to "sys", "连接" to "net", "数据" to "data")
+@Composable
+private fun Part(label: Int, content: @Composable () -> Unit) = Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
+  GroupLabel(stringResource(label))
+  content()
+}
 
 @Composable
 fun VmSettingsScreen(c: VmConfig) {
-  // 开着没有：只在它变了才重画读它的地方（不在页面根上直接读 tick）
-  val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
-  val rev = remember { mutableIntStateOf(0) }
-  val jumps = rememberJumpList()
-  AppPage(
-    header = {
-      Column {
-        BackHeader("设置", who = run { rev.intValue; c.name })
-        JumpTabs(PARTS, jumps)
-      }
-    },
-    float = { PendingBar(c) }, jumps = jumps,
-  ) {
-    item("screen") { ScreenSection(c, running, rev) }
-    item("perf") { PerfSection(c) }
-    item("sys") { SystemRows(c, running, rev) }
-    item("net") { NetRows(c, rev) }
-    item("data") { DataRows(c, running) }
+  SubPage(stringResource(R.string.phone_settings), who = c.name, float = { PendingBar(c) }) {
+    item("perf") { LiveTick { PerfPart(c) } }
+    item("screen") { LiveTick { ScreenPart(c) } }
+    item("net") { LiveTick { NetPart(c) } }
+    item("sys") { LiveTick { SystemPart(c) } }
   }
 }
 
 @Composable
-private fun ScreenSection(c: VmConfig, running: Boolean, rev: MutableIntState) {
-  rev.intValue
-  AppState.tick
+private fun PerfPart(c: VmConfig) {
+  val n = c.after()
+  val tag = rememberWaitTag(c)
+  Part(R.string.system_perf) {
+    GlassCard(gap = Dim.Pad) {
+      MemBlock(n.memMb, n.system, Modifier.flash(VmAt.MEM), tag(VmPending.MEM)) { setNext(c, VmPending.MEM, it) }
+      CpuBlock(n.cpus, Modifier.flash(VmAt.CPU), tag(VmPending.CPUS)) { setNext(c, VmPending.CPUS, it) }
+      GpuBlock(c, Modifier.flash(VmAt.GPU), tag(VmPending.GPU))
+    }
+    GpuNotes(c)
+    if (engine.recoverySafe(c)) NoteCard(recoverySafeText(c))
+  }
+}
+
+@Composable
+private fun ScreenPart(c: VmConfig) {
   val n = c.after()
   val tag = rememberWaitTag(c)
   val v = rememberOff<RefreshRate.View?>(null, c.id, c.refresh, AppState.tick) { engine.refreshView(c) }
-  Column {
-    SectionTitle("屏幕", icon = Ic.Screen, top = 12.dp)
-    Column(Modifier.flash("screen/hz")) {
-      HwTitle(Ic.RefreshRate, "刷新率", if (running && v?.how == RefreshRate.LIVE) "马上生效" else null, small = true)
+  Part(R.string.system_screen) {
+    GlassCard {
       // 选了哪个当场就变，别等后台那份
-      if (v != null) RefreshPart(v.also { it.setting = c.refresh }) { hz ->
+      if (v != null) HzBlock(v.also { it.setting = c.refresh }, Modifier.flash(VmAt.HZ).padding(bottom = Dim.Gap)) { hz ->
         engine.setRefresh(c, hz)
-        rev.intValue++
+        AppState.refresh()
       }
-    }
-    Column(Modifier.flash("screen/res")) {
-      HwTitle(Ic.Screen, "画面大小和清晰度", null, small = true, tag = tag(VmPending.RES))
-      SharpPart(n.res, true) { to -> pickRes(n.res, to, { setNext(c, VmPending.RES, it) }, { setNext(c, VmPending.DPI, it) }) }
-    }
-    Column(Modifier.flash("screen/dpi")) {
-      HwTitle(Ic.Gauge, "显示大小", null, small = true, tag = tag(VmPending.DPI))
-      DpiPart(n.res, n.dpi) { setNext(c, VmPending.DPI, it) }
-    }
-    val buzz = c.vibrate
-    val hide = c.noCapture
-    ListGroup(Modifier.padding(top = 8.dp)) {
-      ToggleRow("震动", "只在它的画面开着时，手机跟着震", buzz, {
+      GlassRow(stringResource(R.string.system_res), Modifier.flash(VmAt.SIZE), value = resName(n.res), tag = tag(VmPending.RES), onClick = { chooseRes(c) })
+      GlassRow(stringResource(R.string.system_dpi), Modifier.flash(VmAt.DPI), value = dpiName(n.dpi), tag = tag(VmPending.DPI), onClick = { chooseDpi(c) })
+      SwitchRow(stringResource(R.string.system_vib), c.vibrate, {
         engine.setVibrate(c, it)
-        rev.intValue++
-      }, divider = false, modifier = Modifier.flash(VmAt.VIB))
-      ToggleRow("防截屏", "限制本机截图、录屏和投屏", hide, {
+        AppState.refresh()
+      }, Modifier.flash(VmAt.VIB))
+      SwitchRow(stringResource(R.string.system_secure), c.noCapture, {
         engine.setNoCapture(c, it)
-        rev.intValue++
-      }, modifier = Modifier.flash(VmAt.SECURE))
+        AppState.refresh()
+      }, Modifier.flash(VmAt.SECURE), sub = stringResource(R.string.system_secure_sub))
     }
   }
 }
 
 @Composable
-private fun PerfSection(c: VmConfig) {
-  AppState.tick
-  val n = c.after()
-  val tag = rememberWaitTag(c)
-  val fast = engine.runMode() == 1
-  Column {
-    SectionTitle("性能", icon = Ic.Gauge, top = 28.dp)
-    Column(Modifier.flash("perf/mem")) { MemPart(n.memMb, n.system, true, small = true, tag = tag(VmPending.MEM)) { setNext(c, VmPending.MEM, it) } }
-    Column(Modifier.flash("perf/cpu")) { CpuPart(n.cpus, true, small = true, tag = tag(VmPending.CPUS)) { setNext(c, VmPending.CPUS, it) } }
-    Column(Modifier.flash("perf/gpu")) {
-      HwTitle(Ic.Chip, "图形", null, small = true, tag = tag(VmPending.GPU) ?: tag(VmPending.SKIA))
-      GpuModeCards(c)
-    }
-    ListGroup(Modifier.padding(top = 8.dp)) {
-      ListRow(
-        "运行方式", "所有虚拟手机共用，在 App 的设置里改", value = if (fast) "快速" else "安全", chevron = true, divider = false, modifier = Modifier.flash("perf/run"),
-        onClick = { AppState.jump(Route.AppSettings, RUN_AT) },
-      )
-    }
-    if (engine.recoverySafe(c)) Callout(recoverySafeText(c), Tone.Warn, Ic.Info, CalloutStyle.Box)
-    Column(Modifier.flash("perf/apps")) { AppCompilePart(c) }
-  }
-}
-
-@Composable
-private fun SystemRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
-  AppState.tick
-  // 换系统、删系统要读目录
-  val (name, gone) = rememberOff("" to false, c.id, rev.intValue, AppState.tick) { store.systemName(c) to (c.isGsi() && store.gsiOf(c) == null) }
-  val called = c.name
-  val who = Identity.title(c.ident)
-  val key by remember(c.id) { derivedStateOf { AppState.tick; ksuKey(c) } }
-  val st = rememberOff("", c.id, key) { ksuState(c) }
-  Column {
-    SectionTitle("系统", icon = Ic.Layers, top = 28.dp)
-    ListGroup {
-      ListRow("名字", value = called, chevron = true, modifier = Modifier.flash("sys/name"), onClick = { renameVm(c) { rev.intValue++; AppState.refresh() } })
-      ListRow(
-        "系统", if (gone) "它用的导入系统已经删了。重新导入同一个能接着用；换别的要清空应用和文件" else if (running) null else "换系统会清空应用和文件",
-        value = if (running) OFF_FIRST else name, chevron = true, enabled = !running, modifier = Modifier.flash("sys/system"),
-        onClick = { chooseSystem(c) { rev.intValue++; AppState.refresh() } },
-      )
-      ListRow("手机信息", value = who, chevron = true, modifier = Modifier.flash("sys/info"), onClick = { AppState.go(Route.DeviceInfo(c.id)) })
-      ListRow("Root", "看生效没有、打开管理器、停用模块、装上和还原", value = st, chevron = true, modifier = Modifier.flash("sys/root"), onClick = { AppState.go(Route.Ksu(c.id)) })
-      GuideRow(c)
-      SelinuxRow(c) { rev.intValue++ }
-    }
-  }
-}
-
-/** 跳过开机引导：先问虚拟机，说清楚要做什么，用户点了确定才做；已经跳过的，点了是放回去 */
-@Composable
-private fun GuideRow(c: VmConfig) {
-  AppState.tick
-  val no = engine.guideCannot(c)
-  ListRow(
-    SkipGuide.TITLE, "开机引导走不下去、一直崩时用。什么系统都能用", value = no, chevron = no == null, enabled = no == null,
-    modifier = Modifier.flash("sys/guide"), onClick = { askGuide(c) },
-  )
-}
-
-internal fun askGuide(c: VmConfig) {
-  engine.guideAsk(c) { p, error ->
-    when {
-      p == null -> AppState.alert("没问到", error ?: "")
-      p.why != null -> AppState.alert("现在不能跳过", p.why)
-      p.back -> AppState.confirm("已经跳过了，放回去？", SkipGuide.SAY_BACK, "放回去") { engine.guideGo(c, p) }
-      else -> AppState.confirm(SkipGuide.TITLE + "？", SkipGuide.say(p), "跳过") { engine.guideGo(c, p) }
-    }
-  }
-}
-
-@Composable
-private fun NetRows(c: VmConfig, rev: MutableIntState) {
-  rev.intValue
-  AppState.tick
-  // 都在 ListGroup 外面读好：写在它里面的话，它的参数没变就整块跳过，开关停在旧样子
-  val (boot, enter) = c.autoBoot to c.autoEnter
-  val n = c.after()
-  val (net, adb) = n.net to n.adbForward
+private fun NetPart(c: VmConfig) {
+  val net = c.after().net
   val tag = rememberWaitTag(c)(VmPending.NET)
-  Column {
-    SectionTitle("连接", icon = Ic.Globe, top = 28.dp)
-    ListGroup {
-      ToggleRow("上网", if (tag != null) "通过你的手机上网。$tag" else "通过你的手机上网", net, { setNext(c, VmPending.NET, it) }, modifier = Modifier.flash("net/net"))
-      ToggleRow("打开 App 时自动开机", "只能有一台这样设", boot, {
+  // 以太网还是 Wi-Fi、叫什么，要读文件
+  val wifi = rememberOff<String?>(null, c.id, c.system, AppState.tick) { store.wifi(c).let { if (it.wanted(store.wifiByDefault(c), store.wifiApi(c))) it.ssid else "" } }
+  Part(R.string.system_net_boot) {
+    GlassGroup {
+      SwitchRow(stringResource(R.string.system_net), net, { setNext(c, VmPending.NET, it) }, Modifier.flash(VmAt.NET), tag = tag)
+      GlassRow(
+        stringResource(R.string.system_wifi), value = if (!net) stringResource(R.string.base_off) else wifi?.ifEmpty { stringResource(R.string.system_eth) }, enabled = net,
+        onClick = { AppState.go(Route.VmWifi(c.id)) },
+      )
+      SwitchRow(stringResource(R.string.system_auto_boot), c.autoBoot, {
         store.setAutoBoot(c, it)
-        rev.intValue++
-      }, modifier = Modifier.flash("net/boot"))
-      ToggleRow("开好后进入画面", null, enter, {
+        AppState.refresh()
+      }, Modifier.flash(VmAt.AUTO_BOOT))
+      SwitchRow(stringResource(R.string.system_enter), c.autoEnter, {
         c.autoEnter = it
         c.save()
-        rev.intValue++
-      }, modifier = Modifier.flash("net/enter"))
-      AdbForwardRows(net, adb) { setNext(c, VmPending.ADB, it) }
+        AppState.refresh()
+      }, Modifier.flash(VmAt.ENTER))
     }
-    WifiSection(c, net)
   }
 }
 
-/** SELinux：严格 / 宽容，下次开机生效。小字写上次没开成的原因、实际和选的不一样 */
 @Composable
-private fun SelinuxRow(c: VmConfig, onDone: () -> Unit) {
-  AppState.tick
-  val now = c.after().selinux
-  val text = rememberOff("", c.id, now, AppState.tick) { engine.selinuxStatus(c) ?: "" }
-  ListRow(
-    "SELinux", text.ifEmpty { "下次开机生效" }, value = SelinuxMode.title(now == SelinuxMode.STRICT), chevron = true, divider = false, modifier = Modifier.flash("sys/selinux"),
-    onClick = { chooseSelinux(c, onDone) },
-  )
+private fun SystemPart(c: VmConfig) {
+  val running = engine.isRunning(c)
+  // 换系统、删系统要读目录
+  val (name, gone) = rememberOff("" to false, c.id, c.system, AppState.tick) { store.systemName(c) to (c.isGsi() && store.gsiOf(c) == null) }
+  Part(R.string.system_system) {
+    GlassGroup {
+      GlassRow(
+        stringResource(R.string.system_system), Modifier.flash(VmAt.SYSTEM), sub = if (running) stringResource(R.string.system_off_first) else if (gone) stringResource(R.string.system_gone_sub) else null,
+        value = if (name.isEmpty()) null else sysName(name), enabled = !running, onClick = { chooseSystem(c) { AppState.refresh() } },
+      )
+      GlassRow(stringResource(R.string.system_backup), sub = stringResource(R.string.system_backup_sub), onClick = { AppState.go(Route.VmBackup(c.id)) })
+      GlassRow(stringResource(R.string.system_more), sub = stringResource(R.string.system_more_sub), onClick = { AppState.go(Route.VmAdvanced(c.id)) })
+    }
+  }
 }
 
-internal fun chooseSelinux(c: VmConfig, onDone: () -> Unit) {
-  val modes = listOf(SelinuxMode.PERMISSIVE, SelinuxMode.STRICT)
-  AppState.dialog = DialogSpec("SELinux", SelinuxMode.ABOUT, "取消", cancel = null, items = listOf("宽容（默认）", "严格（还没在手机上试过）"),
-    selected = modes.indexOf(c.after().selinux), onPick = { i ->
-      engine.setSelinux(c, modes[i])  // 已经是严格又点一次：再试一次
-      AppState.refresh()
-      onDone()
-    })
-}
+// ---------------- 备份与重置 ----------------
 
 @Composable
-private fun DataRows(c: VmConfig, running: Boolean) {
+fun VmBackupScreen(c: VmConfig) {
+  val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
+  val busy by remember { derivedStateOf { AppState.tick; engine.job != null } }
   // 删除能释放多少：稀疏的磁盘文件要逐个 stat，在后台数
   val freed = rememberOff<Long?>(null, c.id, running, snapRev) { if (running) null else VmStore.usedBytes(c.dir) }
-  Column {
-    SectionTitle("数据", icon = Ic.Disk, top = 28.dp)
-    JobCard(Modifier.padding(bottom = 8.dp))
-    ListGroup {
-      ListRow(
-        "导出备份", "存成你手机上的一个文件，换手机、重装 App 以后能再导入。里面有这台的序列号，没有加密，请放好", value = if (running) OFF_FIRST else null,
-        chevron = true, enabled = !running, onClick = { exportBackup(c) },
-      )
-      ListRow("复制一台", value = if (running) OFF_FIRST else null, chevron = true, enabled = !running, onClick = { cloneVmFlow(c) })
-      ListRow(
-        "恢复出厂", value = if (running) OFF_FIRST else "清空应用和文件", chevron = true, danger = true, enabled = !running,
-        onClick = { factoryResetConfirm(c) },
-      )
-      ListRow(
-        "删除这台", value = if (running) OFF_FIRST else freed?.let { "能腾出 " + VmStore.sizeText(it) } ?: "正在算…", chevron = true, danger = true,
-        enabled = !running, divider = false, onClick = { deleteVmConfirm(c) },
-      )
+  SubPage(stringResource(R.string.system_backup), if (running) stringResource(R.string.system_off_first) else null, who = c.name) {
+    if (busy) item("job") { LiveTick { JobCard() } }
+    item("data") {
+      GlassGroup(Modifier.flash(VmAt.DATA)) {
+        GlassRow(stringResource(R.string.system_export), sub = stringResource(R.string.system_export_sub), tile = Tile(Ic.Upload, TileColor.Green), enabled = !running, onClick = { exportBackup(c) })
+        GlassRow(stringResource(R.string.system_clone), sub = stringResource(R.string.system_clone_row), tile = Tile(Ic.Copy, TileColor.Blue), enabled = !running, onClick = { cloneVmFlow(c) })
+      }
+    }
+    item("reset") {
+      GlassGroup {
+        GlassRow(stringResource(R.string.system_reset), sub = stringResource(R.string.system_reset_row), tile = Tile(Ic.Refresh, TileColor.Grey), enabled = !running, onClick = { factoryResetConfirm(c) })
+        GlassRow(stringResource(R.string.system_delete_vm), value = freed?.let { VmStore.sizeText(it) }, tile = Tile(Ic.Trash, TileColor.Grey), red = true, enabled = !running, onClick = { deleteVmConfirm(c) })
+      }
     }
   }
-}
-
-/** 换系统：原版 + 导入的系统 + 「导入别的系统…」；开着不让换，换了要清空应用和文件（switchSystemConfirm 里确认） */
-internal fun chooseSystem(c: VmConfig, onDone: () -> Unit) {
-  if (engine.isRunning(c)) {
-    AppState.alert("系统", "现在用的是「${store.systemName(c)}」。换系统要先关机，换的时候会清空应用和文件，快照不删。")
-    return
-  }
-  val gsis = store.gsis()
-  val keys = listOf(VmConfig.STOCK) + gsis.map { VmConfig.gsi(it.id()) }
-  val names = listOf("Android 14 原版") + gsis.map { it.title() } + (if (engine.importingSys) "正在导入…" else "导入别的系统…")
-  val gone = c.isGsi() && store.gsiOf(c) == null
-  AppState.dialog = DialogSpec(
-    "系统", "换系统会清空应用和文件，快照不删。", "取消", cancel = null, items = names, selected = if (gone) -1 else keys.indexOf(c.system),
-    onPick = { i ->
-      if (i < keys.size) switchSystemConfirm(c, keys[i], onDone)
-      else if (engine.importingSys && !Importing.busy()) AppState.host.toast("正在导入下载好的系统，等它做完")
-      else importFile(SwitchTo(c.id) { switchSystemConfirm(c, VmConfig.gsi(it), onDone) })
-    },
-  )
 }
 
 /** 复制一台：问个名字，然后走新建的「创建」流程（草稿里记着从哪台复制），和新建页里选「复制一台」一样 */
@@ -255,13 +148,12 @@ private fun cloneVmFlow(c: VmConfig) {
   if (refuseModify(c)) return
   val full = VmStore.noSpace(c.dir, SnapshotStore.need(c.dir))
   if (full != null) {
-    AppState.alert("复制不了", full)
+    AppState.alert(Words.get(R.string.system_clone_cannot), sayWhy(full))
     return
   }
-  val def = store.freeName(c.name + " 副本")
+  val def = store.freeName(Words.get(R.string.system_clone_name, c.name))
   AppState.dialog = DialogSpec(
-    "复制一台", "新的一台和「${c.name}」一样：系统、设置、装好的应用和文件都带着，快照不带。编号会换成新的，有的应用可能要重新登录。要一点时间。",
-    "复制", input = def, inputHint = "虚拟手机",
+    Words.get(R.string.system_clone), Words.get(R.string.system_clone_sub), Words.get(R.string.system_clone_go), input = def, inputHint = Words.get(R.string.system_name),
     onConfirm = { s ->
       val d = AppState.draft
       d.reset(store)
@@ -270,4 +162,102 @@ private fun cloneVmFlow(c: VmConfig) {
       Setup.beginNew()
     },
   )
+}
+
+// ---------------- 高级 ----------------
+
+@Composable
+fun VmAdvancedScreen(c: VmConfig) {
+  val pass by remember(c.id) { derivedStateOf { AppState.tick; c.after().gpuPass() } }
+  SubPage(stringResource(R.string.system_more), who = c.name, float = { PendingBar(c) }) {
+    item("more") { LiveTick { AdvancedRows(c) } }
+    if (pass) item("gpu") { LiveTick { Part(R.string.system_gpu) { GpuMore(c) } } }
+    item("adb") { LiveTick { AdbPart(c) } }
+    item("apps") { LiveTick { Part(R.string.system_opt) { Column(Modifier.flash(VmAt.APPS)) { AppCompilePart(c) } } } }
+  }
+}
+
+@Composable
+private fun AdvancedRows(c: VmConfig) {
+  val fast = engine.runMode() == 1
+  val no = engine.guideCannot(c)
+  val now = c.after().selinux
+  val sel = rememberOff<String?>(null, c.id, now, AppState.tick) { engine.selinuxStatus(c)?.let { selinuxSay(it) } }
+  val wait = rememberWaitTag(c)(VmPending.SELINUX)
+  GlassGroup {
+    GlassRow(stringResource(R.string.system_name), Modifier.flash(VmAt.NAME), value = c.name, onClick = { renameVm(c) { AppState.refresh() } })
+    GlassRow(
+      stringResource(R.string.system_mode), sub = stringResource(R.string.system_mode_sub), value = stringResource(if (fast) R.string.system_mode_fast else R.string.system_mode_safe), onClick = { AppState.jump(Route.AppSettings, RUN_AT) },
+    )
+    GlassRow("SELinux", Modifier.flash(VmAt.SELINUX), sub = sel, value = stringResource(selinuxName(now == SelinuxMode.STRICT)), tag = wait, onClick = { chooseSelinux(c) {} })
+    GlassRow(stringResource(R.string.system_guide), Modifier.flash(VmAt.GUIDE), value = no?.let { guideWhy(it) }, enabled = no == null, onClick = { askGuide(c) })
+  }
+}
+
+private fun selinuxName(strict: Boolean) = if (strict) R.string.system_sel_strict else R.string.system_sel_loose
+
+/** 严格没开成、被内核参数改了、实际和选的不一样；别的不用说 */
+private fun selinuxSay(s: String): String? = when {
+  "内核参数里有" in s && !s.startsWith("注意") -> Words.get(R.string.system_sel_args)
+  s.startsWith("注意") -> Words.get(R.string.system_sel_differs)
+  s.startsWith("现在开着的是") || s.startsWith("下次开机生效") -> null
+  else -> Words.get(R.string.system_sel_failed)
+}
+
+internal fun chooseSelinux(c: VmConfig, onDone: () -> Unit) {
+  val modes = listOf(SelinuxMode.PERMISSIVE, SelinuxMode.STRICT)
+  AppState.dialog = DialogSpec("SELinux", Words.get(R.string.system_sel_sub), Words.get(R.string.base_cancel), cancel = null, items = listOf(Words.get(R.string.system_sel_default), Words.get(R.string.system_sel_strict)),
+    selected = modes.indexOf(c.after().selinux), onPick = { i ->
+      engine.setSelinux(c, modes[i])  // 已经是严格又点一次：再试一次
+      AppState.refresh()
+      onDone()
+    })
+}
+
+private fun guideWhy(s: String): String = when {
+  s == "开机后可用" -> Words.get(R.string.system_after_boot)
+  "没问全" in s -> Words.get(R.string.system_guide_wait)
+  "恢复出厂保护" in s || "原来的账号" in s -> Words.get(R.string.system_guide_lock)
+  "不在开机引导里" in s -> Words.get(R.string.system_guide_done)
+  "没有找到别的" in s -> Words.get(R.string.system_guide_no_desk)
+  "没看到虚拟机屏幕" in s -> Words.get(R.string.system_guide_dark)
+  "自己试" in s || "等一下" in s -> Words.get(R.string.system_guide_busy)
+  else -> sayWhy(s, R.string.system_guide_busy)
+}
+
+/** 跳过开机引导：先问虚拟机，说清楚要做什么，用户点了确定才做；已经跳过的，点了是放回去 */
+internal fun askGuide(c: VmConfig) {
+  engine.guideAsk(c) { p, error ->
+    when {
+      p == null -> AppState.alert(Words.get(R.string.system_guide_cannot), guideWhy(error ?: ""))
+      p.why != null -> AppState.alert(Words.get(R.string.system_guide_cannot), guideWhy(p.why))
+      p.back -> AppState.confirm(Words.get(R.string.system_guide_back_ask), Words.get(R.string.system_guide_back_sub), Words.get(R.string.system_guide_back)) { engine.guideGo(c, p) }
+      else -> AppState.confirm(Words.get(R.string.system_guide_ask), Words.get(R.string.system_guide_sub), Words.get(R.string.system_guide_go)) { engine.guideGo(c, p) }
+    }
+  }
+}
+
+@Composable
+private fun AdbPart(c: VmConfig) {
+  val n = c.after()
+  Column(Modifier.flash(VmAt.ADB)) { AdbForwardRows(n.net, n.adbForward, rememberWaitTag(c)(VmPending.ADB)) { setNext(c, VmPending.ADB, it) } }
+}
+
+// ---------------- 换系统 ----------------
+
+/** 换系统：原版 + 导入的系统 + 「导入文件」；开着不让换，换了要清空应用和文件（switchSystemConfirm 里确认） */
+internal fun chooseSystem(c: VmConfig, onDone: () -> Unit) {
+  if (engine.isRunning(c)) {
+    AppState.alert(Words.get(R.string.system_change_off), Words.get(R.string.system_change_now, sysName(store.systemName(c))))
+    return
+  }
+  val gsis = store.gsis()
+  val keys = listOf(VmConfig.STOCK) + gsis.map { VmConfig.gsi(it.id()) }
+  val names = listOf(Words.get(R.string.system_stock)) + gsis.map { sysName(it.title()) } + Words.get(if (engine.importingSys) R.string.system_busy_import else R.string.system_import)
+  val gone = c.isGsi() && store.gsiOf(c) == null
+  pickOne(R.string.system_change, names, if (gone) -1 else keys.indexOf(c.system), Words.get(R.string.system_change_sub)) { i ->
+    if (i < keys.size) switchSystemConfirm(c, keys[i], onDone)
+    else if (engine.importingSys && !Importing.busy()) AppState.host.toast(Words.get(R.string.system_busy_import))
+    else importFile(SwitchTo(c.id) { switchSystemConfirm(c, VmConfig.gsi(it), onDone) })
+  }
 }

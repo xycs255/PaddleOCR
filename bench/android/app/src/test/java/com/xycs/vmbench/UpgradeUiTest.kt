@@ -100,12 +100,14 @@ class UpgradeUiTest {
     val c = VmStore.get(app).list().single()
     page(Route.Home, "旧主力机")
     page(Route.Detail(c.id), "旧主力机", "快照", "位置 大致")
-    page(Route.VmSettings(c.id), "你的手机有", "Wi-Fi 名字", "按流量计费", "SELinux")
+    page(Route.VmSettings(c.id), "本机 ", "6 核", "3 GB", "Wi-Fi")
+    page(Route.VmWifi(c.id), "名称", "按流量计费")
+    page(Route.VmAdvanced(c.id), "SELinux", "运行模式")
     assertEquals(listOf(6, 3072, 2, 320), listOf(c.cpus, c.memMb, c.res, c.dpi))
     assertTrue(c.clipSync && c.location == DevHub.FUZZY && !c.hasRoot())
     page(Route.Snapshots(c.id), "刷机前留的")
     // 下到一半的停着，要自己点继续，不偷偷用流量
-    page(Route.Library, x.title(), "暂停了", "已下 4 KB", "继续")
+    page(Route.Library, sysName(x.title()), "已暂停 · 4 KB")
     assertTrue(half.isDirectory && File(half, "archive").length() == 4096L)
     // 没建完的那台：接着做，草稿就是当时选的
     assertEquals("没建完的", Setup.pendingName)

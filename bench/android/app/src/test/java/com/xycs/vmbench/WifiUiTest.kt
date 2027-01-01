@@ -44,7 +44,7 @@ class WifiUiTest {
     val d = File(RuntimeEnvironment.getApplication().filesDir, "android14").apply { mkdirs() }
     for (p in listOf("READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img")) File(d, p).createNewFile()
     c = store.create("主力机").apply { bootSec = 96; net = true; save() }
-    AppState.reset(Route.Home, Route.VmSettings(c.id))
+    AppState.reset(Route.Home, Route.VmWifi(c.id))
     settle()
   }
 
@@ -65,8 +65,9 @@ class WifiUiTest {
     Thread.sleep(50)
     idle()
     val root = a.window.decorView
-    root.measure(View.MeasureSpec.makeMeasureSpec(780, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(18000, View.MeasureSpec.EXACTLY))
-    root.layout(0, 0, 780, 18000)
+    val h = 18000 - it % 2 * 10  // 换个高度才会重新量，新加的几行才在
+    root.measure(View.MeasureSpec.makeMeasureSpec(780, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 780, h)
     idle()
   }
 
@@ -105,7 +106,7 @@ class WifiUiTest {
 
   @Test fun itShowsAndChangesAtOnce() {
     var p = page()
-    for (s in listOf("联网方式", c.wifi.ssid, "跟随手机", "虚拟机里看到的 Wi-Fi 是模拟的，实际用的是手机现在的网络。")) assertTrue("$s 不在：$p", p.contains(s))
+    for (s in listOf("联网方式", c.wifi.ssid, "跟随本机", "模拟的网络，实际通过本机联网")) assertTrue("$s 不在：$p", p.contains(s))
     for (s in listOf("已加密", "更安全", c.wifi.pass)) assertFalse(s, p.contains(s))
     tap("显示")
     assertTrue(page().contains(c.wifi.pass))
@@ -114,16 +115,16 @@ class WifiUiTest {
     assertTrue(page().contains("不计费"))
     assertEquals(WifiSet.NO, disk().meter)
     tap("联网方式")
-    assertEquals(listOf("Wi-Fi（新功能，还没在手机上验证；默认）", "以太网"), AppState.dialog!!.items)
+    assertEquals(listOf("Wi-Fi（默认）", "以太网"), AppState.dialog!!.items)
     pick(1)
     p = page()
-    assertTrue(p, p.contains("以太网") && !p.contains("Wi-Fi 名字"))
+    assertTrue(p, p.contains("以太网") && !p.contains("名称\n"))
     assertEquals(WifiSet.ETH, disk().mode)
   }
 
   @Test fun aBadNameIsAskedAgain() {
     val was = c.wifi.ssid
-    tap("Wi-Fi 名字")
+    tap("名称")
     val d = AppState.dialog!!
     AppState.dialog = null
     d.onConfirm(" x")
@@ -142,9 +143,9 @@ class WifiUiTest {
     store.editWifi(c) { it.failed("虚拟机里没有连上它", ver, true) }
     AppState.refresh()
     settle()
-    assertTrue(page(), page().contains("改用以太网了"))
-    tap("再试一次 Wi-Fi")
-    assertFalse(page().contains("改用以太网了"))
+    assertTrue(page(), page().contains("连接失败，已改用以太网"))
+    tap("重新连接 Wi-Fi")
+    assertFalse(page().contains("连接失败，已改用以太网"))
     assertEquals(0, disk().fails)
   }
 
@@ -171,9 +172,9 @@ class WifiUiTest {
       assertFalse(page().contains("撤销"))
       tap("联网方式")
       pick(1)
-      page().let { for (s in listOf("重启后生效", "联网方式 以太网", "撤销")) assertTrue("$s 不在：$it", it.contains(s)) }
+      page().let { for (s in listOf("重启后生效", "以太网", "撤销")) assertTrue("$s 不在：$it", it.contains(s)) }
       tap("撤销")
-      page().let { assertTrue(it, !it.contains("撤销") && it.contains("Wi-Fi 名字")) }
+      page().let { assertTrue(it, !it.contains("撤销") && it.contains("名称\n")) }
       assertEquals(WifiSet.AUTO, disk().mode)
     } finally {
       vm.set(engine, null)
@@ -185,10 +186,16 @@ class WifiUiTest {
   }
 
   @Test fun noNetworkNoSection() {
-    tap("上网")
-    assertFalse(page().contains("联网方式"))
+    AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
+    settle()
+    tap("联网")
+    assertTrue(page(), page().contains("Wi-Fi\n已关闭"))
+    assertTrue("关了联网就进不去", nodes().none { SemanticsProperties.Disabled !in it.config && it.config.contains(SemanticsActions.OnClick) && words(it).firstOrNull() == "Wi-Fi" })
     assertNull(AppState.dialog)
-    tap("上网")
+    tap("联网")
+    assertTrue(page(), page().contains("Wi-Fi\n" + c.wifi.ssid))
+    tap("Wi-Fi")
+    assertEquals(Route.VmWifi(c.id), AppState.top)
     assertTrue(page().contains("联网方式"))
   }
 
@@ -196,7 +203,7 @@ class WifiUiTest {
     val was = c.wifi.ssid + c.wifi.bssid
     AppState.reset(Route.Home, Route.DeviceInfo(c.id))
     settle()
-    tap("换一套编号")
+    tap("更换全部编号")
     val d = AppState.dialog!!
     AppState.dialog = null
     d.onConfirm("")

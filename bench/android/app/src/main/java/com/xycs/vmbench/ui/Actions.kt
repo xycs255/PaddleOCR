@@ -144,13 +144,13 @@ internal fun ksuKey(c: VmConfig): String = engine.let { "${it.job}|${it.ksuBusy}
 
 fun ksuState(c: VmConfig): String {
   val e = engine
-  if (e.isRunning(c) && e.booted()) return when (e.ksuLoaded) {
-    true -> "工作中"
-    false -> if (e.ksuLeftOut(c)) "这次没带" else "没加载"
-    null -> "检测中"
-  }
-  val fam = BootLoader.patchedFamily(c.dir)
-  return if (fam != null) "已装 " + VmStore.rootName(fam).replace("官方 ", "") else "没装"
+  return Words.get(
+    if (e.isRunning(c) && e.booted()) when (e.ksuLoaded) {
+      true -> R.string.system_root_on
+      false -> if (e.ksuLeftOut(c)) R.string.system_root_skipped else R.string.system_root_bad
+      null -> R.string.system_root_wait
+    } else if (BootLoader.patchedFamily(c.dir) != null) R.string.system_root_in else R.string.system_root_none,
+  )
 }
 
 // ---------------- 日志：读、做摘要、存文件 ----------------
@@ -240,11 +240,11 @@ fun saveDigestFile(c: VmConfig, zip: Boolean) =
 fun shareDigestFile(c: VmConfig) =
   logJob({ saveLogFile(c, true) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, "分享日志压缩包", ZIP) }
 
-// ---------------- 这台虚拟手机：改名、删除、恢复出厂、换系统 ----------------
+// ---------------- 虚拟机：改名、删除、恢复出厂、换系统 ----------------
 
 /** 改名（弹输入框，≤ 24 字）；改完回调 onDone */
 fun renameVm(c: VmConfig, onDone: () -> Unit = {}) {
-  AppState.ask("名字", c.name, "虚拟手机") { s ->
+  AppState.ask(Words.get(R.string.phone_rename), c.name, Words.get(R.string.system_name), confirm = Words.get(R.string.base_done)) { s ->
     if (s.isNotBlank()) {
       c.name = s.trim().take(24)
       c.save()
@@ -253,25 +253,34 @@ fun renameVm(c: VmConfig, onDone: () -> Unit = {}) {
   }
 }
 
-/** 确认框里关于快照的那句；没有快照是空串 */
-private fun snapWords(c: VmConfig, f: (Int, String) -> String): String {
+/** 确认框里关于快照的那句；没有快照是 null */
+private fun snapWords(c: VmConfig, f: (Int, String) -> String): String? {
   val n = SnapshotStore.list(c).size
-  return if (n == 0) "" else f(n, VmStore.sizeText(VmStore.usedBytes(SnapshotStore.dir(c))))
+  return if (n == 0) null else f(n, VmStore.sizeText(VmStore.usedBytes(SnapshotStore.dir(c))))
 }
 
 /** 现在不能动这台的磁盘就提示原因并返回 true（弹确认框之前和点了确认之后各查一次：中间可能开了机） */
 fun refuseModify(c: VmConfig): Boolean {
   val why = engine.cannotModify(c) ?: return false
-  AppState.host.toast(why)
+  AppState.host.toast(modifyWhy(why))
   return true
 }
 
-/** 删除这台（先确认）；开着的不让删。删完回首页 */
+private fun modifyWhy(s: String): String = Words.get(
+  when {
+    s == "先关机" -> R.string.system_off_first
+    "恢复快照没做完" in s -> R.string.system_restore_first
+    "正在准备开机" in s -> R.string.system_booting
+    else -> return sayWhy(s)
+  },
+)
+
+/** 删除（先确认）；开着的不让删。删完回首页 */
 fun deleteVmConfirm(c: VmConfig) {
-  fun refuse(): Boolean = engine.cannotDelete(c)?.also { AppState.host.toast(it) } != null
+  fun refuse(): Boolean = engine.cannotDelete(c)?.also { AppState.host.toast(modifyWhy(it)) } != null
   if (refuse()) return
-  val snaps = snapWords(c) { n, size -> "和 $n 份快照（$size）" }
-  AppState.confirm("删除「${c.name}」？", "应用、文件${snaps}都会删掉，找不回来。导出的备份还在。", "删除", danger = true) {
+  val snaps = snapWords(c) { n, size -> Words.get(R.string.system_delete_snap, n, size) }
+  AppState.confirm(Words.get(R.string.system_delete_vm_ask, c.name), listOfNotNull(Words.get(R.string.system_delete_vm_sub), snaps).joinToString("\n"), Words.get(R.string.base_delete), danger = true) {
     if (refuse()) return@confirm
     store.delete(c)
     engine.direct.poke()  // 它的系统没人用了，准备好的那份也删掉
@@ -282,9 +291,11 @@ fun deleteVmConfirm(c: VmConfig) {
 /** 恢复出厂（先确认）：清空 /data，系统和设置保留；开着的不让做 */
 fun factoryResetConfirm(c: VmConfig) {
   if (refuseModify(c)) return
-  AppState.confirm("恢复出厂「${c.name}」？", "应用和文件都会清空，系统和设置不变。" + (snapWords(c) { n, _ -> "$n 份快照不删，以后还能恢复回来。" }.ifEmpty { "还没有快照，清空了就找不回来。" }), "恢复出厂", danger = true) {
+  AppState.confirm(
+    Words.get(R.string.system_reset_ask, c.name), listOf(Words.get(R.string.system_wiped), snapWords(c) { _, _ -> Words.get(R.string.system_snaps_kept) } ?: Words.get(R.string.system_no_undo)).joinToString("\n"), Words.get(R.string.system_reset_go), danger = true,
+  ) {
     if (refuseModify(c)) return@confirm
-    engine.runJob("恢复出厂", { store.factoryReset(c) }) { AppState.host.toast("已恢复出厂") }
+    engine.runJob("恢复出厂", { store.factoryReset(c) }) { AppState.host.toast(Words.get(R.string.system_reset_done)) }
   }
 }
 
@@ -295,11 +306,14 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
     return
   }
   if (refuseModify(c)) return
-  AppState.confirm("给「${c.name}」换系统？", "应用和文件都会清空。" + snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回来。" }.ifEmpty { "还没有快照，换了就回不来。" } +
-    (if (store.isMaker(want) && !store.isMaker(c)) "这是厂商的系统，换好后先不让它上网、也不装 Root，要用再到「设置」里打开。" else ""), "清空并换", danger = true) {
+  val maker = store.isMaker(want) && !store.isMaker(c)
+  val say = listOfNotNull(
+    Words.get(R.string.system_wiped), snapWords(c) { _, _ -> Words.get(R.string.system_snaps_kept) } ?: Words.get(R.string.system_no_undo), if (maker) Words.get(R.string.system_maker_off) else null,
+  )
+  AppState.confirm(Words.get(R.string.system_change_ask, c.name), say.joinToString("\n"), Words.get(R.string.system_change_go), danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("换系统", {
-      if (store.isMaker(want) && !store.isMaker(c)) {  // 和新建时一样
+      if (maker) {  // 和新建时一样
         c.net = false
         c.root = VmConfig.ROOT_NONE
       }

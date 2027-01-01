@@ -111,8 +111,8 @@ class GpuShotTest {
     // 打开：安全模式下要一起换成快速模式，确认框里写明；点了才改
     gpuPassOn(c)
     val d = AppState.dialog!!
-    assertTrue(d.message!!, d.message!!.contains("直接访问手机的 GPU") && d.message!!.contains("对所有虚拟手机生效"))
-    assertEquals("打开并换模式", d.confirm)
+    assertTrue(d.message!!, d.message!!.contains("可直接访问本机 GPU") && d.message!!.contains("对所有虚拟机生效"))
+    assertEquals("启用并切换", d.confirm)
     assertFalse(c.gpuPass())
     shot(root, "2-confirm", 2673)
     d.onConfirm("")
@@ -120,24 +120,26 @@ class GpuShotTest {
     assertTrue(c.gpuPass())
     assertEquals(1, e.runMode())
     shot(root, "3-on")
-    assertTrue(texts(root), texts(root).contains("界面用 Vulkan 画"))
+    AppState.reset(Route.Detail(c.id), Route.VmAdvanced(c.id))
+    shot(root, "3b-more")
+    assertTrue(texts(root), texts(root).contains("使用 Vulkan 绘制界面") && texts(root).contains("自动分块渲染"))
 
     // 上次没成：原因和「再试一次」
     store.prefs().edit().putString("gpuFail." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.reason("vmbuf", "errno=5")).toText()).commit()
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "5-failed")
     val t = texts(root)
-    assertTrue(t, t.contains("上次没成") && t.contains("再试一次"))
+    assertTrue(t, t.contains("GPU 直通启动失败") && t.contains("重试"))
     e.gpuTryAgain(c)
     e.setRunMode(0)
     shot(root, "6-safe-mode")
-    assertTrue(texts(root).contains("换成快速模式"))
+    assertTrue(texts(root), texts(root).contains("GPU 直通需要快速模式"))
     e.setRunMode(1)
     // 启动参数写死了安全模式：不给「一起换」，说去哪改
     store.prefs().edit().putString("extraArgs", "cohost=off").commit()
     e.setGpuMode(c, GpuPass.STD)
     gpuPassOn(c)
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("「启动参数」"))
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("启动参数"))
     assertFalse(c.gpuPass())
     AppState.dialog = null
     store.prefs().edit().remove("extraArgs").commit()
@@ -211,17 +213,17 @@ class GpuShotTest {
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
     val rep = VmEngine.gpuCheckReport(c)
     gpuPassOn(c, rep)
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.startsWith("今天 ") && AppState.dialog!!.message!!.contains("没过：驱动在手机上能用"))
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.startsWith("今天 ") && AppState.dialog!!.message!!.contains("的测试未通过"))
     rep.old = true
     gpuPassOn(c, rep)
-    assertTrue(AppState.dialog!!.message!!.startsWith(GPU_WARN))
+    assertFalse(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("的测试未通过"))
     AppState.dialog = null
     e.setGpuMode(c, GpuPass.STD)
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "11-tested-bad")
     // 真的点那张卡：结果要自己读出来
-    tapText(root, "试验中")
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("没过：驱动在手机上能用"))
+    tapText(root, "GPU 直通")
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("的测试未通过"))
     AppState.dialog = null
 
     // 兼容图形开着时打开：说清楚普通重启不行；上次的疑问，一点换回
@@ -230,7 +232,7 @@ class GpuShotTest {
     e.current = c
     vm(FakeVm())
     shot(root, "12-needs-reopen")
-    assertTrue(texts(root), texts(root).contains("在虚拟机里点重启不行") && texts(root).contains("关机并重开"))
+    assertTrue(texts(root), texts(root).contains("重启灵卓后启用 GPU 直通") && texts(root).contains("重启"))
     restartVm(c)
     assertEquals("关机并重开", AppState.dialog!!.confirm)
     e.importingSys = true
@@ -247,7 +249,7 @@ class GpuShotTest {
     store.prefs().edit().putString("gpuSoft." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(125_000, "启动动画")).toText()).commit()
     AppState.reset(Route.Detail(c.id))
     shot(root, "13-soft")
-    assertTrue(texts(root), texts(root).contains("被你停掉了"))
+    assertTrue(texts(root), texts(root).contains("上次使用 GPU 直通时未正常结束"))
     tapText(root, "改用兼容图形")
     assertFalse(c.gpuPass() || e.gpuSoft(c) != null)
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))

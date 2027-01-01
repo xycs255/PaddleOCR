@@ -238,7 +238,7 @@ public final class RomTrial {
   // ---- 开机引导 ----
 
   /** 在哪点。界面上搬了地方，这里也要改 */
-  public static final String SKIP_AT = "这台的「设置 → 系统 → 跳过开机引导」";
+  public static final String SKIP_AT = "「虚拟机设置 → 高级 → 跳过开机引导」";
   private static final Pattern GUIDE = Pattern.compile("(?i)setup(?:wizard|guide)?(?:\\..*)?$|setupwizard|startupguide|provision|\\boobe|bootreg|bootwizard|\\bwizard");
 
   /** 包名像不像开机引导。只用在占着桌面位置的那个上，或者反复崩的时候决定要不要去问 */

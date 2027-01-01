@@ -135,19 +135,19 @@ class RecoveryUiTest {
       assertFalse(t, t.contains("要等下次开机才生效") || t.contains("现在跑的是") || t.contains(" · 下次开机生效"))
     }
     var t = page(Route.Ksu(c.id))
-    assertTrue(t, t.contains("这次没带 KernelSU") && t.contains("恢复原方式") && t.contains("不用重刷"))
-    assertFalse(t, t.contains("还没生效") || t.contains("未生效"))
-    // 点了「恢复原方式」：等重启就行
+    assertTrue(t, t.contains("本次未加载") && t.contains("自动恢复未加载 KernelSU") && t.contains("按原来的方式再试"))
+    assertFalse(t, t.contains("KernelSU 未生效"))
+    // 点了「按原来的方式再试」：等重启就行
     recoveryRetry(c).second()
     t = page(Route.Ksu(c.id))
-    assertTrue(t, t.contains("下次开机按原来的方式带上"))
-    assertFalse(t, t.contains("还没生效") || t.contains("恢复原方式"))
+    assertTrue(t, t.contains("下次开机加载 KernelSU"))
+    assertFalse(t, t.contains("KernelSU 未生效") || t.contains("按原来的方式再试"))
     t = page(Route.AppSettings)
     assertTrue(t, t.contains("要等下次开机才生效"))
     // 真的没加载上的，和以前一样
     set("doctor", BootDoctor(null))
     t = page(Route.Ksu(c.id))
-    assertTrue(t, t.contains("还没生效") && t.contains("用管理器修补并刷入"))
+    assertTrue(t, t.contains("KernelSU 未生效") && t.contains("修补并重启"))
     set("vm", null)
     e.current = null
     ctl.pause().stop().destroy()
@@ -160,19 +160,19 @@ class RecoveryUiTest {
     val ctl = Robolectric.buildActivity(VmActivity::class.java).setup()
     root = ctl.get().window.decorView
     val c = store.create("主力机")
-    var t = page(Route.VmSettings(c.id))
-    assertTrue(t, t.contains("SELinux\n") && t.contains("宽容\n") && t.contains("下次开机生效"))
+    var t = page(Route.VmAdvanced(c.id))
+    assertTrue(t, t.contains("SELinux\n宽容"))
     tap("SELinux")
     val d = AppState.dialog!!
-    assertTrue(d.message!!, listOf("安卓自己的一道防线", "下次开机生效", "还没有在手机上试过", "不受限制").all { it in d.message!! })
+    assertTrue(d.message!!, listOf("严格模式未经真机验证", "自动改用宽容模式", "重启后生效").all { it in d.message!! })
     assertTrue(d.selected == 0)
     d.onPick(1)
     AppState.dialog = null
     assertTrue(VmConfig.load(c.dir).selinux == SelinuxMode.STRICT)
-    assertTrue(page(Route.VmSettings(c.id)).contains("严格\n"))
+    assertTrue(page(Route.VmAdvanced(c.id)).contains("严格"))
     SelinuxMode.Record(engine.recoveryKey(c), "停在「挂载分区」", 1, false, 3, listOf("a → b：file { read } ×3")).save(File(c.dir, SelinuxMode.FILE))
-    t = page(Route.VmSettings(c.id))
-    assertTrue(t, t.contains("用严格没开成：停在「挂载分区」。现在用宽容开，想再试就重新选一次严格"))
+    t = page(Route.VmAdvanced(c.id))
+    assertTrue(t, t.contains("严格模式启动失败，已改用宽容"))
     t = page(Route.Detail(c.id))
     assertTrue(t, t.contains("SELinux 已改用宽容模式"))
     tap("重试严格模式")

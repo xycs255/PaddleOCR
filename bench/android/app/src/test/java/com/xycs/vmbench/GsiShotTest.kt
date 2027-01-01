@@ -150,8 +150,8 @@ class GsiShotTest {
     engine.gsi.agree(a13)
     startGsi(a13)
     val d = AppState.dialog!!
-    assertTrue(d.title, d.title.contains("还开不了机"))
-    assertTrue(d.message, d.message!!.contains("对不上") && d.message!!.contains("Android 13 模拟器镜像") && d.message!!.contains("流量"))
+    assertTrue(d.title, d.title == "仍要下载？")
+    assertTrue(d.message, d.message!!.contains("缺少开机所需的组件") && d.message!!.contains("建议使用 Android 13") && d.message!!.contains("移动数据"))
     assertFalse("没确认就开始了", engine.gsi.active)
     AppState.dialog = null
     d.onConfirm("")
@@ -161,7 +161,7 @@ class GsiShotTest {
     // 换一份：会删掉下到一半的那份，也要先问
     wifi(true)
     startGsi(td)
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("一次只能留一份"))
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("将被删除"))
     assertFalse(engine.gsi.active)
     AppState.dialog = null
   }
@@ -170,12 +170,12 @@ class GsiShotTest {
   @Test fun emulatorImagePages() {
     AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(old.id))
     val t = labels()
-    assertTrue(t, t.contains("Android 11 模拟器镜像") && t.contains("没试过"))
-    assertFalse(t, t.contains("还开不了机") || t.contains("开机还要用"))
+    assertTrue(t, t.contains("Android 11") && t.contains("未测试"))
+    assertFalse(t, t.contains("不支持开机") || t.contains("开机还需下载"))
     AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(a13.id))
-    assertTrue(labels(), labels().contains("下载「Android 13 模拟器镜像」"))
+    labels().let { assertTrue(it, it.contains("不支持开机") && it.contains("官方 · " + VmStore.sizeText(GsiCatalog.get(store.ctx).instead(a13)!!.size))) }
     AppState.reset(Route.Library, Route.DownloadSystem)
-    assertTrue(labels().contains("Google 官方模拟器镜像"))
+    labels().let { assertTrue(it, it.contains("Android 官方版") && it.contains("历史版本") && it.contains("第三方原生系统")) }
   }
 
   @Test fun nothingToSayMeansNoDialog() {
@@ -242,12 +242,13 @@ class GsiShotTest {
     AppState.reset(Route.Library, Route.Import)
     engine.sysWhat = "导入 y"
     engine.importingSys = true
-    labels().let { assertTrue(it, it.contains("导入 y") && it.contains("取消")) }
-    engine.sysWhat = "解压 y"
-    labels().let { assertTrue(it, it.contains("解压 y")) }
+    labels().let { assertTrue(it, it.contains("正在导入") && it.contains("取消")) }
+    engine.sysDone = 40
+    engine.sysAll = 100
+    labels().let { assertTrue(it, it.contains("40%")) }
     engine.sysError = "x"
     engine.importingSys = false
-    labels().let { assertTrue(it, it.contains("没导入成功") && it.contains("x。") && !it.contains("解压 y")) }
+    labels().let { assertTrue(it, it.contains("导入失败") && it.contains("更换文件") && !it.contains("40%") && !it.contains("正在导入")) }
     engine.sysError = null
     Importing.clear()
   }
@@ -338,31 +339,31 @@ class GsiShotTest {
       gate.countDown()
       pump { Importing.gsiId != null }
       val id = VmConfig.gsi(Importing.gsiId!!)
-      tap("换成这个系统")
+      tap("更换为此系统")
       assertEquals(Route.VmSettings(y.id), AppState.top)
       val d = AppState.dialog!!
-      assertEquals("给「乙机」换系统？", d.title)
+      assertEquals("更换“乙机”的系统？", d.title)
       AppState.dialog = null
       d.onConfirm("")
       pump { engine.job == null && y.system == id }
       assertEquals("甲机不该动", VmConfig.STOCK, x.system)
 
-      // 反过来：先从系统页开始，又从甲的设置点进来，要有「换成这个系统」
+      // 反过来：先从系统页开始，又从甲的设置点进来，要有「更换为此系统」
       gate = java.util.concurrent.CountDownLatch(1)
       AppState.reset(Route.Library)
       importFile()
       from(x)
       gate.countDown()
       pump { Importing.gsiId != null }
-      labels().let { assertTrue(it, it.contains("换成这个系统")) }
+      labels().let { assertTrue(it, it.contains("更换为此系统")) }
       // 从甲来的，可是人是从乙那边、从系统页看到结果的：不给换
       for (r in listOf(arrayOf(Route.Detail(y.id), Route.VmSettings(y.id), Route.Import), arrayOf(Route.Library, Route.Import))) {
         AppState.reset(*r)
-        labels().let { assertTrue(it, !it.contains("换成这个系统") && it.contains("用它新建虚拟手机")) }
+        labels().let { assertTrue(it, !it.contains("更换为此系统") && it.contains("新建虚拟机")) }
       }
       // 在「从备份导入」里看到：只是回去选备份，不问甲换不换
       AppState.reset(Route.ImportBackup, Route.Import)
-      tap("回去选备份")
+      tap("返回选择备份")
       assertEquals(Route.ImportBackup, AppState.top)
       assertNull(AppState.dialog)
       assertEquals(VmConfig.STOCK, x.system)
@@ -375,7 +376,7 @@ class GsiShotTest {
     }
   }
 
-  /** 从新建页选一个通用系统：认出来直接导入，点了「用它」草稿才换，别的填过的都在；回去填表了的导好就选上。系统自己的那条路，不另外说检查 */
+  /** 从新建页选一个通用系统：认出来直接导入，点了「使用此系统新建」草稿才换，别的填过的都在；回去填表了的导好就选上。系统自己的那条路，不另外说检查 */
   @Test fun importFromTheNewPage() {
     val (_, zip) = small()
     stock()
@@ -395,11 +396,11 @@ class GsiShotTest {
       assertEquals(Route.Import, AppState.top)
       pump { Importing.gsiId != null || engine.sysError != null }
       assertNull(engine.sysError)
-      labels().let { assertTrue(it, it.contains("认出来了：通用系统") && it.contains("导入好了") && it.contains("用它，回去接着建") && !it.contains("检查缺不缺") && !it.contains("第一次开机前会问")) }
-      assertEquals("还没点「用它」", VmConfig.STOCK, AppState.draft.system)
-      tap("先不建")
+      labels().let { assertTrue(it, it.contains("导入完成") && it.contains("使用此系统新建") && !it.contains("检查兼容性") && !it.contains("首次开机时")) }
+      assertEquals("还没点「使用此系统新建」", VmConfig.STOCK, AppState.draft.system)
+      tap("稍后使用")
       assertEquals(Route.NewSystem, AppState.top)
-      assertEquals("说了先不建，草稿不换", VmConfig.STOCK, AppState.draft.system)
+      assertEquals("选了稍后使用，草稿不换", VmConfig.STOCK, AppState.draft.system)
       importFile()
       AppState.back()  // 不等它，回去接着填
       pump { AppState.draft.system != VmConfig.STOCK || engine.sysError != null }
@@ -409,7 +410,7 @@ class GsiShotTest {
       importFile()
       pump { Importing.gsiId != null }
       val again = Importing.gsiId!!
-      tap("用它，回去接着建")
+      tap("使用此系统新建")
       assertEquals(VmConfig.gsi(again), AppState.draft.system)
       assertEquals("我的", AppState.draft.name)
       assertEquals(3, AppState.draft.cpus)
@@ -420,7 +421,7 @@ class GsiShotTest {
       importFile()
       pump { Importing.gsiId != null }
       assertEquals(VmConfig.STOCK, AppState.draft.system)
-      assertTrue(labels().contains("用它新建虚拟手机"))
+      assertTrue(labels().contains("新建虚拟机"))
       assertTrue(store.list().isEmpty())
     } finally {
       AppState.host = h
@@ -428,7 +429,7 @@ class GsiShotTest {
     }
   }
 
-  /** zip 里两样都没有：不等导入，马上说里面有什么 */
+  /** zip 里两样都没有：不等导入，马上说没有 */
   @Test fun neitherKindSaysSo() {
     val zip = java.io.ByteArrayOutputStream().also { o ->
       java.util.zip.ZipOutputStream(o).use { it.putNextEntry(java.util.zip.ZipEntry("DCIM/1.jpg")); it.write(ByteArray(100)) }
@@ -444,7 +445,7 @@ class GsiShotTest {
     AppState.reset(Route.Library, Route.Import)
     Importing.start(android.net.Uri.parse("content://x/n"), null)
     pump { !Importing.looking }
-    labels().let { assertTrue(it, it.contains("这个文件不能导入") && it.contains("没有 system.img（里面有：DCIM/1.jpg）") && it.contains("换一个文件") && it.contains("去下载系统")) }
+    labels().let { assertTrue(it, it.contains("无法导入此文件") && it.contains("文件中没有系统镜像") && it.contains("更换文件") && it.contains("下载系统")) }
     assertFalse(engine.importingSys)
     shot("17-neither", 2673)
     Importing.clear()
@@ -459,7 +460,7 @@ class GsiShotTest {
     AppState.reset(Route.Library, Route.Import)
     Importing.start(uri, null)
     pump { !Importing.looking }
-    labels().let { assertTrue(it, it.contains("正在下载「${td.title()}」") && it.contains("开始导入") && it.contains("先不导入")) }
+    labels().let { assertTrue(it, it.contains("暂时无法导入") && it.contains("正在下载 ${td.title()}") && it.contains("开始导入") && it.contains("暂不导入")) }
     assertFalse(engine.importingSys)
     shot("18-wait")
     fake(null, false)
@@ -479,7 +480,7 @@ class GsiShotTest {
     startGsi(x, true)
     assertEquals(listOf<Route>(Route.Home), AppState.stack.toList())
     assertEquals(x.id, Make.id)
-    labels().let { assertTrue(it, it.contains("下好后用默认设置建一台，直接开机。")) }
+    labels().let { assertTrue(it, it.contains("安装后自动创建虚拟机并开机")) }
     shot("19-make-home")
     engine.gsi.pause()
     pump { !engine.gsi.active }
@@ -509,8 +510,8 @@ class GsiShotTest {
     val on = store.create("主力机")
     engine.current = on
     set("busy", true)
-    downloadSheet(x)
-    labels().let { assertTrue(it, it.contains("下好后用默认设置建一台，先不开机（主力机开着）。")) }
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(x.id))
+    labels().let { assertTrue(it, it.contains("“主力机”正在运行，安装后仅创建，不自动开机")) }
     shot("20-make-sheet-on")
     AppState.sheet = null
     engine.gsi.net = GsiDownloads.Net { _, from -> FakeImage(zip).open(from) }
@@ -518,7 +519,7 @@ class GsiShotTest {
     toasts { said ->
       startGsi(x, true)
       pump { labels(); store.list().size == 2 && engine.job == null && said.isNotEmpty() }
-      assertTrue(said.toString(), said.any { it.contains("建好了，先没开机：主力机开着") })
+      assertTrue(said.toString(), said.any { it.contains("关闭“主力机”后可开机") })
     }
     assertEquals("填到一半的", n.name)
     set("busy", false)
@@ -542,7 +543,7 @@ class GsiShotTest {
     assertTrue(store.list().isEmpty())
   }
 
-  /** 手动导入失败 → 下载一份 → 回到导入页：还能再选文件；下好的那份删掉以后，「下好了」的卡片也没了 */
+  /** 手动导入失败 → 下载一份 → 回到导入页：还能再选文件；下好的那份删掉以后，「已安装」的卡片也没了 */
   @Test fun downloadLeavesTheImportPageUsable() {
     val img = ByteArray(600_000)
     java.util.Random(4).nextBytes(img)
@@ -565,10 +566,10 @@ class GsiShotTest {
     try {
       Importing.clear()
       AppState.reset(Route.Library, Route.Import)
-      assertTrue(labels().contains("选一个文件"))
+      assertTrue(labels().contains("选择文件"))
       importFile()
       pump { !Importing.looking && !engine.importingSys }
-      labels().let { assertTrue("${engine.importingSys} ${engine.sysError}\n$it", it.contains("没导入成功")) }
+      labels().let { assertTrue("${engine.importingSys} ${engine.sysError}\n$it", it.contains("导入失败") || it.contains("无法导入此文件")) }
       engine.gsi.agree(x)
       assertNull(engine.gsi.start(x))
       pump { !engine.gsi.active }
@@ -577,19 +578,19 @@ class GsiShotTest {
       labels()
       AppState.reset(Route.Library, Route.Import)
       val t = labels()
-      assertTrue(t, t.contains("换一个文件") && !t.contains("正在收尾"))
+      assertTrue(t, t.contains("更换文件") && !t.contains("正在停止"))
     } finally {
       AppState.host = h
     }
     val id = engine.gsi.doneId!!
     AppState.reset(Route.Library, Route.DownloadSystem)
-    assertTrue(labels().contains("下好了"))
+    assertTrue(labels().contains("知道了"))
     AppState.reset(Route.Library)
-    confirmDeleteGsi(GsiEntry(id, "x", "", 0, 0, 0)) {}
+    confirmDeleteGsi(GsiEntry(id, "x", 0, 0)) {}
     AppState.dialog!!.onConfirm("")
     AppState.dialog = null
     pump { store.gsis().isEmpty() && engine.gsi.doneId == null }
     AppState.reset(Route.Library, Route.DownloadSystem)
-    assertFalse(labels().contains("下好了"))
+    assertFalse(labels().contains("知道了"))
   }
 }

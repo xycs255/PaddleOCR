@@ -197,13 +197,14 @@ fun MemorySlider(valueMb: Int, minMb: Int, maxMb: Int, stepMb: Int, enabled: Boo
   val p = LocalPal.current
   val cur = rememberUpdatedState(onChange)
   val span = (maxMb - minMb).coerceAtLeast(1)
+  val name = androidx.compose.ui.res.stringResource(R.string.system_mem)
   val frac = ((valueMb - minMb).toFloat() / span).coerceIn(0f, 1f)
   fun snap(v: Float): Int = (minMb + ((v * span / stepMb).roundToInt() * stepMb)).coerceIn(minMb, maxMb)
   Column(modifier.fillMaxWidth()) {
     Canvas(
       Modifier.fillMaxWidth().height(Dim.Touch)
         .semantics {
-          contentDescription = "内存"
+          contentDescription = name
           stateDescription = VmStore.memText(valueMb.toLong())
           progressBarRangeInfo = ProgressBarRangeInfo(valueMb.toFloat(), minMb.toFloat()..maxMb.toFloat(), (span / stepMb - 1).coerceAtLeast(0))
           setProgress { target ->

@@ -8,74 +8,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// GPU 直通（实验）的界面：这台的设置里选图形，「开发与测试」的「GPU 直通测试」页。
+// GPU 直通的界面：打开前问一次、没成时的提醒（虚拟机设置里选显卡的那几块在 VmSettingParts.kt），「开发与测试」的「GPU 直通测试」页。
 // 能不能走、没成时怎么退回兼容图形，在 VmEngine 的 gpu… 几个方法和 GpuPass / GpuGuard 里；这里只显示和改选项。
-
-internal const val GPU_WARN = "这台虚拟手机里的所有应用都能直接访问手机的 GPU。只装信得过的应用"
-
-/** 图形：兼容 / GPU 直通。选的是这台自己的，下次开机生效；标题由外面写 */
-@Composable
-internal fun GpuModeCards(c: VmConfig) {
-  AppState.tick  // 开机没成时引擎会记下原因，这里要跟着变
-  val e = engine
-  val n = c.after()
-  val on = n.gpuPass()
-  val vk = n.gpuSkiaVk
-  val running = e.isRunning(c)
-  val now = e.gpuPassNow(c)
-  val fail = e.gpuFailure(c)
-  val why = rememberOff<String?>(null, c.id, on, AppState.tick) { e.gpuBlockedWhy(c.after()) }
-  val maker = remember(c.id, c.system) { store.isMaker(c) }
-  // 打开前要拿来提醒的：最近一次测试
-  val last by produceState<GpuCheck.Report?>(null, c.id, e.gpuCheckBusy, e.gpuCheckSeq) { value = withContext(UiIo.dispatcher) { VmEngine.gpuCheckReport(c) } }
-  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    OptionGroup(
-      listOf(Option("兼容图形", "最稳，默认"), Option("GPU 直通", "试验中")), if (on) 1 else 0,
-      { if (it == 1) gpuPassOn(c, last) else { e.setGpuMode(c, GpuPass.STD); AppState.refresh() } },
-      Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp), label = "图形",
-    )
-    Txt(
-      if (on) "虚拟机里直接用手机的 GPU 画，不再一条条转发。只支持高通 Adreno，在骁龙 8 至尊版的手机上开到过桌面，别的手机没试过。没开成会自动改回兼容图形" + (if (maker) "。" else "；你自己中途停掉的不算。") +
-        (if (maker) "厂商系统也能用，还没在手机上开过；没开成、或者到了桌面以后反复崩，会自动换回兼容图形再开一次；头一次等了一分半以上还没到桌面、你自己停掉的，下次也用兼容图形。" else "") +
-        "画面黑、花、缺块时 App 看不出来，不会自动换：关机后在这里选兼容图形，也可以先关「界面用 Vulkan 画」再试。" +
-        if (now) "现在开着的就是直通。" else ""
-      else "画面转给手机的 GPU 来画。直通是虚拟机直接用 GPU，只支持高通 Adreno，要配快速模式。",
-      Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),
-    )
-    if (on) Callout(GPU_WARN, Tone.Warn, Ic.Warn, CalloutStyle.Box)
-    if (fail != null && on) {
-      Callout("上次没成，现在开机用兼容图形：${fail.text}（${relTime(fail.time)}）", Tone.Danger, Ic.Info, CalloutStyle.Box, action = "再试一次" to {
-        e.gpuTryAgain(c)
-        AppState.refresh()
-        AppState.host.toast("下次开机再试 GPU 直通")
-      })
-    } else if (why == GpuPass.NO_COHOST) {
-      Callout("现在选的不是快速模式，开机会用兼容图形", Tone.Warn, Ic.Info, CalloutStyle.Box,
-        action = if (cohostPinned()) null else "换成快速模式" to { setRunModeUi(1) })
-    } else if (why != null) Callout("开机会用兼容图形：$why", Tone.Warn, Ic.Info, CalloutStyle.Box)
-    else if (on && running && !now && e.needsRelaunch(c)) {
-      Callout("这台正用兼容图形开着。要关机、重开 App 再开机才换成 GPU 直通，在虚拟机里点重启不行", Tone.Warn, Ic.Info, CalloutStyle.Box,
-        // 刚改的：底下滑出来的那条就有「重开」
-        action = if (e.shuttingDown || c.next.has(VmPending.GPU)) null else "关机并重开" to { restartVm(c) })
-    }
-    e.gpuFence(c)?.let { Callout("这个系统的合成服务打不上补丁，直通时画面可能闪或缺块", Tone.Warn, Ic.Info, CalloutStyle.Box) }
-    if (!running) GpuSoftCallout(c)
-    if (on) ListGroup {
-      ToggleRow("界面用 Vulkan 画", "安卓的界面跳过 OpenGL，直接用 Vulkan。能开机、但画面不对时可以换着试", vk, { setNext(c, VmPending.SKIA, it) })
-      val debug = e.gpuDebug()
-      val over = GpuPass.saysTiling(debug)
-      ToggleRow(
-        "分块画", if (over) "「驱动调试选项」里写了 $debug，以那里为准" else "自动时 Adreno 830 分块画，更快，别的显卡由驱动定。字花、缺块、错位就关掉",
-        !n.gpuTileOff, { setNext(c, VmPending.TILE, !it) }, enabled = !over, divider = false, on = "自动",
-      )
-    }
-  }
-}
 
 /** 说不准是不是直通的错（自己停掉的、开着时 App 没了）：说一句，点一下就换回兼容图形。没有就不出现 */
 @Composable
@@ -84,34 +22,35 @@ internal fun GpuSoftCallout(c: VmConfig) {
   val e = engine
   val n = e.gpuSoft(c) ?: return
   if (!c.after().gpuPass() || e.gpuFailure(c) != null) return
-  Callout("${n.text}（${relTime(n.time)}）", Tone.Warn, Ic.Info, CalloutStyle.Box, action = "改用兼容图形" to {
+  NoteCard(Words.get(R.string.system_gpu_soft), relTime(n.time), Words.get(R.string.system_gpu_use_std) to {
     e.setGpuMode(c, GpuPass.STD)
-    AppState.host.toast("「${c.name}」下次开机用兼容图形")
+    AppState.refresh()
+    AppState.host.toast(Words.get(R.string.base_after_restart))
   })
 }
 
 /** 附加内核参数里写了 cohost=：运行模式选项管不了，只能去改那里 */
-private fun cohostPinned() = RunMode.policy(engine.extraArgs().split(" ")) != null
+internal fun cohostPinned() = RunMode.policy(engine.extraArgs().split(" ")) != null
 
 /** 打开直通：先说清楚风险；不是快速模式就一起换，说明白那是对所有虚拟手机的。last = 最近一次测试，这个版本测过没过就放在最前面 */
 internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
   val e = engine
   if (store.apiOf(c) > 0) {
-    AppState.alert("这台用不了 GPU 直通", GpuPass.OLD_SYSTEM + "。继续用兼容图形就好。")
+    AppState.alert(Words.get(R.string.system_gpu_cannot), Words.get(R.string.system_gpu_old))
     return
   }
   val cohost = RunMode.wantsCohostAll(e.runMode(), e.extraArgs().split(" "))
   if (!cohost && cohostPinned()) {
-    AppState.alert("要先改启动参数", "GPU 直通只能在同址模式下用，但「启动参数」里写了别的 cohost=。到「设置 → 开发与测试 → 内核与启动」里把它去掉再来。")
+    AppState.alert(Words.get(R.string.system_gpu_cannot), Words.get(R.string.system_gpu_pinned))
     return
   }
   AppState.confirm(
-    "打开 GPU 直通？",
-    (if (last != null && last.bad() && !last.old) "${relTime(last.time)}的「${GpuCheck.TITLE}」没过：${last.summary()}。现在打开多半也不行。\n\n" else "") +
-      GPU_WARN + "，出错时可能让整个手机卡住或重启。\n\n" +
-      (if (cohost) "" else "它只能在快速模式（同址模式）下用，会一起换过去；运行方式对所有虚拟手机生效。\n\n") +
-      "下次开机生效。没开成会自动改回兼容图形（你自己没等多久就停掉的不算），数据不受影响。建议先做一遍「开发与测试 → 测试 → ${GpuCheck.TITLE}」。",
-    if (cohost) "打开" else "打开并换模式", danger = true,
+    Words.get(R.string.system_gpu_ask),
+    listOfNotNull(
+      if (last != null && last.bad() && !last.old) Words.get(R.string.system_gpu_ask_bad, relTime(last.time)) else null, Words.get(R.string.system_gpu_risk), Words.get(R.string.system_gpu_ask_risk),
+      if (cohost) null else Words.get(R.string.system_gpu_ask_fast), Words.get(R.string.system_gpu_ask_back),
+    ).joinToString("\n"),
+    Words.get(if (cohost) R.string.system_turn_on else R.string.system_gpu_ask_both),
   ) {
     if (!cohost) setRunModeUi(1)
     e.setGpuMode(c, GpuPass.TURNIP)

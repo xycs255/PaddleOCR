@@ -256,8 +256,13 @@ class PhoneShotTest {
     // ---- 设置 ----
     AppState.reset(Route.VmSettings(c.id))
     t = page()
-    has(t, "先关机", "处理器", "内存", "屏幕", "图形", "运行方式", "Root", "SELinux", "手机信息", "打开 App 时自动开机", "刷新率", "上网", "允许 adb 连接", "导出备份", "复制一台", "恢复出厂", "删除这台")
+    has(t, "需先关闭虚拟机", "处理器", "内存", "屏幕", "显卡", "启动灵卓时自动开机", "刷新率", "分辨率", "联网", "Wi-Fi", "备份与重置", "高级")
     draw("$tag-set-on")
+    AppState.reset(Route.VmSettings(c.id), Route.VmAdvanced(c.id))
+    has(page(), "运行模式", "SELinux", "跳过开机引导", "允许 adb 连接", "应用优化")
+    AppState.reset(Route.VmSettings(c.id), Route.VmBackup(c.id))
+    has(page(), "导出备份", "复制虚拟机", "恢复出厂设置", "删除虚拟机", "需先关闭虚拟机")
+    AppState.reset(Route.VmSettings(c.id))
     off()
     c.memMb = 4096
     page()
@@ -313,14 +318,17 @@ class PhoneShotTest {
     AppState.reset(Route.Ksu(c.id))
     t = page()
     draw("$tag-root")
-    has(t, "没装", "init_boot 是原版", "家族", "装上 Root", "导出 init_boot", "还原原版", "导入 init_boot", "装管理器", "把文件放进虚拟机", "刷入修补好的镜像")
+    has(t, "未安装", "init_boot", "原版", "版本", "安装 Root", "手动安装")
+    AppState.reset(Route.Ksu(c.id), Route.KsuManual(c.id))
+    has(page(), "导入 init_boot", "导出 init_boot", "安装管理器", "复制 init_boot 和 kernelsu.ko", "刷入已修补的镜像并重启", "开机后可用")
+    AppState.reset(Route.Ksu(c.id))
     run(c)
     engine.ksuLoaded = true
     engine.ksuManager = VmEngine.KSU_FAMILIES[0][2].split(" ")[0]
     t = page()
     draw("$tag-root-on")
     draw("$tag-root-on-all", 1300)
-    has(t, "工作中", "已装", "打开管理器", "修补并刷入，然后重启")
+    has(t, "已生效", "已安装", "打开管理器", "修补并重启", "移除 Root 并重启")
     engine.ksuLoaded = null
     engine.ksuManager = null
     off()

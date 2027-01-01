@@ -157,6 +157,8 @@ object Ic {
   val Music = icon("M9 17.5V6l9-2v11.5", circle(6.8f, 17.5f, 2.3f), circle(15.8f, 15.5f, 2.3f))
   /** 安装应用 */
   val Install = icon(rect(4f, 4f, 16f, 16f, 5f), "M12 8v7M9 12.5l3 3 3-3")
+  /** 暂停下载 */
+  val Pause = icon(heavy("M9 6v12M15 6v12", 2.6f))
   /** 外观（浅色 / 深色） */
   val Appearance = icon(circle(12f, 12f, 8.5f), solid("M12 3.5a8.5 8.5 0 0 1 0 17z"))
   /** 网络 */

@@ -27,10 +27,15 @@ fun RouteHost(r: Route) {
       } else VmScreenRoute(c)
     }
     is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
+    is Route.VmBackup -> withVm(r.id) { VmBackupScreen(it) }
+    is Route.VmAdvanced -> withVm(r.id) { VmAdvancedScreen(it) }
+    is Route.VmWifi -> withVm(r.id) { VmWifiScreen(it) }
     is Route.DeviceInfo -> withVm(r.id) { DeviceInfoScreen(it) }
+    is Route.DeviceMore -> withVm(r.id) { DeviceMoreScreen(it) }
     is Route.Privacy -> withVm(r.id) { PrivacyScreen(it) }
     is Route.Usage -> withVm(r.id) { UsageScreen(it) }
     is Route.Ksu -> withVm(r.id) { RootScreen(it) }
+    is Route.KsuManual -> withVm(r.id) { RootManualScreen(it) }
     is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
     is Route.Adapt -> withVm(r.id) { AdaptScreen(it) }
     is Route.Transfer -> withVm(r.id) { TransferScreen(it) }
@@ -47,6 +52,7 @@ fun RouteHost(r: Route) {
     Route.Import -> ImportScreen()
     Route.DownloadSystem -> DownloadSystemScreen()
     is Route.SystemInfo -> SystemInfoScreen(r.id)
+    is Route.SystemHere -> SystemHereScreen(r.id)
     Route.ImportBackup -> ImportBackupScreen()
     Route.Storage -> StorageScreen()
     Route.Developer -> DeveloperScreen()

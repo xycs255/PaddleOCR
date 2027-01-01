@@ -157,8 +157,24 @@ class VmSetupUiTest {
   // ---- 选项组 ----
   private fun group(label: String) = nodes().firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true && radios(it).isNotEmpty() } ?: throw AssertionError("没有「$label」这组：\n" + text())
   private fun radios(n: SemanticsNode): List<SemanticsNode> = (if (n.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton) listOf(n) else emptyList()) + n.children.flatMap(::radios)
-  private fun picked(label: String) = radios(group(label)).filter { it.config.getOrNull(SemanticsProperties.Selected) == true }.map { words(it).first() }.singleOrNull()
-  private fun pick(label: String, s: String) = press(radios(group(label)).first { words(it).first() == s })
+  /** 「分辨率」「显示大小」在这台的设置里是一行，点了弹出来选；别的是一组 */
+  private fun isRow(label: String) = AppState.top is Route.VmSettings && (label == "分辨率" || label == "显示大小")
+  private fun row(label: String) = nodes().first { it.config.contains(SemanticsActions.OnClick) && words(it).firstOrNull() == label }
+
+  private fun choices(label: String): List<String> = if (!isRow(label)) radios(group(label)).filter(::usable).map { words(it).first() }.filter { it != "自定义" }
+  else if (label == "显示大小") VmStore.DPIS.filter { it > 0 }.map { "$it" } else (QUALITY.map { Words.get(it) } + listOf("720p", "1080p", "1080p 长屏"))
+
+  private fun picked(label: String) = if (isRow(label)) words(row(label)).last() else radios(group(label)).filter { it.config.getOrNull(SemanticsProperties.Selected) == true }.map { words(it).first() }.singleOrNull()
+  private fun pick(label: String, s: String) = if (!isRow(label)) press(radios(group(label)).first { words(it).first() == s })
+  else {
+    press(row(label))
+    val d = AppState.dialog
+    if (d == null) tap(s) else {
+      AppState.dialog = null
+      d.onPick(d.items!!.indexOf(s))
+      idle(); tall()
+    }
+  }
   private fun on(s: String) = nodes().first { it.config.contains(SemanticsProperties.ToggleableState) && s in words(it) }.config[SemanticsProperties.ToggleableState] == ToggleableState.On
 
   private fun draw(name: String, all: Int = 0) {
@@ -185,17 +201,16 @@ class VmSetupUiTest {
   /** 关着：改了直接存，没有滑出条，也没有「重启后生效」 */
   @Test fun offChangesAreSavedAtOnce() {
     show(Route.Detail(c.id), Route.VmSettings(c.id))
-    for ((l, s) in listOf("内存" to "2 GB", "处理器" to "2 核", "画面大小" to "720p", "显示大小" to "320")) {
+    for ((l, s) in listOf("内存" to "2 GB", "处理器" to "2 核", "分辨率" to "720p", "显示大小" to "320")) {
       pick(l, s)
       assertEquals(s, picked(l))
     }
     VmConfig.load(c.dir).let { assertEquals(listOf(2048, 2, 0, 320), listOf(it.memMb, it.cpus, it.res, it.dpi)) }
     not("重启后生效", "撤销", "先关机")
-    // 换回跟随手机：显示大小跟着回到自动，清晰度又出来了
-    pick("画面大小", "跟随手机")
+    // 换回跟随本机：显示大小跟着回到自动
+    pick("分辨率", "流畅")
     assertEquals("自动", picked("显示大小"))
-    pick("清晰度", "流畅")
-    assertEquals("流畅", picked("清晰度"))
+    assertEquals("跟随本机 · 流畅", picked("分辨率"))
     assertEquals(0, VmConfig.load(c.dir).dpi)
   }
 
@@ -205,11 +220,11 @@ class VmSetupUiTest {
     show(Route.Detail(c.id), Route.VmSettings(c.id))
     not("重启后生效")
     val before = VmConfig.load(c.dir)
-    val was = listOf("刷新率", "画面大小", "清晰度", "显示大小", "内存", "处理器", "图形").associateWith { picked(it) }
+    val was = listOf("刷新率", "分辨率", "显示大小", "内存", "处理器", "显卡").associateWith { picked(it) }
     val bad = ArrayList<String>()
     var n = 0
-    for (g in listOf("内存", "处理器", "显示大小", "清晰度", "画面大小", "图形")) {
-      for (s in radios(group(g)).filter(::usable).map { words(it).first() }) {
+    for (g in listOf("内存", "处理器", "显示大小", "分辨率", "显卡")) {
+      for (s in choices(g)) {
         pick(g, s)
         AppState.dialog?.let { d ->  // GPU 直通要先问一句
           AppState.dialog = null
@@ -217,12 +232,16 @@ class VmSetupUiTest {
           idle(); tall()
         }
         n++
-        if (picked(g) != s) bad += "「$g」点了「$s」，还是「${picked(g)}」"
+        if (picked(g)?.removePrefix("跟随本机 · ") != s) bad += "「$g」点了「$s」，还是「${picked(g)}」"
       }
     }
-    assertTrue("选项没找全：$n", n >= 21)
+    assertTrue("选项没找全：$n", n >= 19)
     assertEquals(bad.joinToString("\n"), 0, bad.size)
-    for (s in listOf("允许 adb 连接（仅本机）", "上网", "打开 App 时自动开机", "开好后进入画面")) {
+    for (s in listOf("联网", "启动灵卓时自动开机", "开机后打开画面", "允许 adb 连接")) {
+      if (s == "允许 adb 连接") {
+        tap("联网")  // 上面刚关掉，没有联网不能开
+        show(Route.VmSettings(c.id), Route.VmAdvanced(c.id))
+      }
       val x = on(s)
       tap(s)
       AppState.dialog?.let { d ->
@@ -235,13 +254,15 @@ class VmSetupUiTest {
     // 正在用的那份没动
     VmConfig.load(c.dir).let { assertEquals(listOf(before.memMb, before.cpus, before.res, before.dpi, before.net, before.adbForward), listOf(it.memMb, it.cpus, it.res, it.dpi, it.net, it.adbForward)) }
     assertEquals(6144, c.memMb)
-    has("要重开 App 才生效", "重开 App 后生效", "重启后生效", "撤销")
+    has("重启灵卓后生效", "重启后生效", "撤销")
     tap("撤销")
-    assertEquals("没改，还是原来的", ShadowToast.getTextOfLatestToast())
-    not("重启后生效", "要重开 App 才生效", "撤销")
+    assertEquals("已撤销", ShadowToast.getTextOfLatestToast())
+    not("撤销")
+    show(Route.VmSettings(c.id))
+    not("重启灵卓后生效", "撤销")
     assertEquals(was, was.keys.associateWith { picked(it) })
-    assertTrue("上网回去了", on("上网"))
-    assertTrue("这两样不用等重启，撤销不管它们", on("打开 App 时自动开机"))
+    assertTrue("联网回去了", on("联网"))
+    assertTrue("这两样不用等重启，撤销不管它们", on("启动灵卓时自动开机"))
   }
 
   @Test fun theBarSaysWhatWaitsAndHow() {
@@ -256,20 +277,19 @@ class VmSetupUiTest {
       has("内存 自动、处理器 2 核", "撤销")
     }
     show(Route.VmSettings(c.id))
-    pick("画面大小", "1080p")
-    has("要重开 App 才生效", "内存 自动、处理器 2 核、画面 1080p")
-    tap("重开")
+    pick("分辨率", "1080p")
+    has("重启灵卓后生效", "内存 自动、处理器 2 核、分辨率 1080p")
+    tap("重启")
     assertEquals("关机并重开", AppState.dialog!!.confirm)
     AppState.dialog = null
     // 有后台活在做：不能现在重开 App
     set("job", "拍快照")
     AppState.refresh(); idle(); tall()
-    has("等它做完再重开")
+    has("有任务正在进行，完成后可重启")
     set("job", null)
-    pick("画面大小", "跟随手机")
-    pick("清晰度", GuestGeometry.qualityLabel(VmStore.followQuality(c.res)))
+    pick("分辨率", Words.get(QUALITY[VmStore.followQuality(c.res)]))
     has("重启后生效")
-    not("要重开 App 才生效")
+    not("重启灵卓后生效")
     tap("重启")
     assertTrue(AppState.dialog!!.title, AppState.dialog!!.title.contains("重启"))
     AppState.dialog = null
@@ -288,7 +308,7 @@ class VmSetupUiTest {
     engine.setSensors(c, true)
     engine.setCamera(c, CamHub.PICTURE)
     AppState.refresh(); idle(); tall()
-    has("相机 图片代替、传感器 真实", "撤销")
+    has("相机、传感器", "撤销")
     tap("撤销")
     not("撤销")
     assertEquals(CamHub.OFF, c.camera)
@@ -304,12 +324,12 @@ class VmSetupUiTest {
     try {
       val (name, mac) = c.wifi.ssid to c.ident!!.get(Identity.Field.MAC)
       show(Route.Detail(c.id), Route.DeviceInfo(c.id))
-      for (i in 0 until 200) if ("换一套编号" !in text()) { Thread.sleep(10); idle(1); tall() }  // 厂商不厂商在后台读
+      for (i in 0 until 200) if ("更换全部编号" !in text()) { Thread.sleep(10); idle(1); tall() }  // 厂商不厂商在后台读
       not("撤销")
-      tap("换一套编号")
+      tap("更换全部编号")
       AppState.dialog!!.let { d -> AppState.dialog = null; d.onConfirm("") }
       for (i in 0 until 200) if ("撤销" !in text()) { Thread.sleep(10); idle(1); tall() }
-      has("手机信息、Wi-Fi 名字", "重启后生效")
+      has("设备信息、Wi-Fi 名称", "重启后生效")
       assertTrue(c.wifi.ssid != name && c.ident!!.get(Identity.Field.MAC) != mac)
       tap("撤销")
       for (i in 0 until 200) if ("撤销" in text()) { Thread.sleep(10); idle(1); tall() }
@@ -320,36 +340,38 @@ class VmSetupUiTest {
     }
   }
 
-  /** 换系统和数据那几样开着时不能点，写着先关机；顶上点着能跳；去别的页回来还在原处 */
+  /** 换系统和数据那几样开着时不能点，写着需先关闭；去别的页回来还在原处 */
   @Test fun groupsJumpsAndComingBack() {
     boot()
     show(Route.Detail(c.id), Route.VmSettings(c.id))
-    for (s in listOf("系统", "导出备份", "复制一台", "恢复出厂", "删除这台")) {
+    for (s in listOf("系统", "导出备份", "复制虚拟机", "恢复出厂设置", "删除虚拟机")) {
+      if (s == "导出备份") show(Route.VmSettings(c.id), Route.VmBackup(c.id))
       val n = nodes().last { it.config.getOrNull(SemanticsProperties.Role) != Role.Tab && it.config.contains(SemanticsProperties.Disabled) && words(it).firstOrNull() == s }
-      assertTrue("$s：${words(n)}", "先关机" in words(n))
+      has("需先关闭虚拟机")
+      assertTrue(words(n).toString(), n.config.contains(SemanticsProperties.Disabled))
     }
+    show(Route.Detail(c.id), Route.VmSettings(c.id))
     not("引擎与性能", "自检", "看日志")
-    // 屏幕那么高：点「数据」滚下去，进手机信息再回来还在下面
-    fun tab() = nodes().filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab && it.config.getOrNull(SemanticsProperties.Selected) == true }.map { words(it).first() }
-    lay(root, 1560); idle()
-    assertEquals(listOf("屏幕"), tab())
-    fun press2(role: Role?, s: String) {
-      nodes().last { it.config.contains(SemanticsActions.OnClick) && words(it).firstOrNull() == s && (role == null || it.config.getOrNull(SemanticsProperties.Role) == role) }.config[SemanticsActions.OnClick].action!!()
-      idle(); lay(root, 1550); idle(1); lay(root, 1560); idle()
-    }
-    press2(Role.Tab, "系统")
-    assertEquals(listOf("系统"), tab())
-    press2(null, "手机信息")
-    assertEquals(Route.DeviceInfo(c.id), AppState.top)
+    // 滚到最下面，进「高级」再回来还在下面
+    fun screen() { lay(root, 1550); idle(1); lay(root, 1560); idle() }
+    screen()
+    fun seen(s: String) = nodes().any { it.config.contains(SemanticsActions.OnClick) && words(it).firstOrNull() == s && it.boundsInRoot.let { b -> b.height > 0 && b.bottom <= 1560 } }
+    assertFalse("高级在屏幕下面", seen("高级"))
+    nodes().first { it.config.contains(SemanticsActions.ScrollToIndex) }.config[SemanticsActions.ScrollToIndex].action!!(3)
+    idle(); screen()
+    assertTrue(seen("高级"))
+    nodes().last { it.config.contains(SemanticsActions.OnClick) && words(it).firstOrNull() == "高级" }.config[SemanticsActions.OnClick].action!!()
+    idle(); screen()
+    assertEquals(Route.VmAdvanced(c.id), AppState.top)
     AppState.back()
-    idle(); lay(root, 1550); idle(1); lay(root, 1560); idle()
+    idle(); screen()
     assertEquals(Route.VmSettings(c.id), AppState.top)
-    assertEquals("回来还在系统那一段", listOf("系统"), tab())
-    // 运行方式在 App 的设置里，点了跳到那一段
-    tall()
-    tap("运行方式")
+    assertTrue(seen("高级"))
+    // 运行模式在 App 的设置里，点了跳到那一段
+    show(Route.VmSettings(c.id), Route.VmAdvanced(c.id))
+    tap("运行模式")
     assertEquals(Route.AppSettings, AppState.top)
-    has("所有虚拟手机共用", "快速模式", "安全模式")
+    has("快速模式", "安全模式")
   }
 
   // ---------------- 新建 ----------------
@@ -386,7 +408,7 @@ class VmSetupUiTest {
     // 去别的页再回来：展开着的、填过的都还在
     d.name = "工作"
     tap("其他系统")
-    has("导入手机上的文件")
+    has("导入本机文件")
     AppState.sheet = null
     idle(); tall()
     AppState.go(Route.DownloadSystem)
@@ -577,7 +599,7 @@ class VmSetupUiTest {
     pick("处理器", "2 核")
     pick("内存", "2 GB")
     draw("$tag-set-wait")
-    pick("画面大小", "1080p")
+    pick("分辨率", "1080p")
     draw("$tag-set-reopen", if (big) 5000 else 2600)
     show(Route.Detail(c.id))
     draw("$tag-detail")
