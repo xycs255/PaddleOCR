@@ -263,7 +263,7 @@ public class RecoveryEngineTest {
     put("commonTune", false);
     boot();
     assertEquals("开关开不开都一样", boots()[0], boots()[1]);
-    assertTrue(carried(), carried().contains("没带 通用加速、同址加速、新加速、应用优先用核（只在同址模式里带）"));
+    assertTrue(carried(), carried().contains("没带 通用加速、同址加速、新加速、跟着手机的屏幕刷新、应用优先用核（只在同址模式里带）"));
   }
 
   private static final String SAFE = "mem=4096M ncpus=4 initrd=F/boot-ramdisk.img reboot_exit ubd0rd=F/android14/system.img ubd1rd=F/android14/vendor.img ubd2rd=F/android14/product.img ubd3rd=F/android14/system_ext.img "
@@ -282,7 +282,7 @@ public class RecoveryEngineTest {
     assertTrue("厂商系统上选的档，原版没打开就不带", tuned(b[0]) && !b[0].contains("cohost_pin") && !b[0].contains("vm.zram") && tuned(b[1]));
     assertTrue(b[2], plain(b[2]) && b[2].contains("cohost=all"));
     assertEquals("不带同址加速", e.recoveryWay(c));
-    assertTrue(carried(), carried().contains("通用加速、同址加速、新加速、应用优先用核、震动（自动恢复让这台这样开，点「按原来的方式再试」才会再带）"));
+    assertTrue(carried(), carried().contains("通用加速、同址加速、新加速、跟着手机的屏幕刷新、应用优先用核、震动（自动恢复让这台这样开，点「按原来的方式再试」才会再带）"));
     assertTrue("开关不动，别的虚拟机照带", e.tune.on() && e.boost.level() == MakerBoost.MAX);
     boot();
     assertTrue("记住了", boots().length == 4 && plain(boots()[3]));

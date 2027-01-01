@@ -211,8 +211,8 @@ internal val DEV: List<DevSection> = listOf(
   DevSection(DevPart.Graphics, "draw", "画面和触摸", listOf(
     toggle(VmScreen.TOUCH_NOW_PREF, "触摸不攒批", true, "跟手 拖动 延迟", trial = true) { "手指的位置一到就送进虚拟机，可能更跟手，按着时多耗一点电。拖动变卡就关掉，马上生效" },
     toggle(VmScreen.TOUCH_AGE_PREF, "触摸带上真实的时间", true, "滑动 速度", trial = true) { "每个触摸点连同它发生的时间一起送，滑动的速度算得更准。内核太旧就和以前一样，马上生效" },
-    toggle(PhoneVsync.PREF, PhoneVsync.TITLE, false, "vsync 刷新率 卡顿 重复帧", trial = true, put = { makerSwitch(PhoneVsync.PREF, it) }) {
-      "虚拟机的每次刷新和手机屏幕对齐，少一些隔一阵卡一下。只认安卓 14 自带的图形服务，画面不对就关掉。下次开机生效" + engine.extras.note()
+    toggle(PhoneVsync.PREF, PhoneVsync.TITLE, true, "vsync 刷新率 卡顿 重复帧", trial = true, put = { makerSwitch(PhoneVsync.PREF, it) }) {
+      "虚拟机的每次刷新和手机屏幕对齐，少一些隔一阵卡一下。只认安卓 14 自带的图形服务，画面不对就关掉。只在同址模式里带。下次开机生效" + engine.extras.note()
     },
     toggle(SfTiming.PREF, SfTiming.TITLE, false, "合成服务 surfaceflinger 掉帧 漏帧 卡顿 高刷 sfdepth vm.sf.depth", trial = true, put = { makerSwitch(SfTiming.PREF, it) }) {
       "给安卓的合成服务多半个周期，上一帧没画完也不丢这一帧，滑动可能更顺；触摸可能慢几毫秒，图形占的内存可能多一点。只在同址模式、高于 75 Hz、安卓 14 以上时起作用。没在手机上试过，开不了机时用安全模式开，会不带它。下次开机生效" + engine.extras.note()

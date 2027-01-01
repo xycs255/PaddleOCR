@@ -222,8 +222,10 @@ public class RefreshEngineTest {
 
   @Test public void thePhonesVsync() throws Exception {
     kernel("echo 'goldfish_pipe: input takes ages'; echo 'vinit: vsync patch ok'; echo sys.boot_completed=1; sleep 2");
-    assertFalse("默认关", boot().contains("vm.vsync"));
-    store.prefs().edit().putBoolean(PhoneVsync.PREF, true).commit();
+    assertFalse("安全模式不带", boot().contains("vm.vsync"));
+    store.prefs().edit().putInt("runMode", 1).putBoolean(PhoneVsync.PREF, false).commit();
+    assertFalse("关掉", boot().contains("vm.vsync"));
+    store.prefs().edit().remove(PhoneVsync.PREF).commit();
     new File(lib, "boots").delete();
     e.start(c);
     boolean on = false, ages = false;

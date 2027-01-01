@@ -2962,7 +2962,7 @@ public final class VmEngine {
     l.add("新加速" + (boost.now() > 0 ? "第 " + boost.now() + " 档" : ""), boost.now() > 0, Carried.first(accel, boost.level() == 0 ? "开关没开" : maker ? null : "原版没打开"));
     // 跟着手机走的几样：厂商系统另外要过 MakerExtras 那一关
     String sw = Carried.first(test, maker ? Carried.first(mode, extras.allowed() ? null : "上次带着没开好，厂商系统先不带") : null);
-    l.add(PhoneVsync.TITLE, "1".equals(RunMode.knobValue(cmd, VSYNC_KEY)), !p.getBoolean(PhoneVsync.PREF, false) ? "开关没开" : Carried.first(sw, back, !gfx || !VmGfx.canVsync() ? "图形渲染器不支持" : "附加内核参数里写了别的"));
+    l.add(PhoneVsync.TITLE, "1".equals(RunMode.knobValue(cmd, VSYNC_KEY)), !p.getBoolean(PhoneVsync.PREF, true) ? "开关没开" : Carried.first(sw, mode, back, !gfx || !VmGfx.canVsync() ? "图形渲染器不支持" : "附加内核参数里写了别的"));
     l.add(RunMode.JIT_TITLE, RunMode.hasKey(cmd, RunMode.JIT_ARG), bpfJit() == 0 ? "开关没开" : Carried.first(sw, back));
     l.add(GuestDefaults.BATTERY_TITLE, RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG), !wantsBattery() ? "开关没开" : Carried.first(sw, d.off.contains(BootDoctor.Remedy.BATTERY) ? back : null, leftOut(GuestDefaults.BATTERY_ARG) ? "启动参数太长" : "读不到手机的电量"));
     l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
@@ -3058,11 +3058,11 @@ public final class VmEngine {
     if (direct.inject(c, gpuSelftest ? "GPU 转发自检不带它" : trialBoot ? "自己试的这几次不带还在试的加速"
         : doctor.off.contains(BootDoctor.Remedy.DIRECT) ? "自动恢复这次没带它" : noAccel ? "自动恢复这次不带同址加速" : null, cmd, ex)) accel.add(RunMode.DIRECT_TITLE);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
-    // 跟着手机的 vsync（开发者选项，默认关）：自动恢复、自检、测速那几次不带，和平时开机一样；自己写了 vm.vsync= 的听他的
+    // 跟着手机的 vsync（开发者选项，默认开）：自动恢复、自检、测速那几次、安全模式不带；自己写了 vm.vsync= 的听他的
     boolean vsyncGiven = false;
     for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
     if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && switches && doctor.off.isEmpty()
-        && store.prefs().getBoolean(PhoneVsync.PREF, false)) cmd.add(PhoneVsync.ARG + "1");
+        && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(PhoneVsync.PREF, true)) cmd.add(PhoneVsync.ARG + "1");
     // 新加速、压缩内存、随时归还：选了档就管厂商系统，原版的要另外打开
     final boolean boosted = !noAccel && (rom != null || boost.stock());
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);

@@ -3,6 +3,10 @@
 日期：2026-12-15。依据：三份调研（kernels.md、sandboxes.md、android-no-root.md）加上本轮对 9 条关键说法的原页复核。
 本会话网络白名单很窄（linaro.org、fuchsia.dev、gvisor.dev 等打不开），所以一部分结论仍只有二手摘要，下面逐条标明。
 
+> **更正（2027-01-01）**：下面凡是说 gVisor 开不了安卓、没有宿主 binder 就跑不了安卓的，过时了。gVisor 的一个分支（gvx）把安卓 16 开到了桌面，不过是在 Windows 上用硬件虚拟化，不加载内核模块、不执行 SELinux 策略；aospvm 自述在没 root 的三星 S24 上共用手机内核、用户态自己写 binder，把安卓 13 开到了桌面，还不稳，也没有第三方复现。没有自己的内核也不等于完全没有 KernelSU：应用层的 root 可以有，没有的是 KPM、.ko、换内核和真的 SELinux。结论不变：既要自己的真内核，又不 root、不解锁、不换手机，还是同址 UML。
+>
+> **新内核的定稿**：让真 Linux 只管规矩（文件、权限、binder、KernelSU、模块），应用的内存和 fork 还给手机内核，方向对；但开一个应用只省约 6–35 毫秒，稳定滑动基本没有好处（都是算的，没在手机上量过），所以现在不开工。
+
 ## 1. 直接回答
 
 **没有。在你们的硬约束下（无 KVM、无 root、untrusted_app + seccomp、不能 ptrace 非子进程、客户机要真 Linux 内核的 binder / SELinux / cgroups / eBPF、zygote 重 fork），没有找到任何开源项目整体上比 UML cohost 更好。**
@@ -10,7 +14,7 @@
 原因按路线分类：
 
 1. **复用宿主内核的**（redroid、Waydroid、Anbox、Lindroid、proot、VirtualApp）：速度是原生，但需要宿主 binder 模块、特权容器、root 或 namespace，untrusted_app 里一个都拿不到；VirtualApp 一类根本没有客户机内核，跑不了 GSI。
-2. **自带 Linux ABI 的用户态内核**（gVisor、Starnix、LKL、nommu UML）：gVisor 缺 SELinux 策略加载、eBPF、cgroup（凭记忆，未验证），在 Android 上要去掉沙箱才能跑；Starnix 要 Zircon；LKL 官方 FAQ 自述「没有用户/内核分离」（已复核）；nommu UML 是 x86_64 专用且无 MMU。
+2. **自带 Linux ABI 的用户态内核**（gVisor、Starnix、LKL、nommu UML）：gVisor 能开安卓（见上面的更正），但不执行 SELinux 策略、eBPF 只装不跑、不能加载内核模块；Starnix 要 Zircon；LKL 官方 FAQ 自述「没有用户/内核分离」（已复核）；nommu UML 是 x86_64 专用且无 MMU。
 3. **要 hypervisor 的**（Asterinas、Unikraft、OSv、Kerla、AVF、Firecracker、crosvm）：Asterinas 页面明写「运行结果是一台跑 Asterinas 内核的 VM」（已复核）；AVF 在骁龙 8 Elite 上被固件挡住，不是权限问题（已复核，见下）。
 4. **QEMU TCG**：唯一同样满足约束且语义最完整的对手，但整体慢 5–20 倍（项目自述 / Linaro 摘要，x86 宿主数据，没有手机数据），只能当兜底。
 
@@ -72,10 +76,10 @@ QEMU TCG 兜底不建议现在做原型：没有手机上的数据，值得做�
 ## 5. 依然不可能（在当前约束下）
 
 1. **在 untrusted_app 里拿到硬件虚拟化**：没有 `/dev/kvm`；骁龙 8 Elite 固件只放行受保护 VM，受保护 VM 只接受系统签名内核（已复核的证据来自一加 15 与红魔 9 Pro+，不是 PJZ110 本机）。受保护 VM + 自带内核（polygraphene）需要 root 和解锁，且 virtio-gpu 不工作（已读调研原页）。
-2. **用宿主内核的 binder、namespace、cgroup 来跑客户机 Android**：untrusted_app 里拿不到，不能做 redroid / Waydroid。
+2. **redroid / Waydroid 那样直接用宿主内核的 binder、namespace、cgroup**：untrusted_app 里拿不到。在应用里自己写一个 binder 顶替是另一条路，有人做出来了，见开头的更正。
 3. **同时拿到「真 Linux 内核语义」和「原生速度」**：UML 的 syscall 必须经过内核入口，cohost 把代价压到进程内交接，但不可能回到 1.0x；要等到 svc 改写（v128 写了，默认关，没实测）+ 内联快路径才有机会，仍是倍数级而不是原生。
-4. **VirtualApp 式拿到 Android 14/15/16 版本维度、客户机 SELinux、eBPF、KSU**：没有内核，物理上不存在。
-5. **gVisor / Starnix / LKL 起 Android init**：缺必要的内核接口，或运行前提不满足。
+4. **VirtualApp 式拿到 Android 14/15/16 版本维度、客户机 SELinux、eBPF、KernelSU 的内核模块**：没有自己的内核，KPM、.ko、真 SELinux 都没有；应用层的 root 可以有。
+5. **Starnix / LKL 起 Android init**：缺必要的内核接口，或运行前提不满足。
 6. **在本机直接调用真实 Adreno 驱动做客户机 GPU**：只能 gfxstream（API 转发）或 kgsl 转发；Winlator 说明应用能打开 `/dev/kgsl-3d0` 跑 Turnip（调研记录，我没有独立验证）。
 
 ## 6. 本次复核记录（抽查 9 条）

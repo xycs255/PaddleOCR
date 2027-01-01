@@ -83,7 +83,8 @@ broken 's/(mFixed ? 0 : mBias)/0/'                                    # 手机�
 broken 's/(mFixed ? 0 : mBias)/mBias/'                                # 指定了余量还看它
 broken 's/std::clamp<int64_t>(best - mTarget, /std::clamp<int64_t>(best - best + kMost - mTarget, /'  # 有漏的就使劲往早了挪
 broken 's/mPeriod = mHanded = mBias = 0;/mPeriod = mHanded = 0;/; s/mBias = found.bias;//'      # 换了刷新率、换了一台还用老的
-echo "  30 种改坏的都看得出来"
+broken 's/mRecent = std::move(found.recent);/mRecent.clear();/'           # 一降刷新率就把攒的扔了
+echo "  31 种改坏的都看得出来"
 echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
 sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
 for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done

@@ -316,13 +316,14 @@ int main() {
     {  // 余量自己定。target = 0 自己定，不是 0 照它；bias = 手机真正收帧比问来的期限晚多少；说 = 手机说不说
         const int64_t P = 8333333;
         struct Got { double miss; int64_t target, low, high, bias; };
-        auto run = [&](int64_t target, auto&& cost, int64_t bias = 0, bool says = true) {
+        auto run = [&](int64_t target, auto&& cost, int64_t bias = 0, bool says = true, bool stops = false) {
             vmgfx::VsyncPace p(target);
             std::mt19937 rng(3);
             int64_t end = 1000000000000, last = 0, before = 0;
             Got g{0, 0, INT64_MAX, 0, 0};
             int all = 0;
             for (int s = 0; s < 60; s++, end += 120 * P) {
+                if (stops && s && s % 2 == 0) p.tick(end, 2 * P), end += 120 * P, last = 0;  // 滑两秒停一秒，停着时手机降到 60 Hz
                 const int64_t at = p.tick(end, P);
                 if (s >= 40) g.low = std::min(g.low, p.target()), g.high = std::max(g.high, p.target());
                 for (int i = 0; i < 120; i++) {
@@ -347,6 +348,7 @@ int main() {
             CHECK(c.miss < 3 && c.low >= 1500000 && c.high <= 3000000 && c.high - c.low <= 1000000);  // 快慢差得多：往早了挪更糟
         }
         CHECK(run(0, tail).miss < run(3000000, tail).miss && run(0, wide).miss < run(3000000, wide).miss - 2);
+        CHECK(run(0, wide, 0, true, true).miss < run(3000000, wide, 0, true, true).miss - 2);  // 一段一段地滑也攒得够
         CHECK(run(3000000, tidy, 4000000).bias == 4000000 && run(3000000, wide, 2000000).miss > 15);  // 指定了就不看手机说的
         const Got quiet = run(0, tidy, 2000000, false);  // 手机不说：照问来的期限
         CHECK(quiet.bias == 0 && quiet.target == 3000000);

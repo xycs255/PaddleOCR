@@ -6,7 +6,7 @@
 // target 可以现场改（aim）：量过以后改的，下一次报时相位就跟着挪那么多，不用一秒 0.2 毫秒地走过去。
 //
 // 没人指定 target 时它自己定（v177，choose）。两头都会漏：晚了赶不上这一次收帧；太早了有的帧赶上的是上一次收帧，和前一帧挤在一起，
-// 后面空一次。120 Hz 一个周期只有 8.3 毫秒，快慢帧之间就占去 3 到 6 毫秒，余量不是越多越好。所以拿最近几秒每一帧真正的时刻，
+// 后面空一次。120 Hz 一个周期只有 8.3 毫秒，快慢帧之间就占去 3 到 6 毫秒，余量不是越多越好。所以拿最近几秒滑动里每一帧真正的时刻，
 // 算「收帧早一点、晚一点各会漏几次」，挑漏得最少的。这和现在的相位无关，不会自己追自己。
 // 期限是 App 问来的，手机真正收帧的时刻（latched）知道了就以它为准。
 // 手机停着时会自己降刷新率，一碰又升回去（v174 的真机日志：94 下滑动里 8 下正赶上相位被清零，漏得多得多）。所以每种刷新率量好的相位
@@ -52,7 +52,7 @@ class VsyncPace {
         mKept.clear();
         mPeriod = mHanded = mBias = 0;
         if (!mFixed) mTarget = mAim = kUsual;
-        forget();
+        forget(), mRecent.clear();
     }
 
     // 手机报了一次。返回该告诉客户机的 vsync 时刻；周期不合理返回 0（不要发）
@@ -111,17 +111,22 @@ class VsyncPace {
         return v >= p / 2 ? v - p : v;
     }
 
-    void forget() { mPosts.clear(), mLatches.clear(), mRecent.clear(); }
+    void forget() { mPosts.clear(), mLatches.clear(); }
 
+    struct Past {
+        int64_t at;   // 离期限多久，去掉了当时的相位：相位怎么挪、隔多久，都还能比
+        int64_t gap;  // 离前一帧多久，0 = 前一帧不挨着
+    };
     // 量好的一种刷新率。target = 当时的余量目标：相位是照着它摆的，取出来时目标改过就要补上差
     struct Kept {
         int64_t period, phase, target, bias;
         int settled;
+        std::vector<Past> recent;  // 滑一两秒就停、一停就降刷新率：不留着的话永远攒不够
     };
     static bool near(int64_t a, int64_t b) { return llabs(a - b) <= b / 50; }
     // 换到另一种刷新率：先找它以前量好的，再把现在这种存起来（没量过的不存）。新的放最前面，放不下就去掉最久没用的
     void turn(int64_t period) {
-        Kept found{0, 0, mFixed ? mTarget : kUsual, 0, 0};
+        Kept found{0, 0, mFixed ? mTarget : kUsual, 0, 0, {}};
         for (auto it = mKept.begin(); it != mKept.end(); ++it)
             if (near(period, it->period)) {
                 found = *it;
@@ -132,14 +137,15 @@ class VsyncPace {
         mTurn = found.settled ? kKnown : kFresh;
         mPhase = found.phase, mSettled = found.settled, mTarget = found.target;  // tick() 接着把目标的差补上
         mBias = found.bias;
+        mRecent = std::move(found.recent);
         if (!mFixed) mAim = mTarget;  // 自己定的，每种刷新率各是各的
         mFar = 0;
     }
     void keep() {
         if (!mPeriod || !mSettled) return;
-        mKept.insert(mKept.begin(), {mPeriod, mPhase, mTarget, mBias, mSettled});
+        mKept.insert(mKept.begin(), {mPeriod, mPhase, mTarget, mBias, mSettled, std::move(mRecent)});
         if (mKept.size() > kKept) mKept.pop_back();
-        mSettled = 0;
+        mSettled = 0, mRecent.clear();
     }
 
     // 绕圈的一堆数，从小往大第十分之一的那个。余量是绕圈的（刚过期限 = 离下一个还有一整个周期），平均要按角度算。
@@ -218,10 +224,6 @@ class VsyncPace {
     static constexpr size_t kKept = 4;
     static constexpr int64_t kUsual = 3000000, kLeast = 1500000, kMost = 6000000;  // 自己定时：平常的、最少、最多
     static constexpr size_t kRecent = 720;  // 120 Hz 的六秒
-    struct Past {
-        int64_t at;   // 离期限多久，去掉了当时的相位：相位怎么挪，都还能比
-        int64_t gap;  // 离前一帧多久，0 = 前一帧不挨着
-    };
     int64_t mTarget, mAim;
     bool mFixed;                 // target 是别人指定的
     int64_t mBias = 0;
