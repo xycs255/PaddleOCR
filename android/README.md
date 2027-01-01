@@ -2,6 +2,19 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## 还没发：直通时可以用手机自带的高通驱动（试验）
+
+**从来没在手机上跑过，也没有在虚拟机里跑过。** 默认不用，直通默认还是 Turnip，那条路的做法不变。设计、放宽了哪几条规则和理由见 `docs/gpu-adreno.md`。
+
+- **做法**：开机前从这部手机的 `/vendor/lib64` 读出五个驱动文件，放进这一次的 ramdisk，虚拟机里用我们写的包装驱动加载它；虚拟机停了就删。厂商文件不打包、不提交、不改内容，不进备份和日志。
+- **不行会自己退**：手机自带的 → Turnip → 兼容图形，一次退一步，原因分开记。加载不了的，每个程序当场换成 Turnip，多半照样到桌面。手机升级换了驱动会再试。
+- **开机前先看**：不是高通、少文件、驱动要的库没见过，直接用 Turnip，并说是哪一项。
+- **只在快速模式（同址）**，安全模式不带。安卓 15 起自带新缓冲分配器的底座接不上，会退回 Turnip；安卓 14 底座的厂商系统可以试（推断）。
+- **用处是对照，不是修复花屏**，也不承诺更快。画面黑、花时 App 看不出来，要自己换回去。
+- **怎么看有没有用**：摘要「==GPU 直通==」里「手机自带驱动：加载✓ 实例✓ 设备✓ 缓冲✓ 第一帧✓」，和「桌面是手机自带的驱动画的」。没走到头的，括号里是原因；没放行的显卡命令看 `kgslpt: qcom refused`。
+
+打包要重编内核（补丁 0230）、vinit、新的小库（`adreno.cpio`）和 App，`build-app.sh` 都会做。界面上的选项还没接。
+
 ## v180（内含 v179，v179 没有单独发过）
 
 **没在手机上跑过**，下面的好处都是照 v178 的真机日志推算的。v178 稳定滑动每 100 次刷新漏 3.8 次，第 1–9 下 15.1 次，五次里四次是虚拟机交晚了。
@@ -1397,7 +1410,7 @@ v169 的震动、下面那三个开关，都是「没带上也不说」，过了
 | `vinit/bpfmaps.c` | 安卓 15 起接在 bpfloader 后面跑，把缺了会让系统程序 abort 的 BPF 表补成空的 |
 | `vinit/swcodecui.c` | 安卓 17 放视频：媒体模块挂好以后，改掉它的 libui 不认 gralloc 3 的那个判断 |
 | `vinit/mkstock.sh`、`tools/mkinitboot.py` | 原厂 init_boot 镜像（boot 镜像头 v4，ramdisk 里只有 `/init → vinit`） |
-| `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
+| `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、`adreno.cpio`（手机自带驱动那条路要的小库，我们自己写的）、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
