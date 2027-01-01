@@ -23,32 +23,43 @@ static int bind_copy(const char *s, const char *d) {
     return slurp(s, b, sizeof b) > 0 ? (put(d, b), 0) : -1;
 }
 
-// share = 该写的份额；0 = 一个字节都不动
-static int top(const char *name, const char *cmd, int share) {
+// share = 该写的份额；0 = 不写。fg = foreground 组该写的核；"" = 不写。两样都没有就一个字节都不动
+static int top(const char *name, const char *cmd, int share, const char *fg) {
     put("cmdline", cmd);
     mounts = 0;
     unlink("root/debug_ramdisk/init-top.rc");
     top_share();
-    char src[128], add[200];
+    char src[128], add[300];
     snprintf(src, sizeof src, NEWROOT "%s", init_rc());
     slurp(src, was, sizeof was);
     int got = slurp("root/debug_ramdisk/init-top.rc", now, sizeof now) > 0;
-    snprintf(add, sizeof add, "\n# vinit 追加\n\non boot\n    write /dev/cpuctl/top-app/cpu.shares %d\n", share);
-    int ok = share ? got && mounts == 1 && !strncmp(now, was, strlen(was)) && !strcmp(now + strlen(was), add) : !got && !mounts;
+    int k = snprintf(add, sizeof add, "\n# vinit 追加\n");
+    if (share) k += snprintf(add + k, sizeof add - k, "\non boot\n    write /dev/cpuctl/top-app/cpu.shares %d\n", share);
+    if (*fg) snprintf(add + k, sizeof add - k, "\non property:sys.boot_completed=1\n    write /dev/cpuset/foreground/cpus %s\n", fg);
+    int ok = share || *fg ? got && mounts == 1 && !strncmp(now, was, strlen(was)) && !strcmp(now + strlen(was), add) : !got && !mounts;
     printf("  %s %s\n", ok ? "ok  " : "FAIL", name);
     return !ok;
 }
 
-static int tops(int y) {
+static int tops(int y, int f) {
     int bad = 0;
-    bad += top("份额 4096", "a=1 vm.topshare=4096", y ? 4096 : 0);
-    bad += top("份额 2048", "vm.topshare=2048", y ? 2048 : 0);
-    bad += top("份额 8192", "vm.topshare=8192", y ? 8192 : 0);
+    static const int N[] = { 3, 4, 5, 6, 10 };
+    static const char *const FG[] = { "", "0-2", "0-3", "0-4", "0-7" };
+    for (int i = 0; i < 5; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "%d 核", N[i]);
+        cpus = N[i];
+        bad += top(name, "vm.topshare=4096", y ? 4096 : 0, f ? FG[i] : "");
+    }
+    cpus = 8;
+    bad += top("份额 4096", "a=1 vm.topshare=4096", y ? 4096 : 0, f ? "0-5" : "");
+    bad += top("份额 2048", "vm.topshare=2048", y ? 2048 : 0, f ? "0-5" : "");
+    bad += top("份额 8192", "vm.topshare=8192", y ? 8192 : 0, f ? "0-5" : "");
     static const char *const NO[] = { "a=1", "vm.topshare=", "vm.topshare", "vm.topshare=0", "vm.topshare=1024", "vm.topshare=2047", "vm.topshare=8193",
         "vm.topshare=-4096", "vm.topshare=4096x", "vm.topshare=0x1000", "vm.topshare=+4096", "vm.topshare=99999999999999999999" };
-    for (size_t i = 0; i < sizeof NO / sizeof *NO; i++) bad += top(NO[i], NO[i], 0);
+    for (size_t i = 0; i < sizeof NO / sizeof *NO; i++) bad += top(NO[i], NO[i], 0, "");
     rom_on = 1;
-    bad += top("厂商系统一样", "vm.topshare=4096", y ? 4096 : 0);
+    bad += top("厂商系统一样", "vm.topshare=4096", y ? 4096 : 0, f ? "0-5" : "");
     rom_on = 0;
     if (!y) return bad;
     // 和「后台只用一半的核」一起：两段都在
@@ -87,7 +98,7 @@ int main(int argc, char **argv) {
     if (argc > 1) old_api = atoi(argv[1]);
     const char *good = argc > 2 ? argv[2] : "yes";
     int y = !strcmp(good, "yes");
-    if (argc > 3) return tops(!strcmp(argv[3], "yes")) != 0;
+    if (argc > 3) return tops(!strcmp(argv[3], "yes"), argc > 4 && !strcmp(argv[4], "yes")) != 0;
     bad += one("8 核", "a=1 vm.bg=1", 8, y ? "0-3" : "");
     bad += one("5 核", "vm.bg=1", 5, y ? "0-1" : "");
     bad += one("3 核不收", "vm.bg=1", 3, "");

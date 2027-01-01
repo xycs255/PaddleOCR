@@ -2937,7 +2937,7 @@ public final class VmEngine {
   }
 
   /**
-   * 正在用的应用先排上核，默认开。三样少一样都不成：vinit 给 top-app 四倍的份额；内核让份额大的一醒就能接手，不等别人那一片跑完（补丁 0204）；
+   * 正在用的应用先排上核，默认开。vinit 给 top-app 四倍的份额，开机完成后再留四分之一的核不给别的应用和系统服务用；内核让份额大的一醒就能接手，不等别人那一片跑完（补丁 0204）；
    * 一片是 2.8 毫秒，调度时钟原来 4 毫秒才走一格，要换成准的（补丁 0200）。核没排满时谁也不让谁
    */
   static final String TOP_SHARE_PREF = "topShare", TOP_SHARE_TITLE = "应用优先用核", TOP_SHARE_ARG = "vm.topshare";
@@ -5954,7 +5954,7 @@ public final class VmEngine {
     // 通用加速真的起作用没有：回收线、后台能用几个核、Java 堆。严格模式下普通 shell 读不了前两个，再用 root 读一次
     sc.add("R(){ cat $1 2>/dev/null || su 0 cat $1 2>&1; }");
     sc.add("echo watermark_scale=$(R /proc/sys/vm/watermark_scale_factor)");
-    sc.add("echo bg_cpus=$(R /dev/cpuset/background/cpus) of $(R /dev/cpuset/cpus)");
+    sc.add("echo bg_cpus=$(R /dev/cpuset/background/cpus) fg_cpus=$(R /dev/cpuset/foreground/cpus) of $(R /dev/cpuset/cpus)");
     sc.add("P dalvik.vm.heapsize; P dalvik.vm.heapgrowthlimit");
     // 现场 3：谁有焦点（TYPE_SYSTEM_ERROR 的「Android System」窗口就是那个对话框）
     sc.add("S focus");
