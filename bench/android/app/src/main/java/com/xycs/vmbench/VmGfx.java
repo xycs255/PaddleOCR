@@ -134,8 +134,10 @@ final class VmGfx {
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard",
       POST_ASYNC_PREF = "postAsync", PICK_FOUR_PREF = "pickFour", BIN_FMT_PREF = "binFmtZero";
-  /** 直接送手机的合成器（默认开）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）、直接送时先挑手机真的用完了的缓冲、不够再多建一块（默认开）、告诉虚拟机没有程序二进制格式（默认开，只有转发的应用用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct = true, oneGo, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, binFmtZero = true;
+  /** oneGo 这一套的名字，和给 vinit 的参数：让 hwc3 平常也把图层交给手机合成 */
+  static final String ONE_GO_TITLE = "图层直接在手机上合成", COMPOSE_ARG = "vm.hwc.compose=";
+  /** 直接送手机的合成器（默认开）、图层直接在手机上合成（默认开：hwc3 的 compose 补丁、合成和送显一次做完、不等显卡读完图层就回话，三样一起开一起关；安全模式和自动恢复时用 {@link #tune} 的 one_go 关掉）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）、直接送时先挑手机真的用完了的缓冲、不够再多建一块（默认开）、告诉虚拟机没有程序二进制格式（默认开，只有转发的应用用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct = true, oneGo = true, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, binFmtZero = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 

@@ -546,7 +546,7 @@ public final class VmEngine {
       vib.look();
     };
     VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, true);
-    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
+    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
     VmGfx.postAsync = store.prefs().getBoolean(VmGfx.POST_ASYNC_PREF, true);
@@ -2968,6 +2968,7 @@ public final class VmEngine {
     l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
     String trying = Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, "启动参数太长");
     l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, true) ? "开关没开" : trying);
+    l.add(VmGfx.ONE_GO_TITLE, "1".equals(RunMode.knobValue(cmd, COMPOSE_KEY)), !VmGfx.oneGo ? "开关没开" : trying);
     l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
     l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
@@ -3109,6 +3110,9 @@ public final class VmEngine {
       if (!retry) opt.addAll(TOP_SHARE_ARGS);
       else note(TOP_SHARE_TITLE + "：这次在自动恢复，不带。这样能开、平常又开不了，就关掉");
     }
+    // 图层直接在手机上合成：默认开，带不带也是那样的规矩。看进程起来时的开关，渲染器那一半也是那时定的
+    if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)))
+      opt.add(VmGfx.COMPOSE_ARG + "1");
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
@@ -3149,6 +3153,7 @@ public final class VmEngine {
     if (rom != null) extras.begin(c, !switches ? 0 : (vsyncGiven || !RunMode.hasKey(cmd, VSYNC_KEY) ? 0 : MakerExtras.VSYNC)
         | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF)
         | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP)
+        | (RunMode.hasKey(ex, COMPOSE_KEY) || !RunMode.hasKey(cmd, COMPOSE_KEY) ? 0 : MakerExtras.COMPOSE)
         | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
     String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
@@ -3163,6 +3168,7 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
+    VmGfx.tune("one_go", "1".equals(RunMode.knobValue(cmd, COMPOSE_KEY)) ? 1 : 0);  // 虚拟机里没带补丁，渲染器这边也走老路
     batteryBy = GuestDefaults.batteryBy(cmd, ex);
     String carried = carried(c, rom != null, gpuSelftest, gfxSock != null, accel.size() - (accel.contains(RunMode.DIRECT_TITLE) ? 1 : 0), noBuzz, cmd);
     writeLog(carried);
@@ -3351,7 +3357,7 @@ public final class VmEngine {
 
   // ---- 同址保护（CohostGuard）：带加速开到桌面、内核却停过或丢过同址进程，就关掉加速 ----
 
-  private static final String VSYNC_KEY = RunMode.argKey(PhoneVsync.ARG), GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting";
+  private static final String VSYNC_KEY = RunMode.argKey(PhoneVsync.ARG), COMPOSE_KEY = RunMode.argKey(VmGfx.COMPOSE_ARG), GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting";
 
   /** 最近一次同址保护做了什么；没有返回 null */
   CohostGuard.Note guardNote() {

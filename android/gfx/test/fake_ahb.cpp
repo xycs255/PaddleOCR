@@ -381,6 +381,35 @@ EXPORT void glDrawElements(GLenum mode, GLsizei n, GLenum type, const void* at) 
     REAL("libGLESv2.so.2", "glDrawElements", decltype(&glDrawElements))(mode, n, type, at);
 }
 EXPORT void glFinish() { hookFinish(); }
+// 给客户机的栅栏（翻译层用 GL 的）：慢的显卡也要等排着的画完才响
+static std::map<GLsync, int64_t> gDue;
+EXPORT GLsync glFenceSync(GLenum what, GLbitfield flags) {
+    const GLsync s = REAL("libGLESv2.so.2", "glFenceSync", decltype(&glFenceSync))(what, flags);
+    if (gGpu <= 0) return s;
+    const int64_t at = queueGpu();
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    gDue[s] = at;
+    return s;
+}
+EXPORT GLenum glClientWaitSync(GLsync s, GLbitfield flags, GLuint64 ns) {
+    int64_t left = 0;
+    {
+        std::lock_guard<std::recursive_mutex> l(gLock);
+        if (auto it = gDue.find(s); it != gDue.end()) left = it->second - nowNs();
+    }
+    if (left > 0) {
+        sleepTo(nowNs() + std::min<int64_t>(left, std::min<GLuint64>(ns, INT64_MAX / 2)));
+        if (ns < (GLuint64)left) return GL_TIMEOUT_EXPIRED;
+    }
+    return REAL("libGLESv2.so.2", "glClientWaitSync", decltype(&glClientWaitSync))(s, flags, ns);
+}
+EXPORT void glDeleteSync(GLsync s) {
+    {
+        std::lock_guard<std::recursive_mutex> l(gLock);
+        gDue.erase(s);
+    }
+    REAL("libGLESv2.so.2", "glDeleteSync", decltype(&glDeleteSync))(s);
+}
 // 原生栅栏。导出来的 fd 自己不会响，要 fake_sc.cpp 叫 fakeFenceWait 才真的去等、画的东西才进内存：渲染器忘了把它交出去，
 // 手机就看到没画完的。导进来的是手机合成器给的，等的时候真的等它响
 struct NativeFence {
@@ -539,6 +568,9 @@ EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTim
 }
 EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* n) {
     if (!strcmp(n, "glFinish")) return (__eglMustCastToProperFunctionPointerType)hookFinish;
+    if (!strcmp(n, "glFenceSync")) return (__eglMustCastToProperFunctionPointerType)glFenceSync;
+    if (!strcmp(n, "glClientWaitSync")) return (__eglMustCastToProperFunctionPointerType)glClientWaitSync;
+    if (!strcmp(n, "glDeleteSync")) return (__eglMustCastToProperFunctionPointerType)glDeleteSync;
     if (!strcmp(n, "glDrawElements")) return (__eglMustCastToProperFunctionPointerType)glDrawElements;
     if (!strcmp(n, "eglClientWaitSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglClientWaitSyncKHR;
     if (!strcmp(n, "eglCreateSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglCreateSyncKHR;

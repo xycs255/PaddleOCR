@@ -117,11 +117,6 @@ public class SlideTestTest {
     assertEquals("没带系统文件直接映射就不提，和以前存的结果还能比", "", e.direct.slideNote());
   }
 
-  /** 每一帧都走的新路，没在手机上跑过：不自己打开 */
-  @Test public void oneGoIsOffUntilAsked() {
-    assertFalse(VmGfx.oneGo);
-  }
-
   @Test public void savesAndLoads() {
     SlideTest.Result r = SlideTest.Result.load(result(9, "直接送显 关").save());
     assertEquals("直接送显 关", r.set);

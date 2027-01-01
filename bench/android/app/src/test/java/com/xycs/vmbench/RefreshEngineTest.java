@@ -220,6 +220,22 @@ public class RefreshEngineTest {
     assertEquals(90, e.refreshView(c).want);
   }
 
+  /** hwc3 的补丁和渲染器那一半一起开一起关 */
+  @Test public void thePhoneComposes() throws Exception {
+    VmGfx.testTune.put("one_go", 1);
+    kernel("echo sys.boot_completed=1");
+    assertFalse("安全模式不带", boot().contains(VmGfx.COMPOSE_ARG));
+    assertEquals(0, VmGfx.tune("one_go", -1));
+    store.prefs().edit().putInt("runMode", 1).commit();
+    String b = boot();
+    assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "1"));
+    assertEquals(1, VmGfx.tune("one_go", -1));
+    store.prefs().edit().putString("extraArgs", VmGfx.COMPOSE_ARG + "0").commit();
+    b = boot();
+    assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "0") && !b.contains(VmGfx.COMPOSE_ARG + "1"));
+    assertEquals(0, VmGfx.tune("one_go", -1));
+  }
+
   @Test public void thePhonesVsync() throws Exception {
     kernel("echo 'goldfish_pipe: input takes ages'; echo 'vinit: vsync patch ok'; echo sys.boot_completed=1; sleep 2");
     assertFalse("安全模式不带", boot().contains("vm.vsync"));

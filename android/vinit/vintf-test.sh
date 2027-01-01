@@ -104,6 +104,8 @@ if [ -s "$T/out/hwc3.both" ]; then
     debugfs -R "stat /bin/hw/$HWC" "$IMG/vendor.img" 2>/dev/null | grep -qE 'Mode: +0?755' || { echo "失败 hwc3 的权限不是 0755"; exit 1; }
     debugfs -R "dump /lib64/lib_renderControl_enc.so $T/real/rcenc.so" "$IMG/vendor.img" 2>/dev/null
     if [ -x "$OBJDUMP" ]; then
+        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.compose"
+        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.every" every
         python3 -I - "$OBJDUMP" "$T" <<'PY'
 import re, subprocess, sys
 T = sys.argv[2]

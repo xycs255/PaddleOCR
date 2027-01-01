@@ -196,6 +196,8 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
     grep -a '^画面' "$T/$n.out" > "$T/$n.shown"
   }
   echo "== 送显：不等显卡画完"; lateOk late "送显不等显卡画完：开"
+  echo "== 送显：hwc3 交来的图层，直接送手机的合成器"; MODE=layers lateOk layers "图层：最多差"
+  echo "== 送显：hwc3 交来的图层，画到窗口上"; MODE=layers lateOk layers0 "图层：最多差" NODIRECT=1
   echo "== 送显：不等显卡画完，关着"; lateOk late0 "送显不等显卡画完：没开（VMGFX_POST_ASYNC=0）" VMGFX_POST_ASYNC=0
   cmp "$T/late.shown" "$T/late0.shown"
   echo "== 送显：不等显卡画完，栅栏一直不响"; lateOk stuck "连着三次，以后每一帧都等" STUCK=1
@@ -249,7 +251,11 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   worse direct_present.cpp 's/close(std::exchange(mStuck, -1));/mStuck = -1;/' # 记账用的栅栏不关
   worse direct_present.cpp 's/ahbStats().presentDirect++;//'                   # 送成了不记
   unset MODE
-  echo "  14 种改坏的都看得出来"
+  MODE=layers
+  worse compositor_gl.cpp 's/if (waitForGpu \&\& !direct.fenced)/if (waitForGpu)/'  # 还在干等显卡
+  worse texture_draw.cpp 's/m\[i\] \/= layer.alpha/m[i] \/= 1/'                     # 没预乘的图层，整层透明度乘两遍
+  unset MODE
+  echo "  16 种改坏的都看得出来"
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
   mkdir "$T/full"
