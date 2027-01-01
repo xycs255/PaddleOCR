@@ -176,6 +176,14 @@ mbroken mediaparse.h colors 's/full ? 0.0 : 16.0/16.0/'                         
 mbroken mediaparse.h parse 's/if (mNal \&\& mZeros >= 2/if (false/'                                    # 不去防竞争字节
 mbroken mediaparse.h parse 's/(mark \& 0xe0) == 0xc0/false/'                                          # 不拆 VP9 的超帧
 mbroken mediaparse.h hostile 's/r.v\[0\] = size;.*/r.v[0] = 0;/'                                       # 说没吃掉，客户机死循环
+mbroken mediadec.cpp behind 's/if (!mLast || p->ts > mLast->ts) mLast = std::move(p);//'               # 手机一直慢的时候画面定住
+mbroken mediadec.cpp behind 's/mBehind >= 3 \&\&/false \&\&/'                                          # 每张都等满
+mbroken mediadec.cpp reorder16 's/std::min(s.reorder, kAhead - 1)/s.reorder/'                          # 说倒 16 帧就信
+mbroken mediadec.cpp bareParams 's/if (s.picture || j.c.p\[3\]) mOwe/if (s.picture) mOwe/'             # 没有画面的包不还，攒够了定住
+mbroken mediadec.cpp drySmall 's/std::min(mTryW, mTryH) >= 240/true/'                                  # 小视频连累大的
+mbroken mediadec.cpp onlyOne 's/^        mEngine->leave();//'                                          # 上一个没停好就开下一个
+mbroken mediadec.cpp dropWhileFlushing 's/if (at == epoch \&\& !in.empty()) in.pop_front/if (at == epoch) in.pop_front/'  # 正在清空时换大小：空队再取一个，整个 App 崩
+mbroken mediadec.cpp nextBoot 's/if (!mHub->connected) mHub->zero();//'                                # 上一台的账算到这一台
 echo "  $MT 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0

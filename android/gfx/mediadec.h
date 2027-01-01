@@ -38,7 +38,7 @@ using PicRef = std::shared_ptr<Pic>;
 struct Spec {
     uint32_t codec = 0;
     std::string name;
-    bool hardware = false, lowLatency = false, cpu = false;
+    bool hardware = false, lowLatency = false, cpu = false, fast = false;  // fast：请它跑快些；坏过一次就不要了
     int w = 0, h = 0;
     Color color;
 };

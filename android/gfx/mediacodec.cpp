@@ -14,7 +14,9 @@
 namespace vmmedia {
 namespace {
 
-constexpr int kImages = 5;  // AImageReader 最多同时拿出来几张；手上加路上最多少一张，留给它自己转
+// AImageReader 最多同时拿出来几张；手上加路上最多少一张，留给它自己转。VP9 手上最多五张：正放的、慢一拍时攒的三张、这一包自己的，少了最后那张出不来，
+// 会一直慢着。平常只有一两张，用不到的不会真去分内存
+constexpr int kImages = 7;
 constexpr int32_t kYuv420 = 0x23, kP010Output = 54;
 
 struct Shared;
@@ -36,6 +38,7 @@ struct Shared : std::enable_shared_from_this<Shared> {
     std::shared_ptr<Sink> sink;  // 关了就是空的
     std::weak_ptr<Reader> reader;
     bool cpu = false, ignore = false, quit = false, calling = false;
+    bool trying = false, tripped = false;  // 正在试快的那种开法：这时候的错不往外说，照平常的再开一次
     std::deque<int32_t> inputs;
     std::deque<Output> outputs;
     std::map<int64_t, Meta> shown;  // 交出去、还没在 reader 里看到的：编号（当成上屏时刻）→ 是哪一张
@@ -43,10 +46,6 @@ struct Shared : std::enable_shared_from_this<Shared> {
     int held = 0;  // 交出去的加上外面拿着的
     Color color, given;
 
-    std::shared_ptr<Sink> out() {
-        std::lock_guard<std::mutex> l(m);
-        return sink;
-    }
     void letGo() {
         std::lock_guard<std::mutex> l(m);
         held--;
@@ -157,7 +156,13 @@ void onFormat(AMediaCodec*, void* data, AMediaFormat* f) {
     if (sink) sink->onError(-4, "10 位的画面处理器搬不了");
 }
 void onCodecError(AMediaCodec*, void* data, media_status_t e, int32_t, const char* detail) {
-    auto sink = static_cast<Shared*>(data)->out();
+    Shared* s = static_cast<Shared*>(data);
+    std::shared_ptr<Sink> sink;
+    {
+        std::lock_guard<std::mutex> l(s->m);
+        if (s->trying) return void(s->tripped = true);
+        sink = s->sink;
+    }
     if (sink) sink->onError(e, detail && *detail ? detail : "解码器出错");
 }
 
@@ -184,28 +189,16 @@ class PhoneDecoder : public Decoder {
         AImageReader_setImageListener(r, &l);
         ANativeWindow* window = nullptr;
         AImageReader_getWindow(r, &window);
-        mCodec = AMediaCodec_createCodecByName(spec.name.c_str());
-        if (!mCodec) return no("没有这个解码器", 0);
-
-        constexpr const char* mimes[] = {"video/x-vnd.on2.vp8", "video/x-vnd.on2.vp9", "video/avc", "video/hevc"};
-        AMediaFormat* f = AMediaFormat_new();
-        AMediaFormat_setString(f, "mime", mimes[spec.codec]);
-        AMediaFormat_setInt32(f, "width", spec.w);
-        AMediaFormat_setInt32(f, "height", spec.h);
-        AMediaFormat_setInt32(f, "max-input-size", std::max(1 << 20, spec.w * spec.h * 3 / 2));
-        AMediaFormat_setInt32(f, "priority", 0);
-        AMediaFormat_setInt32(f, "allow-frame-drop", 0);
-        if (spec.lowLatency) AMediaFormat_setInt32(f, "low-latency", 1);
-        if (spec.color.standard) AMediaFormat_setInt32(f, "color-standard", spec.color.standard);
-        if (spec.color.range) AMediaFormat_setInt32(f, "color-range", spec.color.range);
-        if (spec.color.transfer) AMediaFormat_setInt32(f, "color-transfer", spec.color.transfer);
-        AMediaCodecOnAsyncNotifyCallback cb{onInput, onOutput, onFormat, onCodecError};
-        media_status_t s = AMediaCodec_setAsyncNotifyCallback(mCodec, cb, mShared.get());  // 要在 configure 以前
-        const char* step = "setAsyncNotifyCallback";
-        if (s == AMEDIA_OK) step = "configure", s = AMediaCodec_configure(mCodec, f, window, nullptr, 0);
-        if (s == AMEDIA_OK) step = "start", s = AMediaCodec_start(mCodec);
-        AMediaFormat_delete(f);
-        if (s != AMEDIA_OK) return no(step, s);
+        // 先请它跑快些，不收（这么快忙不过来）再照平常的开
+        bool ok = false;
+        if (spec.fast) {
+            mShared->trying = true;  // 还没有回调
+            ok = start(spec, window, rate(spec), code, why);
+            std::lock_guard<std::mutex> l(mShared->m);
+            mShared->trying = false;
+            ok &= !mShared->tripped;
+        }
+        if (!ok && !start(spec, window, 0, code, why)) return false;
         mOut = std::thread([this] { outLoop(); });
         return true;
     }
@@ -259,6 +252,42 @@ class PhoneDecoder : public Decoder {
     }
 
   private:
+    // 一秒要解得出几张。不说的话手机照每秒 30 张定频率，省电，可是一张要解很久；VP9 是交一包等一张，1080p60 就来不及
+    static int rate(const Spec& s) {
+        const int64_t most = 1920ll * 1088 * (isVpx(s.codec) ? 120 : 60);
+        return (int)std::clamp<int64_t>(most / std::max<int64_t>((int64_t)s.w * s.h, 1), 30, isVpx(s.codec) ? 240 : 120);
+    }
+    bool start(const Spec& spec, ANativeWindow* window, int fps, int* code, std::string* why) {
+        if (mCodec) {  // 上一次没开成的。关了以后它不会再回调
+            AMediaCodec_delete(mCodec);
+            std::lock_guard<std::mutex> l(mShared->m);
+            mShared->inputs.clear(), mShared->outputs.clear();
+        }
+        mCodec = AMediaCodec_createCodecByName(spec.name.c_str());
+        if (!mCodec) return *code = -1, *why = "没有这个解码器", false;
+        constexpr const char* mimes[] = {"video/x-vnd.on2.vp8", "video/x-vnd.on2.vp9", "video/avc", "video/hevc"};
+        AMediaFormat* f = AMediaFormat_new();
+        AMediaFormat_setString(f, "mime", mimes[spec.codec]);
+        AMediaFormat_setInt32(f, "width", spec.w);
+        AMediaFormat_setInt32(f, "height", spec.h);
+        AMediaFormat_setInt32(f, "max-input-size", std::max(1 << 20, spec.w * spec.h * 3 / 2));
+        AMediaFormat_setInt32(f, "priority", 0);
+        AMediaFormat_setInt32(f, "allow-frame-drop", 0);
+        if (fps) AMediaFormat_setFloat(f, "operating-rate", (float)fps);
+        if (spec.lowLatency) AMediaFormat_setInt32(f, "low-latency", 1);
+        if (spec.color.standard) AMediaFormat_setInt32(f, "color-standard", spec.color.standard);
+        if (spec.color.range) AMediaFormat_setInt32(f, "color-range", spec.color.range);
+        if (spec.color.transfer) AMediaFormat_setInt32(f, "color-transfer", spec.color.transfer);
+        AMediaCodecOnAsyncNotifyCallback cb{onInput, onOutput, onFormat, onCodecError};
+        media_status_t s = AMediaCodec_setAsyncNotifyCallback(mCodec, cb, mShared.get());  // 要在 configure 以前
+        const char* step = "setAsyncNotifyCallback";
+        if (s == AMEDIA_OK) step = "configure", s = AMediaCodec_configure(mCodec, f, window, nullptr, 0);
+        if (s == AMEDIA_OK) step = "start", s = AMediaCodec_start(mCodec);
+        AMediaFormat_delete(f);
+        if (s != AMEDIA_OK) *code = s, *why = step;
+        return s == AMEDIA_OK;
+    }
+
     // 交图单独一条线程：外面放掉一张才能再交一张，而放图的人不该等解码器
     void outLoop() {
         pthread_setname_np(pthread_self(), "vmgfx-mediaout");

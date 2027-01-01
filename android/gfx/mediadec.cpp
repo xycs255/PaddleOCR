@@ -55,6 +55,7 @@ struct Hub : std::enable_shared_from_this<Hub> {
     int drew = 0;  // 0 还没画过，1 显卡，2 CPU
     uint32_t codecs = 0;
     int closing = 0;  // 正在停的解码器
+    bool connected = false;
     std::map<const void*, std::pair<uint32_t, Spec>> open;
     std::string livePath;
 
@@ -75,6 +76,12 @@ struct Hub : std::enable_shared_from_this<Hub> {
         vsnprintf(b + k, sizeof(b) - k, fmt, ap);
         va_end(ap);
         hooks.log(b);
+    }
+    // 拿着 lock：一台虚拟机的账从头记
+    void zero() {
+        for (uint32_t i = 0; i < kCodecs; i++) stats[i] = {}, dry[i] = 0;
+        codecs = 0, undrawn = 0, drew = 0;
+        cpuGuest = false;
     }
     template <class F> void count(uint32_t codec, F f) {
         std::lock_guard<std::mutex> l(lock);
@@ -203,9 +210,18 @@ struct Engine : Sink, std::enable_shared_from_this<Engine> {
     bool space = false, ready = false, failed = false, eos = false, quit = false;
     int code = 0;
     std::string why;
+    bool leaving = false, gone = false;  // 归 hub->lock：算在 closing 里；已经停干净了
 
     Engine(std::shared_ptr<Hub> h, std::shared_ptr<Core> c, Spec s) : hub(std::move(h)), core(std::move(c)), spec(std::move(s)) {}
 
+    // 不要它的那一刻就算「正在停」：等它自己的线程醒来才算的话，接着开的那个看不见它，手机只给一个的时候会说不够
+    void leave() {
+        std::lock_guard<std::mutex> l(hub->lock);
+        if (leaving || gone) return;
+        leaving = true;
+        hub->closing++;
+        hub->cv.notify_all();
+    }
     void onInput() override {
         std::lock_guard<std::mutex> l(core->m);
         space = true;
@@ -258,7 +274,7 @@ struct Engine : Sink, std::enable_shared_from_this<Engine> {
     void run() {
         {
             std::unique_lock<std::mutex> l(hub->lock);  // 上一个还没停好就建，有的手机会说不够
-            hub->cv.wait_for(l, ms(hub->times.closing), [&] { return hub->closing == 0; });
+            hub->cv.wait_for(l, ms(hub->times.closing), [&] { return hub->closing == 0 || leaving; });
         }
         int c = 0;
         std::string w;
@@ -305,8 +321,8 @@ struct Engine : Sink, std::enable_shared_from_this<Engine> {
             if (r == 0) continue;
             space = true;
             if (one.what == In::kFlush) {
-                // 队里的第一个还是它，除非又 flush 了一次
-                if (at == epoch) in.pop_front();
+                // 队里的第一个还是它，除非又 flush 了一次，或者 drop() 把整队拿走了（清空要好几毫秒，换大小正好撞上）
+                if (at == epoch && !in.empty()) in.pop_front();
                 decoding = at;
             } else if (at == epoch && !in.empty()) {
                 if (one.packet) inBytes -= one.packet->n;
@@ -316,18 +332,12 @@ struct Engine : Sink, std::enable_shared_from_this<Engine> {
             core->cv.notify_all();
         }
         l.unlock();
-        if (d) {
-            {
-                std::lock_guard<std::mutex> g(hub->lock);
-                hub->closing++;
-            }
-            d.reset();
-            std::lock_guard<std::mutex> g(hub->lock);
-            hub->closing--;
-            hub->open.erase(this);
-            hub->liveLocked();
-            hub->cv.notify_all();
-        }
+        if (d) leave(), d.reset();
+        std::lock_guard<std::mutex> g(hub->lock);
+        gone = true;
+        if (leaving) hub->closing--;
+        if (hub->open.erase(this)) hub->liveLocked();
+        hub->cv.notify_all();
     }
 };
 
@@ -480,7 +490,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
         mHistBytes = 0;
         mHistOk = mFlushed = mDrain = mNewPacket = mOwnShown = mVpxSeek = false;
         mNeedParams = true;
-        mVain = 0, mFedSince = 0, mTired = 0, mSinceStart = 0;
+        mVain = 0, mFedSince = 0, mTired = 0, mSinceStart = 0, mBehind = 0;
         mOwnTs = mShownTs = -1;
         mLast.reset();
         if (mEngine) {
@@ -500,6 +510,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
 
     void drop() {
         if (!mEngine) return;
+        mEngine->leave();
         std::deque<PicRef> out;
         std::deque<Engine::In> in;
         {
@@ -556,13 +567,15 @@ class Worker : public std::enable_shared_from_this<Worker> {
             s.cpu = cpu();
             s.w = vpx() ? (mKeyW ? mKeyW : 1920) : mW, s.h = vpx() ? (mKeyW ? mKeyH : 1080) : mH;
             s.color = mMeta;
+            s.fast = !mSoft && !mFails;
+            mTryW = s.w, mTryH = s.h;
             if (s.name.empty()) {
                 nextStage();
                 continue;
             }
             mEngine = std::make_shared<Engine>(mHub, mCore, s);
             mHub->spawn([e = mEngine] { e->run(); });
-            mOutsSeen = 0, mVain = 0, mFedSince = 0, mTired = 0, mSinceStart = 0;
+            mOutsSeen = 0, mVain = 0, mFedSince = 0, mTired = 0, mSinceStart = 0, mBehind = 0;
             mNeedParams = true;
             say("%s %d×%d 用%s %s%s", codecTitle(mCodec), s.w, s.h, mSoft ? "手机的软件解码器" : "硬件解码器", s.name.c_str(), s.cpu ? "，用处理器搬画面" : "");
             return;
@@ -571,7 +584,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
     void nextStage() {
         if (!mSoft) {
             mSoft = true;
-            mRun.hwDry = !mRun.pictures && mLastCode != kNoResource;
+            mRun.hwDry = !mRun.pictures && mLastCode != kNoResource && std::min(mTryW, mTryH) >= 240 && mTryW * mTryH <= 1920 * 1088;  // 太小、太大的硬件本来就可能不收，不说明别的
             return;
         }
         mDead = true;
@@ -660,7 +673,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
         s = mCodec == kVp9 ? scanVp9(p->p.get(), p->n) : mCodec == kVp8 ? scanVp8(p->p.get(), p->n) : scanNals(mCodec, p->p.get(), p->n, &params);
         p->config = !vpx() && s.params && !s.picture;
         if (s.w) mKeyW = s.w, mKeyH = s.h;
-        if (s.reorder >= 0) mReorder = s.reorder;
+        if (s.reorder >= 0) mReorder = std::min(s.reorder, kAhead - 1);  // 有的编码器照缓冲的最大张数写（16）：照它等，框架先停了
         for (auto& [type, v] : params) {
             bool first = true;
             for (auto& q : params)
@@ -692,7 +705,9 @@ class Worker : public std::enable_shared_from_this<Worker> {
                 for (auto& o : mOwe)
                     if (o.ts == p->ts) p->ts++, hit = true;
             }
-            if (s.picture) mOwe.push_back({j.c.p[3], p->ts});
+            // 应用没标明「这是参数」就交的参数集、单独的 SEI：组件也等着它的号，不还就一直占着一个位置，攒够 12 个画面定住。标明了的组件给的号是 0
+            if (s.picture || j.c.p[3]) mOwe.push_back({j.c.p[3], p->ts});
+            mOwnShown = s.picture;
             if (mOwe.size() > 256) mGive.push_back({mOwe.front().pts, nullptr}), mOwe.erase(mOwe.begin());
         }
         if (s.picture || vpx()) {
@@ -739,7 +754,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
         mHist.clear(), mHistBytes = 0, mHistOk = false;
         mFresh.clear();
         mNeedParams = true;
-        mVain = 0, mFedSince = 0, mTired = 0, mSinceStart = 0;
+        mVain = 0, mFedSince = 0, mTired = 0, mSinceStart = 0, mBehind = 0;
         if (mEngine) mEngine->flush();
     }
 
@@ -779,8 +794,10 @@ class Worker : public std::enable_shared_from_this<Worker> {
         const auto at = std::find_if(mOwe.begin(), mOwe.end(), [&](const Owe& o) { return o.ts == p->ts; });
         if (at == mOwe.end()) {  // 已经补过了，或者是重新交出来的
             skipped();
+            if (!mLast || p->ts > mLast->ts) mLast = std::move(p);  // 来晚了的拿来当下一张替身，不然一直晚的时候画面不动
             return;
         }
+        mBehind = 0;
         const uint64_t pts = at->pts;
         // 比它早交、又该比它先放的，手机已经丢了
         std::vector<Owe> gone;
@@ -832,8 +849,9 @@ class Worker : public std::enable_shared_from_this<Worker> {
                 standinOldest();
                 break;
             }
-            if (!mDrain && n <= mReorder) return no;
-            const int most = mDrain || n >= kAhead ? (mSinceStart ? t().fullWait : t().startWait) : mSinceStart ? t().reorderWait : t().firstWait;
+            if (!mDrain && (n <= mReorder || (n < kAhead && !mOwnShown))) return no;
+            const bool behind = mBehind >= 3 && mSinceStart && !mDrain;  // 手机压的比 kAhead 还多：再等也是下一张才来，别每张都等满
+            const int most = behind ? t().reorderWait : mDrain || n >= kAhead ? (mSinceStart ? t().fullWait : t().startWait) : mSinceStart ? t().reorderWait : t().firstWait;
             const int left = most - (int)(usSince(end) / 1000);
             PicRef p = ended ? nullptr : next(std::max(left, 0), &ended);
             if (p) {
@@ -848,6 +866,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
             }
             if (!ended) mHub->count(mCodec, [](Stats& s) { s.late++; });
             if (!mDrain && n < kAhead) return no;
+            if (!ended) mBehind++;
             standinOldest();
         }
         if (mGive.empty()) return no;
@@ -1045,7 +1064,7 @@ class Worker : public std::enable_shared_from_this<Worker> {
 
     bool mOpen = false, mSoft = false, mDead = false;
     uint32_t mCodec = 0, mParamCodec = 0;
-    int mVersion = 0, mW = 0, mH = 0, mKeyW = 0, mKeyH = 0, mFails = 0, mLastCode = 0;
+    int mVersion = 0, mW = 0, mH = 0, mKeyW = 0, mKeyH = 0, mTryW = 0, mTryH = 0, mFails = 0, mLastCode = 0;
     uint64_t mHandle = 0, mHandles = 0;
     Color mMeta;  // 客户机拆了再建以后不会再说，所以一直留着
 
@@ -1057,13 +1076,13 @@ class Worker : public std::enable_shared_from_this<Worker> {
 
     std::vector<Owe> mOwe;  // 交进去了、还没还的，按交的次序
     std::deque<Give> mGive;
-    int mReorder = 0;
+    int mReorder = 0, mBehind = 0;  // mBehind：接着几次等满了也没有
     bool mFlushed = false, mDrain = false;
 
     std::deque<PicRef> mFresh;  // VPX：解好了、还没放过的
     int64_t mSeq = 0, mOwnTs = -1, mShownTs = -1;
     uint64_t mPriv = 0;
-    bool mNewPacket = false, mOwnShown = false, mVpxSeek = false, mResized = false;
+    bool mNewPacket = false, mOwnShown = false /* 最近一包有画面 */, mVpxSeek = false, mResized = false;
     int mTired = 0, mShowW = 0, mShowH = 0;
     uint32_t mNewestWas = 0;
 
@@ -1130,6 +1149,9 @@ int Service::set(const char* list) {
     if (!parseNames(list, n)) return -EINVAL;
     std::lock_guard<std::mutex> l(mLock);
     for (uint32_t i = 0; i < kCodecs; i++) mNext[i] = n[i];
+    // 要开下一台了：上一台的账不能算到它头上（没连上就停了的话，App 会以为它开过解码器）
+    std::lock_guard<std::mutex> g(mHub->lock);
+    if (!mHub->connected) mHub->zero();
     return 0;
 }
 
@@ -1179,14 +1201,11 @@ void Service::connected(uint64_t gen) {
         std::lock_guard<std::mutex> b(mHub->lock);
         for (uint32_t i = 0; i < kCodecs; i++) {
             mHub->names[i] = mNext[i];
-            mHub->stats[i] = {};
-            mHub->dry[i] = 0;
             if (!mNext[i].hw.empty() || !mNext[i].sw.empty()) h.codecs |= 1u << i;
         }
+        mHub->zero();
         mHub->codecs = h.codecs;
-        mHub->undrawn = 0;
-        mHub->drew = 0;
-        mHub->cpuGuest = false;
+        mHub->connected = true;
     }
     mHub->hooks.send(gen, 0, kMsgMedia, &h, sizeof(h));
 }
@@ -1290,6 +1309,7 @@ void Service::disconnected() {
         mHub->waitingBytes = 0;
     }
     std::unique_lock<std::mutex> l(mHub->lock);
+    mHub->connected = false;
     // 画图那条可以留着：下一台接着用
     const auto idle = [&] { return mHub->workers == 0 && mHub->open.empty(); };
     if (!mHub->cv.wait_for(l, ms(mHub->times.join), idle)) {

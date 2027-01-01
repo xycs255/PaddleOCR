@@ -116,9 +116,10 @@ struct Phone {
     std::set<std::string> broken;       // 建不出来的
     std::set<std::string> silent;       // 从不出图
     int noResource = 0;  // 接着几次说不够
+    int limit = 99;      // 同时最多开几个
     int failAfter = -1;  // 收这么多包以后报 1101，报一次
     std::set<int> drop;  // 第几包不出图
-    int stopMs = 0, flushes = 0, opens = 0, alive = 0;
+    int stopMs = 0, flushMs = 0, flushes = 0, opens = 0, alive = 0;
     bool hang = false;   // queue 卡住
     int w = 1920, h = 1080;
     Color color{kBt709, kLimited, 3};
@@ -207,8 +208,11 @@ struct FakeDecoder : Decoder {
             in.clear(), held.clear();
             ended = false, gen++;
         }
-        std::lock_guard<std::mutex> g(gPhone.m);
+        std::unique_lock<std::mutex> g(gPhone.m);
         gPhone.flushes++;
+        const int n = gPhone.flushMs;
+        g.unlock();
+        nap(n);
         return true;
     }
     void run() {
@@ -311,6 +315,7 @@ struct Kernel {
                 gPhone.opens++;
                 gPhone.names.push_back(s.name);
                 gPhone.specs.push_back(s);
+                if (gPhone.alive >= gPhone.limit) return *code = 1100, *why = "只给这几个", nullptr;
                 if (gPhone.noResource) return gPhone.noResource--, *code = 1100, *why = "不够", nullptr;
                 if (gPhone.broken.count(s.name)) return *code = -1, *why = "建不了", nullptr;
                 gPhone.alive++;
@@ -437,9 +442,9 @@ struct Kernel {
 
 static void reset() {
     std::lock_guard<std::mutex> l(gPhone.m);
-    gPhone.depth = gPhone.delay = gPhone.lag = gPhone.noResource = gPhone.stopMs = gPhone.flushes = gPhone.opens = 0;
+    gPhone.depth = gPhone.delay = gPhone.lag = gPhone.noResource = gPhone.stopMs = gPhone.flushMs = gPhone.flushes = gPhone.opens = 0;
     gPhone.broken.clear(), gPhone.silent.clear(), gPhone.drop.clear();
-    gPhone.failAfter = -1, gPhone.hang = false;
+    gPhone.failAfter = -1, gPhone.hang = false, gPhone.limit = 99;
     gPhone.w = 1920, gPhone.h = 1080;
     gPhone.names.clear(), gPhone.configs.clear(), gPhone.fed.clear(), gPhone.specs.clear();
 }
@@ -642,7 +647,7 @@ static void plain() {
     CHECK(k.state().find("now avc 1920x1080 hw hw.avc\n") != std::string::npos && k.state().find("draw gpu live 1") != std::string::npos);
     {
         std::lock_guard<std::mutex> l(gPhone.m);
-        CHECK(gPhone.specs[0].lowLatency && gPhone.specs[0].w == 1920 && !gPhone.specs[0].cpu && gPhone.names.size() == 1);
+        CHECK(gPhone.specs[0].lowLatency && gPhone.specs[0].fast && gPhone.specs[0].w == 1920 && !gPhone.specs[0].cpu && gPhone.names.size() == 1);
         CHECK(gPhone.configs.size() == 2, "参数集交了 %zu 次", gPhone.configs.size());
     }
     // 放完以后接着放：要清空，参数集要重新交
@@ -703,6 +708,65 @@ static void slow() {
     // 硬件的从不出图：重开一次，再换软件的
     std::lock_guard<std::mutex> l(gPhone.m);
     CHECK((gPhone.names == std::vector<std::string>{"hw.avc", "hw.avc", "sw.avc"}), "开过 %zu 个", gPhone.names.size());
+}
+
+// 没写要倒几帧的流，手机压着 10 张才出（低分辨率的缓冲表有这么大）：到 8 张只能先还替身，可是画面要跟着走，也不能每张都等满
+static void behind() {
+    reset();
+    gPhone.depth = 10;
+    Kernel k;
+    Nal n(k);
+    n.feed(avcSps(-1), 0), n.feed(pps(), 0);
+    std::vector<uint64_t> fed;
+    for (uint64_t i = 0; i < 20; i++) n.frame(i ? slice() : idr(), i * 1000), fed.push_back(i * 1000);
+    k.taken();
+    const auto t0 = Clock::now();
+    for (uint64_t i = 20; i < 60; i++) {
+        n.frame(slice(), i * 1000), fed.push_back(i * 1000);
+        CHECK(fed.size() - n.back.size() <= 8);
+    }
+    CHECK(Clock::now() - t0 < std::chrono::milliseconds(2000));
+    const auto shots = k.taken();
+    CHECK(shots.size() == 40);
+    for (size_t i = 0; i < shots.size(); i++) CHECK(shots[i].ts >= (int64_t)(20 + i - 13) * 1000, "第 %zu 张还是 %lld", i, (long long)shots[i].ts);
+    n.drain();
+    once(n.back, fed);
+}
+
+// 说要倒 16 帧的（照缓冲的大小写的）：信它的话框架先停，再也不动
+static void reorder16() {
+    reset();
+    gPhone.depth = 10;
+    Kernel k;
+    Nal n(k);
+    n.start(16);
+    std::vector<uint64_t> fed;
+    for (uint64_t i = 0; i < 30; i++) {
+        n.frame(i ? slice() : idr(), i * 1000), fed.push_back(i * 1000);
+        CHECK(fed.size() - n.back.size() <= 8, "压着 %zu 张", fed.size() - n.back.size());
+    }
+    n.drain();
+    once(n.back, fed);
+}
+
+// 参数集没标明就单独交（带着真的 pts）、单独的 SEI：组件等着它们的号，也要还
+static void bareParams() {
+    reset();
+    Kernel k;
+    Nal n(k);
+    std::vector<uint64_t> fed;
+    auto one = [&](const std::vector<uint8_t>& d, uint64_t pts) {
+        n.frame(d, pts), fed.push_back(pts);
+        CHECK(fed.size() - n.back.size() <= 8, "压着 %zu 张", fed.size() - n.back.size());
+    };
+    for (uint64_t i = 1; i <= 80; i++) {
+        if (i % 4 == 1) one(avcSps(0), i * 1000), one(pps(), i * 1000);
+        if (i % 4 == 3) one(nal({6, 5, 1, 0, 0x80}), i * 1000);
+        one(i % 4 == 1 ? idr() : slice(), i * 1000);
+    }
+    n.drain();
+    once(n.back, fed);
+    CHECK(k.num("codec avc", "late") < 25, "等满 %llu 次", (unsigned long long)k.num("codec avc", "late"));
 }
 
 static void samePts() {
@@ -833,6 +897,81 @@ static void dry() {
     CHECK(k.num("codec avc", "failrun") == 0 && k.num("codec avc", "sw") == 4);
     std::lock_guard<std::mutex> l(gPhone.m);
     CHECK((gPhone.names == std::vector<std::string>{"hw.avc", "sw.avc", "hw.avc", "sw.avc", "sw.avc", "sw.avc"}));
+}
+
+// 小得硬件不收的视频说明不了什么：不能连累平常大小的
+static void drySmall() {
+    reset();
+    gPhone.broken = {"hw.avc"};
+    Kernel k;
+    k.buffers[7] = {64, 64};
+    for (uint32_t i = 1; i <= 3; i++) {
+        const uint64_t h = k.call(i, kAvc, 0, kInit, {200, 64, 64, 64, 64, 0}).v[0];
+        const auto d = avcSps(0) + pps() + idr();
+        k.call(i, kAvc, 0, kDecode, {h, 4096, d.size(), 1}, d);
+        CHECK(k.call(i, kAvc, 0, kGetImage, {h, 0, 7}).v[3] == 1);
+    }
+    {
+        std::lock_guard<std::mutex> l(gPhone.m);
+        gPhone.broken.clear(), gPhone.names.clear();
+    }
+    Nal n(k, 5);
+    n.start(), n.frame(idr(), 1), n.drain();
+    std::lock_guard<std::mutex> l(gPhone.m);
+    CHECK(gPhone.names == std::vector<std::string>{"hw.avc"});
+}
+
+// 手机只给一个硬件解码器、停得又慢：换清晰度（拆了再建）要等上一个停好，不能掉到软件的
+static void onlyOne() {
+    reset();
+    gPhone.limit = 1, gPhone.stopMs = 60, gPhone.flushMs = 15;  // 拆的时候它还在清空，醒不过来
+    Kernel k;
+    k.buffers[7] = {1920, 1080};
+    for (int i = 0; i < 6; i++) {
+        const uint64_t w = i % 2 ? 1280 : 1920, hh = i % 2 ? 720 : 1080;
+        const uint64_t h = k.call(1, kAvc, 0, kInit, {200, w, hh, w, hh, 0}).v[0];
+        const auto d = avcSps(0) + pps() + idr();
+        k.call(1, kAvc, 0, kDecode, {h, 4096, d.size(), 1}, d);
+        k.call(1, kAvc, 0, kFlush, {h});
+        CHECK(k.call(1, kAvc, 0, kGetImage, {h, 0, 7}).v[3] == 1);
+        k.call(1, kAvc, 0, kDestroy, {h});
+    }
+    CHECK(k.num("codec avc", "hw") == 6 && k.num("codec avc", "sw") == 0);
+}
+
+// 手机清空要好几毫秒，这时候换了大小、关了：队已经拿走了
+static void dropWhileFlushing() {
+    reset();
+    gPhone.flushMs = 15;
+    Kernel k;
+    k.buffers[7] = {1920, 1080};
+    for (uint64_t i = 0; i < 8; i++) {
+        const uint64_t w = i % 2 ? 1280 : 1920, hh = i % 2 ? 720 : 1080;
+        const uint64_t h = k.call(1 + i / 4, kAvc, 0, kInit, {200, w, hh, w, hh, 0}).v[0];
+        const auto d = avcSps(0) + pps() + idr();
+        k.call(1 + i / 4, kAvc, 0, kDecode, {h, 4096, d.size(), i + 1}, d);
+        CHECK(k.call(1 + i / 4, kAvc, 0, kGetImage, {h, 0, 7}).v[3] == i + 1);
+        k.call(1 + i / 4, kAvc, 0, kDestroy, {h});
+        nap(3);
+        if (i % 4 == 3) {
+            const Closed c{kClosed, (uint32_t)(1 + i / 4)};
+            k.s->message(1, 0, (const uint8_t*)&c, sizeof(c));
+        }
+    }
+}
+
+// 下一台没连上就停了：账要是空的，不能还是上一台的
+static void nextBoot() {
+    reset();
+    Kernel k;
+    {
+        Nal n(k);
+        n.start(), n.frame(idr(), 1), n.drain();
+    }
+    CHECK(k.s->set("avc hw.avc sw.avc 0\n") == 0 && k.num("codec avc", "opened") == 1);  // 还连着的不动
+    k.cut();
+    CHECK(k.num("codec avc", "opened") == 1);  // 停了以后还要看得到
+    CHECK(k.s->set("avc hw.avc sw.avc 0\n") == 0 && k.num("codec avc", "opened") == 0 && k.num("media", "codecs") == 0);
 }
 
 static void nothing() {
@@ -1258,8 +1397,8 @@ static void meta() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<const char*, std::function<void()>>> all = {
-        {"parse", parse}, {"colors", colors}, {"plain", plain}, {"reorder", reorder}, {"dropped", dropped}, {"slow", slow}, {"samePts", samePts},
-        {"seek200", [] { seek(200); }}, {"seek100", [] { seek(100); }}, {"warm", warm}, {"reclaimed", reclaimed}, {"noHardware", noHardware}, {"dry", dry}, {"nothing", nothing}, {"hung", hung},
+        {"parse", parse}, {"colors", colors}, {"plain", plain}, {"reorder", reorder}, {"dropped", dropped}, {"slow", slow}, {"behind", behind}, {"reorder16", reorder16}, {"bareParams", bareParams}, {"samePts", samePts},
+        {"seek200", [] { seek(200); }}, {"seek100", [] { seek(100); }}, {"warm", warm}, {"reclaimed", reclaimed}, {"noHardware", noHardware}, {"dry", dry}, {"drySmall", drySmall}, {"onlyOne", onlyOne}, {"dropWhileFlushing", dropWhileFlushing}, {"nextBoot", nextBoot}, {"nothing", nothing}, {"hung", hung},
         {"vp9Plain", vp9Plain}, {"vp9Lag", vp9Lag}, {"vp9Resize", vp9Resize}, {"v100", v100}, {"cpuPlain", [] { byCpu(0); }}, {"cpuNoGpu", [] { byCpu(1); }}, {"cpuFail", [] { byCpu(2); }},
         {"hostile", hostile}, {"files", files}, {"closing", closing}, {"several", several}, {"livePath", livePath}, {"meta", meta}};
     for (auto& [name, f] : all) {
