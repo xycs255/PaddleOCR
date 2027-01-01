@@ -25,7 +25,7 @@ for fam in ${FAMILIES:-official nova}; do
   K="$UML_WORK/ksu-src-$fam"
   [ -d "$K/userspace/ksud" ] || { echo "没有 $K（先跑 KSU=lkm kernel/build.sh）"; exit 1; }
   # 版本号：build.rs 用 git rev-list --count，源码是浅克隆（--depth 1）时数出来是 1，
-  # 所以 ksud 报的版本不是管理器那个（官方 32680、Nova 30000），只影响 ksud 的 -V 输出，和内核无关
+  # 所以 ksud 报的版本不是管理器那个（官方 32767、Nova 35000），只影响 ksud 的 -V 输出，和内核无关
   (cd "$K" && cargo build -q --release -p ksud --target $T ${CARGO_ARGS:-})
   cp "$K/target/$T/release/ksud" "$OUT/ksud-$fam"
   ls -l "$OUT/ksud-$fam"

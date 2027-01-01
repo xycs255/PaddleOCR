@@ -1501,7 +1501,7 @@ v42 结果（读等待开，4 核，开机约 5 分钟后测）：EAGAIN 0 次�
 
 ## KernelSU
 
-内核里编进了 KernelSU v3.3.1（`kernel/ksu/`，和 GitHub Releases 上的管理器 App 同一版，内核报的版本号 32680）。
+内核里编进了 KernelSU v3.3.2（`kernel/ksu/`，和 GitHub Releases 上的管理器 App 同一版，内核报的版本号 32767）。
 
 KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄存器结构写。UML 两样都不一样，移植做了这些：
 
@@ -1526,8 +1526,13 @@ KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄�
 
 | 家族 | 源码 | 认的管理器 | 补丁 |
 |---|---|---|---|
-| `official` | tiann/KernelSU v3.3.1 | `me.weishu.kernelsu` | `uml.patch` |
-| `nova` | SukiSU-Nova/SukiSU-Nova v3.0.0 | `com.sukisu.nova` | `uml-nova.patch`（同一套移植；cpu_spoof 的 arm64 寄存器部分在 UML 上跳过；版本号钉死，编译时不联网） |
+| `official` | tiann/KernelSU v3.3.2（32767-7） | `me.weishu.kernelsu` | `uml.patch` |
+| `nova` | SukiSU-Nova/SukiSU-Nova 主线 `5a84fe4`（v3.0.0，35000-6） | `com.sukisu.nova` | `uml-nova.patch`（同一套移植；cpu_spoof 的 arm64 寄存器部分在 UML 上跳过；版本号钉死，编译时不联网） |
+
+括号里是管理器首页显示的「版本号-接口号」。**接口号必须和管理器自己的相等**，差一个管理器就只剩部分功能，所以升模块要看用户下载得到的管理器是几。
+v178 起官方这家接口号从 5 变成 7，虚拟机里的管理器要一起升到 v3.3.2；App 每次开机把 init_boot 里的模块换成 APK 里的，不用重新修补。
+上游「Separate KSU marks from TIF_SYSCALL_TRACEPOINT」（tiann/KernelSU#4099，官方 v3.3.2 之后、Nova `86be1f15`）不能照搬：它靠 kretprobe 判断要不要跟踪，
+UML 没有 kretprobe，结果是所有进程的每次系统调用都走跟踪。官方 v3.3.2 新加的「开机按三下音量加进 fastbootd」在 UML 上没接：虚拟机没有 fastbootd，开机时调大音量会白白重启。
 
 模块用到很多没导出的内核符号，编的时候 modpost 只警告（`KBUILD_MODPOST_WARN=1`），加载时 ksuinit 按 `/proc/kallsyms` 补上，
 这和官方 GKI 的 LKM 一样。

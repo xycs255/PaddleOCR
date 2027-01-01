@@ -13,7 +13,7 @@ diff -ruN a/Kbuild b/Kbuild
  kernelsu-objs += hook/arm64/patch_memory.o
  kernelsu-objs += hook/arm64/syscall_hook.o
  else ifeq ($(CONFIG_X86_64),y)
-@@ -124,9 +127,15 @@
+@@ -171,9 +174,15 @@
  ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
  else
  # If there is no .git directory, use default version
@@ -468,13 +468,13 @@ diff -ruN a/include/ksu_arch.h b/include/ksu_arch.h
 +#elif defined(__aarch64__)
  
  #define __PT_PARM1_REG regs[0]
- #define __PT_PARM2_REG regs[1]
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
 diff -ruN a/include/util.h b/include/util.h
 --- a/include/util.h
 +++ b/include/util.h
-@@ -12,7 +12,10 @@
- 
+@@ -14,7 +14,10 @@
  #include "ksu_arch.h"
+ #include "avc.h"
  
 -#if defined(__aarch64__)
 +#if defined(CONFIG_UML)
@@ -484,7 +484,7 @@ diff -ruN a/include/util.h b/include/util.h
  #define KSU_SYS_PREFIX(name) __arm64_sys_##name
  #elif defined(__x86_64__)
  #define KSU_SYS_PREFIX(name) __x64_sys_##name
-@@ -29,6 +32,12 @@
+@@ -31,6 +34,12 @@
   *
   * usage: ksyscall(close, fd);
   */
@@ -497,7 +497,7 @@ diff -ruN a/include/util.h b/include/util.h
  #define __ksyscall(name, a, b, c, d, e, f)                                                                             \
      ({                                                                                                                 \
          extern long KSU_SYS_PREFIX(name)(const struct pt_regs *);                                                      \
-@@ -41,6 +50,7 @@
+@@ -43,6 +52,7 @@
          PT_REGS_PARM6(&__ksu_regs) = (unsigned long)(f);                                                               \
          (long)KSU_SYS_PREFIX(name)(&__ksu_regs);                                                                       \
      })
@@ -508,7 +508,7 @@ diff -ruN a/include/util.h b/include/util.h
 diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
 --- a/manager/pkg_observer.c
 +++ b/manager/pkg_observer.c
-@@ -109,6 +109,11 @@
+@@ -115,6 +115,11 @@
          wd->inode = NULL;
          return ret;
      }
@@ -523,7 +523,7 @@ diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
 diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
 --- a/runtime/ksud_integration.c
 +++ b/runtime/ksud_integration.c
-@@ -613,6 +613,7 @@
+@@ -639,6 +639,7 @@
      return ret;
  }
  
@@ -531,7 +531,7 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
  static int input_handle_event_handler_pre(struct kprobe *p, struct pt_regs *regs)
  {
      unsigned int *type = (unsigned int *)&PT_REGS_PARM2(regs);
-@@ -626,9 +627,84 @@
+@@ -652,9 +653,87 @@
      .pre_handler = input_handle_event_handler_pre,
  };
  
@@ -545,7 +545,10 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
 +
 +static void ksu_input_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
 +{
-+    ksu_handle_input_handle_event(&type, &code, &value);
++    /* 只认音量下（安全模式）。上游还把开机时的三下音量加（长按也算）当成「重启进 fastbootd」，
++     * 虚拟机没有 fastbootd，用户开机时调大音量就会白白重启一次。 */
++    if (code == KEY_VOLUMEDOWN)
++        ksu_handle_input_handle_event(&type, &code, &value);
 +}
 +
 +static int ksu_input_connect(struct input_handler *handler, struct input_dev *dev,
@@ -616,7 +619,7 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
  }
  
  static void stop_init_rc_hook()
-@@ -657,8 +733,14 @@
+@@ -682,8 +761,14 @@
      ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
      ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
  
@@ -631,7 +634,7 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
  
      INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
  }
-@@ -668,7 +750,11 @@
+@@ -693,7 +778,11 @@
      // TODO:
      // this should be done before unregister vfs_read_kp
      // stop_init_rc_hook();

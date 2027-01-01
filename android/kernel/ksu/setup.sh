@@ -3,7 +3,7 @@
 #
 #   setup.sh <内核源码目录> <工作目录>
 #
-# KernelSU 钉在正式版 v3.3.1（和 GitHub Releases 上的管理器 App 同一版），
+# KernelSU 钉在正式版 v3.3.2（和 GitHub Releases 上的管理器 App 同一版），
 # 内核里报的版本号 = 30000 + 这个提交的提交数（和官方 Kbuild 的算法一样）。
 #
 # uml.patch 做的事（详见补丁里的注释）：
@@ -19,9 +19,9 @@ set -euo pipefail
 SRC=$1 WORK=$2
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO=https://github.com/tiann/KernelSU.git
-TAG=v3.3.1
-COMMIT=0c0fdb9
-VERSION=32680   # 30000 + git rev-list --count v3.3.1
+TAG=v3.3.2
+COMMIT=fdd2012
+VERSION=32767   # 30000 + git rev-list --count v3.3.2
 K="$WORK/KernelSU"
 
 if [ "$(git -C "$K" rev-parse --short=7 HEAD 2>/dev/null)" != "$COMMIT" ]; then
