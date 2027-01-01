@@ -1,34 +1,44 @@
 package com.xycs.vmbench
 
 import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
+import java.util.Locale
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
-// 正在创建（照 v147 样稿 FBooting 的样子）：下载系统 → 创建虚拟手机 → 第一次开机；只下载系统时就是第一步。
-// 上面是手机图（圆环是大致的总进度）、名字、已用时，中间一句大字说正在做什么，下面是三步。
+// 正在创建（样稿 GMake）：下载系统 → 创建虚拟机 → 首次开机；只下载系统时就是第一步。
+// 上面是手机图（圆环是大致的总进度）、名字、系统和配置，有事时一条提醒，下面是三步。
 // 数字都来自引擎（下载量、复制量、开机第几步），没有预估时间。
 
 /** 现在走到哪一步：0 下载 / 1 创建 / 2 第一次开机 */
@@ -41,30 +51,32 @@ private fun createStep(imgReady: Boolean, c: VmConfig?) = when {
 /** 用户点了「暂停」：下载线程抛的就是这句（AndroidImage），不是出错 */
 private fun dlPaused() = engine.dlError == DownloadRetry.PAUSED
 
-/** 要读文件才知道的：系统齐了没有、镜像在不在、用什么系统、建好的那台占多大 */
-private class CreateFacts(val ready: Boolean, val image: Boolean, val system: String, val used: Long)
+/** 要读文件才知道的：系统齐了没有、镜像在不在、「Android 17 · 4 核 · 5 GB」 */
+private class CreateFacts(val ready: Boolean, val image: Boolean, val line: String)
 
 private fun loadCreate(): CreateFacts {
   val c = Setup.vmId?.let { store.find(it) }
-  val only = Setup.downloadOnly
+  val d = AppState.draft
+  val src = c ?: d.cloneFrom?.let { store.find(it) }
   return CreateFacts(
-    Setup.ready(), store.image.ready(), if (only) "Android 14 原版" else if (c != null) systemLine(c) else draftSystemLine(),
-    if (c != null) VmStore.usedBytes(c.userdata()) else 0L,
+    Setup.ready(), store.image.ready(), when {
+      Setup.downloadOnly -> VmStore.sizeText(AndroidImage.ZIP_SIZE)
+      src != null -> shortSystem(systemLine(src).substringBefore(" · ")) + " · " + newVmHwLine(src.cpus, src.memMb, src.system)
+      else -> listOfNotNull(if (d.system == VmConfig.STOCK) "Android 14" else store.gsis().firstOrNull { VmConfig.gsi(it.id()) == d.system }?.title(), newVmHwLine(d.cpus, d.memMb, d.system)).joinToString(" · ")
+    },
   )
 }
 
 @Composable
 fun CreatingScreen() {
   CreateDriver()
-  val f = rememberOff<CreateFacts?>(null, AppState.tick, Setup.vmId) { loadCreate() }
-  AppPage(
-    header = { PhoneBar(onBack = { AppState.reset() }) },
-    bottomBar = { if (f != null) LiveTick { CreateActions(f) } },
-  ) {
+  val f = rememberOff<CreateFacts?>(null, AppState.tick, Setup.vmId, Words.zh()) { loadCreate() }
+  SubPage(stringResource(R.string.phone_make_vm), onBack = { AppState.reset() }, head = false) {
     if (f != null) {
       item("top") { LiveTick { CreateTop(f) } }
-      if (!Setup.downloadOnly) item("steps") { LiveTick { CreateSteps(f) } }
+      item("steps") { LiveTick { CreateSteps(f) } }
       if (!Setup.downloadOnly) item("notify") { NotifyRow() }
+      item("acts") { LiveTick { CreateActions(f) } }
     }
   }
 }
@@ -88,7 +100,7 @@ private fun drive(ready: Boolean, busy: Boolean) {
   val e = engine
   if (Setup.downloadOnly) {
     if (Setup.downloadDone()) {
-      AppState.host.toast(if (store.image.pending()) "系统下好了，虚拟机关机后换上" else "系统下好了")
+      AppState.host.toast(Words.get(if (store.image.pending()) R.string.phone_make_got_later else R.string.phone_make_got))
       AppState.reset()
     } else if (!busy && e.dlError == null) e.install()
     return
@@ -145,56 +157,27 @@ private fun overall(step: Int, c: VmConfig?): Float {
   return f.coerceIn(0f, 1f)
 }
 
-/** 草稿的「Android 14 原版 · KernelSU」（还没建出来时用；复制就用被复制那台的） */
-private fun draftSystemLine(): String {
-  val d = AppState.draft
-  val src = d.cloneFrom?.let { store.find(it) }
-  if (src != null) return systemLine(src)
-  val sys = if (d.system == VmConfig.STOCK) "Android 14 原版"
-  else store.gsis().firstOrNull { VmConfig.gsi(it.id()) == d.system }?.title() ?: "导入的系统"
-  val root = if (d.root != VmConfig.ROOT_NONE) VmStore.rootName(d.root).replace("官方 ", "") else "未装 Root"
-  return "$sys · $root"
-}
+/** 一条提醒；没事就是 null。bad = 停在出错上 */
+private class CreateNote(val title: String, val sub: String?, val bad: Boolean)
 
-/** 那句大字和下面的小字。bad = 停在出错上 */
-internal class CreateSay(val text: String, val sub: String, val pill: PillKind2, val word: String) {
-  val bad get() = pill == PillKind2.Failed
-}
-
-private fun sayNow(f: CreateFacts, step: Int, c: VmConfig?): CreateSay {
+@Composable
+private fun noteNow(step: Int, c: VmConfig?): CreateNote? {
   val e = engine
-  val only = Setup.downloadOnly
-  val nth = if (only) "" else "第 ${step + 1} 步，共 3 步。"
-  if (step == 0) {
-    val later = when {
-      !store.prefs().getBoolean("fgService", true) -> "「留在后台」关着：下载时别切走，系统可能把它停掉。"
-      only -> if (f.image) "可以先去做别的。旧的一直能用，新的全下好才换上。" else "可以先去做别的，下载在后台接着做。"
-      else -> "可以先去做别的，下好后回首页点「继续创建」。"
-    }
-    return when {
-      dlPaused() -> CreateSay("下载暂停了", nth + "点「继续下载」接着下。", PillKind2.Stopped, "已暂停")
-      e.dlError != null -> CreateSay("下载停了", e.dlError!!, PillKind2.Failed, "下载停了")
-      e.dlNote != null -> CreateSay("正在等网络", nth + later, PillKind2.Booting, "等网络")
-      e.downloading && !e.canPause() -> CreateSay(if (e.dlWhat == "校验") "正在检查下载" else "正在解开系统", nth + later, PillKind2.Booting, e.dlWhat + "中")
-      else -> CreateSay("正在下载系统", nth + later, PillKind2.Booting, if (e.downloading) "下载中" else "准备中")
-    }
+  if (step == 0) return when {
+    dlPaused() -> CreateNote(stringResource(R.string.phone_make_paused), null, false)
+    e.dlError != null -> CreateNote(stringResource(R.string.phone_make_dl_bad), said(e.dlError!!, R.string.phone_make_dl_why), true)
+    e.dlNote != null -> CreateNote(stringResource(R.string.phone_make_wait), null, false)
+    !remember { store.prefs().getBoolean("fgService", true) } -> CreateNote(stringResource(R.string.phone_make_keep), stringResource(R.string.phone_make_keep_sub), false)
+    else -> null
   }
-  if (step == 1) {
-    val clone = AppState.draft.cloneFrom != null
-    Setup.createError?.let { return CreateSay(if (clone) "没复制成" else "没建成", it, PillKind2.Failed, if (clone) "没复制成" else "没建成") }
-    return CreateSay(if (clone) "正在复制" else "正在创建", nth + "可以先去做别的，做完在首页能看到。", PillKind2.Booting, if (clone) "复制中" else "创建中")
-  }
+  if (step == 1) return Setup.createError?.let { CreateNote(stringResource(if (AppState.draft.cloneFrom != null) R.string.phone_make_copy_bad else R.string.phone_make_bad), said(it, R.string.phone_make_bad_why), true) }
   c!!
   val other = otherRunning(c)
   return when {
-    e.isRunning(c) && e.booted() -> CreateSay("开好了", "可以进去用了。", PillKind2.Running, "运行中")
-    e.isRunning(c) -> CreateSay("正在第一次开机", nth + "第一次要几分钟，以后快一些。可以先去做别的。", PillKind2.Booting, "开机中")
-    e.current?.id == c.id && e.level == VmEngine.ERR -> CreateSay("没开起来", failReason(e.status), PillKind2.Failed, failWord(e.stage))
-    // 问用不用快速模式的弹窗正开着
-    !e.busy && !e.running() && e.quickAsk(c) -> CreateSay("建好了", "选好用哪种方式就开机。", PillKind2.Stopped, "已关机")
-    other != null && !waitingToStart(c) -> CreateSay("建好了", "${other.name}开着，关掉它才能开这台。", PillKind2.Stopped, "已关机")
-    other != null -> CreateSay("建好了", "正在关${other.name}，关好自动开这台。", PillKind2.Booting, "等着开机")
-    else -> CreateSay("正在第一次开机", nth + "第一次要几分钟，以后快一些。可以先去做别的。", PillKind2.Booting, "开机中")
+    e.isRunning(c) -> null
+    e.current?.id == c.id && e.level == VmEngine.ERR -> CreateNote(failWord(e.stage), failSay(failReason(e.status)), true)
+    other != null -> CreateNote(stringResource(R.string.phone_one_only, other.name), if (waitingToStart(c)) stringResource(R.string.phone_switching) else null, false)
+    else -> null
   }
 }
 
@@ -205,133 +188,160 @@ private fun CreateTop(f: CreateFacts) {
   val c = Setup.vmId?.let { store.find(it) }
   val only = Setup.downloadOnly
   val step = if (only) 0 else createStep(f.ready, c)
-  val s = sayNow(f, step, c)
-  val d = AppState.draft
-  val src = d.cloneFrom?.let { store.find(it) }
-  val part = overall(step, c)
+  val note = noteNow(step, c)
+  val bad = note?.bad == true
+  val pct = (overall(step, c) * 100).toInt()
   val done = c != null && e.isRunning(c) && e.booted()
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-      PhonePicture(if (s.bad) PhoneFace.Failed else PhoneFace.Booting, 112.dp, Modifier.clearAndSetSemantics { contentDescription = "大约做了 ${(part * 100).toInt()}%" }, step = if (done) 6 else (part * 6).toInt().coerceAtMost(5))
-      Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        StatusPill(s.pill, s.word)
-        Txt(if (only) "系统镜像" else c?.name ?: d.name, Ty.PhoneName, maxLines = 3, modifier = Modifier.semantics { heading() })
-        Txt(f.system, Ty.Value, p.grey)
-        if (!only) Txt(
-          if (c != null) newVmHwLine(c.cpus, c.memMb, c.res, c.system) else if (src != null) newVmHwLine(src.cpus, src.memMb, src.res, src.system) else newVmHwLine(d.cpus, d.memMb, d.res, d.system),
-          Ty.Value, p.grey,
-        )
-        Elapsed(done || s.bad)
+  val say = stringResource(R.string.phone_make_percent, pct)
+  val low = LocalConfiguration.current.screenHeightDp < 600
+  Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+    PhonePicture(PhoneFace.On, if (low || bigText()) 120.dp else 168.dp, Modifier.clearAndSetSemantics { contentDescription = say }, wall = if (c != null) wallOf(c.id) else Wall.Lake) {
+      WallPicture(if (c != null) wallOf(c.id) else Wall.Lake, Modifier.fillMaxSize())
+      Box(Modifier.fillMaxSize().background(Color(0x8C0A1022)), contentAlignment = Alignment.Center) {
+        if (bad) AppIcon(Ic.Warn, null, Color.White, 44.dp)
+        else Ring(pct / 100f, size = if (low || bigText()) 84.dp else 112.dp, stroke = 9.dp, color = palOf(true).accent, track = Color.White.copy(alpha = 0.28f)) {
+          SmallScale {
+            Row {
+              Txt("$pct", Ts(28, 34, FontWeight.SemiBold), Color.White, Modifier.alignByBaseline())
+              Txt("%", Ts(16, 20, FontWeight.Normal), Color.White, Modifier.alignByBaseline())
+            }
+          }
+        }
       }
     }
-    Txt(s.text, Ty.Say, modifier = Modifier.padding(top = 20.dp).semantics { liveRegion = LiveRegionMode.Polite })
-    Txt(s.sub, Ty.Body, if (s.bad) p.red else p.grey, Modifier.padding(top = 2.dp))
-    val copying = step == 1 && Setup.copyAll > 0 && Setup.createError == null
-    if (step == 0 || copying) {
-      ProgressBar(
-        if (copying) Setup.copyDone.toFloat() / Setup.copyAll else if (e.dlTotal > 0) (e.dlDone.toFloat() / e.dlTotal).coerceIn(0f, 1f) else if (e.downloading) null else 0f,
-        desc = if (copying) "复制进度" else "下载进度", modifier = Modifier.padding(top = 16.dp),
-      )
-      Txt(
-        if (copying) "已复制 ${VmStore.sizeText(Setup.copyDone)} / ${VmStore.sizeText(Setup.copyAll)}" else if (e.downloading) dlText() else haveText(e.dlDone, e.dlTotal),
-        Ty.Small, p.grey, Modifier.padding(top = 8.dp),
-      )
-    }
+    Txt(if (only) stringResource(R.string.phone_make_image) else c?.name ?: AppState.draft.name, Ty.Hero, modifier = Modifier.padding(top = 20.dp).semantics { heading() }, align = TextAlign.Center)
+    Txt(f.line, Ty.Value, p.grey, align = TextAlign.Center)
+    Total(done || bad)
+    if (note != null) Box(Modifier.padding(top = 14.dp).semantics { liveRegion = LiveRegionMode.Polite }) { Notice(note.title, note.sub, if (note.bad) Ic.Warn else Ic.Info) }
   }
 }
 
-/** 已用时：从 Setup.startedAt 数，每秒一跳（没有预估剩余时间，估不准就不写）；done = 走完了（开机完成 / 失败），停在那一刻 */
+/** 走完了写一共用了多久：从 Setup.startedAt 数，停在走完的那一刻；重试、重新开始时又接着数 */
 @Composable
-private fun Elapsed(done: Boolean) {
-  val now by produceState(SystemClock.elapsedRealtime(), done) {
-    // 重试 / 重新开始时又接着数
-    if (!done) Setup.endedAt = 0L else if (Setup.endedAt == 0L) Setup.endedAt = SystemClock.elapsedRealtime()
-    value = if (done) Setup.endedAt else SystemClock.elapsedRealtime()
-    while (!done) {
-      delay(1000)
-      value = SystemClock.elapsedRealtime()
-    }
+private fun Total(done: Boolean) {
+  if (!done) {
+    Setup.endedAt = 0L
+    return
   }
+  if (Setup.endedAt == 0L) Setup.endedAt = SystemClock.elapsedRealtime()
   if (Setup.startedAt <= 0) return
-  val s = maxOf(0L, (now - Setup.startedAt) / 1000)
-  Txt("用了 " + if (s >= 3600) fmtHms(s) else fmtMs(s), Ty.Value, LocalPal.current.grey)
+  Txt(stringResource(R.string.phone_make_total, clockText(maxOf(0L, (Setup.endedAt - Setup.startedAt) / 1000))), Ty.Value, LocalPal.current.grey)
 }
+
+/** 2:41、1:02:41 */
+private fun clockText(s: Long) = if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) else String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
 
 @Composable
 private fun CreateSteps(f: CreateFacts) {
+  val p = LocalPal.current
   val e = engine
   val c = Setup.vmId?.let { store.find(it) }
-  val step = createStep(f.ready, c)
+  val only = Setup.downloadOnly
+  val step = if (only) 0 else createStep(f.ready, c)
   val clone = AppState.draft.cloneFrom != null
   val on = c != null && e.isRunning(c)
   val booted = on && e.booted()
-  val six = bootStep6(e.stage)
-  val now = if (sayNow(f, step, c).bad) StepState.Failed else StepState.Current  // 停在出错上的那一步不能还像在做
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 24.dp)) {
+  val bad = noteNow(step, c)?.bad == true
+  GlassCard {
     // 自带底层的系统不用下 Android 14 原版
-    StepItem(
-      if (step > 0) StepState.Done else now, 1, "下载系统",
-      when {
-        step > 0 -> if (f.image) "已经有了" else "不用下"
-        e.dlTotal > 0 -> "${e.dlDone * 100 / e.dlTotal}%"
-        else -> null
-      },
-    )
-    StepItem(
-      if (step < 1) StepState.Pending else if (step == 1) now else StepState.Done, 2, if (clone) "复制虚拟手机" else "创建虚拟手机",
-      when {
-        step < 1 -> null
-        step > 1 -> if (f.used > 0) "占 ${VmStore.sizeText(f.used)}" else null
-        Setup.createError != null -> null
-        Setup.copyAll > 0 -> "${Setup.copyDone * 100 / Setup.copyAll}%"
-        else -> "正在做"
-      },
-    )
-    StepItem(
-      if (step < 2) StepState.Pending else if (booted) StepState.Done else now, 3, "第一次开机",
-      if (on && !booted) "第 ${six + 1} 步，共 6 步" else null, if (on && !booted) BOOT_STEPS[six.coerceAtMost(5)] else null, last = true,
-    )
+    Step(1, stringResource(R.string.phone_make_get), step > 0, step == 0, when {
+      step > 0 -> stringResource(if (f.image) R.string.phone_make_have else R.string.phone_make_no_need)
+      bad || e.dlTotal <= 0 -> null
+      else -> "${(e.dlDone * 100 / e.dlTotal).coerceIn(0, 100)}%"
+    }, last = only, bad = bad && step == 0) {
+      ProgressBar(if (e.dlTotal > 0) (e.dlDone.toFloat() / e.dlTotal).coerceIn(0f, 1f) else if (e.downloading) null else 0f, desc = stringResource(R.string.phone_make_get))
+      // 校验、拆包时写在做什么；下载时写多少、多快（只算这次连上以后下的）
+      val secs = (SystemClock.elapsedRealtime() - e.dlStartedAt) / 1000.0
+      Under(
+        if (e.downloading && !e.canPause()) stringResource(if (e.dlWhat == "校验") R.string.phone_make_check else R.string.phone_make_unpack)
+        else if (e.dlTotal > 0) stringResource(R.string.phone_make_of, VmStore.sizeText(e.dlDone), VmStore.sizeText(e.dlTotal)) else null,
+        if (e.downloading && e.canPause() && e.dlNote == null && secs > 1) String.format(Locale.ROOT, "%.1f MB/s", (e.dlDone - e.dlStartBytes).coerceAtLeast(0) / 1048576.0 / secs) else null,
+      )
+    }
+    if (only) return@GlassCard
+    val copying = step == 1 && Setup.copyAll > 0 && !bad
+    Step(2, stringResource(if (clone) R.string.phone_make_copy else R.string.phone_make_vm), step > 1, step == 1, when {
+      step > 1 -> stringResource(R.string.phone_make_ok)
+      step < 1 || bad -> null
+      copying -> "${Setup.copyDone * 100 / Setup.copyAll}%"
+      else -> stringResource(R.string.phone_make_now)
+    }, last = false, bad = bad && step == 1, body = if (!copying) null else ({
+      ProgressBar(Setup.copyDone.toFloat() / Setup.copyAll, desc = stringResource(R.string.phone_make_copy))
+      Under(stringResource(R.string.phone_make_of, VmStore.sizeText(Setup.copyDone), VmStore.sizeText(Setup.copyAll)), null)
+    }))
+    val six = bootStep6(e.stage).coerceAtMost(5)
+    val used by rememberElapsedSec()
+    Step(3, stringResource(R.string.phone_make_boot), booted, step == 2 && !booted, if (booted) stringResource(R.string.phone_make_ok) else if (on) stringResource(R.string.phone_make_used, clockText(used)) else null, last = true, bad = bad && step == 2, body = if (!on || booted) null else ({
+      SegmentBar(6, six, six, desc = stringResource(R.string.phone_step_of, six + 1, BOOT_STEPS[six]), doneColor = p.accent)
+      Under(BOOT_STEPS[six], "${six + 1} / 6")
+    }))
   }
+}
+
+/** 一步：28 的圆（做完是勾）+ 名字 + 右边；正在做的下面有进度。bad = 停在这一步出错了。步和步之间一小段竖线 */
+@Composable
+private fun Step(n: Int, title: String, done: Boolean, now: Boolean, right: String?, last: Boolean, bad: Boolean = false, body: (@Composable ColumnScope.() -> Unit)? = null) {
+  val p = LocalPal.current
+  val say = stringResource(R.string.phone_step_desc, n, title, stringResource(if (done) R.string.phone_step_done else if (bad) R.string.phone_step_bad else if (now) R.string.phone_step_now else R.string.phone_step_wait))
+  Column {
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = say }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      StepDot(done, now, n)
+      Txt(title, Ty.Row, if (done || now) p.ink else p.grey, Modifier.weight(1f))
+      if (bad) Txt(stringResource(R.string.phone_step_bad), Ty.Value)
+      else if (right != null) Txt(right, Ty.Value, if (now) p.accentText else p.grey)
+    }
+    if (now && body != null) Column(Modifier.padding(start = 40.dp, top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = body)
+    if (!last) Box(Modifier.padding(start = 13.dp, top = 4.dp, bottom = 4.dp).size(2.dp, 8.dp).background(if (done) p.accent else p.track))
+  }
+}
+
+@Composable
+private fun Under(left: String?, right: String?) = Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+  Txt(left ?: "", Ty.Sub, LocalPal.current.grey, Modifier.weight(1f))
+  if (right != null) Txt(right, Ty.Sub, LocalPal.current.grey)
 }
 
 @Composable
 private fun NotifyRow() {
   val on = remember { mutableStateOf(store.prefs().getBoolean("notifyBoot", true)) }
-  ListGroup(Modifier.padding(top = 16.dp)) {
-    ToggleRow("开机好了通知我", checked = on.value, leading = Ic.Bell, divider = false, onChange = {
+  GlassGroup {
+    SwitchRow(stringResource(R.string.phone_make_notify), on.value, {
       on.value = it
       store.prefs().edit().putBoolean("notifyBoot", it).apply()
       if (it) AppState.host.requestNotifications()
-    })
+    }, tile = Tile(Ic.Bell, TileColor.Blue))
   }
 }
 
-/** 底下的按钮：下载时是 暂停 / 继续 + 取消，开机时是 看进度，开好了是 进入手机 */
+/** 底下的按钮：下载时是 暂停 / 继续 + 取消，开机时是 查看开机详情，开好了是 进入虚拟机 */
 @Composable
 private fun CreateActions(f: CreateFacts) {
   val e = engine
   val c = Setup.vmId?.let { store.find(it) }
   val only = Setup.downloadOnly
   val step = if (only) 0 else createStep(f.ready, c)
-  Row(Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(top = 10.dp, bottom = Dim.Bottom), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    val w = Modifier.weight(1f).heightIn(min = Dim.ButtonBig)
+  val w = Modifier.fillMaxWidth()
+  Box(Modifier.padding(top = 4.dp)) {
     when {
       step == 0 -> {
-        PillButton("取消下载", {
-          cancelImageConfirm {
-            if (!only) Setup.clearPending()
-            // 已经有虚拟手机的人不该被带回第一次打开的欢迎页
-            if (store.list().isEmpty()) AppState.reset(Route.Welcome) else AppState.reset()
-          }
-        }, w, PillKind.Quit, height = Dim.ButtonBig)
+        val cancel: @Composable (Modifier) -> Unit = { m ->
+          GlassButton(stringResource(R.string.phone_make_cancel_dl), {
+            cancelImageConfirm {
+              if (!only) Setup.clearPending()
+              // 已经有虚拟机的人不该被带回第一次打开的欢迎页
+              if (store.list().isEmpty()) AppState.reset(Route.Welcome) else AppState.reset()
+            }
+          }, m)
+        }
         // 校验、拆包不能暂停（停了也是从头来），只留取消
-        if (e.canPause()) PillButton("暂停", { e.pauseDownload() }, w, PillKind.Secondary, height = Dim.ButtonBig)
-        else if (!e.downloading) PillButton(if (dlPaused() || e.dlError == null) "继续下载" else "重试", { e.install() }, w)
+        if (e.canPause()) Two(bigText(), cancel, { m -> GlassButton(stringResource(R.string.phone_make_pause), { e.pauseDownload() }, m) }, 12.dp)
+        else if (!e.downloading) Two(bigText(), cancel, { m -> MainButton(stringResource(if (dlPaused() || e.dlError == null) R.string.phone_make_resume else R.string.phone_make_retry), { e.install() }, m) }, 12.dp)
+        else cancel(w)
       }
       // 复制应用和文件要几分钟：能取消，拷了一半的会删掉
-      step == 1 && e.job != null && e.jobCancelable -> PillButton("取消复制", { e.cancelJob() }, w, PillKind.Quit, height = Dim.ButtonBig)
+      step == 1 && e.job != null && e.jobCancelable -> GlassButton(stringResource(R.string.phone_make_cancel_copy), { e.cancelJob() }, w)
       // 创建 / 复制抛了错：回到「还没建」，CreateDriver 会再来一次
-      step == 1 && Setup.createError != null -> PillButton("重试", {
+      step == 1 && Setup.createError != null -> MainButton(stringResource(R.string.phone_make_retry), {
         Setup.copyDone = 0
         Setup.copyAll = 0
         Setup.createError = null
@@ -339,9 +349,9 @@ private fun CreateActions(f: CreateFacts) {
       }, w)
       // 同时只能开一台：建好了，等那台关掉才能开
       step == 2 && c != null && otherRunning(c) != null -> SwitchHereButton(c.name, otherRunning(c)!!.name, waitingToStart(c), w) { startVm(c, openDetail = false) }
-      step == 2 && c != null && e.isRunning(c) && e.booted() -> PillButton("进入手机", { AppState.reset(Route.Screen(c.id)) }, w)
-      step == 2 && c != null -> PillButton(
-        if (e.current?.id == c.id && e.level == VmEngine.ERR && !e.isRunning(c)) "看原因" else "看进度", { AppState.reset(Route.Detail(c.id)) }, w, PillKind.Secondary, height = Dim.ButtonBig,
+      step == 2 && c != null && e.isRunning(c) && e.booted() -> MainButton(stringResource(R.string.phone_make_enter), { AppState.reset(Route.Screen(c.id)) }, w)
+      step == 2 && c != null -> GlassButton(
+        stringResource(if (e.current?.id == c.id && e.level == VmEngine.ERR && !e.isRunning(c)) R.string.phone_make_why else R.string.phone_make_detail), { AppState.reset(Route.Detail(c.id)) }, w,
       )
     }
   }

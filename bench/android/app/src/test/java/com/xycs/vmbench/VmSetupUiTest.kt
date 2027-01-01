@@ -357,32 +357,35 @@ class VmSetupUiTest {
   @Test fun newPhoneFromTopToBottom() {
     show(Route.Home, Route.NewSystem)
     val d = AppState.draft
-    has("系统", "屏幕", "跟随手机", "内存", "处理器", "名字", "复制已有的一台", "更多设置", "定位、相机、传感器一开始都关着，建好后再改。")
-    not("运行方式", "快速模式", "KernelSU")
+    has("Android 14", "其他系统", "屏幕", "跟随系统", "内存", "处理器", "名称", "复制已有虚拟机", "Root", "位置、相机、传感器默认关闭")
+    not("运行方式", "快速模式", "SukiSU-Nova")
     // 每组都点一遍
-    for (g in listOf("刷新率", "内存", "处理器")) for (s in radios(group(g)).filter(::usable).map { words(it).first() }) {
+    for (g in listOf("内存", "处理器")) for (s in radios(group(g)).filter(::usable).map { words(it).first() }) {
       pick(g, s)
       assertEquals(s, picked(g))
     }
-    pick("刷新率", "60 Hz")
-    assertEquals(60, d.refresh)
     pick("内存", "2 GB")
     pick("处理器", "2 核")
-    tap("清晰度")
-    for (g in listOf("清晰度", "画面大小")) for (s in radios(group(g)).map { words(it).first() }) {
+    tap("屏幕")
+    for (g in listOf("刷新率", "清晰度", "画面大小")) for (s in radios(group(g)).map { words(it).first() }) {
       pick(g, s)
       assertEquals(s, picked(g))
     }
-    has("固定的，会留黑边", "以后改要重开 App。")
-    tap("更多设置")
-    tap("不装")
+    pick("刷新率", "60")
+    assertEquals(60, d.refresh)
+    has("创建后更改需重新打开应用")
     pick("显示大小", "400")
-    val net = on("上网")
-    tap("上网")
-    assertEquals(!net, on("上网"))
+    AppState.sheet = null
+    idle(); tall()
+    tap("Root")
+    has("KernelSU", "SukiSU-Nova")
+    tap("不安装")
+    val net = on("联网")
+    tap("联网")
+    assertEquals(!net, on("联网"))
     // 去别的页再回来：展开着的、填过的都还在
     d.name = "工作"
-    tap("别的系统")
+    tap("其他系统")
     has("导入手机上的文件")
     AppState.sheet = null
     idle(); tall()
@@ -390,8 +393,12 @@ class VmSetupUiTest {
     idle(); tall()
     AppState.back()
     idle(); tall()
-    assertEquals(listOf("60 Hz", "2 GB", "2 核", "400", "不装"), listOf("刷新率", "内存", "处理器", "显示大小", "Root").map(::picked))
-    has("工作", "以后改要重开 App。")
+    assertEquals(listOf("2 GB", "2 核"), listOf("内存", "处理器").map(::picked))
+    has("工作", "自定义", "不安装")
+    tap("屏幕")
+    assertEquals(listOf("60", "400"), listOf("刷新率", "显示大小").map(::picked))
+    AppState.sheet = null
+    idle(); tall()
     // 建出来的就是选的
     tap("创建并开机")
     val v = made()
@@ -416,13 +423,14 @@ class VmSetupUiTest {
     c.system = VmConfig.gsi(s.id())
     assertEquals(30, store.apiOf(c))
     show(Route.NewSystem)
+    tap("屏幕")
     assertTrue(radios(group("刷新率")).size > 1)
     AppState.draft.use(c.system, store)
     idle(); tall()
     val l = radios(group("刷新率"))
-    assertEquals(listOf("60 Hz"), l.map { words(it).first() })
+    assertEquals(listOf("60"), l.map { words(it).first() })
     assertFalse(usable(l.single()))
-    has("这个系统只有 60 Hz")
+    has("此系统仅支持 60 Hz")
     // 安卓 13：安全模式和以前一样固定 60，说清楚用快速模式才能选
     File(s.dir, "API").writeText("33")
     AppState.draft.use(VmConfig.STOCK, store)
@@ -431,7 +439,7 @@ class VmSetupUiTest {
     AppState.refresh()
     idle(); tall()
     assertFalse(usable(radios(group("刷新率")).single()))
-    has("用快速模式开才能选")
+    has("此系统在安全模式下仅支持 60 Hz")
     // 快速模式能选，开机时定
     store.prefs().edit().putInt("runMode", 1).commit()
     AppState.draft.use(VmConfig.STOCK, store)
@@ -440,26 +448,23 @@ class VmSetupUiTest {
     AppState.refresh()
     idle(); tall()
     assertTrue(radios(group("刷新率")).size > 1)
-    has("自动是 60 Hz，要更高就自己选")
   }
 
   /** 选了复制哪一台，系统和硬件都收起来；开着的不能选 */
   @Test fun copyingFoldsTheRest() {
     boot()
     show(Route.NewSystem)
-    nodes().last { words(it).firstOrNull() == "复制已有的一台" && it.config.contains(SemanticsProperties.Disabled) }.let { assertTrue("先关机" in words(it)) }
+    nodes().last { words(it).firstOrNull() == "复制已有虚拟机" && it.config.contains(SemanticsProperties.Disabled) }.let { assertTrue("运行中" in words(it)) }
     set("vm", null)
     engine.current = null
     AppState.refresh(); idle(); tall()
-    tap("复制已有的一台")
-    AppState.dialog!!.onPick(0)
-    AppState.dialog = null
-    idle(); tall()
-    has("都跟「主力机」一样，不用再选", "主力机 副本", "复制并开机", "不复制了，自己选")
-    not("刷新率", "处理器\n", "更多设置", "别的系统", "KernelSU")
+    tap("复制已有虚拟机")
+    tap("主力机")
+    has("正在复制“主力机”", "主力机 副本", "复制并开机", "不复制")
+    not("联网", "处理器\n", "机型", "其他系统", "KernelSU")
     draw("new-copy")
-    tap("不复制了，自己选")
-    has("处理器", "更多设置", "别的系统")
+    tap("不复制")
+    has("处理器", "机型", "其他系统")
     assertNull(AppState.draft.cloneFrom)
     assertEquals("虚拟手机", AppState.draft.name)
   }
@@ -469,8 +474,8 @@ class VmSetupUiTest {
   @Test fun troublePageAndLogs() {
     show(Route.Detail(c.id))
     not("引擎与性能", "硬件")
-    has("手机信息", "屏幕、性能、系统、连接、数据", "发日志、自检")
-    tap("出问题了")
+    has("设备信息", "虚拟机设置", "故障排查")
+    tap("故障排查")
     assertEquals(Route.Trouble(c.id), AppState.top)
     has("把日志发给开发者", "会在手机的 Download 里存一份", "看日志", "自检", "开机后可用")
     tap("看日志")
@@ -492,10 +497,9 @@ class VmSetupUiTest {
     engine.level = VmEngine.ERR
     engine.status = "开机失败：安卓开机要用的服务「zygote」反复退出（5 次），到不了桌面"
     show(Route.Detail(c.id))
-    has("再开一次", "把日志发给开发者", "会在手机的 Download 里存一份")
-    not("分享日志")
+    has("重新开机", "查看日志", "分享日志")
     val t = text()
-    assertTrue(t.indexOf("再开一次") < t.indexOf("把日志发给开发者") && t.indexOf("把日志发给开发者") < t.indexOf("看日志"))
+    assertTrue(t.indexOf("重新开机") < t.indexOf("查看日志"))
     draw("failed", 1300)
   }
 
@@ -509,7 +513,7 @@ class VmSetupUiTest {
     boot()
     takeSnapshot(v)
     val d = AppState.dialog!!
-    assertEquals("拍完自动开机", d.check!!.title)
+    assertEquals("完成后自动开机", d.check!!.title)
     assertTrue("默认开", d.check!!.on)
     draw("snapshot")
   }
@@ -563,9 +567,9 @@ class VmSetupUiTest {
     show(Route.NewSystem)
     draw("$tag-new")
     draw("$tag-new-all", if (big) 2600 else 1500)
-    tap("清晰度")
-    tap("更多设置")
+    tap("屏幕")
     draw("$tag-new-open", if (big) 4200 else 2300)
+    AppState.sheet = null
     show(Route.Detail(c.id), Route.VmSettings(c.id))
     draw("$tag-set-off", if (big) 5000 else 2600)
     boot()

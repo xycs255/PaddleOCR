@@ -404,10 +404,10 @@ class MotionTest {
       step(600)
       run(3)
       step(600)
-      assertTrue(words(), words().contains("开机中") && words().contains("主力机"))
+      assertTrue(words(), words().contains("正在开机") && words().contains("主力机"))
       run()
       step(600)
-      assertTrue(words(), words().contains("进入手机"))
+      assertTrue(words(), words().contains("打开"))
       close()
     }
   }
@@ -771,7 +771,7 @@ class MotionTest {
     step(200)
     assertTrue(words(), words().contains("输入文字"))
     shot("tools-$tag")
-    press("收起工具，回到画面")
+    press("关闭工具")
     assertFalse(words().contains("输入文字"))
     AppState.reset()
     step(200)

@@ -57,9 +57,8 @@ object Ic {
   val Power = icon("M12 3.5v8M7 6.7a7.5 7.5 0 1 0 10 0")
   val More = icon(heavy("M5.5 12h.01M12 12h.01M18.5 12h.01", 3f))
   val MoreV = icon(heavy("M12 5.5h.01M12 12h.01M12 18.5h.01", 3f))
-  val NavBack = icon("M17 5v14L6 12z")
-  val Home = icon(circle(12f, 12f, 7f))
-  val Recents = icon("M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z")
+  val Home = icon("M4.5 11L12 4.5l7.5 6.5v8.5h-15z")
+  val Recents = icon(rect(5f, 5f, 14f, 14f, 3.5f))
   val Keyboard = icon(rect(2.5f, 6f, 19f, 12.5f, 2f), heavy("M6.5 10h.01M10.2 10h.01M13.8 10h.01M17.5 10h.01", 2.2f), "M8 14.5h8")
   val Camera = icon("M4.5 7.5h3l1.5-2.5h6l1.5 2.5h3a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V9a1.5 1.5 0 0 1 1.5-1.5z", circle(12f, 13f, 3.3f))
   val Rotate = icon(rect(3f, 11f, 18f, 9.5f, 2f), "M12.5 7.5V6a2 2 0 0 1 2-2H18M15.8 1.8 18 4l-2.2 2.2")
@@ -148,6 +147,16 @@ object Ic {
   /** 使用说明 */
   val Help = icon(circle(12f, 12f, 8.5f), "M9.7 9.7a2.4 2.4 0 1 1 3.5 2.1c-.8.5-1.2 1-1.2 1.9M12 16.5h.01")
   val Play = icon("M8 5l11 7-11 7z")
+  /** 退出全屏（画面里的按键条） */
+  val Exit = icon("M14 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H14M10 12h10.5M17 8.5l3.5 3.5-3.5 3.5")
+  /** 发出去：从盒子里往上 */
+  val SendOut = icon("M12 15V4M8 8l4-4 4 4", "M5 13v6.5h14V13")
+  /** 到上一级目录 */
+  val UpTo = icon("M12 20V9M7.5 13L12 8.5 16.5 13M5 4h14")
+  val Video = icon(rect(3.5f, 5.5f, 17f, 13f, 3f), "M10 9l5 3-5 3z")
+  val Music = icon("M9 17.5V6l9-2v11.5", circle(6.8f, 17.5f, 2.3f), circle(15.8f, 15.5f, 2.3f))
+  /** 安装应用 */
+  val Install = icon(rect(4f, 4f, 16f, 16f, 5f), "M12 8v7M9 12.5l3 3 3-3")
   /** 外观（浅色 / 深色） */
   val Appearance = icon(circle(12f, 12f, 8.5f), solid("M12 3.5a8.5 8.5 0 0 1 0 17z"))
   /** 网络 */

@@ -125,7 +125,7 @@ class QuickStartUiTest {
     assertEquals("真的是自动", 0, AppState.draft.memMb)
     Setup.begin(true)
     until { AppState.dialog != null }
-    assertEquals(QuickStart.TITLE, AppState.dialog!!.title)
+    assertEquals("使用快速模式？", AppState.dialog!!.title)
     assertTrue(boots.isEmpty())
     return engine.store.list().single()
   }
@@ -138,7 +138,7 @@ class QuickStartUiTest {
 
   @Test fun yesThenItOpensFast() {
     val c = create()
-    assertTrue(text(), "选好用哪种方式就开机" in text())
+    assertTrue(text(), "首次开机" in text())
     answer(true)
     until { engine.booted() }
     assertTrue(boots.single(), " cohost=all " in boots.single() && " cohost_svc=1 " in boots.single())
@@ -159,12 +159,12 @@ class QuickStartUiTest {
     assertEquals(0, engine.runMode())
     until { AppState.top is Route.Screen }  // 到桌面自己进画面
     AppState.reset(Route.Detail(c.id))
-    assertTrue(text(), "快速模式没开成（" in text())
+    assertTrue(text(), "快速模式未能开机" in text())
     AppState.reset(Route.AppSettings)
     assertTrue(text(), "已经换回安全模式" in text())
     engine.quickSeen()
     AppState.reset(Route.Detail(c.id))
-    assertFalse(text(), "快速模式没开成" in text())
+    assertFalse(text(), "快速模式未能开机" in text())
   }
 
   /** 点「用安全模式」、点外面都一样：照安全模式开，以后不再问，第二台也不问 */
@@ -207,7 +207,7 @@ class QuickStartUiTest {
     ctl.get().setContent { AppTheme(name.endsWith("dark")) { androidx.compose.foundation.layout.Box { DialogCard(d, "", {}, focus) {} } } }
     idle(1440)
     val t = text()
-    assertEquals(t, soc == "SM8750", "推荐" in t)
+    assertEquals(t, soc != "SM8750", "此芯片未经测试" in t)
     assertNotNull(d.onCancel)
     idle(1440)
     val b = Bitmap.createBitmap(780, 1440, Bitmap.Config.ARGB_8888)

@@ -247,10 +247,10 @@ class JourneyWalkTest {
     settle()
 
     // 第一次打开
-    until("欢迎页") { AppState.top == Route.Welcome && find("建第一台虚拟手机") != null }
-    has("要准备的", "停用子进程限制", "我有备份", "自己选系统和设置")
+    until("欢迎页") { AppState.top == Route.Welcome && find("创建虚拟机") != null }
+    has("欢迎使用灵卓", "停用子进程限制", "从备份导入", "自定义创建")
     shot("welcome")
-    tap("建第一台虚拟手机")
+    tap("创建虚拟机")
     until("下载好、建好、开到桌面") { engine.booted() && store.list().size == 1 }
     val c = store.list()[0]
     assertEquals("只开了一次", 1, boots().size)
@@ -265,23 +265,23 @@ class JourneyWalkTest {
     shot("home-on")
     tap(c.name)  // 名字那一块：去这台的页面
     assertEquals(Route.Detail(c.id), AppState.top)
-    has("运行中", "手机信息", "快照", "出问题了")
+    has("运行中", "设备信息", "快照", "故障排查")
     shot("detail")
-    tap("进入手机")
+    tap("打开")
     assertEquals(Route.Screen(c.id), AppState.top)
-    has("从这里出去")
+    has("点按展开，向内拖动退出全屏")
     shot("screen-hint")
     tap("知道了")
-    not("从这里出去")
+    not("点按展开，向内拖动退出全屏")
 
     // 工具
     tap("展开按键条")
-    has("收起", "主页", "多任务", "重启或关机")
+    has("退出全屏", "主屏幕", "最近任务", "工具")
     shot("rail")
     tap("工具")
-    has("拍快照", "输入文字", "截图", "录屏", "装应用", "发文件", "取回文件", "小窗", "刷新率", "剪贴板")
+    has("快照", "输入文字", "截图", "录屏", "安装应用", "发送文件", "取回文件", "小窗", "刷新率", "共享剪贴板")
     shot("tools")
-    tap(if (tag == "big") "这台的\n设置" else "这台的设置")
+    tap("虚拟机设置")
     assertEquals(Route.VmSettings(c.id), AppState.top)
 
     // 开着改内存：滑出一条；别的页上也有；重启以后真的用上
@@ -295,7 +295,7 @@ class JourneyWalkTest {
     assertEquals(Route.Detail(c.id), AppState.top)
     has("内存 2 GB")
     tap("重启")
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.let { "没保存的内容会丢" in it && "改过的设置这次一起生效" in it })
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.let { "未保存的内容将丢失" in it && "更改的设置将生效" in it })
     yes("重启")
     until("重启完") { boots().size == 2 && engine.booted() }
     assertEquals(2048, VmConfig.load(c.dir).memMb)
@@ -306,7 +306,7 @@ class JourneyWalkTest {
     AppState.reset()
     settle()
     tap("电源")
-    has("没保存的内容会丢。")
+    has("未保存的内容将丢失")
     shot("power")
     tap("关机")
     until("关好") { !engine.running() && !engine.busy }
@@ -316,7 +316,7 @@ class JourneyWalkTest {
     // 导入一个系统，用它新建；没开起来
     tap("新建虚拟机")
     assertEquals(Route.NewSystem, AppState.top)
-    tap("名字")
+    tap("名称")
     AppState.dialog!!.let { d ->
       AppState.dialog = null
       d.onConfirm("工作")
@@ -324,7 +324,7 @@ class JourneyWalkTest {
     settle()
     pick("处理器", "2 核")
     shot("new", if (tag == "big") 2400 else 1300)
-    tap("别的系统")
+    tap("其他系统")
     has("导入手机上的文件", "从备份导入")
     shot("other-systems")
     picked = file("photos.zip", zip("a.jpg", "b.jpg"))
@@ -348,12 +348,15 @@ class JourneyWalkTest {
     val w = store.list().first { it.name == "工作" }
     AppState.reset(Route.Detail(w.id))
     settle()
-    has("没开起来", "把日志发给开发者", "会在手机的 Download 里存一份", "看日志")
+    has("开机失败", "分享日志", "查看日志", "重新开机")
     shot("failed", if (tag == "big") 2200 else 1100)
 
     // 发日志：点了马上变灰，做完弹出系统分享
     while (shadowOf(a).nextStartedActivity != null) { }
-    (find("把日志发给开发者"))!!.config[SemanticsActions.OnClick].action!!()
+    tap("分享日志")
+    val ask = AppState.dialog!!
+    AppState.dialog = null
+    ask.onConfirm("")
     androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
     assertTrue(logBusy)
     until("整理完") { !logBusy }
@@ -487,8 +490,8 @@ class JourneyWalkTest {
     AppState.host = object : Host by a {}
     FakeImage(3).into(engine.store.image)
     settle()
-    until("欢迎页") { AppState.top == Route.Welcome && find("建第一台虚拟手机") != null }
-    tap("建第一台虚拟手机")
+    until("欢迎页") { AppState.top == Route.Welcome && find("创建虚拟机") != null }
+    tap("创建虚拟机")
     until("建好、开到桌面") { engine.booted() && store.list().size == 1 }
     val c = store.list()[0]
     assertTrue(boots()[0], ",wifi=1" in boots()[0])
@@ -536,7 +539,7 @@ class JourneyWalkTest {
 
     // 自检里有 Wi-Fi 一项，说连着
     if (!tag.endsWith("big")) {
-      tap("出问题了")
+      tap("故障排查")
       tap("自检")
       assertEquals(Route.SelfCheck(c.id), AppState.top)
       has("Wi-Fi")

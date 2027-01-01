@@ -221,7 +221,7 @@ class JourneyTest {
     // 还排着一台时再新建：先问，不能悄悄换掉
     AppState.draft.name = "第二台"
     Setup.beginNew()
-    assertTrue(AppState.dialog!!.title.contains("测试一号"))
+    AppState.dialog!!.let { assertTrue(it.title + it.message, (it.title + it.message).contains("测试一号") && it.title.contains("第二台")) }
     assertEquals("测试一号", Setup.pendingName)
   }
 
@@ -295,9 +295,9 @@ class JourneyTest {
     startVm(y)
     assertFalse("没确认就关了", p.killed || engine.shuttingDown)
     val d = AppState.dialog!!
-    assertEquals("关掉主力机，开名字特别长的那一台？", d.title)
-    assertEquals("关掉并开机", d.confirm)
-    assertTrue(d.message, d.message!!.contains("没保存的内容会丢"))
+    assertEquals("关闭主力机并开启名字特别长的那一台？", d.title)
+    assertEquals("关机并开启", d.confirm)
+    assertTrue(d.message, d.message!!.contains("未保存的内容将丢失"))
     engine.current = y
     assertEquals("名字特别长的那一台", otherRunning(x)!!.name)
   }

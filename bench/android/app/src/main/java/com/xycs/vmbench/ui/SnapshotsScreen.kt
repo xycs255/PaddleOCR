@@ -4,11 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
@@ -22,8 +21,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
@@ -31,8 +30,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
-// 快照（v147 样稿 FSnapshots）：展开一份就能恢复、导出、改名、删除；底下固定「关机并拍快照」。
-// 每份都是完整的一份应用、文件和 init_boot（不是只存改过的部分），所以每份多大、手机还剩多少都写出来。流程在 SnapshotActions.kt。
+// 快照（样稿 GSnap）：展开一份就能恢复、导出、重命名、删除；底下固定「关机并创建快照」。
+// 每份都是完整的一份应用、文件和 init_boot（不是只存改过的部分），所以每份多大、本机还剩多少都写出来。流程在 SnapshotActions.kt。
 
 private class SnapRow(val s: SnapshotStore.Snap, val used: Long, val sysOk: Boolean)
 
@@ -49,12 +48,12 @@ private fun loadSnaps(c: VmConfig): SnapData {
   )
 }
 
-/** 这台有几份快照（这台页面的那一行用）；还没读完是 null */
+/** 这台有几份快照（详情页的那一行用）；还没读完是 null */
 @Composable
 internal fun rememberSnapCount(c: VmConfig): State<Int?> =
   produceState<Int?>(null, c.id, snapRev) { value = withContext(UiIo.dispatcher) { SnapshotStore.list(c).size } }
 
-internal fun snapCountText(n: Int?): String? = if (n == null) null else if (n == 0) "还没有" else "$n 份"
+internal fun snapCountText(n: Int?): String? = if (n == null) null else if (n == 0) Words.get(R.string.phone_snap_none_short) else Words.get(R.string.phone_snaps_n, n)
 
 /** 上次恢复做到一半没有：是一个文件在不在，引擎每说一声就在后台看一眼，变了才重画 */
 @Composable
@@ -71,133 +70,132 @@ fun SnapshotsScreen(c: VmConfig) {
   val d = rememberOff<SnapData?>(null, c.id, snapRev, now.job == null, now.running) { loadSnaps(c) }
   val pending by rememberPending(c)
   var open by remember { mutableStateOf<String?>(null) }  // 展开的那份；null = 第一份，空的 = 都收起来
-  AppPage(
-    header = { BackHeader("快照", sub = "存下现在的样子，坏了能回来", who = c.name) },
-    bottomBar = { SnapBar(c, d, now, pending) },
+  val rows = d?.rows.orEmpty()
+  SubPage(
+    stringResource(R.string.phone_snaps), if (rows.isEmpty()) null else stringResource(R.string.phone_snap_total, snapCountText(rows.size) ?: "", VmStore.sizeText(rows.sumOf { it.used })), who = c.name,
+    bottom = { SnapBar(c, d, now, pending) },
   ) {
     if (pending && now.job == null) item("pending") {
-      Callout(
-        "上次恢复快照做到一半停了。数据都在，要接着做完才能开机。", Tone.Danger, Ic.Warn, CalloutStyle.Box,
-        action = "接着做完" to { continueRestore(c) }, modifier = Modifier.padding(top = 8.dp),
+      Notice(
+        stringResource(R.string.phone_snap_pending), stringResource(R.string.phone_snap_pending_sub), Ic.Warn,
+        actions = listOf(stringResource(R.string.phone_snap_finish) to { continueRestore(c) }),
       )
     }
-    item("job") { JobCard(Modifier.padding(top = 8.dp)) }
-    if (d != null && d.rows.isEmpty()) item("none") { Txt("还没有快照", Ty.Section, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp)) }
-    if (d != null && d.rows.isNotEmpty()) {
-      val at = open?.let { o -> d.rows.indexOfFirst { it.s.dir.name == o } } ?: 0
-      item("head") { SectionTitle("${d.rows.size} 份快照", hint = "共 " + VmStore.sizeText(d.rows.sumOf { it.used }), top = 8.dp) }
-      d.rows.forEachIndexed { i, r ->
-        item("s-" + r.s.dir.name) {
-          if (i == at) SnapCard(c, r, now) { open = "" }
-          else SnapLine(r, i < d.rows.lastIndex && i + 1 != at) { open = r.s.dir.name }
+    if (now.job != null) item("job") { JobCard() }
+    if (d != null && rows.isEmpty()) item("none") { EmptyState(Ic.History, stringResource(R.string.phone_snap_none)) }
+    if (rows.isNotEmpty()) {
+      val at = open?.let { o -> rows.indexOfFirst { it.s.dir.name == o } } ?: 0
+      // 展开的是一张卡，前后收着的各是一组
+      var i = 0
+      while (i < rows.size) {
+        val from = i
+        if (i == at) {
+          val r = rows[i++]
+          item("s-" + r.s.dir.name) { SnapCard(c, r, now) { open = "" } }
+        } else {
+          while (i < rows.size && i != at) i++
+          val part = rows.subList(from, i)
+          item("s-" + part[0].s.dir.name) { GlassGroup { part.forEach { r -> SnapLine(r) { open = r.s.dir.name } } } }
         }
       }
     }
-    item("help") {
-      Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Consequence("什么时候拍", "换系统、装模块、改系统之前拍一份。\n每份都是完整的，用不着的就删。", icon = Ic.History)
-        Consequence("要长期留着，就导出备份", "删掉这台或卸载 App，快照都会删掉，导出的备份还在。备份没有加密，请放好。")
-      }
-    }
+    item("help") { NoteText(stringResource(R.string.phone_snap_note)) }
   }
 }
 
-/** 日期 · 系统（· 有毛病的地方）。名字就是日期的不写两遍 */
-private fun snapSub(r: SnapRow): String {
+/** 日期（· 系统 · 有毛病的地方）。名字就是日期的不写两遍 */
+@Composable
+private fun snapSub(r: SnapRow, size: Boolean): String {
   val s = r.s
   val at = fmtDateTime(s.created).takeIf { it != s.name }
-  if (s.broken != null) return listOfNotNull(at, "用不了：${s.broken}").joinToString(" · ")
-  return listOfNotNull(at, s.systemTitle.ifEmpty { null }, if (!r.sysOk) "系统已删" else null).joinToString(" · ")
+  return listOfNotNull(
+    at, if (size) VmStore.sizeText(r.used) else shortSystem(s.systemTitle).ifEmpty { null },
+    if (s.broken != null) stringResource(R.string.phone_snap_broken) else if (!r.sysOk) stringResource(R.string.phone_snap_no_sys) else null,
+  ).joinToString(" · ")
 }
 
 /** 收着的一行 */
 @Composable
-private fun SnapLine(r: SnapRow, divider: Boolean, onOpen: () -> Unit) {
+private fun SnapLine(r: SnapRow, onOpen: () -> Unit) {
   val p = LocalPal.current
-  Row(
-    Modifier.padding(horizontal = Dim.Edge + 16.dp).fillMaxWidth().tap(onOpen, label = "展开", area = true).heightIn(min = 72.dp)
-      .drawBehind { if (divider) drawLine(p.line, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx()) }
-      .padding(vertical = 10.dp).semantics { stateDescription = "收起了" },
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    Column(Modifier.weight(1f)) {
-      Txt(r.s.name, Ty.Row)
-      Txt(snapSub(r), Ty.Small, if (r.s.broken != null) p.red else p.grey)
-    }
-    Spacer(Modifier.width(8.dp))
-    Txt(VmStore.sizeText(r.used), Ty.Value, p.grey)
-    Spacer(Modifier.width(8.dp))
-    AppIcon(Ic.Down, null, p.grey, 20.dp)
-  }
+  val shut = stringResource(R.string.phone_snap_desc_shut)
+  GlassRow(
+    r.s.name, Modifier.heightIn(min = 72.dp).semantics { stateDescription = shut }, sub = snapSub(r, false), value = VmStore.sizeText(r.used), onClick = onOpen,
+    end = { AppIcon(Ic.Down, null, p.grey, 18.dp) },
+  )
 }
 
-/** 展开的那份：说明 + 恢复 / 导出 / 删除，右边改名 */
+/** 展开的那份：系统、Root、恢复时会怎样 + 恢复 / 导出 / 删除，右上角重命名 */
 @Composable
 private fun SnapCard(c: VmConfig, r: SnapRow, now: SnapNow, onClose: () -> Unit) {
   val p = LocalPal.current
   val s = r.s
   val busy = now.job != null || AfterOff.what != null
-  Column(
-    Modifier.padding(horizontal = Dim.Edge).padding(vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(Dim.RCard)).background(p.surface).padding(16.dp),
-    verticalArrangement = Arrangement.spacedBy(10.dp),
-  ) {
-    Row(Modifier.fillMaxWidth().tap(onClose, label = "收起", area = true).semantics { stateDescription = "展开了" }, verticalAlignment = Alignment.CenterVertically) {
-      Column(Modifier.weight(1f)) {
-        Txt(s.name, Ty.Section)
-        Txt(snapSub(r), Ty.Small, if (s.broken != null) p.red else p.grey)
+  val shown = stringResource(R.string.phone_snap_desc_open)
+  GlassCard(gap = 14.dp) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Row(
+        Modifier.weight(1f).heightIn(min = Dim.Touch).tap(onClose, area = true).semantics { stateDescription = shown }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        TileBox(Tile(Ic.History, TileColor.Indigo), 42.dp)
+        Column(Modifier.weight(1f)) {
+          Txt(s.name, Ty.Card, modifier = Modifier.semantics { heading() })
+          Txt(snapSub(r, true), Ty.Sub, p.grey)
+        }
       }
-      Spacer(Modifier.width(8.dp))
-      Txt(VmStore.sizeText(r.used), Ty.Value, p.grey)
-      Spacer(Modifier.width(8.dp))
-      AppIcon(Ic.Up, null, p.ink, 20.dp)
+      if (s.broken == null) RoundButton(Ic.Pen, stringResource(R.string.phone_snap_rename), { renameSnapshot(s) }, flat = true, enabled = !busy)
     }
     if (s.broken != null) {
-      PillButton("删除", { deleteSnapshotConfirm(s) }, Modifier.fillMaxWidth(), PillKind.Quit, enabled = !busy)
-      return@Column
+      SmallButton(stringResource(R.string.base_delete), { deleteSnapshotConfirm(s) }, Modifier.fillMaxWidth(), red = true, enabled = !busy)
+      return@GlassCard
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt(
-        (if (r.sysOk) "恢复会换掉现在的应用和文件。" else "它的系统已经删了，重新导入同一个才能恢复。") + "\nRoot：${rootShort(s.root)}。" +
-          when (s.fs) { 1 -> "当时没正常关机。"; 2 -> "当时的数据带着错误。"; else -> "" },
-        Ty.Body, p.grey, Modifier.weight(1f),
-      )
-      Spacer(Modifier.width(12.dp))
-      SideLink("改名", { renameSnapshot(s) }, !busy)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.track).padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Fact(stringResource(R.string.phone_new_system), if (r.sysOk) shortSystem(s.systemTitle) else stringResource(R.string.phone_snap_no_sys))
+      Fact(stringResource(R.string.phone_root), rootShort(s.root))
+      if (s.fs == 1 || s.fs == 2) Fact(stringResource(R.string.phone_snap_state), stringResource(if (s.fs == 1) R.string.phone_snap_unclean else R.string.phone_snap_errors))
+      Fact(stringResource(R.string.phone_snap_at_restore), stringResource(if (r.sysOk) R.string.phone_snap_replace else R.string.phone_snap_sys_back))
     }
-    val restore = @Composable { m: Modifier -> PillButton(if (now.running) "关机并恢复" else "恢复", { restoreSnapshot(c, s) }, m, PillKind.Secondary, enabled = !busy && (now.running || now.why == null)) }
-    val export = @Composable { m: Modifier -> PillButton("导出备份", { exportBackup(c, s) }, m, PillKind.Secondary, enabled = !busy) }
-    val delete = @Composable { m: Modifier -> PillButton("删除", { deleteSnapshotConfirm(s) }, m, PillKind.Quit, enabled = !busy) }
-    if (bigText()) {
+    val restore = @Composable { m: Modifier ->
+      SmallButton(stringResource(if (now.running) R.string.phone_snap_off_restore else R.string.phone_snap_restore), { restoreSnapshot(c, s) }, m, enabled = !busy && (now.running || now.why == null))
+    }
+    val export = @Composable { m: Modifier -> SmallButton(stringResource(R.string.phone_snap_export), { exportBackup(c, s) }, m, enabled = !busy) }
+    val delete = @Composable { m: Modifier -> SmallButton(stringResource(R.string.base_delete), { deleteSnapshotConfirm(s) }, m, enabled = !busy, red = true) }
+    // 英文「Turn off and restore」一行放不下三个
+    if (bigText() || !Words.zh() && now.running) {
       restore(Modifier.fillMaxWidth())
-      export(Modifier.fillMaxWidth())
-      delete(Modifier.fillMaxWidth())
+      Two(false, export, delete, 8.dp)
     } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      restore(Modifier.weight(1.25f))
-      export(Modifier.weight(1.1f))
-      delete(Modifier.weight(0.8f))
+      restore(Modifier.weight(1.35f))
+      export(Modifier.weight(1f))
+      delete(Modifier.weight(1f))
     }
   }
 }
 
-/** 底下固定的：这次约占多少、手机还剩多少（放不下写还差多少）+ 主按钮 */
+/** 灰底里的一行：左边灰字、右边的值 */
+@Composable
+private fun Fact(name: String, value: String) = Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+  Txt(name, Ty.Value, LocalPal.current.grey)
+  Txt(value, Ty.Value, modifier = Modifier.weight(1f), align = TextAlign.End)
+}
+
+/** 底下固定的：预计占用、本机可用（放不下写还差多少）+ 主按钮 */
 @Composable
 private fun SnapBar(c: VmConfig, d: SnapData?, now: SnapNow, pending: Boolean) {
   val p = LocalPal.current
   val ok = d != null && d.fs >= 0 && d.lack == 0L && !pending && (now.running || now.why == null)
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp, bottom = Dim.Bottom), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    Txt(
-      when {
-        pending -> "先把上次的恢复做完"
-        d == null -> "正在算要占多少…"
-        d.fs < 0 -> "这台还没开过机，没有东西可以存"
-        d.lack > 0 -> "空间不够，还差 ${VmStore.sizeText(d.lack)}。这次约占 ${VmStore.sizeText(d.need)}，你的手机还剩 ${VmStore.sizeText(d.free)}"
-        else -> "这次约占 ${VmStore.sizeText(d.need)}，你的手机还剩 ${VmStore.sizeText(d.free)}"
-      },
-      Ty.Sub, if (d != null && d.lack > 0) p.red else p.grey, Modifier.fillMaxWidth(), align = TextAlign.Center,
-    )
-    PillButton(
-      if (now.running) "关机并拍快照" else "拍快照", { takeSnapshot(c) }, Modifier.fillMaxWidth(), enabled = ok,
-      busy = if (AfterOff.what != null) "正在关机…" else now.job?.let { "正在$it…" },
-    )
-  }
+  Txt(
+    when {
+      pending -> stringResource(R.string.phone_snap_pending_sub)
+      d == null -> stringResource(R.string.phone_snap_count)
+      d.fs < 0 -> stringResource(R.string.phone_snap_empty_vm)
+      d.lack > 0 -> stringResource(R.string.phone_snap_lack, VmStore.sizeText(d.lack), VmStore.sizeText(d.need), VmStore.sizeText(d.free))
+      else -> stringResource(R.string.phone_snap_need, VmStore.sizeText(d.need), VmStore.sizeText(d.free))
+    },
+    Ty.Sub, if (d != null && d.lack > 0) p.ink else p.grey, Modifier.fillMaxWidth(), align = TextAlign.Center,
+  )
+  MainButton(
+    stringResource(if (now.running) R.string.phone_snap_off_take else R.string.phone_snap_take), { takeSnapshot(c) }, Modifier.fillMaxWidth(), enabled = ok,
+    busy = if (AfterOff.what != null) stringResource(R.string.phone_stopping) else now.job?.let { jobText(it) },
+  )
 }

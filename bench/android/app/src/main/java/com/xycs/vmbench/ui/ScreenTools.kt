@@ -1,5 +1,8 @@
 package com.xycs.vmbench
 
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -8,6 +11,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
+import java.util.Locale
 import kotlinx.coroutines.delay
 
 // 画面页的三件事：跟着虚拟机转屏、录屏、画中画小窗。界面只管发起和显示，真正做事的是 GuestRotation、VmRecorder 和 Host。
@@ -24,19 +29,17 @@ fun rotateVm(c: VmConfig, on: Boolean) {
   }
   val why = engine.guestBusy()
   when {
-    why != null -> host.toast(why)
-    engine.checkBusy -> host.toast("正在自检，等它做完再转")
-    engine.rotation.busy() -> host.toast("上一次转屏还没做完")
-    ScreenRec.state == VmRecorder.STARTING -> host.toast("录屏正在开始，稍后再转")
+    why != null -> host.toast(said(why))
+    engine.checkBusy || engine.rotation.busy() || ScreenRec.state == VmRecorder.STARTING -> host.toast(Words.get(R.string.phone_busy_later))
     else -> {
       recorder().stop("要转屏")  // 录像的尺寸是开始时定的，转了就变形
       engine.rotation.set(c.id, on) { err ->
         android.os.Handler(android.os.Looper.getMainLooper()).post {
-          if (err != null) host.toast((if (on) "没转成横屏：" else "没转回竖屏：") + err)
+          if (err != null) host.toast(Words.get(R.string.phone_rot_bad))
           AppState.refresh()
         }
       }
-      host.toast(if (on) "正在让虚拟机转成横屏…" else "正在让虚拟机转回竖屏…")
+      host.toast(Words.get(if (on) R.string.phone_rot_land else R.string.phone_rot_port))
     }
   }
 }
@@ -69,7 +72,7 @@ object ScreenRec {
 fun recorder(): VmRecorder = VmRecorder.get(store.ctx).also {
   it.setListener { st, msg ->
     ScreenRec.state = st
-    if (msg != null) AppState.host.toast(msg)
+    if (msg != null) AppState.host.toast(recordSay(msg))
   }
 }
 
@@ -80,12 +83,10 @@ fun toggleRecord() {
     VmRecorder.IDLE -> {
       val v = liveView()
       when {
-        android.os.Build.VERSION.SDK_INT < 29 -> host.toast("安卓 10 以下录不了：没有往相册存的权限")
-        !VmGfx.canRecord() -> host.toast("这个安装包里的图形渲染器太旧，不支持录屏")
-        v == null -> host.toast("现在没有画面，录不了")
-        engine.smoothBusy -> host.toast("正在测流畅度，等它结束")
-        engine.checkBusy -> host.toast("正在自检，等它做完再录")
-        engine.rotation.busy() -> host.toast("正在转屏，等转好再录")
+        android.os.Build.VERSION.SDK_INT < 29 -> host.toast(Words.get(R.string.phone_record_old))
+        !VmGfx.canRecord() -> host.toast(Words.get(R.string.phone_record_gpu))
+        v == null -> host.toast(Words.get(R.string.phone_no_picture))
+        engine.smoothBusy || engine.checkBusy || engine.rotation.busy() -> host.toast(Words.get(R.string.phone_busy_later))
         else -> recorder().start(v.shownWidth(), v.shownHeight())
       }
     }
@@ -105,10 +106,10 @@ internal fun recordLabel(): String {
     }
   }
   return when (st) {
-    VmRecorder.STARTING -> "正在开始"
-    VmRecorder.RECORDING -> "停止 " + String.format(java.util.Locale.ROOT, "%02d:%02d", sec / 60, sec % 60)
-    VmRecorder.STOPPING -> "正在保存"
-    else -> "录屏"
+    VmRecorder.STARTING -> stringResource(R.string.phone_record_start)
+    VmRecorder.RECORDING -> stringResource(R.string.phone_record_time, String.format(java.util.Locale.ROOT, "%02d:%02d", sec / 60, sec % 60))
+    VmRecorder.STOPPING -> stringResource(R.string.phone_record_save)
+    else -> stringResource(R.string.phone_record)
   }
 }
 
@@ -122,11 +123,11 @@ fun enterPipNow() {
   val why = host.pipBlocked()
   val v = liveView()
   when {
-    why != null -> host.toast(why)
-    v == null -> host.toast("现在没有画面，开不了小窗")
+    why != null -> host.toast(said(why, R.string.phone_pip_none))
+    v == null -> host.toast(Words.get(R.string.phone_no_picture))
     // 等工具面板收完，缩小动画里就不带着它
     else -> v.postDelayed({
-      if (!host.enterPip(v.shownWidth(), v.shownHeight())) host.toast("小窗没开成：到手机的应用设置里看看，给这个 App 打开「画中画」")
+      if (!host.enterPip(v.shownWidth(), v.shownHeight())) host.toast(Words.get(R.string.phone_pip_bad))
     }, Motion.SHEET_OUT + 60L)
   }
 }

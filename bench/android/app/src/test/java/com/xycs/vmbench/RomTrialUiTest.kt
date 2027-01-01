@@ -194,7 +194,7 @@ class RomTrialUiTest {
   @Test fun fromTheQuestionToTheSwitches() {
     kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; fine; $desk")
     var t = page(Route.Detail(c.id))
-    has(t, "App 自己改的地方\n开机前 74 处")
+    has(t, "自动调整\n开机前 74 处")
     tap("开机")
     val d = AppState.dialog!!
     assertEquals("要不要让它自己试？", d.title)
@@ -212,8 +212,8 @@ class RomTrialUiTest {
     until { boots == 1 && engine.hasConsole() && engine.stage > 0 }
     assertEquals(Route.Detail(c.id), AppState.top)
     t = page()
-    has(t, "正在自己试", "第 1 次，最多 3 次", "已用 0 分钟，一共大约 15 分钟", "这次\n先原样开一次", "屏幕要亮着", "停下", "看日志", "正在开机：第")
-    not(t, "上次\n", "开好会通知你", "停止开机", "开好后进入画面")
+    has(t, "正在自己试", "第 1 次，最多 3 次", "已用 0 分钟，一共大约 15 分钟", "这次\n先原样开一次", "屏幕要亮着", "停下", "看日志", "正在开机")
+    not(t, "上次\n", "开机完成通知", "停止开机", "开机后打开画面")
     assertTrue("屏幕一直亮着", ctl.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
     shot("1-first")
     val n = note()
@@ -225,7 +225,7 @@ class RomTrialUiTest {
     until { boots == 2 && engine.booted() }
     t = page()
     has(t, "第 2 次，最多 3 次", "上次\n停在「", "这次\n先不启动「DemoService」（com.oplus.demo）", "到桌面了，正在看有没有东西反复崩")
-    not(t, "进入手机")
+    not(t, "\n打开\n")
     shot("2-second")
     AppState.setTheme(2)
     shot("2-dark")
@@ -233,7 +233,7 @@ class RomTrialUiTest {
     // 从哪儿都进不了画面，小窗也不行
     shadowOf(ctl.get().packageManager).setSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE, true)
     t = page(Route.Detail(c.id), Route.Floating(c.id))
-    has(t, "「一加」正在自己试，试完才能进画面")
+    has(t, "自动尝试结束后可用")
     pipPending = true
     AppState.go(Route.Screen(c.id))
     page()
@@ -256,7 +256,7 @@ class RomTrialUiTest {
 
     assertEquals("先看结果，不自己跳进画面", Route.Detail(c.id), AppState.top)
     t = page()
-    has(t, "能用了\n到桌面以后看了 5 分钟没有大问题", "改了 1 处，都可以单独关掉。", "看改了什么", "知道了", "进入手机", "App 自己改的地方\n1 处")
+    has(t, "能用了\n到桌面以后看了 5 分钟没有大问题", "改了 1 处，都可以单独关掉。", "看改了什么", "知道了", "打开", "自动调整\n1 处")
     shot("3-done")
     assertTrue(note().str(Notification.EXTRA_TITLE).endsWith("运行中"))
     tap("看改了什么")
@@ -269,7 +269,7 @@ class RomTrialUiTest {
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
     has(page(), "有同一类的 media_codecs.xml。\n你关掉了", "别的 73 处")
     AppState.back()
-    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 73 处")
+    has(page(), "没有试出要另外改的。", "自动调整\n开机前 73 处")
     tap("知道了")
     not(page(), "知道了", "看改了什么")
 
@@ -289,11 +289,11 @@ class RomTrialUiTest {
     startTrial(c)
     until { !engine.busy && !engine.running() && engine.trialOver(c) }
     val t = page(Route.Detail(c.id))
-    has(t, "没开起来", "App 能改的都试过了", "自己试的报告", "复制", "再开一次", "看试的经过")
+    has(t, "开机失败", "可用的自动调整均已尝试", "自己试的报告", "复制", "重新开机", "自动调整")
     val r = engine.trialView(c).report
     has(t, r)
     has(r, "PKX110 · ColorOS 16.0.7", "算数 2 次，一共开机 2 次", "第 1 次开机：停在「", "第 2 次开机：停在「", "不启动「DemoService」（com.oplus.demo）：撤掉了：停了以后还是一样", "结果：没开到桌面")
-    has(t, "平常开一次机以后，就不能再自动试了")
+    has(t, "正常开机后将无法再次自动尝试")
     assertTrue("不到一屏：\n$r", r.lines().size <= 12 && r.length < 700)
     shot("5-failed", 1300)
     var copied = ""
@@ -306,7 +306,7 @@ class RomTrialUiTest {
     tap("复制")
     AppState.host = old
     assertEquals(r, copied)
-    tap("App 自己改的地方")
+    tap("自动调整")
     has(page(), "没开到桌面", "再试一轮", "试出来的")
     kernel("while read x; do :; done")
     tap("再试一轮")
@@ -329,7 +329,7 @@ class RomTrialUiTest {
     until { !engine.busy && !engine.running() && engine.trialOver(c) }
     assertEquals(3, boots)
     val t = page(Route.Detail(c.id))
-    has(t, "次数用完了，没试全", "次数用完了，还有 1 处没试，在「App 自己改的地方」", "App 自己改的地方\n2 处，1 条建议")
+    has(t, "已达到尝试次数上限", "次数用完了，还有 1 处没试，在「App 自己改的地方」", "自动调整\n2 处，1 条建议")
     not(t, "都试过了")
     shot("8-ran-out", 1300)
   }

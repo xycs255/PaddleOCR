@@ -1,12 +1,13 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 
 // 电源按钮（首页的圆按钮、画面里的按键条和工具）打开的小面板：重启、关机。上面已经写了会丢什么，点了就做，不再问一遍。
@@ -22,42 +23,34 @@ fun openPower(c: VmConfig) {
 private fun PowerBody(c: VmConfig, close: () -> Unit) {
   AppState.tick
   val p = LocalPal.current
-  if (!engine.isRunning(c)) return Txt("已经关机了。", Ty.Body, p.grey)
-  if (engine.shuttingDown) return PillButton("强制停止", {
+  if (!engine.isRunning(c)) return Txt(stringResource(R.string.phone_off), Ty.Body, p.grey)
+  if (engine.shuttingDown) return GlassButton(stringResource(R.string.phone_force), {
     close()
     stopVm(c)
-  }, Modifier.fillMaxWidth(), PillKind.Quit, height = Dim.ButtonBig)
+  }, Modifier.fillMaxWidth(), red = true)
   val reopen = restartNeedsReopen(c)
   val busy = if (reopen) relaunchBusy() else null
-  Txt(powerNote(reopen, busy, waiting(c) != null), Ty.Body, p.grey)
-  val restart = @Composable { m: Modifier ->
-    PillButton(if (reopen && busy == null) "关机并重开" else "重启", {
+  Txt(powerNote(reopen, busy, waiting(c) != null), Ty.Value, p.grey, Modifier.padding(horizontal = 4.dp))
+  Spacer(Modifier.height(16.dp))
+  Two(bigText(), { m ->
+    GlassButton(stringResource(if (reopen && busy == null) R.string.phone_restart_both else R.string.base_restart), {
       close()
       restartNow(c)
-    }, m, PillKind.Secondary, Ic.Refresh, height = Dim.ButtonBig)
-  }
-  val off = @Composable { m: Modifier ->
-    PillButton("关机", {
+    }, m)
+  }, { m ->
+    GlassButton(stringResource(R.string.phone_turn_off), {
       close()
       shutdownNow(c)
-    }, m, PillKind.Quit, Ic.Power, height = Dim.ButtonBig)
-  }
-  val top = Modifier.padding(top = 16.dp)
-  if (bigText()) Column(top, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    restart(Modifier.fillMaxWidth())
-    off(Modifier.fillMaxWidth())
-  } else Row(top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    restart(Modifier.weight(1f))
-    off(Modifier.weight(1f))
-  }
+    }, m)
+  }, 12.dp)
 }
 
-/** 重启、关机前说的。reopen = 改过要重开 App 才生效的图形设置；busy = 正在做的活，这时不能重开；next = 有等着下次开机生效的设置 */
-internal fun powerNote(reopen: Boolean, busy: String?, next: Boolean): String = "没保存的内容会丢。" + when {
-  busy != null -> "改过的图形设置这次还不会生效：要重开 App，可是正在$busy。"
-  reopen -> "改过的图形设置要重开 App 才生效：会先正常关机，App 自己重开一次，再自动开这台。" + relaunchNote()
-  next -> "改过的设置这次一起生效。"
-  else -> ""
+/** 重启、关机前写的。reopen = 改过要重开 App 才生效的图形设置；busy = 正在做的活，这时不能重开；next = 有等着下次开机生效的设置 */
+internal fun powerNote(reopen: Boolean, busy: String?, next: Boolean): String = when {
+  busy != null -> Words.get(R.string.phone_restart_busy, busy)
+  reopen -> listOf(Words.get(R.string.phone_restart_reopen), relaunchNote()).filter { it.isNotEmpty() }.joinToString("\n")
+  next -> Words.get(R.string.phone_restart_apply)
+  else -> Words.get(R.string.phone_unsaved)
 }
 
 /** 面板开着的时候状态可能变了：点的时候再看一眼 */
@@ -77,7 +70,7 @@ private fun restartNow(c: VmConfig) {
   if (gone(c)) return
   if (restartNeedsReopen(c) && relaunchBusy() == null) {
     leaveScreen(c, false)
-    engine.reopen(c)?.let { AppState.host.toast(it) }
+    engine.reopen(c)?.let { AppState.host.toast(said(it)) }
     return
   }
   if (leaveScreen(c, true)) AppState.autoEnterOnce = true  // 从画面里点的重启：开好了接着回画面

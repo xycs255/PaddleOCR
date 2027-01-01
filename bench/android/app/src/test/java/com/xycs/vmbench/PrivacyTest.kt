@@ -155,7 +155,7 @@ class PrivacyTest {
     shot("3-using")
     AppState.reset(Route.Detail(c.id))
     shot("6-detail")
-    assertTrue(labels(), labels().contains("定位、传感器使用中"))
+    assertTrue(labels(), labels().contains("正在使用位置和传感器"))
     AppState.reset(Route.Privacy(c.id))
     shot("6-reading")
     labels().let { t -> assertEquals("位置、传感器两张卡都写着正在使用\n$t", 2, t.lines().count { it == "正在使用 · 刚刚" }) }

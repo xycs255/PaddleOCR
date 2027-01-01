@@ -1,8 +1,10 @@
 package com.xycs.vmbench
 
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.getOrNull
 import org.json.JSONObject
 
 /** 新建的进行中状态（下载系统 → 建虚拟手机 → 第一次开机） */
@@ -74,13 +76,13 @@ object Setup {
       val from = o.optString("cloneFrom")
       val sys = o.optString("system", VmConfig.STOCK)
       val gone = when {
-        from.isNotEmpty() -> if (store.find(from) == null) "要复制的那台已经删了" else null
-        sys != VmConfig.STOCK && store.gsis().none { VmConfig.gsi(it.id()) == sys } -> "它要用的导入系统已经删了"
+        from.isNotEmpty() -> if (store.find(from) == null) R.string.phone_make_src_gone else null
+        sys != VmConfig.STOCK && store.gsis().none { VmConfig.gsi(it.id()) == sys } -> R.string.phone_make_sys_gone
         else -> null
       }
       if (gone != null) {
         clearPending()
-        AppState.host.toast("$gone，请重新新建")
+        AppState.host.toast(Words.get(gone))
         return
       }
       AppState.draft.apply {
@@ -134,8 +136,7 @@ object Setup {
   fun beginNew() {
     if (!pending) return begin(false)
     AppState.confirm(
-      "不建「$pendingName」了？", "「$pendingName」还没建。一次只能排一台，" +
-        if (pendingName == AppState.draft.name) "继续就按新的设置建。" else "继续就改成建「${AppState.draft.name}」。", "改建这台",
+      Words.get(R.string.phone_make_replace, AppState.draft.name), Words.get(R.string.phone_make_replace_sub, pendingName), Words.get(R.string.phone_make_replace_yes),
     ) { begin(false) }
   }
 
@@ -171,7 +172,7 @@ internal fun createFromDraft(d: Draft = AppState.draft, done: (VmConfig) -> Unit
         }
       } else {
         VmStore.requireSpace(store.root, 0)
-        val c = store.create(d.name.ifBlank { store.freeName("虚拟手机") })
+        val c = store.create(d.name.ifBlank { store.freeName(Words.get(R.string.phone_default_name)) })
         c.system = d.system
         c.cpus = d.cpus
         c.memMb = d.memMb
@@ -201,5 +202,5 @@ internal fun createFromDraft(d: Draft = AppState.draft, done: (VmConfig) -> Unit
       done(it)
     }
   }, null)
-  if (!began && mine) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
+  if (!began && mine) Setup.createError = Words.get(R.string.phone_busy_later)  // 不写的话准备页会一直空等
 }

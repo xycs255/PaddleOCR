@@ -188,12 +188,11 @@ class DeviceInfoTest {
       open(r)
       shot("5-" + r.javaClass.simpleName)
       assertTrue(labels(), labels().contains("Galaxy S24"))
-      tap("手机信息")
+      tap(if (r is Route.Detail) "设备信息" else "手机信息")
       assertEquals(Route.DeviceInfo(c.id), AppState.top)
     }
     AppState.draft.reset(store)
     open(Route.NewSystem)
-    tap("更多设置")
     shot("6-draft")
     tap("机型")
     pick("OnePlus 12")

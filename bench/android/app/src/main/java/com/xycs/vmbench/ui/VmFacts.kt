@@ -1,8 +1,12 @@
 package com.xycs.vmbench
 
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.text.font.FontWeight
 import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlinx.coroutines.flow.first
 
 // 界面共用的「事实」：这台现在处在什么阶段、失败记录、短文案、时间 / 大小的格式。全部来自引擎和存储的真实数据。
 
@@ -73,7 +77,9 @@ fun lastFailStage(c: VmConfig): Int? {
   return failedHistory(c).firstOrNull()?.stage?.coerceIn(0, VmEngine.STAGES.size - 1)
 }
 
-/** 「没开起来」还是「意外停止」（开完机以后才停的） */
+/** 状态字：开完机以后才停的叫「意外停止」，没开完的叫「开机失败」 */
+internal fun failWord(stage: Int?): String = Words.get(if (stage != null && stage >= VmEngine.DONE) R.string.phone_crashed else R.string.phone_failed)
+
 fun lastFailWord(c: VmConfig): String = failWord(lastFailStage(c))
 
 /** 引擎报的原因，去掉前面的「开机失败：」「意外停止：」 */
@@ -83,7 +89,9 @@ fun failReason(status: String): String = status.removePrefix("开机失败：").
 val STEP_SHORT = arrayOf("内核", "挂载分区", "安卓 init 启动", "servicemanager", "/data 已挂载", "APEX", "zygote 启动", "图形服务", "开机动画", "启动完成")
 
 /** 给人看的六步（首页、开机页、没开起来页的圆环和分段条都用它） */
-val BOOT_STEPS = arrayOf("准备系统", "启动内核", "启动安卓", "打开你的数据", "准备运行应用", "打开画面")
+val BOOT_STEPS: Array<String> get() = STEPS.map { Words.get(it) }.toTypedArray()
+
+private val STEPS = intArrayOf(R.string.phone_step1, R.string.phone_step2, R.string.phone_step3, R.string.phone_step4, R.string.phone_step5, R.string.phone_step6)
 
 /** 引擎的 stage（0 到 9，已经走到哪）→ 六步里正在做的那一步（0 到 5；开完是 6）。进程还没起来时用 0 */
 fun bootStep6(stage: Int): Int = when {
@@ -95,16 +103,13 @@ fun bootStep6(stage: Int): Int = when {
   else -> 1
 }
 
-/** 运行方式的名字：开着时是这次开机用的，没开时是现在选的 */
-fun runModeLabel(): String = if (runModeIsBeta()) "快速模式" else "安全模式"
-
 /** 快速模式（同址内核）还是 Beta */
 fun runModeIsBeta(): Boolean = (if (engine.running()) engine.bootMode() else engine.runMode()) == 1
 
 /** 「Android 14 原版 · KernelSU」 */
 fun systemLine(c: VmConfig): String {
-  val root = if (c.hasRoot()) VmStore.rootName(c.root).replace("官方 ", "") else "未装 Root"
-  return store.systemName(c) + " · " + root
+  val root = if (c.hasRoot()) VmStore.rootName(c.root).replace("官方 ", "") else Words.get(R.string.phone_no_root)
+  return Words.get(R.string.base_dot, shortSystem(store.systemName(c)), root)
 }
 
 /** 「Linux 7.2」；开机后才有内核版本，没有返回 null */
@@ -117,19 +122,13 @@ fun kernelShort(): String? {
 /** 日志标签上的出错条数：只有引擎当前台是这台时才有 */
 fun errorBadge(c: VmConfig): Int = if (engine.current?.id == c.id) engine.errorCount() else 0
 
-/** 1:12:03 */
-fun fmtHms(sec: Long): String {
-  val s = maxOf(0L, sec)
-  return String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-}
-
 /** 12:03 */
 fun fmtMs(sec: Long): String {
   val s = maxOf(0L, sec)
   return String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
 }
 
-/** 「今天 11:48」「昨天 09:30」「12月9日」；没有时间返回「—」 */
+/** 「今天 11:48」「昨天 09:30」「12月9日」「Dec 9」；没有时间返回「—」 */
 fun relTime(ms: Long): String {
   if (ms <= 0) return "—"
   val now = Calendar.getInstance()
@@ -141,9 +140,35 @@ fun relTime(ms: Long): String {
   }
   val hm = String.format(Locale.ROOT, "%02d:%02d", t.get(Calendar.HOUR_OF_DAY), t.get(Calendar.MINUTE))
   return when (dayDiff()) {
-    0 -> "今天 $hm"
-    1 -> "昨天 $hm"
-    else -> "${t.get(Calendar.MONTH) + 1}月${t.get(Calendar.DAY_OF_MONTH)}日"
+    0 -> Words.get(R.string.phone_today_at, hm)
+    1 -> Words.get(R.string.phone_yesterday_at, hm)
+    else -> dayMonth(t)
+  }
+}
+
+/** 12月9日 / Dec 9 */
+private fun dayMonth(t: Calendar): String =
+  if (Words.zh()) "${t.get(Calendar.MONTH) + 1}月${t.get(Calendar.DAY_OF_MONTH)}日" else java.text.SimpleDateFormat("MMM d", Locale.US).format(t.time)
+
+/** 12月9日 11:48 / Dec 9, 11:48 */
+internal fun fmtDateTime(ms: Long): String {
+  val t = Calendar.getInstance().apply { timeInMillis = ms }
+  val hm = String.format(Locale.ROOT, "%02d:%02d", t.get(Calendar.HOUR_OF_DAY), t.get(Calendar.MINUTE))
+  return dayMonth(t) + (if (Words.zh()) " " else ", ") + hm
+}
+
+/** 9 秒 / 1 分 20 秒这类：不到一分钟写秒，再长写分钟 */
+internal fun secText(s: Long): String = if (s < 60) Words.get(R.string.base_sec, s.toInt()) else fmtMs(s)
+
+/** 刚刚开机 / 已开机 2 小时 14 分钟 */
+internal fun uptimeText(sec: Long): String {
+  val m = (sec / 60).toInt()
+  val h = m / 60
+  return when {
+    m < 1 -> Words.get(R.string.phone_up_now)
+    h < 1 -> Words.get(R.string.phone_up, Words.get(R.string.base_min, m))
+    h < 24 -> Words.get(R.string.phone_up, if (m % 60 == 0) Words.get(R.string.base_hour, h) else Words.get(R.string.base_hour_min, h, m % 60))
+    else -> Words.get(R.string.phone_up, Words.get(R.string.phone_day_hour, h / 24, h % 24))
   }
 }
 
@@ -154,3 +179,6 @@ fun sizeParts(bytes: Long): Pair<String, String> = when {
   bytes >= 1L shl 10 -> String.format(Locale.ROOT, "%d", bytes shr 10) to "KB"
   else -> "$bytes" to "B"
 }
+
+/** 15 号常规字：步骤、页面中间的说明 */
+internal val Step15 = Ts(15, 21, FontWeight.Normal)

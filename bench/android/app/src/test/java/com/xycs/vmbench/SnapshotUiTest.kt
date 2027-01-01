@@ -67,7 +67,7 @@ class SnapshotUiTest {
     val c = StoreFixture.vm(st, "主力机", 1)
     takeSnapshot(c)
     val ask = AppState.dialog!!
-    assertEquals("拍", ask.confirm)
+    assertEquals("创建", ask.confirm)
     AppState.dialog = null
     ask.onConfirm("  装模块之前 ")
     waitJob()
@@ -76,7 +76,7 @@ class SnapshotUiTest {
     StoreFixture.img(c.userdata(), 2, false)
     // 主按钮：先留住现在的
     restoreSnapshot(c, s)
-    assertEquals("先存一份再恢复", AppState.dialog!!.confirm)
+    assertEquals("先创建快照再恢复", AppState.dialog!!.confirm)
     AppState.dialog!!.onConfirm("")
     waitJob()
     assertEquals(1, StoreFixture.mark(c.userdata()))
@@ -86,7 +86,7 @@ class SnapshotUiTest {
     restoreSnapshot(c, SnapshotStore.list(c)[0])
     assertNull("点之前什么也不做", engine.job)
     val sure = AppState.dialog!!
-    assertTrue(sure.extraDanger && sure.message!!.contains("都找不回来"))
+    assertTrue(sure.extraDanger && sure.message!!.contains("将丢失"))
     sure.onExtra!!()
     waitJob()
     assertEquals(2, StoreFixture.mark(c.userdata()))
@@ -104,10 +104,10 @@ class SnapshotUiTest {
     assertNull(AppState.dialog)
     // 拍、恢复：先说清楚会关机，点确定之前不动它
     takeSnapshot(c)
-    AppState.dialog!!.let { assertTrue(it.confirm == "关机并拍" && it.message!!.contains("会先正常关机")) }
+    AppState.dialog!!.let { assertTrue(it.confirm == "关机并创建" && it.title.contains("关机并创建")) }
     AppState.dialog = null
     restoreSnapshot(c, s)
-    assertTrue(AppState.dialog!!.message!!.contains("会先正常关机"))
+    assertTrue(AppState.dialog!!.confirm.contains("先创建快照"))
     AppState.dialog = null
     assertFalse(engine.shuttingDown)
     exportBackup(c, s)  // 快照可以在开着时导出
@@ -144,9 +144,9 @@ class SnapshotUiTest {
       setVm(if (on) fakeProcess() else null)
       state(0x3a, 1)
       state(0x60, 0x46)
-      assertEquals(!on, asked().contains("上次没有正常关机"))
+      assertEquals(!on, asked().contains("上次未正常关机"))
       state(0x3a, 3)
-      assertTrue(asked().contains("数据盘记录着有错误"))
+      assertTrue(asked().contains("数据盘含有错误"))
     }
     setVm(null)
     engine.current = null
@@ -215,11 +215,11 @@ class SnapshotUiTest {
         if (!down) {
           assertEquals(listOf<String?>(c.id), again)
           assertNull("不该再等人点", AppState.dialog)
-          assertTrue(said.toString(), said.any { "重开 App 后自动开机" in it })
+          assertTrue(said.toString(), said.any { "重新打开后自动开机" in it })
         } else {  // 会打断下载的还是要问
           assertEquals(1, again.size)
           assertEquals("要重开 App", AppState.dialog!!.title)
-          assertTrue(said.toString(), said.any { "开机要先重开 App" in it })
+          assertTrue(said.toString(), said.any { it == "已创建快照" })
         }
       }
     } finally {
@@ -258,7 +258,7 @@ class SnapshotUiTest {
     val f = File(RuntimeEnvironment.getApplication().cacheDir, "a.vmbak.zip")
     val cr = RuntimeEnvironment.getApplication().contentResolver
     val uri = Uri.fromFile(f)
-    val seen = ArrayList<String?>()
+    val seen = ArrayList<Int?>()
     assertTrue(exportTo(cr, uri, c, null) { _, _ -> if (seen.lastOrNull() != jobNote) seen.add(jobNote) })
     assertEquals("先写、再读回来检查", 2, seen.size)
     assertNull(jobNote)

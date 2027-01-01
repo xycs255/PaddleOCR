@@ -176,7 +176,7 @@ class PagesShotTest {
     go("$tag-lab", Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Lab)
     go("$tag-bench", Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test), Route.Bench)
     go("$tag-transfer-off", Route.Detail(c.id), Route.Transfer(c.id))
-    has("发到虚拟机", "从虚拟机取回", "装应用", "先开机", "剪贴板同步")
+    has("发送文件", "取回文件", "安装应用", "已关机", "共享剪贴板")
     run(4)
     go("$tag-logs-booting", Route.Detail(c.id), Route.Log(c.id))
     tap("全部")  // 停在哪个标签是记着的，上一遍停在「历史」
@@ -210,14 +210,15 @@ class PagesShotTest {
     if (tag == "big") store.prefs().edit().putBoolean("smoothBtn", true).apply()
     a.setContent { AppTheme(tag == "dark") { Box(Modifier.fillMaxSize().background(Color(0xFF1B5560))); ToolsSheetHost(c, on, land) } }
     shot("$tag-tools", h)
-    has("输入文字", "截图", "录屏", "装应用", "发文件", "取回文件", "剪贴板", "小窗", "电源键", "音量 −", "音量 +", "刷新率", "自动", "拍快照", "这台的", "自检", "重启", "关机")
+    has("输入文字", "截图", "录屏", "安装应用", "发送文件", "取回文件", "共享剪贴板", "小窗", "电源键", "音量 −", "音量 +", "刷新率", "自动", "快照", "虚拟机设置", "自检", "重启、关机")
     assertFalse(text(), text().contains("正在读取"))
     Readings.setForTest(Reading(LocRead.Coarse, true, true, 1766629260000, 1766629260000, 1766629260000))
     ScreenRec.state = VmRecorder.RECORDING
     shot("$tag-tools-busy", h, false)
-    has("正在读取你的大概位置", "关掉相机", "关掉传感器", "停止 0")
+    has("正在使用位置", "正在使用相机", "正在使用传感器", "关闭", "停止 0")
     // 点了马上改成关闭
-    tap("关掉定位")
+    nodes().first { words(it).startsWith("关闭, 正在使用位置") }.config[SemanticsActions.OnClick].action!!()
+    idle()
     assertEquals(DevHub.OFF, c.location)
     Readings.setForTest(Reading())
     ScreenRec.state = VmRecorder.IDLE

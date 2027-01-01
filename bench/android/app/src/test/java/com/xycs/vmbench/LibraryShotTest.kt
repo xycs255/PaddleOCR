@@ -230,14 +230,20 @@ class LibraryShotTest {
     idle()
   }
 
+  /** 后台线程里读的：等它读完 */
+  private fun until(what: String, ok: () -> Boolean) {
+    for (i in 0 until 200) if (ok()) return else { Thread.sleep(10); idle() }
+    throw AssertionError("等不到：$what\n" + page())
+  }
+
   private fun has(t: String, vararg w: String) = w.forEach { assertTrue("少了「$it」：\n$t", t.contains(it)) }
   private fun not(t: String, vararg w: String) = w.forEach { assertFalse("不该有「$it」：\n$t", t.contains(it)) }
 
-  /** 停在出错上：那一步画红的警告，而且和名字在一条线上（字号多大都是） */
+  /** 停在出错上：那一步写「未完成」，而且和名字在一条线上（字号多大都是） */
   private fun stoppedAt(step: String) {
     val all = nodes()
-    val mark = all.single { words(it) == "停在这一步" }.boundsInRoot.center.y
-    assertEquals(all.single { words(it) == step }.boundsInRoot.center.y, mark, 3f)  // 差 1.5dp 以内看不出来：中文字体比 22 的行高高一点
+    val mark = all.single { words(it) == "未完成" }.boundsInRoot.center.y
+    assertEquals(all.first { words(it) == step }.boundsInRoot.center.y, mark, 3f)  // 差 1.5dp 以内看不出来：中文字体比 22 的行高高一点
   }
 
   /** 每一页、每一种样子都画一张。big = 字放大一半，画长一点看整页 */
@@ -310,8 +316,9 @@ class LibraryShotTest {
     draw("$tag-new-clone", h)
     AppState.draft.reset(store)
     page()
-    tap("更多设置")
-    draw("$tag-new-more", if (big) 2400 else 1600)
+    tap("屏幕")
+    draw("$tag-new-screen", h)
+    AppState.sheet = null
     // 正在创建：复制、第一次开机、开好、没开起来
     set("vm", null)
     AppState.draft.cloneFrom = test.id
@@ -333,7 +340,7 @@ class LibraryShotTest {
     engine.level = VmEngine.ERR
     engine.status = "开机失败：内核停了（退出码 1）"
     draw("$tag-creating-bootfail", h)
-    stoppedAt("第一次开机")
+    stoppedAt("首次开机")
     engine.level = 0
     Setup.clearPending()
     // 导入
@@ -387,7 +394,7 @@ class LibraryShotTest {
     Setup.beginDownloadOnly()
     AppState.reset(Route.Library, Route.Preparing)
     draw("$tag-redownload", h)
-    has(page(), "系统镜像", "新的全下好才换上")
+    has(page(), "Android 14 系统", "下载系统", "取消下载")
     engine.downloading = false
     engine.dlDone = 0
     Setup.clearPending()
@@ -507,7 +514,7 @@ class LibraryShotTest {
     newVm()
     AppState.draft.name = "我的"
     page()
-    tap("别的系统")
+    tap("其他系统")
     page()
     tap("Android 15 QPR2 GSI")
     not(page(), "下载并新建", "只下载")
@@ -545,52 +552,55 @@ class LibraryShotTest {
     val main = vm("主力机", VmConfig.gsi(g.id()))
     newVm()
     var t = page()
-    has(t, "推荐 · 已下载", "已下载 · 主力机在用", "处理器", "你的手机有 12 GB", "自动", "4 GB，推荐", "最省", "手机会偏紧", "容易被关掉", "名字", "更多设置", "复制已有的一台",
-      "定位、相机、传感器一开始都关着，建好后再改。", "创建并开机", "从备份导入", "别的系统")
+    has(t, "其他系统", "下载或导入", "处理器", "自动为 4 GB", "2 GB", "6 GB", "8 GB", "名称", "屏幕", "Root", "机型", "联网", "复制已有虚拟机",
+      "位置、相机、传感器默认关闭", "创建并开机", "从备份导入")
     not(t, "Bootloader", "上锁")
     tap("Android 17 QPR2 GSI")
     assertEquals(VmConfig.gsi(g.id()), AppState.draft.system)
     tap("2 GB")
     assertEquals(2048, AppState.draft.memMb)
-    tap("名字")
+    tap("名称")
     AppState.dialog!!.onConfirm("  工作  ")
     AppState.dialog = null
     assertEquals("工作", AppState.draft.name)
     // 复制：开着的不行
     run(main)
-    has(page(), "主力机开着，建好后先关掉它才能开这台。", "创建")
+    has(page(), "“主力机”正在运行，新虚拟机需在其关机后开机", "创建")
     not(page(), "创建并开机")
-    tap("复制已有的一台")
-    has(AppState.dialog!!.items!![0], "主力机（开着，先关机）")
-    AppState.dialog!!.onPick(0)
-    assertNull(AppState.draft.cloneFrom)
-    AppState.dialog = null
+    tap("复制已有虚拟机")
+    idle()
+    has(page(), "请先将“主力机”关机再复制")
+    assertTrue(SemanticsProperties.Disabled in nodes().first { it.config.contains(SemanticsProperties.Disabled) && it.children.any { x -> words(x) == "主力机" } }.config)
+    AppState.sheet = null
     set("vm", null)
     page()
-    tap("复制已有的一台")
-    AppState.dialog!!.onPick(0)
-    AppState.dialog = null
+    tap("复制已有虚拟机")
+    idle()
+    tap("主力机")
     assertEquals(main.id, AppState.draft.cloneFrom)
     assertEquals("主力机 副本", AppState.draft.name)
     t = page()
-    has(t, "都跟「主力机」一样", "复制并开机")
-    not(t, "处理器\n", "更多设置", "推荐 · 已下载")
+    has(t, "正在复制“主力机”", "复制并开机")
+    not(t, "处理器\n", "联网", "其他系统")
     // 不复制了：替他起的名字换回来
-    tap("不复制了，自己选")
+    tap("不复制")
     assertNull(AppState.draft.cloneFrom)
     assertEquals("虚拟手机", AppState.draft.name)
-    // 更多设置就地展开：Root、显示大小、机型、上网。运行方式是共用的，不在这里
-    tap("更多设置")
-    t = page()
-    has(t, "KernelSU", "SukiSU-Nova", "不装", "跟随手机", "显示大小", "机型", "上网")
-    not(t, "快速模式", "运行方式")
-    tap("不装")
+    // 屏幕、Root 各有一张面板。运行方式是共用的，不在这里
+    not(page(), "快速模式", "运行方式")
+    tap("屏幕")
+    has(page(), "跟随本机", "显示大小", "清晰度", "刷新率")
+    AppState.sheet = null
+    page()
+    tap("Root")
+    has(page(), "KernelSU", "SukiSU-Nova", "不安装")
+    tap("不安装")
     assertEquals(VmConfig.ROOT_NONE, AppState.draft.root)
     // 从这里去别的系统、导入：回来替他选上
     AppState.reset(Route.NewSystem)
     page()
     AppState.draft.cpus = 3
-    tap("别的系统")
+    tap("其他系统")
     has(page(), "导入手机上的文件", "填过的都在", "可以下载", "全部可以下载的")
     Importing.kind = com.xycs.vmbench.rom.RomLook.Kind.SYSTEM
     Importing.began = true
@@ -602,7 +612,7 @@ class LibraryShotTest {
     assertEquals("gsi:g9", AppState.draft.system)
     assertEquals(3, AppState.draft.cpus)
     AppState.reset(Route.NewSystem)
-    has(page(), "选的那个系统已经删了，换一个")
+    has(page(), "所选系统已删除")
     assertTrue(off("创建并开机"))
   }
 
@@ -615,11 +625,11 @@ class LibraryShotTest {
       override fun free(d: File) = 300L shl 20
     }
     newVm()
-    has(page(), "手机空间不够", "只剩 300 MB")
+    until("算出还差多少") { "本机存储空间不足" in page() }
     assertTrue(off("创建并开机"))
     AppState.reset(Route.Welcome)
-    has(page(), "不够", "你的手机还剩 300 MB")
-    assertTrue(off("建第一台虚拟手机"))
+    until("算出还差多少") { "可用 300 MB，空间不足" in page() }
+    assertTrue(off("创建虚拟机"))
   }
 
   @Test fun picksFollowThePhone() {
@@ -641,15 +651,15 @@ class LibraryShotTest {
     open(image = false)
     AppState.reset(Route.Welcome)
     var t = page()
-    has(t, "手机里再开一台手机，\n这台你说了算", "留出约 4 GB", "你的手机还剩 57.0 GB", "够用", "下载 672 MB", "Wi‑Fi 已连接", "停用子进程限制", "我有备份", "自己选系统和设置", "建第一台虚拟手机")
+    has(t, "欢迎使用灵卓", "需要约 4 GB", "可用 57.0 GB", "下载 672 MB", "Wi-Fi 已连接", "停用子进程限制", "从备份导入", "自定义创建", "创建虚拟机")
     not(t, "Bootloader", "厂商")
     wifi(false)
-    has(page(), "没有 Wi‑Fi")
-    tap("我有备份")
+    has(page(), "未连接 Wi-Fi")
+    tap("从备份导入")
     assertEquals(Route.ImportBackup, AppState.top)
     AppState.reset(Route.Welcome)
     page()
-    tap("自己选系统和设置")
+    tap("自定义创建")
     assertEquals(Route.NewSystem, AppState.top)
   }
 
@@ -660,19 +670,19 @@ class LibraryShotTest {
     Setup.begin(true)
     Setup.vmId = c.id
     run(c, 3)
-    has(page(), "正在第一次开机", "第 3 步，共 3 步", "第 4 步，共 6 步", "打开你的数据", "看进度", "开机好了通知我")
+    has(page(), "首次开机", "第 3 步，首次开机，进行中", "读取数据", "4 / 6", "查看开机详情", "开机完成通知")
     run(c)
-    has(page(), "开好了", "进入手机")
+    has(page(), "用时", "进入虚拟机")
     set("vm", null)
     engine.level = VmEngine.ERR
     engine.stage = 4
     engine.status = "开机失败：内核停了"
-    has(page(), "没开起来", "内核停了", "看原因")
+    has(page(), "开机失败", "内核已停止", "查看原因")
     engine.level = 0
     engine.current = null
     Setup.vmId = ""
     Setup.createError = "手机空间不够"
-    has(page(), "没建成", "手机空间不够", "重试")
+    has(page(), "创建失败", "本机存储空间不足", "重试")
   }
 
   @Test fun storageAddsUp() {

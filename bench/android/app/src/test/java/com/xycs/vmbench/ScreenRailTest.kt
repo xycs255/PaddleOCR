@@ -152,6 +152,8 @@ class ScreenRailTest {
   private fun has(vararg s: String) = s.forEach { x -> assertTrue("没有「$x」：${all()}", all().any { x in it }) }
   private fun not(vararg s: String) = s.forEach { x -> assertFalse("不该有「$x」：${all()}", all().any { x in it }) }
 
+  private fun notExact(s: String) = assertFalse("不该有「$s」：${all()}", s in all())
+
   /** 点一下：名字完全一样的，包括选项、开关 */
   private fun tap(s: String) {
     val n = nodes().firstOrNull { it.config.contains(SemanticsActions.OnClick) && s in words(it) }
@@ -262,7 +264,7 @@ class ScreenRailTest {
     touch(MotionEvent.ACTION_DOWN, x, y)
     touch(MotionEvent.ACTION_UP, x, y)
     step(300)
-    has("多任务", "重启或关机")
+    has("最近任务", "退出全屏")
   }
 
   /** 防截屏的那台：没有图，不缩，画面渐渐黑下去 */
@@ -332,22 +334,22 @@ class ScreenRailTest {
   @Test fun hintShowsOnce() {
     open(0f)
     go(*screen())
-    has("从这里出去", "按住往里拖直接收起")
+    has("按键条", "点按展开，向内拖动退出全屏")
     tap("知道了")
-    not("从这里出去")
+    notExact("按键条")
     go(Route.Detail(c.id))
     go(*screen())
-    not("从这里出去")
+    notExact("按键条")
     // 没点「知道了」、直接用了把手，也算看过
     store.prefs().edit().remove(RAIL_HINT_PREF).apply()
     go(Route.Home)
     go(*screen())
-    has("从这里出去")
+    has("点按展开，向内拖动退出全屏")
     tap("展开按键条")
-    tap("收起")
+    tap("退出全屏")
     assertEquals(Route.Home, AppState.top)
     go(*screen())
-    not("从这里出去")
+    notExact("按键条")
   }
 
   @Test fun railSlidesInAndRemembersTheTool() {
@@ -357,11 +359,14 @@ class ScreenRailTest {
     step(48)
     shot("rail-in")
     step(300)
-    has("收起", "返回", "主页", "多任务", "截图", "工具", "重启或关机")
-    tap("主页")
-    has("多任务")  // 按了键不收
+    has("退出全屏", "返回", "主屏幕", "最近任务", "工具")
+    not("截图", "录屏")  // 还没用过哪个工具，就不放
+    tap("主屏幕")
+    has("最近任务")  // 按了键不收
+    tap("工具")
+    shot("tmp")
     tap("截图")
-    not("多任务")
+    not("最近任务")
     has("展开按键条")
     // 用过输入文字，下次按键条上就是它
     tools()
@@ -379,7 +384,7 @@ class ScreenRailTest {
     tap("录屏")
     ScreenRec.state = VmRecorder.RECORDING
     tap("展开按键条")
-    has("停止录屏", "正在录屏（只有画面，没有声音）")
+    has("停止录屏", "正在录屏，仅录制画面")
     // 同时在发文件：上面多一条，写着第几个、多少了
     val now = Transfers::class.java.getDeclaredField("now").apply { isAccessible = true }
     now.set(Transfers, Transfers.Now(1, TransferLog.SEND, "旅行照片.zip", 0, 2, "正在拷贝"))
@@ -387,14 +392,14 @@ class ScreenRailTest {
     engine.jobDone = 80
     AppState.refresh()
     step(100)
-    has("正在发「旅行照片.zip」 1/2 40%")
+    has("正在发送 旅行照片.zip 1/2 40%")
     shot("rail-recording")
     now.set(Transfers, null)
     engine.jobAll = 0
     engine.jobDone = 0
     AppState.refresh()
     step(100)
-    not("正在发")
+    not("正在发送")
   }
 
   // ---- 工具 ----
@@ -413,7 +418,7 @@ class ScreenRailTest {
   @Test fun everyToolDoesItsThing() {
     open(0f, Route.Detail("x"))
     go(Route.Detail(c.id), *screen())
-    for ((what, to) in listOf("这台的设置" to Route.VmSettings(c.id), "自检" to Route.SelfCheck(c.id), "取回文件" to Route.GuestFiles(c.id))) {
+    for ((what, to) in listOf("虚拟机设置" to Route.VmSettings(c.id), "自检" to Route.SelfCheck(c.id), "取回文件" to Route.GuestFiles(c.id))) {
       tools()
       tap(what)
       assertEquals(to, AppState.top)
@@ -434,7 +439,7 @@ class ScreenRailTest {
     assertTrue(toast(), toast().contains("录"))
     // 正在关机：发文件、装应用说原因
     set("stopping", true)
-    for (w in listOf("发文件", "装应用")) {
+    for (w in listOf("发送文件", "安装应用")) {
       ShadowToast.reset()
       tools()
       tap(w)
@@ -451,7 +456,7 @@ class ScreenRailTest {
       tap(k)
       has("输入文字")
     }
-    tap("收起工具，回到画面")
+    tap("关闭工具")
     not("输入文字")
   }
 
@@ -466,9 +471,9 @@ class ScreenRailTest {
     tools()
     fun on() = nodes().first { it.config.getOrNull(SemanticsProperties.Selected) == true }.let(::words)
     assertTrue(on().toString(), "自动" in on())
-    tap("90 Hz")
+    tap("90")
     assertEquals(90, VmConfig.load(c.dir).refresh)
-    assertTrue(on().toString(), "90 Hz" in on())
+    assertTrue(on().toString(), "90" in on())
     tap("自动")
     assertTrue(on().toString(), "自动" in on())
     fun clip() = nodes().first { n -> n.config.contains(SemanticsProperties.ToggleableState) && words(n).any { "剪贴板" in it } }
@@ -488,9 +493,9 @@ class ScreenRailTest {
   @Test fun powerFromTheScreen() {
     open(0f)
     go(*screen())
-    tap("展开按键条")
-    tap("重启或关机")
-    has("主力机", "没保存的内容会丢。", "重启", "关机")
+    tools()
+    tap("重启、关机")
+    has("主力机", "未保存的内容将丢失", "重启", "关机")
     assertNull("面板上写了，不再问", AppState.dialog)
     tap("关机")
     assertNull(AppState.dialog)
@@ -505,10 +510,6 @@ class ScreenRailTest {
     AppState.dialog = null
     // 画面里也是
     go(*screen())
-    tap("展开按键条")
-    tap("强制停止")
-    assertEquals("强制停止？", AppState.dialog!!.title)
-    AppState.dialog = null
     tools()
     tap("强制停止")
     assertEquals("强制停止？", AppState.dialog!!.title)
@@ -529,8 +530,8 @@ class ScreenRailTest {
     assertEquals(Route.Screen(c.id), AppState.top)
     // 从滑动测试进来的：关机后不回滑动测试
     go(Route.Developer, Route.SlideTest, *screen())
-    tap("展开按键条")
-    tap("重启或关机")
+    tools()
+    tap("重启、关机")
     tap("关机")
     assertEquals(Route.Detail(c.id), AppState.top)
   }
@@ -548,12 +549,12 @@ class ScreenRailTest {
       assertTrue(restartNeedsReopen(c))
       openPower(c)
       step(200)
-      has("App 自己重开一次", "关机并重开", "关机")
+      has("应用将重新打开", "关机并重开", "关机")
       shot("power-reopen")
       engine.importingSys = true
       AppState.refresh()
       step(200)
-      has("这次还不会生效：要重开 App，可是正在导入系统", "重启")
+      has("图形设置暂不生效：正在导入系统", "重启")
       not("关机并重开")
       engine.importingSys = false
       // 面板开着的时候自己关了机
@@ -565,7 +566,7 @@ class ScreenRailTest {
       set("vm", null)
       AppState.refresh()
       step(200)
-      has("已经关机了")
+      has("已关机")
     } finally {
       engine.importingSys = false
       VmGfx::class.java.getDeclaredField("startedWidth").apply { isAccessible = true }.setInt(null, 0)
@@ -576,7 +577,7 @@ class ScreenRailTest {
   @Test fun powerFromHome() {
     open(0f, Route.Home)
     tap("电源")
-    has("没保存的内容会丢。")
+    has("未保存的内容将丢失")
     tap("重启")
     assertEquals("不在画面里就留在原地", Route.Home, AppState.top)
     assertNull(AppState.autoEnterOnce)
@@ -593,8 +594,8 @@ class ScreenRailTest {
     StoreFixture.img(c.userdata(), 2, false)
     go(Route.Detail(c.id), *screen())
     tools()
-    tap("拍快照")
-    assertEquals("关机并拍快照", AppState.dialog!!.title)
+    tap("快照")
+    assertEquals("关机并创建快照", AppState.dialog!!.title)
     val yes = AppState.dialog!!.onConfirm
     AppState.dialog = null
     yes("试一下")
@@ -626,14 +627,14 @@ class ScreenRailTest {
     shot("$tag-rail")
     tap("工具")
     shot("$tag-tools")
-    has("拍快照", "刷新率", "剪贴板", "电源键", "取回文件", "装应用")
+    has("快照", "刷新率", "共享剪贴板", "电源键", "取回文件", "安装应用")
     Readings.setForTest(Reading(LocRead.Coarse))
     step(100)
     shot("$tag-tools-reading")
     Readings.setForTest(Reading())
-    tap("收起工具，回到画面")
-    tap("展开按键条")
-    tap("重启或关机")
+    tap("关闭工具")
+    tools()
+    tap("重启、关机")
     shot("$tag-power")
     AppState.sheet = null
     f.set(engine, null)
@@ -642,7 +643,7 @@ class ScreenRailTest {
     f.set(engine, c.id)
     step(200)
     tools()
-    has("安卓 13 以上才能换")
+    has("此系统仅支持 60 Hz")
     shot("$tag-tools-60")
     f.set(engine, null)
   }

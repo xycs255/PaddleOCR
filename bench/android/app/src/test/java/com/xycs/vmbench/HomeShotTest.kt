@@ -228,7 +228,7 @@ class HomeShotTest {
     draw("home-$tag-other")
     has(t, "测试机", "已关机", "管理测试机", "切换到主力机")
     tap("开机")
-    has(AppState.dialog!!.title, "关掉主力机，开测试机？")
+    has(AppState.dialog!!.title, "关闭主力机并开启测试机？")
     draw("home-$tag-switch")
     AppState.dialog = null
     tap("切换到主力机")

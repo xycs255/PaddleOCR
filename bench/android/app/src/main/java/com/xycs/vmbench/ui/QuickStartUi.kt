@@ -1,16 +1,16 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import kotlinx.coroutines.cancel
 
 // 「用快速模式开吗」：第一台建好、第一次开之前问一次。规矩在 QuickStart，设置和退回在引擎的 quick*。
 
 /** 问一次。点了哪个都接着开；点外面、按返回也当成不用，以后不再问 */
 internal fun askQuick(c: VmConfig) {
   AppState.dialog = DialogSpec(
-    QuickStart.TITLE, QuickStart.text(QuickStart.soc()), QuickStart.YES, cancel = QuickStart.LATER,
+    Words.get(R.string.phone_quick_ask), Words.get(if (QuickStart.tested(QuickStart.soc())) R.string.phone_quick_sub else R.string.phone_quick_sub_new),
+    Words.get(R.string.phone_quick_yes), cancel = Words.get(R.string.phone_quick_later),
     onConfirm = {
       engine.quickYes(c)
       startVm(c, openDetail = false)
@@ -26,13 +26,9 @@ internal fun askQuick(c: VmConfig) {
 @Composable
 internal fun QuickBackCallout(c: VmConfig) {
   AppState.tick
-  val t = engine.quickSay(c) ?: return
-  Callout(
-    t, Tone.Neutral, Ic.Info, CalloutStyle.Box,
-    action = "知道了" to {
-      engine.quickSeen()
-      AppState.refresh()
-    },
-    modifier = Modifier.padding(top = 12.dp),
-  )
+  engine.quickSay(c) ?: return
+  Notice(stringResource(R.string.phone_quick_back), stringResource(R.string.phone_quick_back_sub), Ic.Info, actions = listOf(stringResource(R.string.base_got_it) to {
+    engine.quickSeen()
+    AppState.refresh()
+  }))
 }

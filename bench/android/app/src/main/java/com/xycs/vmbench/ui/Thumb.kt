@@ -46,7 +46,7 @@ fun PhoneThumb(
   }
   Box(Modifier.tap(onClick, ring = width / 6).semantics(mergeDescendants = true) { if (desc.isNotEmpty()) contentDescription = desc }) {
     PhonePicture(
-      face, width, Modifier.sharedPhone(c.id, width, face, still, step), still, step,
+      face, width, Modifier.sharedPhone(c.id, width, face, still, step), still, step, wallOf(c.id),
       screen = if (!live) null else {
         {
           AndroidView(

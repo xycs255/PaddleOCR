@@ -1,20 +1,27 @@
 package com.xycs.vmbench
 
+import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
@@ -34,6 +41,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -43,17 +51,17 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 // 画面页右边缘的把手和按键条。把手：点一下展开按键条，按住往里拖，画面跟着手缩小，拖过三成松手就收起（样子在 PageMove.kt 的 Peek）。
-// 按键条固定用深色，不跟浅色主题走。
+// 按键条固定用深色，不跟浅色主题走；底是半透明的实色，不做模糊，盖在画面上不拖慢画面。
 
-private class ScreenKey(val icon: ImageVector, val desc: String, val code: Int)
+private class ScreenKey(val icon: ImageVector, val desc: Int, val code: Int)
 
 private val KEYS = listOf(
-  ScreenKey(Ic.NavBack, "返回", VmScreen.KEY_BACK),
-  ScreenKey(Ic.Home, "主页", VmScreen.KEY_HOMEPAGE),
-  ScreenKey(Ic.Recents, "多任务", VmScreen.KEY_APPSELECT),
+  ScreenKey(Ic.Back, R.string.base_back, VmScreen.KEY_BACK),
+  ScreenKey(Ic.Home, R.string.phone_key_home, VmScreen.KEY_HOMEPAGE),
+  ScreenKey(Ic.Recents, R.string.phone_key_recents, VmScreen.KEY_APPSELECT),
 )
 
-/** 「从这里出去」看过了 */
+/** 把手怎么用的说明看过了 */
 internal const val RAIL_HINT_PREF = "railHint"
 
 /** 拖了这么一点（三成的几分之几看 [HAND_CLOSE]）、又甩得比 [FLICK_MS] 快，也算收起 */
@@ -101,6 +109,8 @@ private fun Handle(onOpen: () -> Unit, onDrag: () -> Unit, onExit: () -> Unit) {
   val still by rememberUpdatedState(rememberReduceMotion())
   val exit by rememberUpdatedState(onExit)
   val drag by rememberUpdatedState(onDrag)
+  val open = stringResource(R.string.phone_rail_open)
+  val leave = stringResource(R.string.phone_key_exit)
   Box(
     Modifier.size(36.dp, 72.dp).tap(onOpen, true, Role.Button).pointerInput(moves) {
       var x = 0f
@@ -122,8 +132,8 @@ private fun Handle(onOpen: () -> Unit, onDrag: () -> Unit, onExit: () -> Unit) {
         moves?.handTo(far())
       }
     }.semantics {
-      contentDescription = "展开按键条"
-      customActions = listOf(CustomAccessibilityAction("收起画面") {
+      contentDescription = open
+      customActions = listOf(CustomAccessibilityAction(leave) {
         exit()
         true
       })
@@ -131,7 +141,7 @@ private fun Handle(onOpen: () -> Unit, onDrag: () -> Unit, onExit: () -> Unit) {
     contentAlignment = Alignment.CenterEnd,
   ) {
     Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(
-      if (ScreenRec.state == VmRecorder.IDLE) Color.White.copy(alpha = 0.55f) else ScreenPal.amber,  // 正在录屏
+      if (ScreenRec.state == VmRecorder.IDLE) Color.White.copy(alpha = 0.55f) else ScreenPal.accent,  // 正在录屏
     ))
   }
 }
@@ -141,8 +151,8 @@ private fun Handle(onOpen: () -> Unit, onDrag: () -> Unit, onExit: () -> Unit) {
 private fun RailHint(onOk: () -> Unit) {
   val testing by remember { derivedStateOf { AppState.tick; engine.slideTest.state() != SlideTest.IDLE } }
   if (testing) return
-  val p = LocalPal.current
-  val shape = RoundedCornerShape(Dim.RGroup)
+  val p = ScreenPal
+  val shape = RoundedCornerShape(Dim.RInner)
   Column(
     Modifier.padding(end = 44.dp).widthIn(max = if (bigText()) 260.dp else 214.dp).drawBehind {
       // 右边指着把手的小尖
@@ -152,18 +162,18 @@ private fun RailHint(onOk: () -> Unit) {
         lineTo(size.width + w, size.height / 2)
         lineTo(size.width - 1f, size.height / 2 + w)
         close()
-      }, p.surface)
-    }.clip(shape).background(p.surface).then(if (p.dark) Modifier.border(1.dp, p.line, shape) else Modifier)
+      }, p.sheet)
+    }.clip(shape).background(p.sheet)
       .pointerInput(Unit) { detectTapGestures { } }  // 点在字上不要落到画面里
       .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp),
   ) {
-    Txt("从这里出去", Ty.Note)
-    Txt("点一下出来按键条，按住往里拖直接收起。", Ty.Body)
-    LinkButton("知道了", onOk, pad = 0.dp)
+    Txt(stringResource(R.string.phone_rail_hint), Ty.Row, p.ink)
+    Txt(stringResource(R.string.phone_rail_hint_sub), Ty.Body, p.grey)
+    CompositionLocalProvider(LocalPal provides p) { TextButton(stringResource(R.string.base_got_it), onOk, Modifier.offset(x = (-8).dp)) }
   }
 }
 
-/** 收起 / 返回 / 主页 / 多任务 / 上次用的工具 / 工具 —— 重启或关机。屏幕不够高时能滑 */
+/** 退出全屏 / 返回 / 主屏幕 / 最近任务 / 上次用的工具（用过才有）/ 工具。屏幕不够高时能滑 */
 @Composable
 private fun Rail(c: VmConfig, open: MutableState<Boolean>, onExit: () -> Unit, onTools: () -> Unit, modifier: Modifier) {
   val p = ScreenPal
@@ -175,41 +185,35 @@ private fun Rail(c: VmConfig, open: MutableState<Boolean>, onExit: () -> Unit, o
   val shape = RoundedCornerShape(26.dp)
   val hide = { open.value = false }
   Column(
-    (if (open.value) modifier else modifier.then(Gone)).padding(end = 8.dp).clip(shape).background(p.surface.copy(alpha = 0.92f)).border(1.dp, p.line, shape)
+    (if (open.value) modifier else modifier.then(Gone)).padding(end = 8.dp).clip(shape).background(RAIL).border(1.dp, Color.White.copy(alpha = 0.16f), shape)
       .verticalScroll(rememberScrollState()).padding(vertical = 6.dp, horizontal = 4.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
-    CircleIconButton(Ic.Down, "收起", onExit, 44.dp, tint = p.ink)
-    for (k in KEYS) {
-      CircleIconButton(k.icon, k.desc, {
-        poke++
-        VmScreen.pressKey(k.code)
-      }, 44.dp, tint = p.ink)
-    }
-    LastToolButton(hide)
-    CircleIconButton(Ic.Grid, "工具", onTools, 44.dp, p.violetWash, p.violetText)
-    Box(Modifier.padding(top = 7.dp, bottom = 3.dp).size(28.dp, 1.dp).background(p.edge))
-    RailPower(c, hide)
+    RailKey(Ic.Exit, stringResource(R.string.phone_key_exit), onExit)
+    for (k in KEYS) RailKey(k.icon, stringResource(k.desc), {
+      poke++
+      VmScreen.pressKey(k.code)
+    })
+    LastToolKey(hide)
+    RailKey(Ic.Grid, stringResource(R.string.phone_tools), onTools, Color.White.copy(alpha = 0.20f), p.ink)
   }
 }
 
-/** 上次在画面里用的那个工具：截图、录屏、输入文字；没用过就是截图 */
-@Composable
-private fun LastToolButton(hide: () -> Unit) {
-  val p = ScreenPal
-  val t = remember { ScreenTool.last() }
-  val rec = t == ScreenTool.Record && ScreenRec.state != VmRecorder.IDLE
-  CircleIconButton(if (rec) Ic.StopRecord else t.icon, if (rec) "停止录屏" else t.label, {
-    hide()
-    t.use()
-  }, 44.dp, tint = if (rec) p.amber else p.ink)
-}
+/** 按键条的底：半透明，画面亮的地方字也看得清 */
+private val RAIL = Color(0xB8141A28)
 
 @Composable
-private fun RailPower(c: VmConfig, hide: () -> Unit) {
-  AppState.tick
-  CircleIconButton(Ic.Power, if (engine.shuttingDown) "强制停止" else "重启或关机", {
+private fun RailKey(icon: ImageVector, desc: String, onClick: () -> Unit, back: Color = Color.Transparent, tint: Color = ScreenPal.ink) = Box(
+  Modifier.size(Dim.Touch).tap(onClick, ring = Dim.Touch / 2).semantics { contentDescription = desc }.clip(CircleShape).background(back), contentAlignment = Alignment.Center,
+) { AppIcon(icon, null, tint, 21.dp) }
+
+/** 上次在画面里用的那个工具：截图、录屏、输入文字；没用过就不放。正在录屏时是停止 */
+@Composable
+private fun LastToolKey(hide: () -> Unit) {
+  val rec = ScreenRec.state != VmRecorder.IDLE
+  val t = if (rec) ScreenTool.Record else remember { ScreenTool.last() } ?: return
+  RailKey(if (rec) Ic.StopRecord else t.icon, stringResource(if (rec) R.string.phone_record_stop else t.label), {
     hide()
-    openPower(c)
-  }, 44.dp, tint = ScreenPal.red)
+    t.use()
+  }, if (rec) ScreenPal.accent else Color.Transparent, if (rec) ScreenPal.onAccent else ScreenPal.ink)
 }

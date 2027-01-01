@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -83,22 +84,23 @@ private const val CLOSE_FLING = 800f
  * 面板：遮罩（点一下关）+ 小横条 + 标题 + 关闭钮 + content（长了自己能滚）。
  * open 变成 false 后先收下去再真的没有；收完了叫一次 onGone。拖标题那一块、或者内容在最上面时往下拖，都能关。
  * immersive = 系统栏藏着的画面页里用，躲开手势区和刘海；scrimDesc 是遮罩读屏念的。onClose 里必须把 open 改成 false。
+ * actions = 标题右边换成这几个按钮，不放关闭钮（点遮罩、往下拖、返回键照样能关）。
  * 不读 AppState.tick：要跟着变的内容自己包 LiveTick
  */
 @Composable
 fun DragSheet(
   open: Boolean, onClose: () -> Unit, title: String, closeDesc: String = stringResource(R.string.base_close), scrimDesc: String = stringResource(R.string.base_close_x, title), immersive: Boolean = false,
-  maxWidth: Dp = 560.dp, onGone: () -> Unit = {}, content: @Composable ColumnScope.() -> Unit,
+  maxWidth: Dp = 560.dp, onGone: () -> Unit = {}, actions: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit,
 ) {
   // 画面上的面板总是深的，里面的字和零件跟着用深色那一套
-  if (immersive) CompositionLocalProvider(LocalPal provides palOf(true)) { SheetBody(open, onClose, title, closeDesc, scrimDesc, true, maxWidth, onGone, content) }
-  else SheetBody(open, onClose, title, closeDesc, scrimDesc, false, maxWidth, onGone, content)
+  if (immersive) CompositionLocalProvider(LocalPal provides palOf(true)) { SheetBody(open, onClose, title, closeDesc, scrimDesc, true, maxWidth, onGone, actions, content) }
+  else SheetBody(open, onClose, title, closeDesc, scrimDesc, false, maxWidth, onGone, actions, content)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SheetBody(
-  open: Boolean, onClose: () -> Unit, title: String, closeDesc: String, scrimDesc: String, immersive: Boolean, maxWidth: Dp, onGone: () -> Unit, content: @Composable ColumnScope.() -> Unit,
+  open: Boolean, onClose: () -> Unit, title: String, closeDesc: String, scrimDesc: String, immersive: Boolean, maxWidth: Dp, onGone: () -> Unit, actions: (@Composable () -> Unit)?, content: @Composable ColumnScope.() -> Unit,
 ) {
   val still = rememberReduceMotion()
   var on by remember { mutableStateOf(open) }
@@ -190,7 +192,7 @@ private fun SheetBody(
         Box(Modifier.align(Alignment.CenterHorizontally).size(40.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(p.grey.copy(alpha = 0.5f)))
         Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
           Txt(title, Ty.Title, modifier = Modifier.weight(1f).padding(start = 4.dp).semantics { heading() })
-          RoundButton(Ic.Close, closeDesc, onClose, flat = true)
+          if (actions != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() } else RoundButton(Ic.Close, closeDesc, onClose, flat = true)
         }
       }
       Column(

@@ -309,7 +309,7 @@ class Draft {
   }
 
   fun reset(store: VmStore) {
-    name = store.freeName("虚拟手机")
+    name = store.freeName(Words.get(R.string.phone_default_name))
     system = VmConfig.STOCK
     cloneFrom = null
     cpus = minOf(4, VmStore.maxCpus())

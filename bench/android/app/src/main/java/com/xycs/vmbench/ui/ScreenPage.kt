@@ -1,9 +1,14 @@
 package com.xycs.vmbench
 
 import android.app.Activity
+import android.content.Context
 import android.content.res.Configuration
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,9 +39,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -48,7 +56,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 // 画面页（S09 竖屏 / S11 横屏）：真沉浸全屏。
 // - 系统栏（状态栏 + 导航栏 / 手势条）整个藏掉，从边上滑一下才临时露出；画面铺在整块屏幕上，包括刘海和手势条下面。
@@ -146,10 +156,11 @@ fun VmScreenRoute(c: VmConfig) {
   val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
   // 系统栏藏起来时可见的 insets 是 0，所以要用 IgnoringVisibility：覆盖层放在「系统栏本来的位置」之内，加上刘海
   val safe = WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+  val say = stringResource(R.string.phone_screen_of, c.name)
   Box(Modifier.fillMaxSize().background(Color.Black)) {
     // 整个屏幕都是画面：一个 VmScreen，不加尺寸，由它自己按比例取最大。旋转时这个 AndroidView 不重建
     Box(
-      Modifier.fillMaxSize().semantics { contentDescription = "${c.name}的画面"; role = Role.Image },
+      Modifier.fillMaxSize().semantics { contentDescription = say; role = Role.Image },
       contentAlignment = Alignment.Center,
     ) {
       AndroidView(factory = { VmScreen(it, r[0], r[1], true).also { v -> liveScreen = WeakReference(v) } })
@@ -256,7 +267,7 @@ private fun TopNote(text: String, say: Boolean = true) {
   val p = ScreenPal
   Txt(
     text, Ty.Small, p.ink,
-    Modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.surface.copy(alpha = 0.92f)).semantics { if (say) liveRegion = LiveRegionMode.Polite }
+    Modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.panel).semantics { if (say) liveRegion = LiveRegionMode.Polite }
       .padding(horizontal = 16.dp, vertical = 10.dp),
   )
 }
@@ -265,7 +276,7 @@ private fun TopNote(text: String, say: Boolean = true) {
 @Composable
 private fun CamWhy() {
   val why by remember { derivedStateOf { AppState.tick; engine.cam.problem() } }
-  TopNote(androidx.compose.ui.res.stringResource(camWhy(why ?: return)))
+  TopNote(stringResource(camWhy(why ?: return)))
 }
 
 /** 正在发文件、取文件、装应用的进度；正在录屏。没有就不画 */
@@ -275,14 +286,14 @@ private fun BusyNote() {
     derivedStateOf {
       AppState.tick
       Transfers.now?.let { n ->
-        val what = if (n.kind == TransferLog.SEND) "正在发" else if (n.kind == TransferLog.FETCH) "正在取回" else "正在装"
         val all = engine.jobAll
-        what + "「" + shortName(n.name) + "」" + (if (n.total > 1) " ${n.index + 1}/${n.total}" else "") + if (all > 0) " ${(engine.jobDone * 100 / all).coerceIn(0, 100)}%" else ""
+        val what = if (n.kind == TransferLog.SEND) R.string.phone_busy_send else if (n.kind == TransferLog.FETCH) R.string.phone_busy_fetch else R.string.phone_busy_apk
+        what to shortName(n.name) + (if (n.total > 1) " ${n.index + 1}/${n.total}" else "") + if (all > 0) " ${(engine.jobDone * 100 / all).coerceIn(0, 100)}%" else ""
       }
     }
   }
-  send?.let { TopNote(it, false) }
-  if (ScreenRec.state == VmRecorder.RECORDING) TopNote("正在录屏（只有画面，没有声音）")
+  send?.let { TopNote(stringResource(it.first, it.second), false) }
+  if (ScreenRec.state == VmRecorder.RECORDING) TopNote(stringResource(R.string.phone_record_on))
 }
 
 /** 虚拟机停了就回详情。读 tick 的只有这个叶子，页面根不读 */
@@ -292,7 +303,7 @@ private fun RunningGuard(c: VmConfig) {
   if (!engine.isRunning(c)) LaunchedEffect(Unit) { AppState.backFrom(Route.Screen(c.id)) }
 }
 
-/** 在画面里点了「关机并拍」：换到快照那页去看进度，不对着正在关的画面等 */
+/** 在画面里点了「关机并创建快照」：换到快照那页去看进度，不对着正在关的画面等 */
 @Composable
 private fun SnapshotFollower(c: VmConfig) {
   val now = AfterOff.what

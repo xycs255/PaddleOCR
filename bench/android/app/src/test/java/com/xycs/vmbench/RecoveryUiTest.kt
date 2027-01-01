@@ -85,7 +85,7 @@ class RecoveryUiTest {
     e.current = c
     e.busy = true
     var t = page(Route.Detail(c.id))
-    assertTrue(t, t.contains("开机中"))
+    assertTrue(t, t.contains("正在开机"))
     tap("停止开机")
     page(Route.Home)
     tap("停止开机")
@@ -93,13 +93,13 @@ class RecoveryUiTest {
     val k = Class.forName("com.xycs.vmbench.VmEngine\$Retry").declaredConstructors[0].apply { isAccessible = true }
     set("retry", k.newInstance(c, null, 0, false, "", false, null))
     t = page(Route.Detail(c.id))
-    assertTrue(t, t.contains("开机中") && t.contains(e.status))
-    assertFalse(t, t.contains("再开一次\n"))
+    assertTrue(t, t.contains("正在开机") && t.contains("意外停止，正在重新启动") && t.contains("内核已停止"))
+    assertFalse(t, t.contains("重新开机\n"))
     // 换另一台的空档：开机页是那台的，关掉的这台不是
     val o = store.create("另一台")
     set("retry", k.newInstance(o, null, 0, false, "", true, null))
-    assertTrue(page(Route.Detail(o.id)).contains("开机中"))
-    assertFalse(page(Route.Detail(c.id)).contains("开机中"))
+    assertTrue(page(Route.Detail(o.id)).contains("正在开机"))
+    assertFalse(page(Route.Detail(c.id)).contains("正在开机"))
     t = page(Route.Home)
     assertTrue(t, t.contains("查看进度") && t.contains("另一台\nAndroid 14 · 正在开机"))
     e.shutdown()
@@ -131,17 +131,17 @@ class RecoveryUiTest {
     val pages = listOf<Array<Route>>(arrayOf(Route.AppSettings), arrayOf(Route.VmSettings(c.id)))
     for (r in pages) {
       val t = page(*r)
-      assertTrue(t, t.contains("先用安全模式"))
+      assertTrue(t, t.contains("“主力机”将以安全模式开机"))
       assertFalse(t, t.contains("要等下次开机才生效") || t.contains("现在跑的是") || t.contains(" · 下次开机生效"))
     }
     var t = page(Route.Ksu(c.id))
-    assertTrue(t, t.contains("这次没带 KernelSU") && t.contains("按原来的方式再试") && t.contains("不用重刷"))
+    assertTrue(t, t.contains("这次没带 KernelSU") && t.contains("恢复原方式") && t.contains("不用重刷"))
     assertFalse(t, t.contains("还没生效") || t.contains("未生效"))
-    // 点了「按原来的方式再试」：等重启就行
+    // 点了「恢复原方式」：等重启就行
     recoveryRetry(c).second()
     t = page(Route.Ksu(c.id))
     assertTrue(t, t.contains("下次开机按原来的方式带上"))
-    assertFalse(t, t.contains("还没生效") || t.contains("按原来的方式再试"))
+    assertFalse(t, t.contains("还没生效") || t.contains("恢复原方式"))
     t = page(Route.AppSettings)
     assertTrue(t, t.contains("要等下次开机才生效"))
     // 真的没加载上的，和以前一样
@@ -174,10 +174,10 @@ class RecoveryUiTest {
     t = page(Route.VmSettings(c.id))
     assertTrue(t, t.contains("用严格没开成：停在「挂载分区」。现在用宽容开，想再试就重新选一次严格"))
     t = page(Route.Detail(c.id))
-    assertTrue(t, t.contains("用严格没开成：停在「挂载分区」。先用宽容开，你选的没改"))
-    tap("再试严格")
+    assertTrue(t, t.contains("SELinux 已改用宽容模式"))
+    tap("重试严格模式")
     assertFalse(File(c.dir, SelinuxMode.FILE).exists())
-    assertFalse(page(Route.Detail(c.id)).contains("用严格没开成"))
+    assertFalse(page(Route.Detail(c.id)).contains("SELinux 已改用宽容模式"))
     t = page(Route.DevGroup(DevPart.Boot))
     assertTrue(t, t.contains("每台虚拟机自己选严格还是宽容"))
     ctl.pause().stop().destroy()

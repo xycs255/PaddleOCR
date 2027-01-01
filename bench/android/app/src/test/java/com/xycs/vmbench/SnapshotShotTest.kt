@@ -97,7 +97,7 @@ class SnapshotShotTest {
     snapRev++
     shot("2-list", 2673, Route.Detail(c.id), Route.Snapshots(c.id))
     SnapshotStore.list(c).first { it.name == "刚装好" }.let { restoreSnapshot(c, it) }
-    assertEquals("恢复到「刚装好」？", AppState.dialog!!.title)
+    assertEquals("恢复到“刚装好”？", AppState.dialog!!.title)
     AppState.dialog = null
     val go = CountDownLatch(1)
     engine.runJob("拍快照", true, {

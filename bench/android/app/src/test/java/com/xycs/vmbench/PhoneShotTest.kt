@@ -182,8 +182,8 @@ class PhoneShotTest {
     AppState.reset(Route.Detail(c.id))
     var t = page()
     draw("$tag-off")
-    has(t, "已关机", "开机", "上次开机", "隐私权限", "位置 大致 · 相机 图片 · 传感器 关闭", "系统", "快照", "还没有", "手机信息", "屏幕、性能、系统、连接、数据", "出问题了")
-    hasNot(t, "Bootloader", "截图", "进入手机")
+    has(t, "已关机", "开机", "上次开机", "隐私权限", "位置 大致 · 相机 图片 · 传感器 关闭", "虚拟机设置", "快照", "无", "设备信息", "故障排查")
+    hasNot(t, "Bootloader", "截图", "打开")
     run(c)
     engine.rssMb = 3277
     engine.cpuPct = 12
@@ -193,11 +193,12 @@ class PhoneShotTest {
     Readings.setForTest(Reading(LocRead.Coarse, locSince = System.currentTimeMillis() - 180_000))
     draw("$tag-on")
     draw("$tag-on-all", 1300)
-    has(t, "运行中", "已开机 2 小时 14 分", "进入手机", "重启", "关机", "装应用", "传文件", "截图", "全部", "处理器", "内存", "应用和数据", "Linux 7.2", "48 秒")
-    tap("全部")
-    draw("$tag-tools")
-    assertEquals(listOf("装应用", "传文件、剪贴板", "截图", "输入文字", "日志和命令行", "自检", "小窗"), AppState.dialog!!.items)
-    AppState.dialog = null
+    has(t, "运行中", "已开机 2 小时 14 分钟", "打开", "重启", "关机", "安装应用", "截图", "输入文字", "小窗", "处理器", "内存", "存储", "文件与剪贴板")
+    tap("存储")
+    t = page()
+    draw("$tag-usage")
+    has(t, "应用和数据", "Linux 7.2", "48 秒")
+    AppState.sheet = null
 
     // ---- 隐私权限 ----
     AppState.reset(Route.Privacy(c.id))
@@ -227,26 +228,26 @@ class PhoneShotTest {
     AppState.reset(Route.Snapshots(c.id))
     t = page()
     draw("$tag-snap-empty")
-    has(t, "还没有快照", "没有东西可以存", "什么时候拍")
+    has(t, "没有快照", "没有可保存的内容")
     snaps(c, "刚建好", "装好常用应用", "更新系统之前")
     val half = File(c.dir, "restore.json").apply { writeText("{") }
-    has(page(), "上次恢复快照做到一半停了", "接着做完", "先把上次的恢复做完")
+    has(page(), "快照恢复未完成", "继续恢复")
     draw("$tag-snap-pending")
     half.delete()
-    hasNot(page(), "接着做完")
+    hasNot(page(), "继续恢复")
     run(c)
     t = page()
     draw("$tag-snap")
-    has(t, "3 份快照", "恢复会换掉现在的应用和文件。", "关机并恢复", "导出备份", "删除", "改名", "关机并拍快照", "这次约占 3.4 GB，你的手机还剩 57.0 GB")
+    has(t, "3 份，共", "替换当前应用和文件", "关机并恢复", "导出", "删除", "重命名", "关机并创建快照", "预计占用 3.4 GB，本机可用 57.0 GB")
     tap("关机并恢复")
     draw("$tag-snap-restore")
     AppState.dialog!!.let {
-      has(it.title, "恢复到「更新系统之前」？")
+      has(it.title, "恢复到“更新系统之前”？")
       assertEquals("直接恢复", it.extra)
       assertTrue(it.extraDanger)
     }
     AppState.dialog = null
-    tap("关机并拍快照")
+    tap("关机并创建快照")
     draw("$tag-snap-take")
     AppState.dialog = null
     AppState.reset(Route.Detail(c.id))
@@ -271,7 +272,7 @@ class PhoneShotTest {
     AppState.reset(Route.Detail(c.id))
     t = page()
     draw("$tag-boot")
-    has(t, "开机中", "正在打开你的数据", "第 4 步，共 6 步。", "正在做", "看日志", "停止开机", "已用 48 秒", "上次用了 92 秒", "7.8 秒", "开好后进入画面")
+    has(t, "正在开机", "读取数据", "4/6", "进行中", "查看日志", "停止开机", "已用 48 秒 · 上次 1:32", "7.8 秒", "开机后打开画面")
     tap("停止开机")
     has(AppState.dialog!!.title, "停止开机？")
     AppState.dialog = null
@@ -285,11 +286,11 @@ class PhoneShotTest {
     engine.status = "开机失败：安卓开机要用的服务「zygote」反复退出（5 次），到不了桌面。没有可换的开机方式。请复制诊断摘要发给开发者"
     t = page()
     draw("$tag-failed")
-    has(t, "没开起来", "开到一半停了，\n系统服务反复退出", "停在第 5 步，共 6 步：准备运行应用", "再开一次", "停用模块再开", "恢复快照", "3 份", "看日志", "把日志发给开发者", "到不了桌面")
-    hasNot(t, "换个方式再开", "没有动", "Bootloader")
-    tap("停用模块再开")
+    has(t, "开机失败", "系统服务反复退出", "停在第 5 步：准备应用", "重新开机", "停用 Root 模块后开机", "恢复快照", "3 份", "查看日志", "分享日志", "错误详情")
+    hasNot(t, "更换方式", "用安全模式开机", "Bootloader")
+    tap("停用 Root 模块后开机")
     draw("$tag-failed-modules")
-    has(AppState.dialog!!.title, "停用所有模块再开？")
+    has(AppState.dialog!!.title, "停用全部模块？")
     AppState.dialog = null
     // 下次真的会换一样
     engine.setRunMode(1)
@@ -300,9 +301,9 @@ class PhoneShotTest {
     t = page()
     draw("$tag-failed-way")
     draw("$tag-failed-way-all", 1500)
-    has(t, "换个方式再开", "这次用安全模式再开，会慢一些，你的设置不会变。", "按原来的方式再试", "还不知道为什么")
-    tap("按原来的方式再试")
-    hasNot(page(), "换个方式再开")
+    has(t, "用安全模式开机", "按原方式重试", "原因不明")
+    tap("按原方式重试")
+    hasNot(page(), "用安全模式开机")
     engine.setRunMode(0)
     off()
     c.root = VmConfig.ROOT_NONE
@@ -342,9 +343,9 @@ class PhoneShotTest {
     AppState.reset(Route.Detail(o.id))
     val t = page()
     draw("narrow-switch")
-    has(t, "换到这台", "同时只能开一台，「主力机」现在开着", "还没开过机")
-    tap("换到这台")
-    has(AppState.dialog!!.title, "关掉主力机，开我的虚拟手机二号工作专用？")
+    has(t, "切换到此虚拟机", "同时只能运行一台，“主力机”正在运行", "未开过机")
+    tap("切换到此虚拟机")
+    has(AppState.dialog!!.title, "关闭主力机并开启我的虚拟手机二号工作专用？")
     AppState.dialog = null
     AppState.reset(Route.Detail(c.id))
     page()
@@ -447,15 +448,13 @@ class PhoneShotTest {
   }
 
   @Test fun shortReasons() {
-    assertEquals("还不知道为什么", failSay(null))
+    assertEquals("原因不明", failSay(null))
     assertEquals("系统服务反复退出", failSay("系统的服务「zygote」反复退出"))
-    assertEquals("被你的手机关掉了", failSay("安卓开机要用的服务「x」反复退出（5 次），到不了桌面。后来虚拟机被手机系统关掉了"))
-    assertEquals("虚拟机的内核停了", failSay("虚拟机的内核停了。这就再开一次：原样再开"))
-    assertEquals("还不知道为什么", failSay("没到桌面就停了，日志里没看出原因"))
-    assertEquals("刚开好", uptimeText(30))
-    assertEquals("已开机 2 小时 14 分", uptimeText(8_050))
+    assertEquals("被本机系统关闭", failSay("安卓开机要用的服务「x」反复退出（5 次），到不了桌面。后来虚拟机被手机系统关掉了"))
+    assertEquals("内核已停止", failSay("虚拟机的内核停了。这就再开一次：原样再开"))
+    assertEquals("原因不明", failSay("没到桌面就停了，日志里没看出原因"))
+    assertEquals("刚刚开机", uptimeText(30))
+    assertEquals("已开机 2 小时 14 分钟", uptimeText(8_050))
     assertEquals("已开机 1 天 1 小时", uptimeText(90_000))
-    assertNull(inUseTag(Reading()))
-    assertEquals("定位、传感器使用中", inUseTag(Reading(LocRead.Fine, sensors = true)))
   }
 }

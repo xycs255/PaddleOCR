@@ -1,12 +1,13 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.layout.Column
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,12 +15,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// 传输页的下半部分：正在传的那一个（进度、取消）和传输记录。
+// 文件与剪贴板页的下半部分：正在传的那一个（进度、取消）和传输记录。
 
 /** 正在传 / 正在装的那一个；没有就什么都不画 */
 @Composable
@@ -30,19 +32,19 @@ internal fun TransferRunning() {
   val all = engine.jobAll
   val frac = if (all > 0) (engine.jobDone.toFloat() / all).coerceIn(0f, 1f) else null
   var asked by remember(n.id) { mutableStateOf(false) }
-  AppCard(Modifier.padding(top = 16.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+  val phase = if (asked) stringResource(R.string.phone_job_cancel) else transferText(n.phase) + (if (frac != null) " ${(frac * 100).toInt()}%" else "")
+  GlassCard(gap = 12.dp) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       Column(Modifier.weight(1f)) {
-        Txt((if (n.total > 1) "第 ${n.index + 1}/${n.total} 个：" else "") + shortName(n.name), Ty.Row)
-        Txt(if (asked) "正在取消…" else n.phase + (if (frac != null) " ${(frac * 100).toInt()}%" else ""), Ty.Small, p.grey)
+        Txt(shortName(n.name), Ty.Row)
+        Txt(if (n.total > 1) stringResource(R.string.phone_tr_of, n.index + 1, n.total, phase) else phase, Ty.Sub, p.grey)
       }
-      Spacer(Modifier.width(12.dp))
-      PillButton("取消", {
+      SmallButton(stringResource(R.string.base_cancel), {
         asked = true
         engine.cancelJob()
-      }, kind = PillKind.Outline, enabled = !asked && engine.jobCancelable)
+      }, enabled = !asked && engine.jobCancelable)
     }
-    ProgressBar(frac, modifier = Modifier.padding(top = 12.dp), desc = n.phase)
+    ProgressBar(frac, desc = phase)
   }
 }
 
@@ -51,54 +53,58 @@ internal fun TransferRecords(c: VmConfig) {
   AppState.tick
   var cleared by remember { mutableStateOf(0) }  // 清空不经过引擎，自己触发重画
   val list = rememberOff<List<TransferLog.Item>?>(null, c.id, AppState.tick, cleared) { TransferLog.of(c.dir).list() } ?: return
-  SectionLabel("最近") {
-    if (list.any { it.state != TransferLog.RUN }) LinkButton("清空", {
-      AppState.confirm("清空传输记录？", "只删记录，传过的文件都留着。", "清空") {
+  if (list.isEmpty()) return NoteText(stringResource(R.string.phone_tr_empty))
+  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    GroupLabel(stringResource(R.string.phone_tr_recent), Modifier.weight(1f))
+    if (list.any { it.state != TransferLog.RUN }) TextButton(stringResource(R.string.phone_tr_clear), {
+      AppState.confirm(Words.get(R.string.phone_tr_clear_ask), Words.get(R.string.phone_tr_clear_sub), Words.get(R.string.phone_tr_clear)) {
         TransferLog.of(c.dir).clear()
         cleared++
       }
-    }, pad = 0.dp)
+    })
   }
-  if (list.isEmpty()) {
-    Txt("还没有传过东西。传过的文件、装过的应用会出现在这里", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge))
-    return
-  }
-  ListGroup { list.forEachIndexed { i, it -> RecordRow(it, i < list.lastIndex) } }
+  GlassGroup { list.forEach { RecordRow(it) } }
 }
 
 @Composable
-private fun RecordRow(i: TransferLog.Item, divider: Boolean) {
-  val (icon, what) = when (i.kind) {
-    TransferLog.SEND -> Ic.Upload to "发到虚拟机"
-    TransferLog.FETCH -> Ic.Download to "取回手机"
-    else -> Ic.Apk to "装应用"
+private fun RecordRow(i: TransferLog.Item) {
+  val (tile, what) = when (i.kind) {
+    TransferLog.SEND -> Tile(Ic.SendOut, TileColor.Blue) to R.string.phone_tr_k_send
+    TransferLog.FETCH -> Tile(Ic.Download, TileColor.Teal) to R.string.phone_tr_k_fetch
+    else -> Tile(Ic.Install, TileColor.Green) to R.string.phone_tr_k_apk
   }
-  val p = LocalPal.current
   val mark = when (i.state) {
-    TransferLog.RUN -> if (Transfers.now?.id == i.id) "进行中" else "排队"
-    TransferLog.FAIL -> "失败"
-    TransferLog.CANCEL -> "已取消"
-    TransferLog.BROKEN -> "中断"
+    TransferLog.RUN -> if (Transfers.now?.id == i.id) R.string.phone_tr_run else R.string.phone_tr_queue
+    TransferLog.FAIL -> R.string.phone_tr_fail
+    TransferLog.CANCEL -> R.string.phone_tr_canceled
+    TransferLog.BROKEN -> R.string.phone_tr_broken
     else -> null
   }
-  val sub = what + (if (i.size >= 0) " · " + sizeWords(i.size) else "") + " · " + clock(i.time)
-  ListRow(
-    shortName(i.name), sub = if (i.state == TransferLog.FAIL) sub + "\n" + i.note else sub, icon = icon,
-    value = mark, valueColor = if (i.state == TransferLog.FAIL) p.red else null, divider = divider, onClick = { openRecord(i) },
+  val sub = listOfNotNull(stringResource(what), if (i.size >= 0) sizeWords(i.size) else null, clock(i.time)).joinToString(" · ")
+  GlassRow(
+    shortName(i.name), sub = if (i.state == TransferLog.FAIL) sub + "\n" + transferText(i.note) else sub, tile = tile, value = mark?.let { stringResource(it) },
+    valueColor = if (i.state == TransferLog.FAIL) LocalPal.current.ink else null, onClick = { openRecord(i) },
   )
 }
 
 /** 点一条记录：取回来的可以打开、分享，其余的看完整名字和说明 */
 private fun openRecord(i: TransferLog.Item) {
+  val note = transferText(i.note)
   if (i.state != TransferLog.OK || i.uri.isEmpty()) {
-    AppState.alert(i.name, if (i.note.isNotEmpty()) i.note else if (i.state == TransferLog.RUN) "还没做完" else "没做完就停下了")
+    AppState.alert(i.name, note.ifEmpty { Words.get(if (i.state == TransferLog.RUN) R.string.phone_tr_run else R.string.phone_tr_not_done) })
     return
   }
-  AppState.choose(i.name + "\n" + i.note, listOf("打开", "分享"), -1) { k ->
-    val uri = Uri.parse(i.uri)
-    if (!stillThere(uri)) AppState.host.toast("找不到它了：可能已经在手机上删掉或移走了")
-    else if (k == 1) AppState.host.shareFile(uri, "分享文件", i.mime)
-    else view(uri, i.mime)
+  AppState.sheet = SheetSpec(shortName(i.name)) { close ->
+    fun act(share: Boolean) {
+      close()
+      val uri = Uri.parse(i.uri)
+      if (!stillThere(uri)) AppState.host.toast(Words.get(R.string.phone_tr_moved))
+      else if (share) AppState.host.shareFile(uri, Words.get(R.string.phone_tr_share_file), i.mime)
+      else view(uri, i.mime)
+    }
+    if (note.isNotEmpty()) Txt(note, Ty.Value, LocalPal.current.grey, Modifier.padding(start = 4.dp, bottom = 8.dp))
+    GlassRow(stringResource(R.string.phone_tr_view), tile = Tile(Ic.ExternalLink, TileColor.Blue), onClick = { act(false) })
+    GlassRow(stringResource(R.string.phone_tr_share), tile = Tile(Ic.Share, TileColor.Teal), onClick = { act(true) })
   }
 }
 
@@ -114,7 +120,7 @@ private fun view(uri: Uri, mime: String) {
       Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
     )
   } catch (e: Exception) {  // 没有哪个 App 认这种文件（.tar 就常这样）
-    AppState.host.toast("手机上没有能打开它的 App，可以用「分享」发给别的 App")
+    AppState.host.toast(Words.get(R.string.phone_tr_no_app))
   }
 }
 
@@ -122,7 +128,7 @@ private fun view(uri: Uri, mime: String) {
 internal fun shortName(s: String): String = if (s.length <= 40) s else s.take(24).trimEnd() + "…" + s.takeLast(13).trimStart()
 
 /** 不到 1 KB 的写字节数（sizeText 会写成 0 KB，看着像空的） */
-internal fun sizeWords(n: Long): String = if (n < 1024) "$n 字节" else VmStore.sizeText(n)
+internal fun sizeWords(n: Long): String = if (n < 1024) Words.get(R.string.phone_bytes, n.toInt()) else VmStore.sizeText(n)
 
 /** 今天的写几点几分，早的带日期 */
 internal fun clock(t: Long): String {

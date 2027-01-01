@@ -58,18 +58,6 @@ fun stopVm(c: VmConfig) {
   AppState.confirm("关掉${c.name}？", "没保存的内容会丢。", "关机") { engine.shutdown() }
 }
 
-/** 下载 / 导入的进度文字 */
-fun dlText(): String {
-  val e = engine
-  e.dlNote?.let { return "$it · 已下 ${VmStore.sizeText(e.dlDone)}" }
-  val pct = if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0
-  if (!e.canPause()) return "正在${e.dlWhat} $pct%"
-  // 速度只算这次连上以后下的，以前下好的不算进去
-  val secs = (android.os.SystemClock.elapsedRealtime() - e.dlStartedAt) / 1000.0
-  val speed = if (secs > 1) String.format(Locale.ROOT, " · %.1f MB/s", (e.dlDone - e.dlStartBytes).coerceAtLeast(0) / 1048576.0 / secs) else ""
-  return "下载 $pct%（${VmStore.sizeText(e.dlDone)} / ${VmStore.sizeText(e.dlTotal)}）$speed"
-}
-
 fun newVm() {
   AppState.draft.reset(store)
   AppState.go(Route.NewSystem)
@@ -81,7 +69,7 @@ fun newVm() {
 fun defaultDraft() {
   val d = AppState.draft
   d.reset(store)
-  d.name = "我的虚拟手机"
+  d.name = Words.get(R.string.phone_default_first)
   d.cpus = minOf(6, VmStore.maxCpus())
   d.memMb = 0
 }
