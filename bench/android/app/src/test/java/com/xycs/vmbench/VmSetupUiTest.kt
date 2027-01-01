@@ -37,7 +37,7 @@ import java.time.Duration
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h780dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h780dp-xhdpi")
 class VmSetupUiTest {
   @get:Rule val vmDone = VmDone()
   @get:Rule val close = CloseScreens()

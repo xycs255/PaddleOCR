@@ -38,10 +38,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.time.Duration
 
-/** 首页的每一种样子、对话框、各种组件（v147 样稿 FHome、FHomeQuiet、FHomeIdle、FHomeSwitch）。图在 app/build/ui-shots/home-*.png、kit-*.png，和样稿一样 390×844 */
+/** 首页的每一种样子、对话框、各种组件（样稿 NHome、NHomeDark、EHome）。图在 app/build/ui-shots/home-*.png、kit-*.png，和样稿一样 390×844 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class HomeShotTest {
   @get:org.junit.Rule val vmDone = VmDone()
   @org.junit.Before fun compose() = freshCompose()
@@ -184,42 +184,70 @@ class HomeShotTest {
     val main = vm("主力机", 60)
     draw("home-$tag-one")
     val test = vm("测试机", 3000)
-    // 都关着
+    vm("备用机", 9000).apply { lastRun = 0; save() }
+    // 都关着：停在最近用过的那台
     var t = page()
     draw("home-$tag-idle")
-    has(t, "两台都关着，什么都没在读", "已关机", "开机", "开测试机", "Android 14 · 已关机", "改权限")
-    // 开着、没在读
+    has(t, "主力机", "Android 14 · 已关机", "开机", "管理主力机", "切换到测试机")
+    assertFalse("关着没有电源、没有统计", t.contains("电源") || t.contains("处理器"))
+    // 开着、没在用
     run(main)
+    engine.cpuPct = 18
+    engine.rssMb = 3174
+    main.memMb = 5120
     t = page()
     Readings.setForTest(Reading())
+    for (i in 0 until 12) {  // 图要几个点才画得出来
+      engine.cpuPct = intArrayOf(12, 18, 15, 31, 22, 40, 26, 19)[i % 8]
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+    }
+    engine.cpuPct = 18
+    page()
+    Readings.setForTest(Reading())
     draw("home-$tag-quiet")
-    has(t, "主力机开着，现在没在读你的位置", "运行中", "进入手机", "关机", "关掉主力机，换到测试机", "大概", "图片代替")
-    assertFalse(t, t.contains("使用中"))
-    // 在读
-    Readings.setForTest(Reading(LocRead.Coarse))
+    has(t, "Android 14 · 运行中", "打开", "打开主力机", "电源", "处理器 18%", "内存 3.1 / 5 GB")
+    assertFalse(t, t.contains("正在使用"))
+    // 在用
+    val since = System.currentTimeMillis() - 200_000
+    Readings.setForTest(Reading(LocRead.Coarse, locSince = since))
     t = nodes().map(::words).joinToString("\n")
     draw("home-$tag-reading")
-    has(t, "主力机正在读取你的大概位置", "定位 · 使用中")
-    Readings.setForTest(Reading(LocRead.Fine, true))
-    draw("home-$tag-reading2")
-    Readings.setForTest(Reading(LocRead.Fine, true, true))
+    has(t, "正在使用位置", "3 分钟")
+    Readings.setForTest(Reading(LocRead.Fine, true, locSince = since, cameraSince = since))
+    has(nodes().map(::words).joinToString("\n"), "正在使用位置和相机")
+    Readings.setForTest(Reading(LocRead.Fine, true, true, since, since, since))
     draw("home-$tag-reading3")
-    Readings.setForTest(Reading(LocRead.Coarse))
-    tap("关掉主力机，换到测试机")
+    has(nodes().map(::words).joinToString("\n"), "正在使用位置、相机和传感器")
+    tap("正在使用位置、相机和传感器")
+    assertEquals("去隐私权限", Route.Privacy(main.id), AppState.top)
+    AppState.reset()
+    // 另一台：滑过去，点开机先问
+    Readings.setForTest(Reading())
+    tap("切换到测试机")
+    t = page()
+    draw("home-$tag-other")
+    has(t, "测试机", "已关机", "管理测试机", "切换到主力机")
+    tap("开机")
     has(AppState.dialog!!.title, "关掉主力机，开测试机？")
     draw("home-$tag-switch")
     AppState.dialog = null
-    tap("重启或关机")
+    tap("切换到主力机")
+    tap("电源")
     assertEquals("主力机", AppState.sheet!!.title)
     draw("home-$tag-power")
     AppState.sheet = null
-    Readings.setForTest(Reading())
+    idle()
+    tap("更多")
+    has(nodes().map(::words).joinToString("\n"), "虚拟机详情", "隐私权限", "虚拟机设置", "快照", "文件", "故障排查", "重命名")
+    draw("home-$tag-more")
+    AppState.sheet = null
+    idle()
     // 点进去
-    tap("进入主力机")
+    tap("打开主力机")
     assertEquals(Route.Screen(main.id), AppState.top)
     AppState.reset()
-    tap("改权限")
-    assertEquals(Route.Privacy(main.id), AppState.top)
+    tap("Android 14 · 运行中")
+    assertEquals(Route.Detail(main.id), AppState.top)
     AppState.reset()
     // 防截屏
     main.noCapture = true
@@ -230,7 +258,7 @@ class HomeShotTest {
     run(main, 3)
     t = page()
     draw("home-$tag-booting")
-    has(t, "主力机正在开机，现在什么都没在读", "开机中", "看进度")
+    has(t, "正在开机", "查看进度")
     tap("停止开机")  // 按钮叫什么，问的就是什么
     has(AppState.dialog!!.title, "停止开机？")
     draw("home-$tag-stopboot")
@@ -240,7 +268,7 @@ class HomeShotTest {
     set("shuttingDown", true)
     t = page()
     draw("home-$tag-stopping")
-    has(t, "主力机正在关机", "正在关机…", "强制停止")
+    has(t, "正在关机", "强制停止")
     assertTrue("最后一张还留着", PhoneStill.of(stillKey(main)) != null)
     PhoneStill.clear()
     draw("home-$tag-stopping-none")
@@ -251,20 +279,21 @@ class HomeShotTest {
     engine.level = VmEngine.ERR
     t = page()
     draw("home-$tag-failed")
-    has(t, "没开起来", "看原因")
-    assertFalse(t, t.contains("开机失败"))
+    has(t, "开机失败", "查看原因")
     engine.stage = VmEngine.DONE
     has(page(), "意外停止")
-    draw("home-$tag-crashed")
     engine.level = 0
     engine.current = null
-    // 名字很长、台数多
-    main.name = "我的虚拟手机二号工作专用"
-    vm("Pixel 9 Pro XL 测试", 9000)
-    vm("第四台", 9000).apply { lastRun = 0; save() }
-    t = page()
-    draw("home-$tag-many")
-    has(t, "4 台都关着，", "还没开过机")
+    // 名字很长、没开过机
+    main.name = "我的虚拟手机二号工作专用 Pixel 9 Pro XL"
+    main.lastRun = 0
+    test.lastRun = 0
+    main.save()
+    test.save()
+    AppState.reset(Route.Library)
+    idle()
+    AppState.reset()
+    has(page(), "未开过机")
     run(main)
     page()
     draw("home-$tag-long")
@@ -277,14 +306,32 @@ class HomeShotTest {
 
   @Test @Config(fontScale = 1.5f) fun bigFont() = states("big")
 
-  @Test @Config(qualifiers = "w340dp-h720dp-xhdpi") fun narrow() {
+  private fun one(name: String) {
     open()
     val main = vm("主力机", 60)
     vm("测试机", 3000)
     run(main)
+    engine.cpuPct = 18
+    engine.rssMb = 3174
+    main.memMb = 5120
     page()
-    Readings.setForTest(Reading(LocRead.Coarse))
-    draw("home-narrow")
+    val since = System.currentTimeMillis() - 3_900_000
+    Readings.setForTest(Reading(LocRead.Coarse, true, true, since, since, since))
+    draw(name)
+    close()
+  }
+
+  @Test @Config(qualifiers = "+w320dp-h640dp-xhdpi") fun narrow() = one("home-narrow")
+
+  @Test @Config(qualifiers = "+w320dp-h640dp-xhdpi", fontScale = 1.5f) fun narrowBig() = one("home-narrow-big")
+
+  @Test @Config(qualifiers = "+w844dp-h390dp-land-xhdpi") fun landscape() = one("home-land")
+
+  @Test @Config(qualifiers = "+en-w390dp-h844dp-xhdpi") fun english() {
+    one("home-en")
+    open()
+    val t = page()
+    has(t, "No virtual machines", "New VM", "Phones", "Systems", "Settings")
     close()
   }
 
@@ -293,12 +340,12 @@ class HomeShotTest {
     // 一台都没有
     var t = page()
     draw("home-empty")
-    has(t, "还没有虚拟手机", "新建虚拟手机")
+    has(t, "没有虚拟机", "新建虚拟机", "使用入门")
     vm("主力机", 60)
     File(RuntimeEnvironment.getApplication().filesDir, "android14").deleteRecursively()
     t = page()
     draw("home-noimage")
-    has(t, "还没下载系统镜像", "下载")
+    has(t, "未下载系统镜像", "下载")
     engine.downloading = true
     engine.dlWhat = "下载"
     engine.dlDone = 312L shl 20
@@ -311,18 +358,18 @@ class HomeShotTest {
     close()
   }
 
+  /** 渲染器库没起来 / 太旧，问不到它在用什么：照实写，不能让人以为没在用 */
   @Test fun rendererTooOldToTell() {
     open()
     val c = vm("主力机", 60)
     run(c)
-    VmGfx.setForTest(null, null)  // 渲染器库没起来 / 太旧
-    has(page(), "暂时看不到它在读什么")
-    run(c, 3)
-    page().let { assertTrue(it, it.contains("主力机正在开机，暂时看不到它在读什么") && !it.contains("没在读")) }
-    // 进程还没起来：肯定没在读
-    set("vm", null)
-    engine.busy = true
-    has(page(), "主力机正在开机，现在什么都没在读")
+    VmGfx.setForTest(null, null)
+    has(page(), "无法获知是否正在使用位置、相机和传感器")
+    AppState.reset(Route.Privacy(c.id))
+    has(page(), "无法获知是否正在使用位置、相机和传感器")
+    VmGfx.setForTest(0, "")
+    AppState.reset()
+    assertFalse(page().contains("无法获知"))
     close()
   }
 
@@ -376,12 +423,12 @@ class HomeShotTest {
     val main = vm("主力机", 60)
     run(main)
     page()
-    val m = homeModel(store.list(), HomeFacts.now, Readings.now)
+    val m = homeModel(store.list(), HomeFacts.now)
     engine.cpuPct = 77
     engine.rssMb = 1234
     engine.post("随便一行日志")
     AppState.refresh()
-    assertEquals(m, homeModel(store.list(), HomeFacts.now, Readings.now))
+    assertEquals(m, homeModel(store.list(), HomeFacts.now))
     close()
   }
 
@@ -465,8 +512,8 @@ class HomeShotTest {
   @Test fun oldAccentsMapped() {
     val p = RuntimeEnvironment.getApplication().getSharedPreferences("acc", 0)
     fun was(i: Int) = AccentState.saved(p.edit().clear().putInt("accent", i).let { it.commit(); p })
-    assertEquals(0, AccentState.saved(p.edit().clear().let { it.commit(); p }))
-    assertEquals(listOf(0, 2, 0, 1), (0..3).map(::was))  // 琥珀现在专门表示「正在用」，选过它的回到紫
+    assertEquals("没选过的是蓝", ACCENT_BLUE, AccentState.saved(p.edit().clear().let { it.commit(); p }))
+    assertEquals(listOf(1, 2, 1, 1), (0..3).map(::was))  // 更早的紫、琥珀、蓝都是蓝，薄荷绿是青
     p.edit().putInt("accentColor", 3).commit()
     assertEquals(3, AccentState.saved(p))
     assertNull(AppState.dialog)

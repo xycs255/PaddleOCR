@@ -2,6 +2,6 @@
 <resources>
   <!-- 深色：窗口底色 = 样稿深色页面底色，冷启动不闪白 -->
   <style name="Theme.VmBench" parent="android:Theme.Material.NoActionBar">
-    <item name="android:windowBackground">#0B0C0F</item>
+    <item name="android:windowBackground">#0A0D18</item>
   </style>
 </resources>

@@ -49,7 +49,7 @@ public class IconTest {
   public void theLauncherIconHasAllLayers() throws Exception {
     Bitmap b = draw(R.mipmap.ic_launcher, 288);
     assertEquals(Color.WHITE, b.getPixel(144, 80));
-    assertEquals(0xFF5B47E0, b.getPixel(144, 130));
+    assertEquals("底是上浅下深的蓝", 0xFF4685F8, b.getPixel(144, 130));
   }
 
   /** 安卓 6–7.1 用的那张：这里装的安卓都会选新的那套，所以直接看文件，三处图形必须是同一个 */

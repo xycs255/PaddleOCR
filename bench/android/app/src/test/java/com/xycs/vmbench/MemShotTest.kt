@@ -26,7 +26,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 内存设得太大时设置页的提醒、「更多」里的归还开关：截图（app/build/ui-shots，mem- 开头）；看一眼不改用户设的数 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class MemShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()

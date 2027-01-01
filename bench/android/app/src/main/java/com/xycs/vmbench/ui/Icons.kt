@@ -1,6 +1,7 @@
 package com.xycs.vmbench
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -9,10 +10,12 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
 
 /** 图标里的一笔：路径、线宽、要不要涂满 */
-private class Ink(val d: String, val width: Float? = null, val fill: Boolean = false)
+private class Ink(val d: String, val width: Float? = null, val fill: Boolean = false, val hole: Boolean = false)
 
 private fun heavy(d: String, width: Float) = Ink(d, width)
 private fun solid(d: String) = Ink(d, fill = true)
+/** 涂满、里面那一圈挖空 */
+private fun holed(d: String) = Ink(d, fill = true, hole = true)
 
 /** 线性图标（24×24 的画布，线宽 1.75，圆头圆角，v147 样稿）。画的时候按 tint 换颜色。参数是路径（字符串）或者 heavy / solid 的一笔 */
 private fun icon(vararg paths: Any, width: Float = 1.75f, fill: Boolean = false): ImageVector =
@@ -21,6 +24,7 @@ private fun icon(vararg paths: Any, width: Float = 1.75f, fill: Boolean = false)
       val k = p as? Ink ?: Ink(p as String, fill = fill)
       addPath(
         PathParser().parsePathString(k.d).toNodes(),
+        pathFillType = if (k.hole) PathFillType.EvenOdd else PathFillType.NonZero,
         fill = if (k.fill) SolidColor(Color.Black) else null,
         stroke = if (fill) null else SolidColor(Color.Black),
         strokeLineWidth = k.width ?: width,
@@ -37,6 +41,13 @@ private fun rect(x: Float, y: Float, w: Float, h: Float, r: Float) =
   else "M${x + r},$y h${w - 2 * r} a$r,$r 0 0,1 $r,$r v${h - 2 * r} a$r,$r 0 0,1 ${-r},$r h${2 * r - w} a$r,$r 0 0,1 ${-r},${-r} v${2 * r - h} a$r,$r 0 0,1 $r,${-r} z"
 
 object Ic {
+  // ---- 底栏：涂满的 ----
+  val TabPhone = icon(solid(rect(6f, 2f, 12f, 20f, 3.2f)), fill = true)
+  val TabSystem = icon("M12 2.5l9.5 5.2L12 13 2.5 7.7z", "M4.8 11.2L12 15.2l7.2-4 2.3 1.3L12 18l-9.5-5.5z", "M4.8 16L12 20l7.2-4 2.3 1.2L12 22.5l-9.5-5.3z", fill = true)
+  val TabSetting = icon(holed("M12 2l8.7 5v10L12 22l-8.700-5V7zm0 6a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"), fill = true)
+  /** 正在使用位置、隐私权限里的位置 */
+  val Pin = icon(holed("M12 2a8 8 0 0 0-8 8c0 5.600 8 12 8 12s8-6.400 8-12a8 8 0 0 0-8-8zm0 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6z"), fill = true)
+
   val Search = icon(circle(11f, 11f, 6.5f), "m16 16 4.5 4.5")
   val Back = icon("m14.5 5-7 7 7 7")
   val Chevron = icon("m9.5 6 6 6-6 6")
@@ -136,6 +147,9 @@ object Ic {
   val KeepAlive = icon("M12 2.5H7.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2V15.5M9.5 18.5h3", "M15 2.5h6M16.2 2.5v4L14.5 9h7l-1.7-2.5v-4M18 9v4")
   /** 使用说明 */
   val Help = icon(circle(12f, 12f, 8.5f), "M9.7 9.7a2.4 2.4 0 1 1 3.5 2.1c-.8.5-1.2 1-1.2 1.9M12 16.5h.01")
+  val Play = icon("M8 5l11 7-11 7z")
+  /** 外观（浅色 / 深色） */
+  val Appearance = icon(circle(12f, 12f, 8.5f), solid("M12 3.5a8.5 8.5 0 0 1 0 17z"))
   /** 网络 */
   val Wifi = icon("M3 9.5a13 13 0 0 1 18 0M6.3 13a8.2 8.2 0 0 1 11.4 0M9.5 16.3a3.6 3.6 0 0 1 5 0M12 19.5h.01")
 }

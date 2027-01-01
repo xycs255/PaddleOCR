@@ -265,7 +265,7 @@ private fun TopNote(text: String, say: Boolean = true) {
 @Composable
 private fun CamWhy() {
   val why by remember { derivedStateOf { AppState.tick; engine.cam.problem() } }
-  TopNote(camWhy(why ?: return))
+  TopNote(androidx.compose.ui.res.stringResource(camWhy(why ?: return)))
 }
 
 /** 正在发文件、取文件、装应用的进度；正在录屏。没有就不画 */

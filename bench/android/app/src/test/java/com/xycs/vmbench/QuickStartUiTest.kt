@@ -31,7 +31,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 从欢迎页建第一台走到开机：问一次用不用快速模式。用的是假内核。图在 app/build/ui-shots，quick- 开头 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class QuickStartUiTest {
   @get:org.junit.Rule val close = CloseScreens()
   @get:org.junit.Rule val vmDone = VmDone()

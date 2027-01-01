@@ -1,48 +1,56 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import java.util.Locale
+import kotlin.math.absoluteValue
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// 首页（v147 样稿 FHome、FHomeQuiet、FHomeIdle、FHomeSwitch）：一句话说清它在读什么，手机图和三项权限，进入 / 开机，下面是别的几台。
+// 首页（样稿 NHome）：手机图左右滑着选一台，名字和状态，打开 / 开机，正在使用的那一条，处理器和内存。
 // 流畅：页面自己不读 AppState.tick。homeModel() 在 derivedStateOf 里只读内存里的东西，算出来一样就不重画；
 // 要读文件、问系统的（系统名、上次有没有开成、为什么开不了）由 HomeFacts 在后台算好。手机图是静态的小图（PhoneStill），不是真画面。
 
 /** 一台的「事实」：得读文件才知道的 */
-data class VmFact(val system: String, val api: Int, val why: String?, val failed: Boolean, val failWord: String, val maker: Boolean = false)
+data class VmFact(val system: String, val api: Int, val why: String?, val failed: Boolean, val crashed: Boolean = false, val maker: Boolean = false)
 
 /** 首页要读文件的东西：后台算，算好了换掉。第一次还没算好时 vms 是空的 */
 data class HomeFacts(val vms: Map<String, VmFact> = emptyMap(), val imageReady: Boolean = true, val needImage: Boolean = false, val createReady: Boolean = false) {
@@ -52,7 +60,7 @@ data class HomeFacts(val vms: Map<String, VmFact> = emptyMap(), val imageReady: 
 
     /** 后台线程调；打开 App 时先算一次，首页一出来就有 */
     fun load(list: List<VmConfig>): HomeFacts = HomeFacts(
-      list.associate { it.id to VmFact(store.systemName(it), store.gsiOf(it)?.api() ?: 0, engine.cannotStart(it), lastBootFailed(it), lastFailWord(it), store.isMaker(it)) },
+      list.associate { it.id to VmFact(store.systemName(it), store.gsiOf(it)?.api() ?: 0, engine.cannotStart(it), lastBootFailed(it), (lastFailStage(it) ?: 0) >= VmEngine.DONE, store.isMaker(it)) },
       store.image.ready(), list.any { store.needsStock(it.system) }, Setup.pending && Setup.ready(),
     )
 
@@ -62,84 +70,48 @@ data class HomeFacts(val vms: Map<String, VmFact> = emptyMap(), val imageReady: 
   }
 }
 
-data class HomePerm(val label: String, val value: String, val inUse: Boolean)
+enum class HomeRun { Off, Booting, On, Stopping }
 
-data class HomeMain(
-  val id: String, val name: String, val run: SayRun, val failed: Boolean, val failWord: String, val step: Int, val system: String, val why: String?,
-  val loc: HomePerm, val cam: HomePerm, val sen: HomePerm, val locked: Boolean, val still: String, val ratio: Float,
+/** 一台要写的 */
+data class HomeVm(
+  val id: String, val name: String, val run: HomeRun, val system: String, val why: String?,
+  val failed: Boolean = false, val crashed: Boolean = false, val step: Int = 0, val locked: Boolean = false, val still: String = "", val ratio: Float = 2.2f,
+  /** 正在自己一种种试，中间会重启，先不让进画面 */
   val trying: Boolean = false,
+  /** 在等它关机，关好了开这台 */
+  val waitFor: String? = null,
+  val never: Boolean = false,
 )
 
-data class HomeOther(
-  val id: String, val name: String, val sub: String, val failed: Boolean, val action: String?, val desc: String?, val enabled: Boolean,
-)
-
-data class HomeModel(val say: Say?, val main: HomeMain?, val others: List<HomeOther>)
+/** vms 按建的先后；first = 先停在哪台：开着的那台，没有就是最近用过的 */
+data class HomeModel(val vms: List<HomeVm>, val first: Int)
 
 /** 「Android 17 原版」在首页写成「Android 17」 */
-private fun shortSystem(s: String) = s.removeSuffix(" 原版")
+internal fun shortSystem(s: String) = s.removeSuffix(" 原版")
 
 /** 只读内存里的东西（引擎的字段、列表），可以在 derivedStateOf 里调 */
-internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeModel {
+internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts): HomeModel {
   val e = engine
   val run = e.active()?.let { a -> vms.firstOrNull { it.id == a.id } }
-  val c = run ?: vms.maxByOrNull { it.lastRun } ?: return HomeModel(null, null, emptyList())
-  val on = e.isRunning(c)
-  val trying = e.trialOn(c)  // 中间会自己重启，先不让进画面
-  val state = when {
-    run == null -> SayRun.Off
-    trying -> SayRun.Booting
-    on && e.shuttingDown -> SayRun.Stopping
-    on && e.booted() -> SayRun.On
-    else -> SayRun.Booting
-  }
-  val f = facts.vms[c.id]
-  val api = f?.api ?: 0
-  val locOk = DevHub.canLocate(api)
-  val maker = f?.maker == true  // 厂商系统先不给相机和传感器（隐私权限页里写着为什么）
-  val camOk = CamHub.works(api) && !maker
-  val openLoc = locOk && (c.location == DevHub.REAL || c.location == DevHub.FUZZY)
-  val sen = c.sensors == DevHub.REAL && !maker
-  val now = if (on) r else Reading()
-  val main = HomeMain(
-    c.id, c.name, state, run == null && f?.failed == true, f?.failWord ?: "", if (on) bootStep6(e.stage) else 0, shortSystem(f?.system ?: ""),
-    if (run == null && f?.failed != true) f?.why else null,  // 上次没开成的先去看原因，那一页会说开不了的理由
-    HomePerm(
-      if (now.loc == LocRead.None && on && e.dev.locationNow() == "指定位置") "定位 · 在用选的地方" else "定位",
-      if (!locOk) "关闭" else when (c.location) {
-        DevHub.REAL -> "真实"
-        DevHub.FUZZY -> "大概"
-        DevHub.FIXED -> "指定位置"
-        else -> "关闭"
-      },
-      now.loc != LocRead.None,
-    ),
-    HomePerm(
-      if (!now.camera && on && e.cam.now() == "图片代替相机") "相机 · 在用图片" else "相机",
-      if (!camOk) "关闭" else if (c.camera == CamHub.REAL) "真实" else if (c.camera == CamHub.PICTURE) "图片代替" else "关闭", now.camera,
-    ),
-    HomePerm("传感器", if (sen) "真实" else "关闭", now.sensors),
-    c.noCapture, stillKey(c), e.screenSize(c).let { it[1].toFloat() / it[0] }, trying,
-  )
-  val others = vms.filter { it.id != c.id }.sortedByDescending { it.lastRun }.map { o ->
-    val of = facts.vms[o.id]
-    val waiting = waitingToStart(o)
-    val failed = run == null && of?.failed == true
-    val why = if (run == null) of?.why else null
-    val s = when {
-      waiting -> "等${sayName(c.name)}关好就开"
-      failed -> of!!.failWord
-      why != null && why != main.why -> why  // 一样的原因上面已经写了
-      o.lastRun <= 0 -> "还没开过机"
-      else -> "已关机"
+  return HomeModel(vms.map { c ->
+    val f = facts.vms[c.id]
+    val mine = run === c
+    val on = mine && e.isRunning(c)
+    val trying = mine && e.trialOn(c)
+    val state = when {
+      !mine -> HomeRun.Off
+      trying -> HomeRun.Booting
+      on && e.shuttingDown -> HomeRun.Stopping
+      on && e.booted() -> HomeRun.On
+      else -> HomeRun.Booting
     }
-    HomeOther(
-      o.id, o.name, listOf(shortSystem(of?.system ?: ""), s).filter { it.isNotEmpty() }.joinToString(" · "), failed,
-      if (waiting) null else if (run != null) "换到这台" else if (failed) "看原因" else "开机",
-      if (run != null) "关掉${c.name}，换到${o.name}" else if (failed) null else "开${o.name}", failed || why == null,
+    val failed = !mine && f?.failed == true
+    HomeVm(
+      c.id, c.name, state, shortSystem(f?.system ?: ""), if (run == null && !failed) f?.why else null,  // 上次没开成的先去看原因，那一页会说开不了的理由
+      failed, failed && f?.crashed == true, if (on) bootStep6(e.stage) else 0, c.noCapture, if (mine) stillKey(c) else "", e.screenSize(c).let { it[1].toFloat() / it[0] }, trying,
+      if (waitingToStart(c)) run?.name else null, c.lastRun <= 0,
     )
-  }
-  return HomeModel(homeSay(vms.size, c.name, state, now, openLoc, !on || VmGfx.canDevices()), main, others)
+  }, vms.indexOf(run ?: vms.maxByOrNull { it.lastRun }).coerceAtLeast(0))
 }
 
 @Composable
@@ -147,7 +119,7 @@ fun HomeScreen() {
   val m by remember {
     derivedStateOf {
       AppState.tick
-      homeModel(store.list(), HomeFacts.now, Readings.now)
+      homeModel(store.list(), HomeFacts.now)
     }
   }
   LaunchedEffect(Unit) {
@@ -162,162 +134,254 @@ fun HomeScreen() {
       })
     }
   }
-  val still = rememberReduceMotion()
-  AppPage(header = { HomeBar { newVm() } }, reserveNav = true) {
-    val say = m.say
-    val main = m.main
-    if (say != null) item("say") { HomeSentence(say) }
-    if (main != null) item("main") { HomeMainBlock(main) }
-    if (main == null) item("empty") { HomeEmpty() }
+  val pager = rememberPagerState(m.first) { m.vms.size }
+  KeepPage(pager, m)
+  val at = pager.targetPage.coerceIn(0, (m.vms.size - 1).coerceAtLeast(0))
+  val name = stringResource(R.string.base_app_name)
+  TabPage(name, {
+    RoundButton(Ic.Plus, stringResource(R.string.phone_new), { newVm() })
+    m.vms.getOrNull(at)?.let { v -> RoundButton(Ic.MoreV, stringResource(R.string.base_more), { openMore(v.id) }) }
+  }) {
+    val v = m.vms.getOrNull(at)
+    if (v == null) item("empty") { HomeEmpty() }
+    else item("main") { HomeMainBlock(m, pager, v) }
     item("notices") { HomeNotices() }
-    for (o in m.others) item("vm-" + o.id) {
-      VmCard(
-        o.name, o.sub, if (o.failed) PhoneFace.Failed else PhoneFace.Off, { AppState.go(Route.Detail(o.id)) }, o.action,
-        { store.find(o.id)?.let { if (o.action == "看原因") AppState.go(Route.Detail(it.id)) else startVm(it) } },
-        o.desc, o.enabled, if (o.failed) LocalPal.current.red else null, modifier = Modifier.animateItem(fadeInSpec = Motion.spec(Motion.LIST, still), placementSpec = Motion.spec(Motion.LIST, still), fadeOutSpec = Motion.spec(Motion.LIST, still))
-          .padding(horizontal = Dim.Edge).padding(top = 12.dp), id = o.id,
-      )
+  }
+}
+
+/** 有一台开起来了就转到它；前面的删了、后面加了，还停在原来那台 */
+@Composable
+private fun KeepPage(pager: PagerState, m: HomeModel) {
+  val still = rememberReduceMotion()
+  var was by rememberSaveable { mutableStateOf("") }
+  val run = m.vms.firstOrNull { it.run != HomeRun.Off }?.id
+  val ids = m.vms.map { it.id }
+  var seen by rememberSaveable { mutableStateOf(run) }  // 自己滑到别处去了，退回来时不再拉走
+  LaunchedEffect(run) {
+    if (run == seen) return@LaunchedEffect
+    seen = run
+    val i = ids.indexOf(run ?: return@LaunchedEffect)
+    if (i < 0 || i == pager.currentPage) return@LaunchedEffect
+    if (still) pager.scrollToPage(i) else pager.animateScrollToPage(i)
+  }
+  LaunchedEffect(ids) {
+    val i = ids.indexOf(was)
+    if (i >= 0 && i != pager.currentPage) pager.scrollToPage(i)
+    snapshotFlow { pager.settledPage }.collect { p -> ids.getOrNull(p)?.let { was = it } }
+  }
+}
+
+/** 手机图（能左右滑）+ 名字、状态 + 按钮 + 正在使用 + 处理器和内存。横屏时手机图在左、别的在右 */
+@Composable
+private fun HomeMainBlock(m: HomeModel, pager: PagerState, v: HomeVm) {
+  val k = LocalConfiguration.current
+  val side = k.screenWidthDp >= 560 && k.screenHeightDp < 520
+  // 样稿里高 360（屏高 844）；矮的屏幕跟着缩，字大时也让一点给下面
+  val high = (k.screenHeightDp * (if (side) 0.62f else if (bigText()) 0.34f else 0.43f)).dp.coerceIn(150.dp, 360.dp)
+  val below = @Composable {
+    HomeTitle(v)
+    HomeActions(v)
+    HomeInUse(v)
+    HomeStats(v)
+  }
+  if (side) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+    Phones(m, pager, high, Modifier.weight(0.42f))
+    Column(Modifier.weight(0.58f), verticalArrangement = Arrangement.spacedBy(12.dp)) { below() }
+  } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    // 两边的手机图伸到屏幕边上，不受页面边距管
+    Phones(m, pager, high, Modifier.layout { mm, c ->
+      val out = Dim.Edge.roundToPx()
+      val b = mm.measure(c.copy(minWidth = c.maxWidth + 2 * out, maxWidth = c.maxWidth + 2 * out))
+      layout(c.maxWidth, b.height) { b.place(-out, 0) }
+    })
+    below()
+  }
+}
+
+private val SHADOW = 76.dp
+
+/** 手机图，中间的最大，两边的小一圈、淡一半 */
+@Composable
+private fun Phones(m: HomeModel, pager: PagerState, high: Dp, modifier: Modifier) {
+  val scope = rememberCoroutineScope()
+  val still = rememberReduceMotion()
+  val w = high / PHONE_RATIO
+  BoxWithConstraints(modifier) {
+    val gap = w * 0.25f
+    HorizontalPager(
+      pager, Modifier.fillMaxWidth().layout { mm, c ->
+        // 手机图的影子伸到下面一块里：滑动的框多留一截，占的地方不算它
+        val b = mm.measure(c)
+        layout(b.width, b.height - SHADOW.roundToPx()) { b.place(0, 0) }
+      }, ((maxWidth - w) / 2).coerceAtLeast(0.dp).let { PaddingValues(it, 8.dp, it, SHADOW + 4.dp) }, PageSize.Fixed(w), beyondViewportPageCount = 1,
+      pageSpacing = gap, key = { m.vms.getOrNull(it)?.id ?: it }, userScrollEnabled = m.vms.size > 1, verticalAlignment = Alignment.CenterVertically,
+    ) { i ->
+      val v = m.vms.getOrNull(i) ?: return@HorizontalPager
+      val mine = i == pager.targetPage
+      HomePicture(v, w, mine, Modifier.graphicsLayer {
+        val d = (pager.currentPage - i + pager.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
+        scaleX = 1f - 0.24f * d
+        scaleY = scaleX
+        alpha = 1f - 0.5f * d
+      }) { scope.launch { if (still) pager.scrollToPage(i) else pager.animateScrollToPage(i) } }
     }
   }
 }
 
-/** 那句话：两行 32/44，在读的东西放进琥珀字块。变了读屏会播报 */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun HomeSentence(s: Say, modifier: Modifier = Modifier) {
-  val p = LocalPal.current
-  Column(
-    modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp).fillMaxWidth().clearAndSetSemantics {
-      contentDescription = s.spoken
-      liveRegion = LiveRegionMode.Polite
-    },
-  ) {
-    Txt(s.first, Ty.Say)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-      for (x in s.second) {
-        if (!x.amber) Txt(x.text, Ty.Say)
-        else Box(Modifier.heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
-          Box(Modifier.clip(RoundedCornerShape(Dim.RAmber)).background(p.amber).padding(horizontal = 8.dp)) {
-            Txt(x.text, Ts(32, 42, Ty.Say.weight), p.onAmber)
-          }
-        }
-      }
-    }
-  }
-}
-
-/** 手机图 + 状态、名字、三项权限 + 主按钮 */
-@Composable
-private fun HomeMainBlock(m: HomeMain) {
-  val detail = { AppState.go(Route.Detail(m.id)) }
-  val fs = LocalDensity.current.fontScale
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 20.dp, bottom = 8.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-    if (bigText()) {
-      // 字很大：主按钮挪到权限上面，不用往下翻就按得到
-      Row(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalAlignment = Alignment.CenterVertically) {
-        HomePicture(m, 96.dp)
-        Column(Modifier.weight(1f)) { HomeTitle(m, detail) }
-      }
-      HomeActions(m, detail)
-      HomePerms(m)
-      return@Column
-    }
-    BoxWithConstraints {
-      // 右边留够「传感器 · 使用中」；窄屏、大字时手机图跟着缩
-      val pw = (maxWidth - 22.dp - 48.dp - 92.dp * fs).coerceIn(96.dp, 188.dp)
-      Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-        HomePicture(m, pw)
-        Column(Modifier.weight(1f).heightIn(min = pw * 446 / 216).padding(top = 6.dp, bottom = 4.dp), verticalArrangement = Arrangement.SpaceBetween) {
-          HomeTitle(m, detail)
-          HomePerms(m, Modifier.padding(top = 14.dp))
-        }
-      }
-    }
-    HomeActions(m, detail)
-  }
-}
-
-/** 三项权限，点了去改那一项 */
-@Composable
-private fun HomePerms(m: HomeMain, modifier: Modifier = Modifier) = Column(modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-  val to = { at: String -> AppState.jump(Route.Privacy(m.id), "ask/$at") }
-  PermItem(Ic.Location, m.loc.label, m.loc.value, m.loc.inUse) { to("location") }
-  PermItem(Ic.Camera, m.cam.label, m.cam.value, m.cam.inUse) { to("camera") }
-  PermItem(Ic.Sensors, m.sen.label, m.sen.value, m.sen.inUse) { to("sensors") }
-  LinkButton("改权限", { AppState.go(Route.Privacy(m.id)) }, arrow = true, pad = 0.dp)
-}
-
-@Composable
-private fun HomeTitle(m: HomeMain, onOpen: () -> Unit) {
-  val p = LocalPal.current
-  Column(Modifier.fillMaxWidth().tap(onOpen, label = "管理${m.name}", area = true), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-    when {
-      m.failed -> StatusPill(PillKind2.Failed, m.failWord)
-      m.run == SayRun.On -> StatusPill(PillKind2.Running, "运行中")
-      m.run == SayRun.Booting -> StatusPill(PillKind2.Booting, if (m.trying) "正在自己试" else "开机中")
-      m.run == SayRun.Stopping -> StatusPill(PillKind2.ShuttingDown, "正在关机")
-      else -> StatusPill(PillKind2.Stopped, "已关机")
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Txt(m.name, Ty.HomeName, modifier = Modifier.weight(1f, fill = false).sharedName(m.id, m.name, Ty.HomeName).semantics { heading() }, maxLines = 2)
-      Spacer(Modifier.width(4.dp))
-      AppIcon(Ic.Chevron, null, p.grey, 20.dp)
-    }
-    if (m.system.isNotEmpty()) Txt(m.system, Ty.Value, p.grey)
-  }
-}
-
-@Composable
-private fun HomePicture(m: HomeMain, width: androidx.compose.ui.unit.Dp) {
-  val on = m.run == SayRun.On || m.run == SayRun.Stopping
-  val still = rememberStill(m.still, m.run == SayRun.On, m.ratio, width)
+private fun HomePicture(m: HomeVm, width: Dp, front: Boolean, modifier: Modifier, toFront: () -> Unit) {
+  val on = m.run == HomeRun.On || m.run == HomeRun.Stopping
+  val still = rememberStill(m.still, m.run == HomeRun.On, m.ratio, width)
   val face = when {
     m.failed -> PhoneFace.Failed
-    m.run == SayRun.Booting -> PhoneFace.Booting
+    m.run == HomeRun.Booting -> PhoneFace.Booting
     on && m.locked -> PhoneFace.Locked
-    m.run == SayRun.On || on && still != null -> PhoneFace.On  // 正在关机：留着最后那一张，没有就当关着
+    m.run == HomeRun.On || on && still != null -> PhoneFace.On  // 正在关机：留着最后那一张，没有就当关着
     else -> PhoneFace.Off
   }
+  val desc = stringResource(
+    if (!front) R.string.phone_show_x else if (m.run == HomeRun.On) R.string.phone_open_x else if (m.run == HomeRun.Booting) R.string.phone_progress_x else R.string.phone_manage_x, m.name,
+  )
   PhonePicture(
     face, width,
-    Modifier.sharedPhone(m.id, width, face, still, m.step).tap({ AppState.go(if (m.run == SayRun.On) Route.Screen(m.id) else Route.Detail(m.id)) }, ring = width / 6)
-      .semantics { contentDescription = if (m.run == SayRun.On) "进入${m.name}" else if (m.run == SayRun.Booting) "看${m.name}的开机进度" else "管理${m.name}" },
-    still, m.step,
+    modifier.sharedPhone(m.id, width, face, still, m.step)
+      .tap({ if (!front) toFront() else AppState.go(if (m.run == HomeRun.On) Route.Screen(m.id) else Route.Detail(m.id)) }, ring = width * PHONE_ROUND).semantics { contentDescription = desc },
+    still, m.step, wallOf(m.id),
   )
 }
 
-/** 主按钮：进入手机 / 看进度 / 看原因 / 开机；开着、正在开机时右边是关机 */
+/** 名字、「Android 17 · 运行中」；点了看这台的详情 */
 @Composable
-private fun HomeActions(m: HomeMain, onDetail: () -> Unit) {
+private fun HomeTitle(v: HomeVm) {
   val p = LocalPal.current
-  val stop = { store.find(m.id)?.let { openPower(it) } ?: Unit }
-  Column {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+  val state = when {
+    v.failed -> stringResource(if (v.crashed) R.string.phone_crashed else R.string.phone_failed)
+    v.waitFor != null -> stringResource(R.string.phone_waiting, v.waitFor)
+    v.run == HomeRun.On -> stringResource(R.string.phone_running)
+    v.run == HomeRun.Booting -> stringResource(if (v.trying) R.string.phone_trying else R.string.phone_booting)
+    v.run == HomeRun.Stopping -> stringResource(R.string.phone_stopping)
+    v.never -> stringResource(R.string.phone_never)
+    else -> stringResource(R.string.phone_off)
+  }
+  Column(
+    Modifier.fillMaxWidth().padding(top = 2.dp).tap({ AppState.go(Route.Detail(v.id)) }, label = stringResource(R.string.phone_details), area = true), horizontalAlignment = Alignment.CenterHorizontally,
+  ) {
+    Txt(v.name, Ty.Name, modifier = Modifier.sharedName(v.id, v.name, Ty.Name).semantics { heading() }, maxLines = 2, align = TextAlign.Center)
+    Txt(if (v.system.isEmpty()) state else stringResource(R.string.base_dot, v.system, state), Ty.Value, p.grey, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, align = TextAlign.Center)
+  }
+}
+
+/** 打开 / 查看进度 / 查看原因 / 开机；开着、正在开机时右边是电源 */
+@Composable
+private fun HomeActions(v: HomeVm) {
+  val detail = { AppState.go(Route.Detail(v.id)) }
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
       val w = Modifier.weight(1f)
       when {
-        m.run == SayRun.On -> PillButton("进入手机", { AppState.go(Route.Screen(m.id)) }, w)
-        m.run == SayRun.Booting -> PillButton("看进度", onDetail, w)
-        m.run == SayRun.Stopping -> PillButton("正在关机", {}, w, busy = "正在关机…")
-        m.failed -> PillButton("看原因", onDetail, w)
-        else -> PillButton("开机", { store.find(m.id)?.let { startVm(it) } }, w, enabled = m.why == null)
+        v.run == HomeRun.On -> MainButton(stringResource(R.string.phone_open), { AppState.go(Route.Screen(v.id)) }, w, big = true)
+        v.run == HomeRun.Booting -> MainButton(stringResource(R.string.phone_progress), detail, w, big = true)
+        v.run == HomeRun.Stopping -> MainButton("", {}, w, busy = stringResource(R.string.phone_stopping), big = true)
+        v.waitFor != null -> MainButton("", {}, w, busy = stringResource(R.string.phone_waiting, v.waitFor), big = true)
+        v.failed -> MainButton(stringResource(R.string.phone_why), detail, w, big = true)
+        else -> MainButton(stringResource(R.string.phone_start), { store.find(v.id)?.let { startVm(it) } }, w, enabled = v.why == null, big = true)
       }
-      if (m.run != SayRun.Off) CircleIconButton(Ic.Power, when (m.run) {
-        SayRun.Stopping -> "强制停止"
-        SayRun.Booting -> if (m.trying) "停下" else "停止开机"
-        else -> "重启或关机"
-      }, stop, 56.dp, p.tonal, p.red)
+      if (v.run != HomeRun.Off) RoundButton(
+        Ic.Power,
+        stringResource(when {
+          v.run == HomeRun.Stopping -> R.string.phone_force
+          v.run == HomeRun.On -> R.string.phone_power
+          v.trying -> R.string.phone_stop_try
+          else -> R.string.phone_stop_boot
+        }),
+        { store.find(v.id)?.let { openPower(it) } }, size = 52.dp,
+      )
     }
-    if (m.why != null) Txt(m.why, Ty.Small, p.grey, Modifier.padding(top = 8.dp))
+    if (v.why != null) NoteText(v.why, center = true)
+  }
+}
+
+/** 正在使用位置 / 相机 / 传感器：几样写成一条，时间是最久的那样。没在用不占地方 */
+@Composable
+private fun HomeInUse(v: HomeVm) {
+  if (v.run != HomeRun.On) return
+  val r = Readings.now
+  if (!VmGfx.canDevices()) return NoteText(stringResource(R.string.phone_use_unknown), center = true)
+  if (!r.any) return
+  val now = rememberNow()
+  val (icon, at) = when {
+    r.loc != LocRead.None -> Ic.Pin to "ask/location"
+    r.camera -> Ic.Camera to "ask/camera"
+    else -> Ic.Sensors to "ask/sensors"
+  }
+  InUseBar(icon, usingText(r), spanText(now - r.since()), { AppState.jump(Route.Privacy(v.id), at) })
+}
+
+/** 处理器（最近几分钟的图）和内存；每 5 秒一次，引擎本来就在量 */
+@Composable
+private fun HomeStats(v: HomeVm) {
+  if (v.run != HomeRun.On) return
+  val c = store.find(v.id) ?: return
+  val p = LocalPal.current
+  val all = remember(c.id, c.memMb) { store.memGiven(c) }
+  val series = rememberSeries(5000L, 40) { engine.cpuPct.let { if (it >= 0) it.toFloat() else null } }
+  LiveTick {
+    val cpu = engine.cpuPct
+    val rss = engine.rssMb
+    if (cpu < 0 && rss <= 0) return@LiveTick
+    val one = @Composable { m: Modifier ->
+      if (cpu >= 0) StatCard(stringResource(R.string.phone_cpu), cpu.toString(), "%", m, stringResource(R.string.phone_cpu_desc, cpu), chart = {
+        Sparkline(series, p.accent, Brush.verticalGradient(listOf(p.accent.copy(alpha = 0.28f), p.accent.copy(alpha = 0.04f))), 30.dp, yMax = maxOf(20f, series.max() * 1.2f))
+      })
+    }
+    val two = @Composable { m: Modifier ->
+      if (rss > 0) {
+        val used = gb(rss)
+        val of = gb(all)
+        StatCard(stringResource(R.string.phone_mem), used, "/ $of GB", m, stringResource(R.string.phone_mem_desc, used, of), bar = (rss.toFloat() / all).coerceIn(0f, 1f))
+      }
+    }
+    if (bigText()) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      one(Modifier.fillMaxWidth())
+      two(Modifier.fillMaxWidth())
+    } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+      one(Modifier.weight(1f))
+      two(Modifier.weight(1f))
+    }
+  }
+}
+
+/** 3.1、5：一位小数，整的不写小数 */
+private fun gb(mb: Long): String = String.format(Locale.ROOT, "%.1f", mb / 1024f).removeSuffix(".0")
+
+/** 右上角「更多」：这台的几个去处 */
+internal fun openMore(id: String) {
+  val c = store.find(id) ?: return
+  AppState.sheet = SheetSpec(c.name) { close ->
+    val rows = listOf(
+      Triple(R.string.phone_details, Tile(Ic.Phone, TileColor.Blue), Route.Detail(id)), Triple(R.string.phone_privacy, Tile(Ic.ShieldCheck, TileColor.Teal), Route.Privacy(id)),
+      Triple(R.string.phone_settings, Tile(Ic.Settings, TileColor.Grey), Route.VmSettings(id)), Triple(R.string.phone_snaps, Tile(Ic.History, TileColor.Purple), Route.Snapshots(id)),
+      Triple(R.string.phone_files, Tile(Ic.Folder, TileColor.Green), Route.Transfer(id)), Triple(R.string.phone_trouble, Tile(Ic.Pulse, TileColor.Pink), Route.Trouble(id)),
+    )
+    for ((t, k, to) in rows) GlassRow(stringResource(t), tile = k, onClick = {
+      close()
+      AppState.go(to)
+    })
+    GlassRow(stringResource(R.string.phone_rename), tile = Tile(Ic.Pen, TileColor.Indigo), onClick = {
+      close()
+      store.find(id)?.let { renameVm(it) }
+    })
   }
 }
 
 /** 一台都没有（全删了、第一台还没建好） */
 @Composable
 private fun HomeEmpty() {
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp)) {
-    Txt("还没有虚拟手机，\n建一台就能开始", Ty.Say, modifier = Modifier.semantics { heading() })
-    PillButton("新建虚拟手机", { newVm() }, Modifier.fillMaxWidth().padding(top = 24.dp))
-    LinkButton("它能做什么、要准备什么", { AppState.go(Route.Welcome) }, modifier = Modifier.padding(top = 8.dp), arrow = true, pad = 0.dp)
+  EmptyState(Ic.Phone, stringResource(R.string.phone_empty)) {
+    Column(Modifier.widthIn(max = 320.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      MainButton(stringResource(R.string.phone_new), { newVm() }, Modifier.fillMaxWidth())
+      TextButton(stringResource(R.string.phone_guide), { AppState.go(Route.Welcome) })
+    }
   }
 }
 
@@ -329,8 +393,8 @@ private fun HomeNotices() {
   val e = engine
   val vms = store.list()
   val f = HomeFacts.now
-  val gap = Modifier.padding(top = 12.dp)
-  Column {
+  val gap = Modifier
+  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     JobCard(gap)  // 复制、备份这类活在做：从通知点回来能看到进度、能取消
     GsiNowCard(gap) { AppState.go(Route.DownloadSystem) }  // 正在下的 / 刚下好的 GSI
     vms.forEach { MemHintCard(it, gap) }
@@ -339,10 +403,11 @@ private fun HomeNotices() {
     if (creating && f.createReady && e.job == null) HomeResume()
     if (e.downloading || e.dlDone > 0 || (creating && !f.createReady)) HomeDownload(creating, f.imageReady)
     else if (!f.imageReady && f.needImage) {
-      Callout(
-        "还没下载系统镜像（Android 14，${VmStore.sizeText(AndroidImage.ZIP_SIZE)}），下载完才能开机", Tone.Neutral, Ic.Download, CalloutStyle.Box,
-        action = "下载" to { e.install() }, modifier = gap,
-      )
+      GlassCard {
+        CardHead(stringResource(R.string.phone_need_image), stringResource(R.string.phone_need_image_sub, VmStore.sizeText(AndroidImage.ZIP_SIZE)), Tile(Ic.Download, TileColor.Blue)) {
+          SmallButton(stringResource(R.string.phone_download), { e.install() }, main = true)
+        }
+      }
     }
   }
 }
@@ -350,16 +415,17 @@ private fun HomeNotices() {
 /** 新建走到一半离开了（或者 App 被关过）：系统已经下好，点了接着建那一台 */
 @Composable
 private fun HomeResume() {
-  val p = LocalPal.current
-  AppCard(Modifier.padding(top = 12.dp)) {
-    Txt("系统下好了，继续创建「${Setup.pendingName}」", Ty.Note)
-    Txt("上次离开时还没建。点继续就建好并开机", Ty.Small, p.grey, Modifier.padding(top = 2.dp))
-    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-      PillButton("继续创建", { Setup.resume() }, Modifier.weight(1f), kind = PillKind.Secondary)
-      LinkButton("不建了", {
-        AppState.confirm("不建「${Setup.pendingName}」了？", "下好的系统镜像留着，以后随时能新建。", "不建了") { Setup.clearPending() }
-      })
+  val name = Setup.pendingName
+  GlassCard(gap = 12.dp) {
+    Column {
+      Txt(stringResource(R.string.phone_ready, name), Ty.Row)
+      Txt(stringResource(R.string.phone_ready_sub), Ty.Sub, LocalPal.current.grey)
     }
+    Two(bigText(), { m ->
+      SmallButton(stringResource(R.string.phone_drop), {
+        AppState.confirm(Words.get(R.string.phone_drop_ask, name), Words.get(R.string.phone_drop_sub), Words.get(R.string.phone_drop)) { Setup.clearPending() }
+      }, m)
+    }, { m -> SmallButton(stringResource(R.string.phone_continue), { Setup.resume() }, m, main = true) })
   }
 }
 
@@ -368,7 +434,7 @@ private fun HomeResume() {
 private fun HomeDownload(creating: Boolean, ready: Boolean) {
   AppState.tick
   ImageNowCard(
-    ready, Modifier.padding(top = 12.dp), always = true, note = if (creating) "下好后点「继续创建」就建「${Setup.pendingName}」" else null,
+    ready, Modifier, always = true, note = if (creating) stringResource(R.string.phone_then_create, Setup.pendingName) else null,
     onClick = {
       if (creating) Setup.resume() else {
         Setup.beginDownloadOnly()

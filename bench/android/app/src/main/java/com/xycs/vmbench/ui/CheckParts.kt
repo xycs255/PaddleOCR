@@ -105,7 +105,7 @@ internal fun ResultRow(
 internal fun RawBox(text: String, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   Box(modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.ROption)).background(p.console).horizontalScroll(rememberScrollState()).padding(12.dp)) {
-    CodeText(text, 12, p.ink)
+    CodeText(text, 12, p.onConsole)
   }
 }
 

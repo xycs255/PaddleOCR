@@ -63,6 +63,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
@@ -84,11 +85,20 @@ private const val CLOSE_FLING = 800f
  * immersive = 系统栏藏着的画面页里用，躲开手势区和刘海；scrimDesc 是遮罩读屏念的。onClose 里必须把 open 改成 false。
  * 不读 AppState.tick：要跟着变的内容自己包 LiveTick
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DragSheet(
-  open: Boolean, onClose: () -> Unit, title: String, closeDesc: String = "收起", scrimDesc: String = "收起$title", immersive: Boolean = false,
+  open: Boolean, onClose: () -> Unit, title: String, closeDesc: String = stringResource(R.string.base_close), scrimDesc: String = stringResource(R.string.base_close_x, title), immersive: Boolean = false,
   maxWidth: Dp = 560.dp, onGone: () -> Unit = {}, content: @Composable ColumnScope.() -> Unit,
+) {
+  // 画面上的面板总是深的，里面的字和零件跟着用深色那一套
+  if (immersive) CompositionLocalProvider(LocalPal provides palOf(true)) { SheetBody(open, onClose, title, closeDesc, scrimDesc, true, maxWidth, onGone, content) }
+  else SheetBody(open, onClose, title, closeDesc, scrimDesc, false, maxWidth, onGone, content)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SheetBody(
+  open: Boolean, onClose: () -> Unit, title: String, closeDesc: String, scrimDesc: String, immersive: Boolean, maxWidth: Dp, onGone: () -> Unit, content: @Composable ColumnScope.() -> Unit,
 ) {
   val still = rememberReduceMotion()
   var on by remember { mutableStateOf(open) }
@@ -163,38 +173,38 @@ fun DragSheet(
     val inset = if (immersive) WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).union(WindowInsets.systemGestures.only(WindowInsetsSides.Bottom))
     else WindowInsets.navigationBars.union(WindowInsets.displayCutout).union(WindowInsets.ime)
     Column(
-      Modifier.align(Alignment.BottomCenter).widthIn(max = maxWidth).fillMaxWidth().heightIn(max = maxHeight * 0.94f)
+      // 浮着的一块：离屏边 8，底下躲开手势条
+      Modifier.align(Alignment.BottomCenter).windowInsetsPadding(inset.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).padding(8.dp)
+        .widthIn(max = maxWidth).fillMaxWidth().heightIn(max = maxHeight * 0.92f)
         .onSizeChanged { height = it.height.coerceAtLeast(1) }
-        .graphicsLayer { translationY = (1f - up.value) * size.height }
-        .clip(RoundedCornerShape(topStart = Dim.RDialog, topEnd = Dim.RDialog)).background(p.bg)
-        // 深色时面板和后面压暗的页面差不多黑：描一圈细边，看得出是一块面板
-        .then(if (p.dark) Modifier.border(1.dp, p.line, RoundedCornerShape(topStart = Dim.RDialog, topEnd = Dim.RDialog)) else Modifier)
+        .graphicsLayer { translationY = (1f - up.value) * (size.height + 80.dp.toPx()) }
+        .clip(RoundedCornerShape(Dim.RSheet)).background(if (immersive) p.panel else p.sheet)
+        .then(if (p.dark) Modifier.border(1.dp, p.rim, RoundedCornerShape(Dim.RSheet)) else Modifier)
         .pointerInput(Unit) { detectTapGestures { } }  // 面板上的空白处点一下不要穿到遮罩上
-        .semantics { paneTitle = title }
-        .windowInsetsPadding(inset.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
+        .semantics { paneTitle = title },
     ) {
       Column(
         Modifier.fillMaxWidth().draggable(rememberDraggableState { pull(it) }, Orientation.Vertical, onDragStopped = { drop(it) })
           .padding(start = Dim.Edge, end = Dim.Edge, top = 10.dp),
       ) {
-        Box(Modifier.align(Alignment.CenterHorizontally).size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(p.edge))
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-          Txt(title, Ty.Title, modifier = Modifier.weight(1f).semantics { heading() })
-          CircleIconButton(Ic.Close, closeDesc, onClose, modifier = Modifier.offset(x = 12.dp))
+        Box(Modifier.align(Alignment.CenterHorizontally).size(40.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(p.grey.copy(alpha = 0.5f)))
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+          Txt(title, Ty.Title, modifier = Modifier.weight(1f).padding(start = 4.dp).semantics { heading() })
+          RoundButton(Ic.Close, closeDesc, onClose, flat = true)
         }
       }
       Column(
         Modifier.weight(1f, fill = false).nestedScroll(nested).verticalScroll(key(title) { rememberScrollState() })  // 直接换成另一张面板时从头看
-          .padding(start = Dim.Edge, end = Dim.Edge, bottom = Dim.Bottom),
+          .padding(start = Dim.Edge, end = Dim.Edge, bottom = Dim.Pad),
       ) {
         val me = this
-        CompositionLocalProvider(LocalRowInset provides 0.dp) { me.content() }  // 左右已经留了 20
+        CompositionLocalProvider(LocalRowInset provides 0.dp) { me.content() }  // 左右已经留了
       }
     }
   }
 }
 
-/** 页面里要升起的面板：`AppState.sheet = SheetSpec("标题") { close -> … }`。里面的东西左右已经留了 20，列表行直接放，外面不用再包 ListGroup */
+/** 页面里要升起的面板：`AppState.sheet = SheetSpec("标题") { close -> … }`。里面的东西左右已经留了 16；行直接放，不用再包 [GlassGroup] */
 class SheetSpec(val title: String, val content: @Composable ColumnScope.(close: () -> Unit) -> Unit)
 
 /** 画 AppState.sheet；根上放一次，在页面上面、弹窗下面。换了页就收起来 */

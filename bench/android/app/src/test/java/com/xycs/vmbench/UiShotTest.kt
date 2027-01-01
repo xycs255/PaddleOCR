@@ -19,7 +19,7 @@ import java.time.Duration
 /** 「灵卓」各页的截图（浅色、深色），看布局用，不做断言。图在 app/build/ui-shots。数据都是编的。 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class UiShotTest {
   @org.junit.Before fun compose() = freshCompose()
 

@@ -34,7 +34,7 @@ import java.util.function.BooleanSupplier
 /** 这台的设置 → 性能 →「优化应用」：每种状态画什么，点了当场变（中间不调 AppState.refresh()），搜得到。引擎那边的线程不起，状态直接摆。图是 app/build/ui-shots/opt-* */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class AppCompileUiTest {
   private lateinit var ctl: org.robolectric.android.controller.ActivityController<VmActivity>
   private lateinit var a: VmActivity

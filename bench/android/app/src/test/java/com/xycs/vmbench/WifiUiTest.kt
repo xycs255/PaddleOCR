@@ -29,7 +29,7 @@ import java.time.Duration
 /** 设置页里的 Wi-Fi 一节：写的字对不对，改了当场变、也真存下了。中间不调 AppState.refresh() */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class WifiUiTest {
   private lateinit var ctl: org.robolectric.android.controller.ActivityController<VmActivity>
   private lateinit var a: VmActivity

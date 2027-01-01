@@ -155,7 +155,8 @@ fun rememberStill(key: String, live: Boolean, ratio: Float, width: Dp): ImageBit
   val life = LocalLifecycleOwner.current.lifecycle
   val moving = LocalPage.current?.moving == true
   LaunchedEffect(key, live, px, moving) {
-    PhoneStill.keep(key)
+    // 首页几台并排，关着的那几台 key 是空的，不能替开着的那台清；关了机的由 AppState.refresh 清
+    if (key.isNotEmpty()) PhoneStill.keep(key)
     if (key.isEmpty() || !live || moving) return@LaunchedEffect
     life.repeatOnLifecycle(Lifecycle.State.RESUMED) {
       PhoneStill.follow(key) { dark -> withContext(Dispatchers.IO) { PhoneStill.from(px, (px * ratio).toInt(), dark) }?.asImageBitmap() }

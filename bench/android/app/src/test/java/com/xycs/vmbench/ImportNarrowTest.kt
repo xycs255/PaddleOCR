@@ -27,7 +27,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 系统页、导入页、几张面板在 360 宽的窄手机上：浅色、深色、字号 1.6 倍。图在 app/build/ui-shots，nar- 开头 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h780dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h780dp-xhdpi")
 class ImportNarrowTest {
   @get:org.junit.Rule val close = CloseScreens()
   private lateinit var root: View

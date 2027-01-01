@@ -29,7 +29,7 @@ import java.time.Duration
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class SwitchRedrawTest {
   private lateinit var ctl: org.robolectric.android.controller.ActivityController<VmActivity>
   private lateinit var a: VmActivity

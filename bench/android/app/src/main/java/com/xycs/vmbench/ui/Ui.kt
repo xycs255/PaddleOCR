@@ -33,6 +33,8 @@ sealed interface Route {
   data class DeviceInfo(override val id: String) : VmRoute
   /** 隐私权限：传感器、定位…… */
   data class Privacy(override val id: String) : VmRoute
+  /** 使用记录：位置、相机、传感器用过几次 */
+  data class Usage(override val id: String) : VmRoute
   data class Ksu(override val id: String) : VmRoute
   data class Snapshots(override val id: String) : VmRoute
   /** 厂商系统：App 自己改的地方，每处一个开关 */
@@ -80,6 +82,8 @@ sealed interface Route {
   data object MoreSettings : Route
   /** 设置 → 帮助和关于：使用说明、版本 */
   data object About : Route
+  /** 设置 › 语言 */
+  data object Language : Route
   /** 开发与测试 → 远程测试（默认关闭，开关不存盘） */
   data object RemoteLab : Route
   /** 远程测试 → 令牌与密钥 */
@@ -132,9 +136,9 @@ interface Host {
 class DialogSpec(
   val title: String,
   val message: String? = null,
-  val confirm: String = "确定",
+  val confirm: String = Words.get(R.string.base_ok),
   val danger: Boolean = false,
-  val cancel: String? = "取消",
+  val cancel: String? = Words.get(R.string.base_cancel),
   val input: String? = null,
   val inputHint: String = "",
   val onConfirm: (String) -> Unit = {},
@@ -257,12 +261,12 @@ object AppState {
     LastFrame.keep()
   }
 
-  fun confirm(title: String, message: String?, confirm: String = "确定", danger: Boolean = false, onYes: () -> Unit) {
+  fun confirm(title: String, message: String?, confirm: String = Words.get(R.string.base_ok), danger: Boolean = false, onYes: () -> Unit) {
     dialog = DialogSpec(title, message, confirm, danger, onConfirm = { onYes() })
   }
 
   fun alert(title: String, message: String) {
-    dialog = DialogSpec(title, message, "知道了", cancel = null)
+    dialog = DialogSpec(title, message, Words.get(R.string.base_got_it), cancel = null)
   }
 
   fun ask(title: String, initial: String, hint: String = "", message: String? = null, confirm: String = "保存", onOk: (String) -> Unit) {

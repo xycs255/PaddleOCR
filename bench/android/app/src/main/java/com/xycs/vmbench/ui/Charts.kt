@@ -54,7 +54,7 @@ import kotlinx.coroutines.delay
 
 /** 进度条（高 6、圆角 3）。fraction = null 是「不知道多久」：一小段来回扫（移除动画时是静态的一小段） */
 @Composable
-fun ProgressBar(fraction: Float?, color: Color = LocalPal.current.violet, height: Dp = 6.dp, track: Color = LocalPal.current.tonal, modifier: Modifier = Modifier, desc: String? = null) {
+fun ProgressBar(fraction: Float?, color: Color = LocalPal.current.accent, height: Dp = 6.dp, track: Color = LocalPal.current.track, modifier: Modifier = Modifier, desc: String? = null) {
   val sweep: State<Float>? = if (fraction == null) rememberPulse(1400) else null
   val still = rememberReduceMotion()
   // 走到新位置要 300 毫秒，只在画的时候读
@@ -92,7 +92,7 @@ fun SegmentBar(
   done: Int,
   current: Int? = null,
   doneColor: Color = LocalPal.current.green,
-  currentColor: Color = LocalPal.current.violet,
+  currentColor: Color = LocalPal.current.accent,
   failedAt: Int? = null,
   height: Dp = 6.dp,
   gap: Dp = 4.dp,
@@ -165,7 +165,7 @@ fun StepItem(
     Box(Modifier.width(Dim.IconRow).height(lineHeight(Ty.Row)), contentAlignment = Alignment.Center) { StepNode(state, number) }
     Column(Modifier.weight(1f).padding(start = Dim.IconGap)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(title, if (here) Ts(16, 24, FontWeight.Bold) else Ty.Row, if (state == StepState.Pending) p.grey else p.ink, Modifier.weight(1f))
+        Txt(title, if (here) Ts(16, 22, FontWeight.Bold) else Ty.Row, if (state == StepState.Pending) p.grey else p.ink, Modifier.weight(1f))
         if (trailing != null) {
           Spacer(Modifier.width(8.dp))
           Txt(trailing, if (here) Ty.Link else Ty.Value, if (state == StepState.Failed) p.red else if (here) p.violetText else p.grey, align = TextAlign.End)
@@ -226,8 +226,8 @@ fun rememberSeries(periodMs: Long = 1000L, cap: Int = 40, sample: () -> Float?):
 @Composable
 fun Sparkline(
   series: Series,
-  color: Color = LocalPal.current.violet,
-  fill: Color? = null,
+  color: Color = LocalPal.current.accent,
+  fill: androidx.compose.ui.graphics.Brush? = null,
   height: Dp = 20.dp,
   modifier: Modifier = Modifier,
   yMax: Float? = null,
@@ -276,7 +276,7 @@ fun Sparkline(
 fun MetricTile(label: String, value: String, unit: String? = null, hint: String? = null, viz: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   Column(
-    modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.surface).padding(horizontal = 16.dp, vertical = 14.dp),
+    modifier.glass().padding(horizontal = 16.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(6.dp),
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -35,7 +35,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 自己试的界面，用假内核走一遍：问一次、试的时候、试完、没成的报告、每处的开关。图在 app/build/ui-shots，trial- 开头 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class RomTrialUiTest {
   @get:org.junit.Rule val close = CloseScreens()
   @get:org.junit.Rule val vmDone = VmDone()
@@ -245,8 +245,8 @@ class RomTrialUiTest {
     assertEquals("正在自己试，试完才能进画面", engine.slideTest.cannot())
     has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在「", "这次：先不启动「DemoService」")
     t = page(Route.Home)
-    has(t, "正在自己试", "看进度")
-    not(t, "进入手机")
+    has(t, "正在自动尝试", "查看进度")
+    not(t, "打开")
     page(Route.Detail(c.id))
     pass(130_000)
     until { engine.trialLine(c)?.get(2) == "到桌面了，再看几分钟" }
@@ -359,9 +359,9 @@ class RomTrialUiTest {
     FileOutputStream(File("build/ui-shots", "trial-$name.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
   }
 
-  @Test @Config(qualifiers = "w360dp-h720dp-xhdpi") fun askNarrow() = ask("0-ask-360")
+  @Test @Config(qualifiers = "+w360dp-h720dp-xhdpi") fun askNarrow() = ask("0-ask-360")
 
-  @Test @Config(qualifiers = "w360dp-h720dp-xhdpi", fontScale = 1.6f) fun askNarrowBig() = ask("0-ask-360-big")
+  @Test @Config(qualifiers = "+w360dp-h720dp-xhdpi", fontScale = 1.6f) fun askNarrowBig() = ask("0-ask-360-big")
 
   /** 不用自己试：照平常开一次，以后不再问，/data 从这时起是用户的 */
   @Test fun saidNo() {

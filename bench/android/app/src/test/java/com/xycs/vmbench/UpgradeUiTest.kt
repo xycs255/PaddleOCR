@@ -24,7 +24,7 @@ import java.time.Duration
 /** 从旧版更新上来：旧的 config.json、快照、下到一半的系统、没建完的那台、改过的开关，新界面里都还在 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h780dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h780dp-xhdpi")
 class UpgradeUiTest {
   @get:Rule val close = CloseScreens()
   private lateinit var a: VmActivity
@@ -99,7 +99,7 @@ class UpgradeUiTest {
     a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
     val c = VmStore.get(app).list().single()
     page(Route.Home, "旧主力机")
-    page(Route.Detail(c.id), "旧主力机", "快照", "大概")
+    page(Route.Detail(c.id), "旧主力机", "快照", "位置 大致")
     page(Route.VmSettings(c.id), "你的手机有", "Wi-Fi 名字", "按流量计费", "SELinux")
     assertEquals(listOf(6, 3072, 2, 320), listOf(c.cpus, c.memMb, c.res, c.dpi))
     assertTrue(c.clipSync && c.location == DevHub.FUZZY && !c.hasRoot())

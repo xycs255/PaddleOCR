@@ -33,7 +33,7 @@ import java.time.Duration
 /** 开关总表（DevTable.kt）、「开发与测试」、设置里的搜索、三项底栏。图在 app/build/ui-shots/dev-*.png，宽 360 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h720dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h720dp-xhdpi")
 class DevTableTest {
   @get:Rule val closeScreens = CloseScreens()
   private lateinit var a: VmActivity
@@ -444,7 +444,8 @@ class DevTableTest {
   @Test fun placesInVmSettingsExist() {
     val t = listOf("VmSettingsScreen", "WifiRows").joinToString("") { File("src/main/java/com/xycs/vmbench/ui/$it.kt").readText() }
     org.junit.Assume.assumeTrue("item(\"screen\")" in t)
-    for (h in settingsIndex(c)) if (h.route == Route.VmSettings(c.id)) assertTrue("「${h.title}」跳去的「${h.at}」不在 VmSettingsScreen.kt 里", "\"${h.at}\"" in t)
+    val names = Regex("const val (\\w+) = \"([^\"]+)\"").findAll(File("src/main/java/com/xycs/vmbench/ui/SettingsSearch.kt").readText()).associate { it.groupValues[2] to it.groupValues[1] }
+    for (h in settingsIndex(c)) if (h.route == Route.VmSettings(c.id)) assertTrue("「${h.title}」跳去的「${h.at}」不在 VmSettingsScreen.kt 里", "\"${h.at}\"" in t || names[h.at]?.let { "VmAt.$it" in t } == true)
   }
 
   // ---- 底栏、图 ----
@@ -453,9 +454,9 @@ class DevTableTest {
     go()
     fun all(x: SemanticsNode): List<String> = words(x) + x.children.flatMap { all(it) }
     val nav = nodes().filter { it.config.getOrNull(SemanticsProperties.Role) == androidx.compose.ui.semantics.Role.Tab }.map { all(it).first() }
-    assertEquals(listOf("设备", "系统", "设置"), nav.filter { it in listOf("设备", "系统", "设置", "实验室", "系统库") })
+    assertEquals(listOf("手机", "系统", "设置"), nav)
     assertEquals(listOf(Route.Home, Route.Library, Route.AppSettings), AppState.tabs.toList())
-    for ((n, r) in listOf("系统" to Route.Library, "设置" to Route.AppSettings, "设备" to Route.Home)) {
+    for ((n, r) in listOf("系统" to Route.Library, "设置" to Route.AppSettings, "手机" to Route.Home)) {
       tap(n, last = true)
       assertEquals(r, AppState.top)
     }

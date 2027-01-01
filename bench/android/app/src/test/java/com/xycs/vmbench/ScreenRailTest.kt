@@ -33,7 +33,7 @@ import java.time.Duration
 /** 画面里：把手拖着收起、按键条、工具面板每一格、重启关机的小面板。图在 app/build/ui-shots/rail-*.png */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h780dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h780dp-xhdpi")
 class ScreenRailTest {
   @get:org.junit.Rule val vmDone = VmDone()
   @get:org.junit.Rule val closeScreens = CloseScreens()
@@ -232,7 +232,7 @@ class ScreenRailTest {
     assertEquals("收起以后真画面就拿掉", 0, surfaces())
     step(500)
     assertNull(pages.move)
-    has("进入手机")
+    has("打开")
     assertEquals("拖把手的触摸不能传给虚拟手机", 0, toVm)
   }
 
@@ -575,7 +575,7 @@ class ScreenRailTest {
   /** 首页的圆按钮：开着弹面板，开机中还是问「停止开机？」 */
   @Test fun powerFromHome() {
     open(0f, Route.Home)
-    tap("重启或关机")
+    tap("电源")
     has("没保存的内容会丢。")
     tap("重启")
     assertEquals("不在画面里就留在原地", Route.Home, AppState.top)
@@ -653,5 +653,5 @@ class ScreenRailTest {
 
   @Test @Config(fontScale = 1.6f) fun big() = look("big")
 
-  @Test @Config(qualifiers = "w780dp-h360dp-land-xhdpi") fun landscape() = look("land")
+  @Test @Config(qualifiers = "+w780dp-h360dp-land-xhdpi") fun landscape() = look("land")
 }

@@ -69,12 +69,12 @@ private fun detailMode(c: VmConfig, failed: Boolean): DetailMode {
 /** 这台要读文件才知道的（系统名、为什么开不了、上次开成没有）：后台读，内容没变就不重画。刚进来先用首页算好的 */
 @Composable
 internal fun rememberFact(c: VmConfig): State<VmFact> {
-  val s = remember(c.id) { mutableStateOf(HomeFacts.now.vms[c.id] ?: VmFact("", 0, null, false, "")) }
+  val s = remember(c.id) { mutableStateOf(HomeFacts.now.vms[c.id] ?: VmFact("", 0, null, false)) }
   LaunchedEffect(c.id) {
     snapshotFlow { AppState.tick }.conflate().collect {
       s.value = withContext(UiIo.dispatcher) {
         try {
-          VmFact(store.systemName(c), store.gsiOf(c)?.api() ?: 0, engine.cannotStart(c), lastBootFailed(c), lastFailWord(c), store.isMaker(c))
+          VmFact(store.systemName(c), store.gsiOf(c)?.api() ?: 0, engine.cannotStart(c), lastBootFailed(c), (lastFailStage(c) ?: 0) >= VmEngine.DONE, store.isMaker(c))
         } catch (e: Exception) {  // 正好在删、换系统：留着上一次的
           s.value
         }
@@ -147,7 +147,7 @@ internal fun PhoneHead(width: Dp, gap: Dp, right: Dp, picture: @Composable (Dp) 
     val pw = (maxWidth - gap - right * fs).coerceIn(minOf(96.dp, width), width)
     Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
       picture(pw)
-      info(Modifier.weight(1f).heightIn(min = pw * 446 / 216))
+      info(Modifier.weight(1f).heightIn(min = pw * PHONE_RATIO))
     }
   }
 }

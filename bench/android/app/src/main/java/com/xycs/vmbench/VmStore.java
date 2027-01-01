@@ -57,6 +57,7 @@ public final class VmStore {
 
   private VmStore(Context c) {
     ctx = c;
+    Words.init(c);
     root = new File(c.getFilesDir(), "vms");
     image = new AndroidImage(new File(c.getFilesDir(), "android14"));
     gsiRoot = new File(c.getFilesDir(), "gsis");

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- 中文。共用的词、底栏、主题色、语言页（打底的人管）。两个语言的键、占位符要一样（TextTest 盯着）；写法见 android/docs/ui.md -->
+
+  <!-- 几个页面共用的词。别的块也可以用，不要在自己的文件里再写一份 -->
+  <string name="base_app_name">灵卓</string>
+  <string name="base_back">返回</string>
+  <string name="base_close">关闭</string>
+  <string name="base_close_x">关闭%1$s</string>
+  <string name="base_cancel">取消</string>
+  <string name="base_ok">确定</string>
+  <string name="base_got_it">知道了</string>
+  <string name="base_done">完成</string>
+  <string name="base_delete">删除</string>
+  <string name="base_edit">更改</string>
+  <string name="base_restart">重启</string>
+  <string name="base_undo">撤销</string>
+  <string name="base_search">搜索</string>
+  <string name="base_more">更多</string>
+  <string name="base_all">全部</string>
+  <string name="base_on">已开启</string>
+  <string name="base_off">已关闭</string>
+  <string name="base_selected">已选</string>
+  <string name="base_to_settings">前往设置</string>
+  <string name="base_after_restart">重启后生效</string>
+  <string name="base_dot">%1$s · %2$s</string>
+  <string name="base_pair">%1$s和%2$s</string>
+  <string name="base_triple">%1$s、%2$s和%3$s</string>
+
+  <!-- 时间 -->
+  <string name="base_now">刚刚</string>
+  <string name="base_min">%1$d 分钟</string>
+  <string name="base_hour">%1$d 小时</string>
+  <string name="base_hour_min">%1$d 小时 %2$d 分钟</string>
+  <string name="base_sec">%1$d 秒</string>
+  <string name="base_today">今天</string>
+  <string name="base_yesterday">昨天</string>
+
+  <!-- 底栏 -->
+  <string name="base_tab_phone">手机</string>
+  <string name="base_tab_system">系统</string>
+  <string name="base_tab_setting">设置</string>
+
+  <!-- 主题色 -->
+  <string name="base_accent_blue">蓝色</string>
+  <string name="base_accent_purple">紫色</string>
+  <string name="base_accent_teal">青色</string>
+  <string name="base_accent_rose">玫红</string>
+
+  <!-- 语言 -->
+  <string name="base_lang">语言</string>
+  <string name="base_lang_system">跟随系统</string>
+  <string name="base_lang_now">当前为%1$s</string>
+  <string name="base_lang_zh">简体中文</string>
+  <string name="base_lang_en">English</string>
+  <string name="base_lang_zh_sub"></string>
+  <string name="base_lang_en_sub">英语</string>
+  <string name="base_lang_name_zh">简体中文</string>
+  <string name="base_lang_name_en">英语</string>
+  <string name="base_lang_note">不影响虚拟机内的系统语言</string>
+</resources>

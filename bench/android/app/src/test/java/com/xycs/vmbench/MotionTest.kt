@@ -47,7 +47,7 @@ import java.time.Duration
 /** 动效底子：换页、返回手势、手机图长过去、弹窗、面板、滑出条、跳过去闪一下。开着动画、自己推时钟；图在 app/build/ui-shots/motion-*.png */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h780dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h780dp-xhdpi")
 class MotionTest {
   @get:org.junit.Rule val vmDone = VmDone()
   @get:org.junit.Rule val closeScreens = CloseScreens()
@@ -289,7 +289,7 @@ class MotionTest {
     assertEquals(0, surfaces())
     step(600)
     assertEquals(Route.Home, AppState.top)
-    assertTrue(words().contains("进入手机"))
+    assertTrue(words().contains("打开"))
   }
 
   /** 画面 → 工具 → 设置 → Root →「打开管理器」：退回原来那层画面，不越叠越多 */
@@ -644,7 +644,7 @@ class MotionTest {
     up()
     shot("sheet")
     assertTrue(words().contains("第一行"))
-    assertFalse("面板开着，下面的页面读屏还读得到", words().contains("新建虚拟手机"))
+    assertFalse("面板开着，下面的页面读屏还读得到", words().contains("新建虚拟机"))
     val top = nodes().first { it.config.getOrNull(SemanticsProperties.PaneTitle) == "选一张快照" }.boundsInWindow.top
     // 拖一点点、慢慢松手：弹回去
     drag(top + 60, top + 120, 600)
@@ -694,7 +694,7 @@ class MotionTest {
       send(1, top + 124 + more)
       step(800)
       assertFalse("面板还在", nodes().any { it.config.getOrNull(SemanticsProperties.PaneTitle) == "选一张快照" })
-      assertTrue(words().contains("新建虚拟手机"))
+      assertTrue(words().contains("新建虚拟机"))
     }
     // 收到一半又打开：停在全开
     up()
@@ -718,11 +718,14 @@ class MotionTest {
       while (AppState.jumpTo != null && System.nanoTime() - t0 < 1_500_000_000L) real(50)
       assertNull("闪了就该清掉", AppState.jumpTo)
       step(48)
-      // (30, 900) 在闪的那一块里，(4, 900) 在它外面
-      shot("flash-$scale").let { assertNotEquals("该有底色", it.getPixel(4, 900), it.getPixel(30, 900)) }
+      // (30, 1300) 在闪的那一块里，(4, 1300) 在它外面。背景是光晕，两处本来就不一样，只和闪完以后比
+      val lit = shot("flash-$scale")
       real(2500)
       step(800)
-      shot("flash-done-$scale").let { assertEquals("该淡没了", it.getPixel(4, 900), it.getPixel(30, 900)) }
+      shot("flash-done-$scale").let {
+        assertNotEquals("该有底色，闪完该淡没了", lit.getPixel(30, 1300), it.getPixel(30, 1300))
+        assertEquals("外面不动", lit.getPixel(4, 1300), it.getPixel(4, 1300))
+      }
       AppState.reset()
       step(600)
     }
@@ -849,8 +852,8 @@ class MotionTest {
       n.config.contains(SemanticsActions.OnClick) && ((n.config.getOrNull(SemanticsProperties.Text)?.map { it.text } ?: emptyList()) + (n.config.getOrNull(SemanticsProperties.ContentDescription) ?: emptyList())).contains(s)
     }.boundsInWindow
     val nav = box("系统").top
-    assertTrue("${box("进入手机")} $nav", box("进入手机").bottom < nav && box("重启或关机").bottom < nav)
-    assertTrue(words().contains("传感器") && words().contains("改权限"))
+    assertTrue("${box("打开")} $nav", box("打开").bottom < nav && box("电源").bottom < nav)
+    assertTrue(words().contains("更多"))
   }
 
   /** 开着动画：滑出条带着最后那句滑下去；选中框滑过去；圆环一格一格画 */

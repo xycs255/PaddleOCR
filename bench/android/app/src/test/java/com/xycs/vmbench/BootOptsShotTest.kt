@@ -25,7 +25,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 开机选项、安全模式、adb、跟随手机这几处界面的截图（看布局用），图在 app/build/ui-shots/boot-*.png。数据是编的 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class BootOptsShotTest {
   @get:org.junit.Rule val vmDone = VmDone()
   @org.junit.Before fun compose() = freshCompose()

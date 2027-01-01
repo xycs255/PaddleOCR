@@ -31,7 +31,7 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 // instrumentedPackages 只为让 Robolectric 给这个类单独一个沙箱：别的出图测试不销毁界面，留下的界面会跟着这里的状态一起刷新而报错
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi", instrumentedPackages = ["com.xycs.vmbench.sandbox.screen"])
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi", instrumentedPackages = ["com.xycs.vmbench.sandbox.screen"])
 class ScreenUiTest {
   private lateinit var ctl: org.robolectric.android.controller.ActivityController<VmActivity>
   private lateinit var a: VmActivity

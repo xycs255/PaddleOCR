@@ -26,7 +26,7 @@ import org.robolectric.annotation.GraphicsMode
 /** GPU 直通：这台的设置里选图形、测试页、「测试」页的截图（app/build/ui-shots，gpu- 开头）；打开时要先确认 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class GpuShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()

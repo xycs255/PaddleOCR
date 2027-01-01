@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -99,6 +100,7 @@ private fun Appearance() {
       ListRow("主题色", icon = Ic.Theme, divider = false)
       Swatches(Modifier.padding(start = Dim.IconRow + 8.dp))
     } else ListRow("主题色", icon = Ic.Theme, divider = false, trailing = { Swatches(Modifier.offset(x = 6.dp)) })
+    ListRow(stringResource(R.string.base_lang), value = langNow(), icon = Ic.Globe, chevron = true, divider = false, onClick = { AppState.go(Route.Language) })
   }
 }
 
@@ -106,7 +108,7 @@ private fun Appearance() {
 @Composable
 private fun Swatches(modifier: Modifier = Modifier) {
   FlowRow(modifier.selectableGroup()) {
-    ACCENTS.forEachIndexed { i, a -> Swatch(Color(a.swatch), a.name, i == AccentState.index) { AccentState.set(i) } }
+    for (i in ACCENT_ORDER) ACCENTS[i].let { a -> Swatch(Color(a.swatch), stringResource(a.name), i == AccentState.index) { AccentState.set(i) } }
   }
 }
 

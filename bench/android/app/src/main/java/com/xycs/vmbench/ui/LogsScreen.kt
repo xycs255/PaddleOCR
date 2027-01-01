@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -129,9 +130,12 @@ private fun ConsoleFrame(modifier: Modifier, header: @Composable androidx.compos
     modifier.padding(start = Dim.Edge, end = Dim.Edge, top = 12.dp, bottom = 12.dp).fillMaxWidth()
       .clip(RoundedCornerShape(Dim.RCard)).background(p.console).padding(16.dp),
   ) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically, content = header)
-    Spacer(Modifier.height(12.dp))
-    Box(Modifier.weight(1f).fillMaxWidth(), content = body)
+    // 这块总是深的：里面的字用深色那一套
+    CompositionLocalProvider(LocalPal provides palOf(true)) {
+      Row(Modifier.fillMaxWidth().heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically, content = header)
+      Spacer(Modifier.height(12.dp))
+      Box(Modifier.weight(1f).fillMaxWidth(), content = body)
+    }
   }
 }
 
@@ -384,9 +388,9 @@ private fun ConsoleCard(c: VmConfig, mine: Boolean, errorsOnly: Boolean, modifie
     header = {
       LiveTick {
         val running = mine && engine.isRunning(c)
-        Box(Modifier.size(8.dp).clip(CircleShape).background(if (running) p.green else p.grey))
+        Box(Modifier.size(8.dp).clip(CircleShape).background(if (running) LocalPal.current.green else LocalPal.current.grey))
         Spacer(Modifier.width(8.dp))
-        Txt(if (errorsOnly) "出错的行" else if (mine) "控制台" else "上次开机日志", Ty.Sub, p.grey, Modifier.weight(1f), maxLines = 1)
+        Txt(if (errorsOnly) "出错的行" else if (mine) "控制台" else "上次开机日志", Ty.Sub, LocalPal.current.grey, Modifier.weight(1f), maxLines = 1)
         Spacer(Modifier.width(8.dp))
         Txt(
           when {
@@ -395,7 +399,7 @@ private fun ConsoleCard(c: VmConfig, mine: Boolean, errorsOnly: Boolean, modifie
             follow -> "实时 · 自动滚动"
             else -> "已暂停滚动"
           },
-          Ty.Sub, p.grey, maxLines = 1,
+          Ty.Sub, LocalPal.current.grey, maxLines = 1,
         )
       }
     },
@@ -576,9 +580,9 @@ fun LogFileScreen(c: VmConfig, path: String) {
     ConsoleFrame(
       Modifier.weight(1f),
       header = {
-        Txt(f.name, Ty.Sub, p.grey, Modifier.weight(1f), maxLines = 1)
+        Txt(f.name, Ty.Sub, LocalPal.current.grey, Modifier.weight(1f), maxLines = 1)
         Spacer(Modifier.width(8.dp))
-        Txt(lines?.let { "${it.size} 行" } ?: "读取中…", Ty.Sub, p.grey, maxLines = 1)
+        Txt(lines?.let { "${it.size} 行" } ?: "读取中…", Ty.Sub, LocalPal.current.grey, maxLines = 1)
       },
       body = { ConsoleList(lines ?: emptyList(), state, if (lines == null) "读取中…" else "这份日志是空的。") },
     )

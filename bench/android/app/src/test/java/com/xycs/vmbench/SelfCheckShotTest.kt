@@ -20,7 +20,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 自检页的截图（app/build/ui-shots，check- 开头）；结果进诊断摘要；没开机、别的活在做时不开始 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class SelfCheckShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()

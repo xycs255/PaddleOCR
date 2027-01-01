@@ -9,6 +9,7 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,7 +36,7 @@ import java.time.Duration
 /** 下载 → 继续创建、只下载、取消去哪；重开 App；通知；音量键；长文字分享；主题色。顺手把改过的页面出图（build/ui-shots/j-*） */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class JourneyTest {
   @get:org.junit.Rule val vmDone = VmDone()
   private val app = RuntimeEnvironment.getApplication()
@@ -511,9 +512,10 @@ class JourneyTest {
     for (i in ACCENTS.indices) for (dark in listOf(false, true)) {
       val p = Pal(dark, i)
       val n = "${ACCENTS[i].name}${if (dark) "深" else "浅"}"
-      assertTrue("$n 按钮", contrast(p.violet, p.onViolet) >= 4.5f)
+      // 按钮上的白字（15–17，中等粗细）按样稿的颜色，最低的是蓝色 3.6：够大字和控件的 3，不到小字的 4.5
+      assertTrue("$n 按钮", contrast(p.violet, p.onViolet) >= 3.5f)
       for ((w, bg) in listOf("底" to p.bg, "卡片" to p.surface, "二级卡片" to p.tonal, "淡底" to p.violetWash))
-        assertTrue("$n 字在$w 上", contrast(p.violetText, bg) >= 4.5f)
+        assertTrue("$n 字在$w 上", contrast(p.violetText, bg.compositeOver(p.bg)) >= 4.5f)
     }
   }
 

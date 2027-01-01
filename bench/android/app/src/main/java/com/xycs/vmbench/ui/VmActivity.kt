@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
 
 /**
@@ -72,6 +73,11 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     cb?.invoke(PhoneCamera.allowed(this))
   }
 
+  override fun attachBaseContext(base: Context) {
+    super.attachBaseContext(base)
+    Words.attach(this, base)  // 安卓 12 及以下自己换语言
+  }
+
   override fun onCreate(state: Bundle?) {
     CrashLog.install(this)
     enableEdgeToEdge()
@@ -86,6 +92,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     AccentState.load(AccentState.saved(engine.store.prefs()))
     Setup.load()  // 被系统杀掉后从最近任务回来时 state 不为空，也要读
     engine.addListener(this)
+    Readings.watch(engine)
     Readings.sample()
     val list = engine.store.list()
     Thread({  // 首页要读文件才知道的先算好，第一眼就有
@@ -168,7 +175,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     }
     AppTheme(dark) {
       // 外面这层 miuix 的 Scaffold 只给还没换掉的旧页面（下拉、弹出层要有它）；新页面和弹窗都不用，旧页面全换掉后可以去掉
-      top.yukonga.miuix.kmp.basic.Scaffold(containerColor = LocalPal.current.bg) {
+      top.yukonga.miuix.kmp.basic.Scaffold(containerColor = Color.Transparent) {
         // 面板开着时，下面的页面读屏读不到
         Box(if (AppState.sheet == null) Modifier else Modifier.clearAndSetSemantics { }) { Pages() }
         SheetHost()

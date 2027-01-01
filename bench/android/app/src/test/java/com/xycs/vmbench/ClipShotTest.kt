@@ -21,7 +21,7 @@ import java.time.Duration
 /** 剪贴板那张卡的几种状态、工具面板、「输入文字」弹窗的截图（图在 app/build/ui-shots，clip- 开头），看布局用 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class ClipShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()

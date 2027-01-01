@@ -40,6 +40,7 @@ internal object VmAt {
   const val SIZE = "screen/res"
   const val DPI = "screen/dpi"
   const val VIB = "screen/vib"
+  const val SECURE = "screen/secure"
   const val MEM = "perf/mem"
   const val CPU = "perf/cpu"
   const val GPU = "perf/gpu"
@@ -76,6 +77,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm("画面大小和清晰度", "分辨率 屏幕 模糊 1080p 720p 2k 原生 黑边", VmAt.SIZE)
     vm("显示大小", "dpi 字体 图标 密度 太小 太大", VmAt.DPI)
     vm("震动", "振动 触感 马达 haptic vibrate", VmAt.VIB)
+    vm("防截屏", "截图 录屏 投屏 隐私 防截屏和录屏", VmAt.SECURE)
     vm("内存", "运存 ram gb", VmAt.MEM)
     vm("处理器", "cpu 核心 核数", VmAt.CPU)
     vm("图形", "gpu 直通 显卡 兼容图形 turnip 引擎与性能", VmAt.GPU)
@@ -104,17 +106,17 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     page("传文件", "发文件 取回 装应用 apk", Route.Transfer(c.id))
     page("日志", "出错 诊断摘要 终端 log 发给开发者", Route.Log(c.id))
     page("自检", "功能 坏了 检查 wifi wi-fi 网络 声音", Route.SelfCheck(c.id))
-    privacy("定位", "位置 gps 地图", "ask/location")
+    privacy("位置", "定位 gps 地图", "ask/location")
     privacy("相机", "摄像头 镜头 拍照", "ask/camera")
     privacy("传感器", "陀螺仪 加速度 自动旋转 计步", "ask/sensors")
-    privacy("剪贴板", "复制 粘贴 同步", "rows/clip")
-    privacy("防截屏和录屏", "截图 录屏 投屏", "rows/secure")
+    l += Hit("剪贴板", "复制 粘贴 同步 共享", c.name + " › 传文件", Route.Transfer(c.id), "clip")
   }
   l += Hit("导入系统", "刷机包 gsi rom 厂商 system.img payload ota 卡刷 线刷", "系统", Route.Import)
   l += Hit("下载系统", "gsi 安卓 15 16 17 官方 镜像", "系统", Route.DownloadSystem)
   l += Hit("从备份导入", "备份 恢复 迁移 换手机 vmbak", "系统", Route.ImportBackup)
   val top = Route.AppSettings
   l += Hit("运行方式", "快速模式 安全模式 同址 引擎 性能", "设置", top, RUN_AT)
+  l += Hit("语言", "英文 english language 中文 简体", "设置", Route.Language)
   l += Hit("深色和主题色", "深色 浅色 夜间 颜色 外观", "设置", top, "look/look")
   l += Hit("屏幕常亮", "息屏 熄屏", "设置", top, "on/keepOn")
   l += Hit("留在后台", "后台 被杀 被关掉 常驻 保活", "设置", top, "on/fgService")

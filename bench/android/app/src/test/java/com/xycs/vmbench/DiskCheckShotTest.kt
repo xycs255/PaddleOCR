@@ -18,7 +18,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 磁盘加密测速页的截图（app/build/ui-shots，disk- 开头） */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class DiskCheckShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()

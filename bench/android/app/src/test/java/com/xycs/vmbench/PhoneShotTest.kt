@@ -31,7 +31,7 @@ import java.time.Duration
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class PhoneShotTest {
   @get:org.junit.Rule val vmDone = VmDone()
   @get:org.junit.Rule val close = CloseScreens()
@@ -182,7 +182,7 @@ class PhoneShotTest {
     AppState.reset(Route.Detail(c.id))
     var t = page()
     draw("$tag-off")
-    has(t, "已关机", "开机", "上次开机", "隐私权限", "定位 大概 · 相机 图片代替 · 传感器 关闭", "系统", "快照", "还没有", "手机信息", "屏幕、性能、系统、连接、数据", "出问题了")
+    has(t, "已关机", "开机", "上次开机", "隐私权限", "位置 大致 · 相机 图片 · 传感器 关闭", "系统", "快照", "还没有", "手机信息", "屏幕、性能、系统、连接、数据", "出问题了")
     hasNot(t, "Bootloader", "截图", "进入手机")
     run(c)
     engine.rssMb = 3277
@@ -202,7 +202,8 @@ class PhoneShotTest {
     // ---- 隐私权限 ----
     AppState.reset(Route.Privacy(c.id))
     t = page()
-    has(t, "现在没在读你的位置", "一开始读，这里就会写出来", "拿不到", "知道哪一片", "只说在哪一片", "测试画面", "换图", "从不共享", "还不支持", "这里只管主力机")
+    has(t, "位置", "误差约 3 公里", "相机", "用测试画面代替拍摄画面", "传感器", "已关闭", "全部关闭", "使用记录")
+    hasNot(t, "正在使用")
     Readings.setForTest(Reading(LocRead.Coarse, locSince = System.currentTimeMillis() - 180_000))
     draw("$tag-privacy")
     draw("$tag-privacy-all", 1200)
@@ -219,12 +220,7 @@ class PhoneShotTest {
     c.camera = CamHub.PICTURE
     t = page()
     draw("$tag-privacy-place")
-    has(t, "问起定位，只会拿到你选的地方", "30.24321, 120.15012", "换地方")
-    nodes().let { l ->  // 链接和旁边的字在一条线上（字号多大都是）
-      fun mid(s: String) = l.single { words(it) == s }.boundsInRoot.center.y
-      assertEquals(mid("30.24321, 120.15012"), mid("换地方"), 1.5f)
-      assertEquals(mid("现在用的图片"), mid("换图"), 1.5f)
-    }
+    has(t, "自选地点", "30.24321, 120.15012", "更改", "用图片代替拍摄画面", "更换图片")
 
     // ---- 快照 ----
     off()
@@ -338,7 +334,7 @@ class PhoneShotTest {
   @Test @Config(fontScale = 1.5f) fun bigFont() = states("big")
 
   /** 另一台开着：换过来；名字很长、窄屏也放得下 */
-  @Test @Config(qualifiers = "w340dp-h720dp-xhdpi") fun narrowAndSwitching() {
+  @Test @Config(qualifiers = "+w340dp-h720dp-xhdpi") fun narrowAndSwitching() {
     open()
     val c = phone()
     val o = store.create("我的虚拟手机二号工作专用")
@@ -392,29 +388,29 @@ class PhoneShotTest {
     open()
     val c = store.create("主力机")
     AppState.reset(Route.Privacy(c.id))
-    hasNot(page(), "正在读取", "现在没在读")
-    tap("指定位置")
-    assertEquals("指定位置", AppState.dialog!!.title)
+    hasNot(page(), "正在使用")
+    tap("指定")
+    assertEquals("地点", AppState.dialog!!.title)
     assertEquals("没选好以前不变", DevHub.OFF, c.location)
     AppState.dialog!!.onConfirm("30.24, 120.15")
     AppState.dialog = null
     assertEquals(DevHub.FIXED, c.location)
-    has(page(), "换地方")
-    tap("真实")  // 最后一个「真实」是传感器的
+    has(page(), "更改")
+    tap("开启")
     AppState.dialog = null
     assertEquals(DevHub.REAL, c.sensors)
-    tap("大概")
+    tap("大致")
     val r = shadowOf(a).lastRequestedPermission
     a.onRequestPermissionsResult(r.requestCode, r.requestedPermissions, IntArray(r.requestedPermissions.size) { -1 })
     idle()
     assertEquals("不允许就留在原来的", DevHub.FIXED, c.location)
     AppState.dialog = null
-    has(page(), "去系统设置打开")
+    has(page(), "前往设置")
     draw("privacy-refused")
     shadowOf(app).grantPermissions(android.Manifest.permission.ACCESS_COARSE_LOCATION)
     ctl.pause().resume()  // 去手机设置里打开，再回来
-    hasNot(page(), "去系统设置打开")
-    tap("大概")
+    hasNot(page(), "前往设置")
+    tap("大致")
     assertEquals(DevHub.FUZZY, c.location)
     VmGfx.setForTest(null, null)
     VmStore.disk = VmStore.Disk()

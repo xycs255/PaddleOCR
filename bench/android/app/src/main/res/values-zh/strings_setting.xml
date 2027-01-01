@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- 中文。设置、存储、开发者选项、关于、帮助、欢迎。两个语言的键、占位符要一样（TextTest 盯着）；写法见 android/docs/ui.md -->
+</resources>

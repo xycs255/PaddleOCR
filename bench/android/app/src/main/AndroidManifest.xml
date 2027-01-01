@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+  <!-- miuix-blur 写的最低版本是安卓 13，我们支持到 7：用到模糊的地方都先看 canBlur（ui/Glass.kt），以下版本画实底 -->
+  <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
   <!-- 下载官方系统镜像；虚拟机通过手机上网 -->
   <uses-permission android:name="android.permission.INTERNET" />
   <!-- 欢迎页看连没连 Wi-Fi（ConnectivityManager.getActiveNetwork 要它，没声明会抛 SecurityException：v83–v85 全新安装一打开就闪退） -->
@@ -25,7 +27,8 @@
   <uses-feature android:name="android.hardware.camera.front" android:required="false" />
   <!-- largeHeap：导入 7z / xz 压缩的 GSI 时，解压字典要放在 Java 堆里（7z 常见 64–256 MB） -->
   <application
-    android:label="灵卓"
+    android:label="@string/base_app_name"
+    android:localeConfig="@xml/locales_config"
     android:icon="@mipmap/ic_launcher"
     android:extractNativeLibs="true"
     android:largeHeap="true"

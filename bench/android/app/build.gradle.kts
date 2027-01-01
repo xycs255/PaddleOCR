@@ -147,12 +147,13 @@ val buildVmclip =
 
 android {
   namespace = "com.xycs.vmbench"
-  compileSdk = 36
+  // miuix 0.9.5 的 aar 写着最低要 37.2
+  compileSdk { version = release(37) { minorApiLevel = 2 } }
   ndkVersion = ndkVersion
 
   defaultConfig {
     applicationId = "com.xycs.vmbench"
-    minSdk = 23
+    minSdk = 24
     targetSdk = 36
     versionCode = 180
     versionName = "180"
@@ -192,9 +193,15 @@ dependencies {
   implementation("org.tukaani:xz:1.10")
   // 导入 .7z / .tar / .lz4 / .bz2 的 GSI（7z 里的 LZMA2 也靠上面的 xz 解）
   implementation("org.apache.commons:commons-compress:1.27.1")
-  // 界面（v83 起）：Compose + miuix（HyperOS 风格的组件库）
-  implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")
-  implementation("androidx.activity:activity-compose:1.12.2")
+  // 界面（v181 起）：Compose + miuix 的玻璃组件。怎么用见 android/docs/ui.md。
+  // blur 的 minSdk 是 33（AndroidManifest 里 overrideLibrary）：安卓 13 以下一律走实底，见 ui/Glass.kt 的 canBlur
+  val miuix = "0.9.5-rc08"
+  implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuix")
+  implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuix")
+  implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuix")
+  implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuix")
+  implementation("top.yukonga.miuix.kmp:miuix-squircle-android:$miuix")
+  implementation("androidx.activity:activity-compose:1.13.1")
   // 界面截图测试（Robolectric 原生绘图，云端没有能跑 arm64 安卓的模拟器）：./gradlew testDebugUnitTest，图在 app/build/ui-shots
   testImplementation("junit:junit:4.13.2")
   testImplementation("org.robolectric:robolectric:4.16.1")

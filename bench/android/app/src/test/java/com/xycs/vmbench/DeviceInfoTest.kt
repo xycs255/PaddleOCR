@@ -24,7 +24,7 @@ import java.time.Duration
 /** 「手机信息」这一页：入口、选机型、改一项、换编号、虚拟基带、厂商系统少几行；图在 app/build/ui-shots，device- 开头 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class DeviceInfoTest {
   @get:org.junit.Rule val close = CloseScreens()
   private lateinit var a: VmActivity
@@ -62,8 +62,8 @@ class DeviceInfoTest {
   /** 屏幕拉长：列表只画看得见的那几行，这样整页都在 */
   private fun tall() {
     val root = a.window.decorView
-    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(4800, View.MeasureSpec.EXACTLY))
-    root.layout(0, 0, 1233, 4800)
+    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(5600, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 1233, 5600)
     idle()
   }
 
@@ -71,7 +71,7 @@ class DeviceInfoTest {
     idle()
     val root = a.window.decorView
     tall()
-    val bmp = Bitmap.createBitmap(1233, 4800, Bitmap.Config.ARGB_8888)
+    val bmp = Bitmap.createBitmap(1233, 5600, Bitmap.Config.ARGB_8888)
     root.draw(Canvas(bmp))
     val out = File("build/ui-shots").apply { mkdirs() }
     FileOutputStream(File(out, "device-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -184,7 +184,7 @@ class DeviceInfoTest {
 
   @Test fun theWaysIn() {
     c.ident.use(DeviceModels.find("s24"))
-    for (r in listOf(Route.VmSettings(c.id), Route.Privacy(c.id))) {
+    for (r in listOf(Route.VmSettings(c.id), Route.Detail(c.id))) {
       open(r)
       shot("5-" + r.javaClass.simpleName)
       assertTrue(labels(), labels().contains("Galaxy S24"))

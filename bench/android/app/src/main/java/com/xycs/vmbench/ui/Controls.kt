@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -83,27 +84,22 @@ import androidx.compose.ui.window.DialogProperties
 // ---------------- 开关 ----------------
 
 /**
- * 开关 52×32：关 = 2 的灰边 + 16 圆点，开 = violet 底 + 22 圆点。onChange = null 只画样子（整行可点的 ToggleRow 用）；
- * 不为空时开关自己可点（点击区 52×48）。旁边要写现在的状态（「开 / 关」），ToggleRow 已经写了
+ * 开关 49×28：圆点 20，离边 4。onChange = null 只画样子（整行可点的 [SwitchRow] 用）；不为空时开关自己可点（点击区 52×48）
  */
 @Composable
 fun AppSwitch(checked: Boolean, onChange: ((Boolean) -> Unit)?, enabled: Boolean = true, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   val t = animateFloatAsState(if (checked) 1f else 0f, tween(Motion.SWITCH), label = "sw")
   val visual = @Composable {
-    Canvas(Modifier.size(52.dp, 32.dp)) {
+    Canvas(Modifier.size(49.dp, 28.dp)) {
       val f = t.value
-      val r = CornerRadius(16.dp.toPx())
-      if (f < 1f) {
-        val w = 2.dp.toPx()
-        val edge = (if (enabled) p.edge else p.line).copy(alpha = 1f - f)
-        drawRoundRect(edge, Offset(w / 2, w / 2), Size(size.width - w, size.height - w), r, style = Stroke(w))
-      }
-      if (f > 0f) drawRoundRect(if (enabled) p.violet else p.tonal, cornerRadius = r, alpha = f)
-      drawCircle(
-        if (!enabled) p.grey else if (checked) p.onViolet else p.edge, (8 + 3 * f).dp.toPx(),
-        Offset((16 + 20 * f).dp.toPx(), size.height / 2),
-      )
+      val r = CornerRadius(14.dp.toPx())
+      val a = if (enabled) 1f else 0.45f
+      if (f < 1f) drawRoundRect(p.track, cornerRadius = r, alpha = (1f - f) * a)
+      if (f > 0f) drawRoundRect(p.accent, cornerRadius = r, alpha = f * a)
+      val at = Offset((14 + 21 * f).dp.toPx(), size.height / 2)
+      drawCircle(Color.Black, 11.dp.toPx(), at.copy(y = at.y + 0.5.dp.toPx()), alpha = 0.06f * a)
+      drawCircle(Color.White, 10.dp.toPx(), at, alpha = a)
     }
   }
   if (onChange == null) {
@@ -117,211 +113,10 @@ fun AppSwitch(checked: Boolean, onChange: ((Boolean) -> Unit)?, enabled: Boolean
   }
 }
 
-/**
- * 一行带开关的设置项（整行可点，读屏当开关）：图标 标题（+副标题） 状态字 开关。leading 是行首的线性图标；badge 是标题后的小标签；
- * on / off 是状态字（剪贴板写「共享 / 不共享」）。最后一行 divider = false。
- */
-@Composable
-fun ToggleRow(
-  title: String,
-  sub: String? = null,
-  checked: Boolean,
-  onChange: (Boolean) -> Unit,
-  enabled: Boolean = true,
-  badge: String? = null,
-  leading: ImageVector? = null,
-  divider: Boolean = true,
-  subTone: Tone? = null,
-  modifier: Modifier = Modifier,
-  on: String = "开",
-  off: String = "关",
-) {
-  val p = LocalPal.current
-  val src = remember { MutableInteractionSource() }
-  val fg = if (enabled) p.ink else p.grey
-  RowFrame(
-    leading?.let { { AppIcon(it, null, fg, Dim.IconRow) } }, if (sub != null) 64.dp else 56.dp, divider, modifier,
-    Modifier.feel(src, enabled, area = true).toggleable(checked, src, null, enabled, Role.Switch, onChange),
-  ) {
-    RowTitle(title, sub, fg, subTone?.fg(p) ?: p.grey, badge, null)
-    Spacer(Modifier.width(12.dp))
-    Txt(if (checked) on else off, Ty.Value, p.grey, Modifier.clearAndSetSemantics {})
-    Spacer(Modifier.width(10.dp))
-    AppSwitch(checked, null, enabled)
-  }
-}
-
-// ---------------- 分段标签 ----------------
-
-/** 没有说明的选项组（核数、分辨率、深浅）：整体当单选组读；放不下就竖着排。badges 给某一项后面挂东西 */
-@Composable
-fun SegTabs(
-  items: List<String>,
-  selected: Int,
-  onSelect: (Int) -> Unit,
-  enabled: Boolean = true,
-  badges: Map<Int, @Composable () -> Unit> = emptyMap(),
-  modifier: Modifier = Modifier,
-) = OptionGroup(items.map { Option(it) }, selected, onSelect, modifier, enabled = enabled, badges = badges)
-
-// ---------------- 筛选 / 命令小标签 ----------------
-
-/** 筛选标签（日志页：全部 / 开机步骤 / 出错 N / 历史 N）。看上去 36 高，点击区 44 */
-@Composable
-fun FilterChipBtn(text: String, selected: Boolean, onClick: () -> Unit, count: Int? = null, countTone: Tone = Tone.Danger) {
-  val p = LocalPal.current
-  Box(Modifier.heightIn(min = Dim.Touch).selectable(selected, remember { MutableInteractionSource() }, null, true, Role.RadioButton, onClick), contentAlignment = Alignment.Center) {
-    Row(
-      Modifier.heightIn(min = 36.dp).clip(RoundedCornerShape(18.dp)).background(if (selected) p.selected else p.tonal)
-        .border(2.dp, if (selected) p.violet else Color.Transparent, RoundedCornerShape(18.dp)).padding(horizontal = 14.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Txt(text, Ty.Link, if (selected) p.violetText else p.ink)
-      if (count != null) {
-        Spacer(Modifier.width(6.dp))
-        CountBadge(count, countTone)
-      }
-    }
-  }
-}
-
-/** 命令小标签（等宽字，点一下执行 / 追加）；accentPlus = 前面带一个强调色的「+」 */
-@Composable
-fun CommandChip(text: String, onClick: () -> Unit, accentPlus: Boolean = false) {
-  val p = LocalPal.current
-  Box(Modifier.heightIn(min = Dim.Touch).tap(onClick, true, Role.Button), contentAlignment = Alignment.Center) {
-    Row(
-      Modifier.height(if (accentPlus) 36.dp else 32.dp).clip(RoundedCornerShape(18.dp)).background(p.tonal).padding(horizontal = 12.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      if (accentPlus) {
-        CodeText("+", 12, p.violetText, weight = FontWeight.SemiBold)
-        Spacer(Modifier.width(4.dp))
-      }
-      CodeText(text, 12, p.grey, maxLines = 1)
-    }
-  }
-}
-
-// ---------------- 选项卡 ----------------
-
-/** 单选卡片（引擎、要复制哪台）：选中 2 的 violet 边、名字变色、右边打勾；content 放卡片下半部分（比如对比块） */
-@Composable
-fun ChoiceCard(
-  title: String,
-  sub: String,
-  selected: Boolean,
-  onClick: () -> Unit,
-  enabled: Boolean = true,
-  icon: ImageVector? = null,
-  badge: String? = null,
-  badgeTone: Tone? = null,
-  subTone: Tone? = null,
-  content: (@Composable ColumnScope.() -> Unit)? = null,
-  modifier: Modifier = Modifier,
-) {
-  val p = LocalPal.current
-  val shape = RoundedCornerShape(Dim.RCard)
-  val src = remember { MutableInteractionSource() }
-  Column(
-    modifier.padding(horizontal = Dim.Edge).fillMaxWidth()
-      .then(if (!enabled) Modifier.semantics { disabled() } else Modifier)
-      .feel(src, enabled, Dim.RCard)
-      .clip(shape).background(if (selected) p.selected else p.surface).border(2.dp, if (selected) p.violet else Color.Transparent, shape)
-      .selectable(selected, src, null, enabled, Role.RadioButton, onClick)
-      .padding(16.dp),
-  ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      if (icon != null) {
-        AppIcon(icon, null, if (enabled) p.ink else p.grey, Dim.IconRow)
-        Spacer(Modifier.width(Dim.IconGap))
-      }
-      Column(Modifier.weight(1f)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Txt(title, if (selected) Ty.Note else Ty.Row, if (!enabled) p.grey else if (selected) p.violetText else p.ink, Modifier.weight(1f, fill = false))
-          if (badge != null) {
-            Spacer(Modifier.width(8.dp))
-            Badge(badge, badgeTone ?: Tone.Neutral)
-          }
-        }
-        Txt(sub, Ty.Small, subTone?.fg(p) ?: p.grey)
-      }
-      if (selected) {
-        Spacer(Modifier.width(12.dp))
-        AppIcon(Ic.Check, null, p.violetText, Dim.IconRow)
-      }
-    }
-    if (content != null) content()
-  }
-}
-
-// ---------------- 提示条 ----------------
-
-enum class CalloutStyle {
-  /** 卡片里面的窄条（12 号字，小图标） */
-  Strip,
-  /** 页面上单独一块的提示框（离边 12dp） */
-  Box,
-  /** 一行药丸状的说明（离边 12dp） */
-  Pill,
-  /** 小卡片：图标 + 小字，highlight 的词加粗（离边 12dp） */
-  NoteCard,
-  /** 卡片里面的淡底说明块 */
-  InfoBox,
-}
-
-/**
- * 提示：一个图标 + 一段话（+ 一个描边按钮）。Box / Pill / NoteCard 是页面上单独一块（surface 底、圆角 20、离边 20）；
- * Strip / InfoBox 放在卡片里（tonal 底、圆角 12）。tone 只管图标，会丢东西、出错的（Danger）字也用红色。
- * highlight 是 text 里要加粗的一段；action = 右边一个小按钮（名字 to 点击），字很大时放到下面。「删掉以前先说清楚」的那种用 Kit.kt 的 Consequence
- */
-@Composable
-fun Callout(
-  text: String,
-  tone: Tone = Tone.Warn,
-  icon: ImageVector? = null,
-  style: CalloutStyle = CalloutStyle.Strip,
-  highlight: String? = null,
-  action: Pair<String, () -> Unit>? = null,
-  modifier: Modifier = Modifier,
-) {
-  val p = LocalPal.current
-  val outer = style == CalloutStyle.Box || style == CalloutStyle.Pill || style == CalloutStyle.NoteCard
-  val below = action != null && bigText()
-  val fg = if (tone == Tone.Danger) p.red else if (outer && style != CalloutStyle.Box) p.grey else p.ink
-  val body = buildAnnotatedString {
-    val i = if (highlight != null) text.indexOf(highlight) else -1
-    if (i < 0) append(text) else {
-      append(text.substring(0, i))
-      withStyle(SpanStyle(color = p.ink, fontWeight = FontWeight.SemiBold)) { append(highlight) }
-      append(text.substring(i + highlight!!.length))
-    }
-  }
-  Row(
-    modifier.then(if (outer) Modifier.padding(horizontal = Dim.Edge) else Modifier).fillMaxWidth()
-      .clip(RoundedCornerShape(if (outer) Dim.RCard else Dim.ROption)).background(if (outer) p.surface else p.tonal)
-      .padding(horizontal = if (outer) 16.dp else 12.dp, vertical = if (outer) 14.dp else 10.dp),
-    verticalAlignment = if (action != null && !below) Alignment.CenterVertically else Alignment.Top,
-  ) {
-    if (icon != null) {
-      AppIcon(icon, null, tone.fg(p).takeIf { tone != Tone.Neutral } ?: p.ink, if (outer) Dim.IconRow else 18.dp, Modifier.height(if (outer) lineHeight(Ty.Body) else lineHeight(Ty.Small, 18.dp)))
-      Spacer(Modifier.width(if (outer) 12.dp else 10.dp))
-    }
-    Column(Modifier.weight(1f)) {
-      BasicText(body, style = (if (outer) Ty.Body else Ty.Small).style(fg))
-      if (action != null && below) ChipButton(action.first, action.second, modifier = Modifier.padding(top = 10.dp))
-    }
-    if (action != null && !below) {
-      Spacer(Modifier.width(12.dp))
-      ChipButton(action.first, action.second)
-    }
-  }
-}
-
 // ---------------- 输入框 ----------------
 
 /**
- * 输入框：高 56、圆角 16、1 的灰边（正在输入 = 2 的 violet 边）；counter = 右边的字数（「3/24」）；
+ * 输入框：高 52、圆角 22、灰底（正在输入时多一圈 2 的主题色边）；counter = 右边的字数（「3/24」）；
  * console = 终端 / 内核参数那种深底等宽多行框（minLines 定高度）
  */
 @Composable
@@ -346,7 +141,7 @@ fun AppTextField(
   val shape = RoundedCornerShape(radius)
   val useMono = mono || console
   val style = TextStyle(
-    color = p.ink, fontSize = if (console) 13.sp else 16.sp, fontWeight = FontWeight.Normal,
+    color = if (console) p.onConsole else p.ink, fontSize = if (console) 13.sp else 16.sp, fontWeight = FontWeight.Normal,
     fontFamily = if (useMono) Mono else androidx.compose.ui.text.font.FontFamily.Default,
     lineHeight = if (console) 21.sp else 22.sp,
   )
@@ -355,19 +150,19 @@ fun AppTextField(
   BasicTextField(
     value = value, onValueChange = onChange, enabled = enabled, textStyle = style,
     keyboardOptions = kb, keyboardActions = KeyboardActions(onDone = { onDone?.invoke() }),
-    singleLine = single, minLines = minLines, cursorBrush = SolidColor(p.violet), interactionSource = src,
+    singleLine = single, minLines = minLines, cursorBrush = SolidColor(if (console) p.onConsole else p.accent), interactionSource = src,
     modifier = modifier.fillMaxWidth().then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
     decorationBox = { inner ->
       Row(
         Modifier.fillMaxWidth().heightIn(min = Dim.ButtonBig).clip(shape)
-          .background(if (console) p.console else p.surface)
-          .border(if (focused) 2.dp else 1.dp, if (focused) p.violet else if (console) p.line else p.edge, shape)
+          .background(if (console) p.console else p.track)
+          .border(2.dp, if (focused) p.accent else Color.Transparent, shape)
           .padding(horizontal = 16.dp, vertical = if (console) 14.dp else 10.dp),
         verticalAlignment = if (single) Alignment.CenterVertically else Alignment.Top,
       ) {
         Box(Modifier.weight(1f)) {
           if (value.isEmpty() && hint.isNotEmpty()) {
-            if (useMono) CodeText(hint, if (console) 13 else 16, p.grey, maxLines = 1) else BasicText(hint, style = style.copy(color = p.grey), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (useMono) CodeText(hint, if (console) 13 else 16, if (console) p.onScreen else p.grey, maxLines = 1) else BasicText(hint, style = style.copy(color = p.grey), maxLines = 1, overflow = TextOverflow.Ellipsis)
           }
           inner()
         }
@@ -384,7 +179,7 @@ fun AppTextField(
 
 /**
  * 全局弹窗：AppState.confirm / alert / ask / choose 都从这里画。离屏边 24、圆角 28、内边 24；长文字可以滚。
- * 「取消」在左边、焦点先落在它上面；会删东西的确认是红边按钮。有 extra 时竖着排：主按钮一行，取消和 extra 一行。点外面和返回键 = 取消
+ * 「取消」在左边、焦点先落在它上面；会删东西的确认是红字。有 extra 时竖着排：主按钮一行，取消和 extra 一行。点外面和返回键 = 取消
  */
 @Composable
 fun DialogHost() {
@@ -448,9 +243,9 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
   val shape = RoundedCornerShape(Dim.RDialog)
   Column(
     Modifier.padding(horizontal = 24.dp).widthIn(max = 480.dp).fillMaxWidth().imePadding().navigationBarsPadding()
-      .clip(shape).background(p.surface).then(if (p.dark) Modifier.border(1.dp, p.line, shape) else Modifier).padding(24.dp),
+      .clip(shape).background(p.sheet.copy(alpha = 1f)).then(if (p.dark) Modifier.border(1.dp, p.rim, shape) else Modifier).padding(24.dp),
   ) {
-    Txt(d.title, Ty.DialogTitle, modifier = Modifier.semantics { heading() })
+    Txt(d.title, Ty.Name, modifier = Modifier.semantics { heading() })
     Column(Modifier.weight(1f, fill = false).heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
       if (d.message != null) Txt(d.message, Ty.Body, p.grey, Modifier.padding(top = 10.dp))
       if (d.input != null) {
@@ -458,7 +253,7 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
         AppTextField(input, onInput, d.inputHint, focusRequester = focus, onDone = { dismiss(); d.onConfirm(input) })
       }
       if (d.check != null) CompositionLocalProvider(LocalRowInset provides 0.dp) {
-        Column(Modifier.padding(top = 8.dp)) { d.check.let { k -> ToggleRow(k.title, k.sub, k.on, { k.on = it }, divider = false) } }
+        Column(Modifier.padding(top = 8.dp)) { d.check.let { k -> SwitchRow(k.title, k.on, { k.on = it }, sub = k.sub) } }
       }
       if (d.items != null) {
         Spacer(Modifier.height(8.dp))
@@ -468,8 +263,8 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
             Modifier.fillMaxWidth().heightIn(min = 52.dp).tap({ dismiss(); d.onPick(i) }, role = Role.RadioButton, area = true).padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Txt(s, if (on) Ty.Note else Ty.Row, if (on) p.violetText else p.ink, Modifier.weight(1f))
-            if (on) AppIcon(Ic.Check, "已选", p.violetText, Dim.IconRow)
+            Txt(s, if (on) Ty.Note else Ty.Row, if (on) p.accentText else p.ink, Modifier.weight(1f))
+            if (on) AppIcon(Ic.Check, stringResource(R.string.base_selected), p.accentText, Dim.IconRow)
           }
         }
       }
@@ -484,24 +279,33 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
       dismiss()
       d.onCancel()
     }
-    val yesKind = if (d.danger) PillKind.Danger else PillKind.Primary
+    val stack = bigText()
     if (d.items != null) {
-      PillButton(d.confirm, dismiss, Modifier.fillMaxWidth().then(first), PillKind.Secondary, height = Dim.Button)
+      SmallButton(d.confirm, dismiss, Modifier.fillMaxWidth().then(first))
     } else if (d.extra != null) {
-      PillButton(d.confirm, yes, Modifier.fillMaxWidth(), yesKind, height = Dim.Button)
-      Spacer(Modifier.height(12.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        PillButton(d.cancel ?: "取消", no, Modifier.weight(1f).then(first), PillKind.Secondary, height = Dim.Button)
-        PillButton(d.extra, {
+      SmallButton(d.confirm, yes, Modifier.fillMaxWidth(), main = !d.danger, red = d.danger)
+      Spacer(Modifier.height(10.dp))
+      Two(stack, { m ->
+        SmallButton(d.cancel ?: stringResource(R.string.base_cancel), no, m.then(first))
+      }, { m ->
+        SmallButton(d.extra, {
           dismiss()
           d.onExtra()
-        }, Modifier.weight(1f), if (d.extraDanger) PillKind.Danger else PillKind.Secondary, height = Dim.Button)
-      }
-    } else {
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (d.cancel != null) PillButton(d.cancel, no, Modifier.weight(1f).then(first), PillKind.Secondary, height = Dim.Button)
-        PillButton(d.confirm, yes, Modifier.weight(1f).then(if (d.cancel == null) first else Modifier), yesKind, height = Dim.Button)
-      }
-    }
+        }, m, red = d.extraDanger)
+      })
+    } else if (d.cancel == null) SmallButton(d.confirm, yes, Modifier.fillMaxWidth().then(first), main = !d.danger, red = d.danger)
+    else Two(stack, { m -> SmallButton(d.cancel, no, m.then(first)) }, { m -> SmallButton(d.confirm, yes, m, main = !d.danger, red = d.danger) })
+  }
+}
+
+/** 两个按钮并排；字很大时上下放，第二个（主要的那个）在上面 */
+@Composable
+fun Two(stack: Boolean, a: @Composable (Modifier) -> Unit, b: @Composable (Modifier) -> Unit, gap: Dp = 10.dp) {
+  if (stack) Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+    b(Modifier.fillMaxWidth())
+    a(Modifier.fillMaxWidth())
+  } else Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+    a(Modifier.weight(1f))
+    b(Modifier.weight(1f))
   }
 }

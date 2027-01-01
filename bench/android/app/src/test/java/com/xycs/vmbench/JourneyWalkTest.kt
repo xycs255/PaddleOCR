@@ -44,7 +44,7 @@ import java.util.zip.ZipOutputStream
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w360dp-h780dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w360dp-h780dp-xhdpi")
 class JourneyWalkTest {
   @get:Rule val vmDone = VmDone()
   @get:Rule val close = CloseScreens()
@@ -260,7 +260,7 @@ class JourneyWalkTest {
     // 首页 → 这台 → 画面
     AppState.reset()
     settle()
-    has("设备", "系统", "设置", "进入手机", c.name)
+    has("手机", "系统", "设置", "打开", c.name)
     not("实验室", "系统库")
     shot("home-on")
     tap(c.name)  // 名字那一块：去这台的页面
@@ -305,16 +305,16 @@ class JourneyWalkTest {
     // 首页的圆按钮关机：小面板上写清了，点了就关
     AppState.reset()
     settle()
-    tap("重启或关机")
+    tap("电源")
     has("没保存的内容会丢。")
     shot("power")
     tap("关机")
     until("关好") { !engine.running() && !engine.busy }
     has("开机")
-    not("没开起来")
+    not("没开起来", "开机失败")
 
     // 导入一个系统，用它新建；没开起来
-    tap("新建虚拟手机")
+    tap("新建虚拟机")
     assertEquals(Route.NewSystem, AppState.top)
     tap("名字")
     AppState.dialog!!.let { d ->
@@ -418,7 +418,7 @@ class JourneyWalkTest {
     walk()
   }
 
-  @Test @Config(qualifiers = "w412dp-h892dp-night-xhdpi") fun dark() {
+  @Test @Config(qualifiers = "+w412dp-h892dp-night-xhdpi") fun dark() {
     tag = "dark"
     walk()
   }
@@ -494,7 +494,7 @@ class JourneyWalkTest {
     assertTrue(boots()[0], ",wifi=1" in boots()[0])
     AppState.reset()
     settle()
-    tap("重启或关机")
+    tap("电源")
     tap("关机")
     until("关好") { !engine.running() && !engine.busy }
 
@@ -582,7 +582,7 @@ class JourneyWalkTest {
     wifiWalk()
   }
 
-  @Test @Config(qualifiers = "w412dp-h892dp-night-xhdpi") fun wifiDark() {
+  @Test @Config(qualifiers = "+w412dp-h892dp-night-xhdpi") fun wifiDark() {
     tag = "wifi-dark"
     wifiWalk()
   }

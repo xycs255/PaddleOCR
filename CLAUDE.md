@@ -42,7 +42,7 @@
 - git 命令一律写 `git -C /home/user/paddleocr …`：会话的默认工作目录可能是别的仓库，那里也可能有同名分支。
 
 ## 编译
-- App：`cd bench/android && ./gradlew assembleRelease`，输出 `app/build/outputs/apk/release/app-release.apk`。AGP 9.1.1，Gradle 9.5.1，compileSdk 36，NDK 30.0.16248370，SDK 在 `/opt/android-sdk`（先看 `ANDROID_HOME`，再看 `local.properties`）。Maven Central 会限流（429），`settings.gradle.kts` 里已经先走 GCS 镜像。
+- App：`cd bench/android && ./gradlew assembleRelease`，输出 `app/build/outputs/apk/release/app-release.apk`。Kotlin 2.5.0，AGP 9.5.3，Gradle 9.9.4，compileSdk 37.2（miuix 要的，`sdkmanager "platforms;android-37.2"`），NDK 30.0.16248370，SDK 在 `/opt/android-sdk`（先看 `ANDROID_HOME`，再看 `local.properties`）。Maven Central 会限流（429），`settings.gradle.kts` 里已经先走 GCS 镜像。
 - 虚拟机载荷（内核、图形、网络、vinit、KSU）不在 git 里，要跑 `bash android/build-app.sh` 生成，才能装进 `app/src/uml/`。没有它，APK 能装，但会提示"没有安卓内核"。它需要的东西：
   - 主机工具：flex、bison、bc、cpio、lz4、clang/lld、aarch64-linux-gnu 交叉 binutils/gcc 和 `libc6-dev-arm64-cross`、libssl-dev、busybox-static arm64（`bench/uml/build.sh` 会下载到 `bench/uml/.work/busybox`）。
   - 工具链：Go（GOTOOLCHAIN=auto）、Rust 的 aarch64 目标、CMake。
@@ -197,8 +197,12 @@
     `vmgfx_vsync` 多了 `lead` 参数，App 和 `libvmgfx.so` 必须一起换。余量写成固定数时它不起作用。2.5 毫秒（`kEarly`）是估的，等手机日志再改。改了跑 `check-gfx.sh present`。
   - **画面线程用实时优先级**（补丁 0210，`um_fifo_ui=1`，归「应用优先用核」`topShare` 管）：vinit 写 `sys.use_fifo_ui=1`，少于 4 个核不写；内核给普通线程的保底是每 30 毫秒 3 毫秒，冷启动变慢就放宽到 5。看 `cohost: profile sched` 行末的 `ui N`，0 就是没生效；新字段只能接在行末。
     同一个参数还让 `kernelsu.ko` 在 ksud 报完开机完成、来问安全模式那一刻把它和模块脚本挪进后台组（`ksu_um_scripts_yield`，两家的补丁都有）：别提前到报开机完成那一刻，Nova 的 ksud 中间要补起内置 zygisk，常驻进程会跟着留在后台组。改了要重编 `kernelsu-*.ko`，跑 `android/vinit/bg-test.sh`。
-- **界面**（v149 的样子，v168 按样稿重排；v168 的没在真机看过）。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角，动效的时长在 `Theme.kt` 的 `Motion`；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
-  - 叫法：底栏是「设备、系统、设置」。没有「系统库」「实验室」「引擎与性能」「开发者选项」这几个名字了，对应「系统」「开发与测试」「设置 → 运行方式」「开发与测试」；「附加内核参数」在界面里叫「启动参数」，引擎的日志里还是老名字。说到手机自己的开发者选项时写明是「手机的」。老位置到新位置的表在 `android/README.md` 的 v168。
+- **界面**（v181 按新样稿重写：淡彩背景、玻璃卡片、中英文；没在手机上跑过）。零件怎么用、文字怎么写、哪个文件归哪一块都在 `android/docs/ui.md`，改界面先看它。页面里不写颜色值、字号、圆角（在 `Theme.kt`、`Kit.kt`），动效时长在 `Motion`；橙色只表示正在使用位置、相机、传感器，红字只用于删除、关机和全部关闭。没做的功能不要放进界面，没有真数据的数字不要写（帧率就没有）。
+  - 界面文字全在资源里：`values/` 英文、`values-zh/` 中文，按块分文件，`TextTest` 查键和占位符对不对得上。页面里用 `stringResource`，别处用 `Words.get`；取出来的字不要存起来。日志、诊断摘要仍是中文，引擎拿来判断的字不进资源。虚拟机的语言用 `Words.phone`，跟手机走。
+  - 虚拟机画面在跑时不做实时模糊：会模糊的只有底栏，源头是静止的背景。用 miuix 的模糊和玻璃之前先判 `canBlur()`（它们要安卓 13，App 从 7.0 起），不判就在老手机上崩。
+  - 还没改成新样子的页面用 `OldKit.kt`，标着「待删」的新页面不要用，没人用了就删。
+  - 使用记录（`UsageLog.kt`）：位置、相机、传感器每次开始和结束的时刻，按虚拟机存在 `noBackupFilesDir/usage`，留 7 天、最多 500 条，不进备份、日志和摘要。不知道是虚拟机里哪个应用在用，界面上不写。
+  - 叫法：底栏是「手机、系统、设置」。没有「系统库」「实验室」「引擎与性能」「开发者选项」这几个名字了，对应「系统」「开发与测试」「设置 → 运行方式」「开发与测试」；「附加内核参数」在界面里叫「启动参数」，引擎的日志里还是老名字。说到手机自己的开发者选项时写明是「手机的」。老位置到新位置的表在 `android/README.md` 的 v168。
   - 开关点了要马上变：改完调 `AppState.refresh()`，那一块放在 `LiveTick` 里（参数没变的组件会被 Compose 跳过，停在旧样子）。选一项的行，标题加进 `SwitchRedrawTest`。
   - 开发用的开关、测试入口只写在 `ui/DevTable.kt` 那一张表里：分组页、「改动过的」、「全部改回」、搜索都从它来，不要在页面里另写一行。别的页的搜索词写在 `ui/SettingsSearch.kt`；跳过去用 `AppState.jump(路由, "项 key/行名")`，那一行带同名的 `Modifier.flash`。改了一页的排法，这两处一起改，`DevTableTest` 会查位置在不在。
   - 开着时改、要重启才生效的，走 `setNext(c, VmPending.X, 值)`，存在 `pending.json`，下次开机前才合进 `config`。正在用的看 `c`，改过以后的看 `c.after()`；不要直接写 `c.memMb` 这些再 `save()`。加一项要改 `VmPending`、`waiting()`（底部那条的字）和 `rememberWaitTag` 用到的地方。Wi-Fi、机型和编号、相机、传感器不在 `pending.json` 里：直接存，引擎拿开机时的那一份比（`wifiStale`、`identStale` 这些），撤销时换回去；加这样的也要进 `waiting()` 和 `undoWaiting()`。

@@ -3127,7 +3127,7 @@ public final class VmEngine {
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
-      opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
+      opt.addAll(GuestDefaults.localeProps(Words.phone(ctx), java.util.TimeZone.getDefault().getID()));
     }
     if (switches && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
       GuestDefaults.Battery b = PhoneSync.read(ctx);

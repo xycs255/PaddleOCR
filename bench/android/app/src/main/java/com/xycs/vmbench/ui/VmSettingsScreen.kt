@@ -68,11 +68,16 @@ private fun ScreenSection(c: VmConfig, running: Boolean, rev: MutableIntState) {
       DpiPart(n.res, n.dpi) { setNext(c, VmPending.DPI, it) }
     }
     val buzz = c.vibrate
+    val hide = c.noCapture
     ListGroup(Modifier.padding(top = 8.dp)) {
       ToggleRow("震动", "只在它的画面开着时，手机跟着震", buzz, {
         engine.setVibrate(c, it)
         rev.intValue++
-      }, divider = false, modifier = Modifier.flash("screen/vib"))
+      }, divider = false, modifier = Modifier.flash(VmAt.VIB))
+      ToggleRow("防截屏", "限制本机截图、录屏和投屏", hide, {
+        engine.setNoCapture(c, it)
+        rev.intValue++
+      }, modifier = Modifier.flash(VmAt.SECURE))
     }
   }
 }

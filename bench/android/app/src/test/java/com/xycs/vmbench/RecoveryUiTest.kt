@@ -21,7 +21,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 自动恢复换着方式开的时候，别的几页不能说「下次开机生效」，也不能劝人去重刷 init_boot */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class RecoveryUiTest {
   @org.junit.Before fun compose() = freshCompose()
 
@@ -101,7 +101,7 @@ class RecoveryUiTest {
     assertTrue(page(Route.Detail(o.id)).contains("开机中"))
     assertFalse(page(Route.Detail(c.id)).contains("开机中"))
     t = page(Route.Home)
-    assertTrue(t, t.contains("看进度") && t.contains("另一台正在开机") && t.contains("开机中"))
+    assertTrue(t, t.contains("查看进度") && t.contains("另一台\nAndroid 14 · 正在开机"))
     e.shutdown()
     assertFalse(e.busy || e.retrying())
     e.current = null

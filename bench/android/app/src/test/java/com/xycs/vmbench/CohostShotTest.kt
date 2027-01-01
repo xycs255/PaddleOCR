@@ -20,7 +20,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 同址逐项测试页、开发与测试里的「加速」的截图（app/build/ui-shots，cohost- 开头）；「用这些加速正常开机」点了才改设置 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class CohostShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()

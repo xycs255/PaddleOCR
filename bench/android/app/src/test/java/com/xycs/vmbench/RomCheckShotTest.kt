@@ -36,7 +36,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 导入系统页里厂商刷机包的那些样子：每种状态画出来看（app/build/ui-shots，rom- 开头），再从入口点进去走一遍 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class RomCheckShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   @get:org.junit.Rule val dir = org.junit.rules.TemporaryFolder()

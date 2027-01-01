@@ -102,7 +102,7 @@ fun Reveal(open: Boolean, modifier: Modifier = Modifier, content: @Composable ()
 
 /**
  * 底部滑出条：「改了 3 处，重启后生效 [重启]」「已删除「主力机」 撤销」。交给 AppPage 的 float，页面底下会自己多留出它的高度。
- * show 变成 false 时带着最后那句滑下去。undo 是右边的文字钮，action 是反色的按钮，都可以没有
+ * show 变成 false 时带着最后那句滑下去。undo 是灰底的小按钮，action 是主题色的，都可以没有
  */
 @Composable
 fun SlideBar(
@@ -122,30 +122,23 @@ fun SlideBar(
   if (!show && (still || !on)) return
   val p = LocalPal.current
   val stack = bigText()
-  @Composable fun buttons(m: RowScope.() -> Modifier) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    b.undo?.let { (t, f) ->
-      Box(m().heightIn(min = Dim.Touch).widthIn(min = 48.dp).tap(f).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) { Txt(t, Ty.Link, p.bg, maxLines = 1) }
-    }
-    b.action?.let { (t, f) ->
-      Box(
-        m().heightIn(min = Dim.Button).widthIn(min = 72.dp).tap(f, enabled, ring = Dim.Button / 2).clip(RoundedCornerShape(Dim.Button / 2))
-          .background(if (enabled) p.bg else p.bg.copy(alpha = 0.5f)).padding(horizontal = 20.dp), contentAlignment = Alignment.Center,
-      ) { Txt(t, Ty.Button, p.ink, maxLines = 1) }
-    }
+  @Composable fun buttons(m: RowScope.() -> Modifier) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    b.undo?.let { (t, f) -> SmallButton(t, f, m()) }
+    b.action?.let { (t, f) -> SmallButton(t, f, m(), enabled, main = true) }
   }
   Column(
-    modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp).fillMaxWidth().graphicsLayer {
+    modifier.padding(start = Dim.Edge, end = Dim.Edge, bottom = 18.dp).fillMaxWidth().graphicsLayer {
       val f = if (still) 1f else up.value
       translationY = (1f - f) * size.height * 1.3f
       alpha = f
     }.then(if (show) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Gone)
-      .clip(RoundedCornerShape(24.dp)).background(p.ink).heightIn(min = 72.dp).padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+      .glass(34.dp, p.sheet).heightIn(min = 68.dp).padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
     verticalArrangement = Arrangement.Center,
   ) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       Column(Modifier.weight(1f)) {
-        Txt(b.title, Ty.Button, p.bg)
-        if (b.sub != null) Txt(b.sub, Ty.Sub, p.bg.copy(alpha = 0.8f))
+        Txt(b.title, Ty.Button)
+        if (b.sub != null) Txt(b.sub, Ty.Sub, p.grey)
       }
       if (!stack && (b.undo != null || b.action != null)) buttons { Modifier }
     }
@@ -179,7 +172,7 @@ fun Modifier.flash(at: String): Modifier {
   val page = LocalPage.current
   val list = LocalPageList.current
   val still = rememberReduceMotion()
-  val wash = LocalPal.current.violetWash
+  val wash = LocalPal.current.accentWash
   val a = remember { Animatable(0f) }
   val box = remember { arrayOfNulls<LayoutCoordinates>(1) }
   val mine = j != null && j.at == at && (page == null || page.route == j.route && !page.leaving)
@@ -212,8 +205,10 @@ fun Modifier.flash(at: String): Modifier {
     if (f <= 0f) return@drawBehind
     // 和整页一样宽的一段往里收一点，一行的往外多出一点，和按下时一样
     val wide = size.width >= (list?.box?.takeIf { it.isAttached }?.size?.width ?: Int.MAX_VALUE)
-    val out = if (wide) -Dim.ROption.toPx() else 8.dp.toPx()
-    drawRoundRect(wash, Offset(-out, 0f), Size(size.width + 2 * out, size.height + if (wide) 8.dp.toPx() else 0f), CornerRadius(Dim.ROption.toPx()), alpha = f)
+    val out = if (wide) -8.dp.toPx() else 8.dp.toPx()
+    // 整张卡的比卡片再圆一圈，一行的照小圆角
+    val r = (if (size.height > 110.dp.toPx()) Dim.RCard + 8.dp else Dim.ROption).toPx()
+    drawRoundRect(wash, Offset(-out, 0f), Size(size.width + 2 * out, size.height + if (wide) 8.dp.toPx() else 0f), CornerRadius(r), alpha = f)
   }
 }
 
@@ -327,7 +322,7 @@ fun JumpTabs(items: List<Pair<String, String>>, jumps: JumpList, modifier: Modif
       val bring = remember { BringIntoViewRequester() }
       if (on) LaunchedEffect(Unit) { bring.bringIntoView() }
       Box(
-        Modifier.bringIntoViewRequester(bring).feel(src, ring = 22.dp).heightIn(min = Dim.Touch).clip(RoundedCornerShape(22.dp)).background(shade(if (on) p.violetWash else p.violetWash.copy(alpha = 0f)))
+        Modifier.bringIntoViewRequester(bring).feel(src, ring = 22.dp).heightIn(min = Dim.Touch).clip(RoundedCornerShape(22.dp)).background(shade(if (on) p.accentWash else p.accentWash.copy(alpha = 0f)))
           .selectable(on, src, null, true, Role.Tab) {
             val to = jumps.find(key)
             if (to >= 0) scope.launch {

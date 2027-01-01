@@ -28,7 +28,7 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 /** 「下载系统」几页的截图（app/build/ui-shots，gsi- 开头），和开始下载前该说的话、下好以后去哪 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class GsiShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   private lateinit var root: View

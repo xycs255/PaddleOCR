@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- 英文。服务、通知、引擎给人看的话；代码里用 Words.get 拿。两个语言的键、占位符要一样（TextTest 盯着）；写法见 android/docs/ui.md -->
+</resources>

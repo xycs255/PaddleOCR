@@ -53,9 +53,9 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.layoutId
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -663,7 +663,6 @@ internal class PageMoves {
 /** 页面栈栈顶那一页；换页的时候有两页。返回手势也在这里接 */
 @Composable
 fun Pages() {
-  val p = LocalPal.current
   val still = rememberReduceMotion()
   val density = LocalDensity.current.density
   val pages = remember { PageMoves() }
@@ -678,12 +677,12 @@ fun Pages() {
   if (m != null) LaunchedEffect(m) { pages.run(m, density) }
   SideEffect { pages.bury(holder) }
   // 这个 Box 自己不写 fillMaxSize（里面的页面是满的）：写死了大小，页面里整块换掉时只重画不重排，电脑上的截图测试就是空的
-  Box(Modifier.background(p.bg).onGloballyPositioned { pages.host = it }) {
+  Box(Modifier.onGloballyPositioned { pages.host = it }) {
     for (e in pages.shown(top)) key(e.id) {
       // 把手往里拖时反过来：真画面跟不上手，垫在最下面，露出来的是另外那页和静态图
       val pk = pages.peek
       val front = m?.front === e || pk != null && if (pk.hand && pk.on && pk.img != null) pk.back === e else pk.front === e
-      val how = Modifier.zIndex(if (front) 1f else 0f).then(moved(e, m, pages.peek)).then(if (e.leaving) Gone else Modifier).background(p.bg)
+      val how = Modifier.zIndex(if (front) 1f else 0f).then(moved(e, m, pages.peek)).then(if (e.leaving) Gone else Modifier)
       holder.SaveableStateProvider(e.id) {
         CompositionLocalProvider(LocalPage provides e, LocalMoves provides pages) { PageWithNav(e.route, how) }
       }
@@ -712,21 +711,29 @@ internal val Gone = Modifier.pointerInput(Unit) {
   awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
 }.clearAndSetSemantics { }
 
-/** 一页；三个导航页下面是它自己的底部导航。导航先量，剩下的给页面 */
+/**
+ * 一页：最下面是静止的光晕（画面页没有，它整屏是虚拟机），中间是内容，三个导航页上面再浮着自己的底栏。
+ * 底栏模糊的只是光晕那一层，内容滚动时它不用重算。底栏先量，好告诉内容底下要留多少
+ */
 @Composable
 private fun PageWithNav(r: Route, modifier: Modifier) {
+  if (r is Route.Screen) return Box(modifier.fillMaxSize().background(Color.Black)) { RouteHost(r) }
   val isTab = r in AppState.tabs
-  Layout({
-    CompositionLocalProvider(LocalNavInset provides (if (isTab) Dim.Bottom else 0.dp)) { RouteHost(r) }
-    if (isTab) BottomNav(r, Modifier.layoutId("nav"))
-  }, modifier.fillMaxSize()) { ms, c ->
-    val loose = c.copy(minWidth = 0, minHeight = 0)
-    val nav = ms.firstOrNull { it.layoutId == "nav" }?.measure(loose)
-    val rest = (c.maxHeight - (nav?.height ?: 0)).coerceAtLeast(0)
-    val page = ms.filter { it.layoutId != "nav" }.map { it.measure(loose.copy(maxHeight = rest)) }
-    layout(c.maxWidth, c.maxHeight) {
-      page.forEach { it.place(0, 0) }
-      nav?.place(0, rest)
+  Box(modifier.fillMaxSize()) {
+    AuroraBack {
+      CompositionLocalProvider(LocalAurora provides true) {
+        if (!isTab) RouteHost(r)
+        else SubcomposeLayout { c ->
+          val loose = c.copy(minWidth = 0, minHeight = 0)
+          val nav = subcompose("nav") { BottomNav(r, Modifier.navigationBarsPadding()) }.map { it.measure(loose) }
+          val high = nav.maxOfOrNull { it.height } ?: 0
+          val page = subcompose("page") { CompositionLocalProvider(LocalNavInset provides high.toDp() + Dim.Bottom) { RouteHost(r) } }.map { it.measure(c) }
+          layout(c.maxWidth, c.maxHeight) {
+            page.forEach { it.place(0, 0) }
+            nav.forEach { it.place((c.maxWidth - it.width) / 2, c.maxHeight - it.height) }
+          }
+        }
+      }
     }
   }
 }
@@ -772,7 +779,7 @@ private fun BoxScope.Flying(pages: PageMoves, m: Move) {
     val x = pages.rect(a.at)
     val y = pages.rect(b.at)
     if (x == null || y == null || y.width <= 0f) alpha = 0f else fly(x, y, t(), x.width / y.width)
-  }) { PhonePicture(b.face, b.width, still = b.still ?: a.still, step = b.step) }
+  }) { PhonePicture(b.face, b.width, still = b.still ?: a.still, step = b.step, wall = wallOf(m.vm)) }
   val n = m.from.names[m.vm] ?: return
   val o = m.to.names[m.vm] ?: return
   if (!n.flying || !o.flying) return
@@ -801,12 +808,12 @@ private fun BoxScope.ScreenCover(pages: PageMoves, back: PageEntry, vm: String, 
     drawRect(Color.Black, alpha = t.coerceIn(0f, 1f))
     if (img == null) return@Canvas
     val r = pages.rect(back.phones[vm]?.at) ?: return@Canvas
-    val u = r.width / 216f
-    val small = Rect(r.left + 8 * u, r.top + 8 * u, r.right - 8 * u, r.bottom - 8 * u)
+    val u = r.width * PHONE_PAD
+    val small = Rect(r.left + u, r.top + u, r.right - u, r.bottom - u)
     val full = fitted(ratio)
     val now = Rect(mix(small.left, full.left, t), mix(small.top, full.top, t), mix(small.right, full.right, t), mix(small.bottom, full.bottom, t))
     path.rewind()
-    path.addRoundRect(RoundRect(now, CornerRadius(28 * u * (1f - t))))
+    path.addRoundRect(RoundRect(now, CornerRadius(r.width * PHONE_INNER * (1f - t))))
     clipPath(path) { cover(img, now) }
   }
 }

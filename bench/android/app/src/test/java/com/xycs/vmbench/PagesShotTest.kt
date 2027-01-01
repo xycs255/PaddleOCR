@@ -36,7 +36,7 @@ import java.time.Duration
 /** 设置、工具面板、日志、M0 基准、开发与测试、传输、说明（v147 样稿 FSettings、FTools，其余没有样稿）。图在 app/build/ui-shots/pages-*.png，宽 390，长页面整页画出来 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class PagesShotTest {
   private lateinit var ctl: org.robolectric.android.controller.ActivityController<VmActivity>
   private lateinit var a: VmActivity
@@ -317,5 +317,5 @@ class PagesShotTest {
   @Test fun light() = pages("light")
   @Test @Config(qualifiers = "+night") fun dark() = pages("dark")
   @Test @Config(fontScale = 1.5f) fun big() = pages("big")
-  @Test @Config(qualifiers = "w844dp-h390dp-land-xhdpi") fun landscape() { run(); tools("land", true) }
+  @Test @Config(qualifiers = "+w844dp-h390dp-land-xhdpi") fun landscape() { run(); tools("land", true) }
 }

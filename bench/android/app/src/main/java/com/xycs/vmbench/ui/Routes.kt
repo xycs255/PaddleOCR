@@ -29,6 +29,7 @@ fun RouteHost(r: Route) {
     is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
     is Route.DeviceInfo -> withVm(r.id) { DeviceInfoScreen(it) }
     is Route.Privacy -> withVm(r.id) { PrivacyScreen(it) }
+    is Route.Usage -> withVm(r.id) { UsageScreen(it) }
     is Route.Ksu -> withVm(r.id) { RootScreen(it) }
     is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
     is Route.Adapt -> withVm(r.id) { AdaptScreen(it) }
@@ -57,6 +58,7 @@ fun RouteHost(r: Route) {
     Route.Help -> HelpScreen()
     Route.MoreSettings -> MoreSettingsScreen()
     Route.About -> AboutScreen()
+    Route.Language -> LanguageScreen()
     Route.RemoteLab -> RemoteLabScreen()
     Route.RemoteLabSecrets -> RemoteLabSecretsScreen()
   }

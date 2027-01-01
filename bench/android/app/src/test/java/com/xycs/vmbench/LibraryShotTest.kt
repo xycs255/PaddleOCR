@@ -34,7 +34,7 @@ import java.time.Duration
 /** 系统库、新建、正在创建、导入、下载、欢迎、存储（v147 样稿 FLibrary、FNew、FWelcome）。图在 app/build/ui-shots/lib-*.png，和样稿一样 390×844；字放大时看整页 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+@Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
 class LibraryShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   private val app get() = RuntimeEnvironment.getApplication()
@@ -237,7 +237,7 @@ class LibraryShotTest {
   private fun stoppedAt(step: String) {
     val all = nodes()
     val mark = all.single { words(it) == "停在这一步" }.boundsInRoot.center.y
-    assertEquals(all.single { words(it) == step }.boundsInRoot.center.y, mark, 1.5f)
+    assertEquals(all.single { words(it) == step }.boundsInRoot.center.y, mark, 3f)  // 差 1.5dp 以内看不出来：中文字体比 22 的行高高一点
   }
 
   /** 每一页、每一种样子都画一张。big = 字放大一半，画长一点看整页 */

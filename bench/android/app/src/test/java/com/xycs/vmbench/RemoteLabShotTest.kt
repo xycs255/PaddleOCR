@@ -106,7 +106,7 @@ class FakeLocal : LabLocalPort {
 /** 远程测试页的截图和行为检查（Robolectric，离线）。图在 app/build/ui-shots/lab-*.png，看布局用；断言不看像素。 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "+w411dp-h891dp-xxhdpi")
 class RemoteLabShotTest {
   @get:org.junit.Rule val close = CloseScreens()
   private val out = File("build/ui-shots")
