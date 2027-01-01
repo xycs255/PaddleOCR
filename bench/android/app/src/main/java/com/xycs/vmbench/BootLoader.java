@@ -123,9 +123,18 @@ final class BootLoader {
 
   /** ident 不为空：手机信息（{@link Identity#props}），在虚拟机里是 /id/props。里面有序列号，只给 root 看 */
   static String prepareInitrd(Context c, File dir, File out, File driver, File hello, boolean stock, String plan, String ident) throws IOException {
+    return prepareInitrd(c, dir, out, driver, hello, java.util.Collections.emptyMap(), stock, plan, ident);
+  }
+
+  /**
+   * adreno 不为空：手机自带驱动的那几个文件（{@link GpuAdreno.Check#files}），连我们的小库（{@link GpuAdreno#SHIMS}）一起带。
+   * 里面有厂商的文件：out 在 App 私有目录里，虚拟机停了由调用的人删掉。
+   */
+  static String prepareInitrd(Context c, File dir, File out, File driver, File hello, java.util.Map<String, File> adreno, boolean stock, String plan, String ident) throws IOException {
     java.util.Map<String, File> gpu = new java.util.LinkedHashMap<>();
     if (driver != null) gpu.put("gpu/libvulkan_vm.so", driver);
     if (hello != null) gpu.put("gpu/gpu-hello", hello);
+    gpu.putAll(adreno);
     return prepareInitrd(c, dir, out, gpu, stock, plan, ident);
   }
 
@@ -186,6 +195,11 @@ final class BootLoader {
         // 下一段 cpio 要从 4 字节对齐的位置开始；压缩的那段前面多几个 0 也没关系（内核跳过）
         for (long i = total; i % 4 != 0; i++) os.write(0);
       }
+      if (extra.keySet().stream().anyMatch(k -> k.startsWith(GpuAdreno.GUEST))) {
+        byte[] b = shims(c);
+        os.write(b);
+        for (int i = b.length; i % 4 != 0; i++) os.write(0);
+      }
       if (!extra.isEmpty()) {
         if (extra.keySet().iterator().next().startsWith("gpu/")) cpioEntry(os, "gpu", 040755, new byte[0]);
         for (java.util.Map.Entry<String, File> e : extra.entrySet()) cpioEntry(os, e.getKey(), e.getKey().endsWith(".so") ? 0100644 : 0100755, readFile(e.getValue()));
@@ -225,6 +239,13 @@ final class BootLoader {
       r.readFully(b);
       return b;
     }
+  }
+
+  /** 测试用的小库，代替安装包里那份（它不在仓库里） */
+  static byte[] shimsForTest;
+
+  static byte[] shims(Context c) throws IOException {
+    return shimsForTest != null ? shimsForTest : readAsset(c, GpuAdreno.SHIMS);
   }
 
   static byte[] readAsset(Context c, String name) throws IOException {

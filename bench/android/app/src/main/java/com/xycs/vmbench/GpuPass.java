@@ -11,10 +11,11 @@ import java.util.regex.Pattern;
 
 /**
  * GPU 直通（实验，android/docs/gpu-turnip.md）的纯文字逻辑：每台虚拟机选哪种图形、内核参数、渲染器特性、能不能走、摘要里那一段。
- * 不依赖 Android。std = 兼容图形（gfxstream，默认），turnip = 虚拟机里的 Vulkan 驱动直接用手机的 GPU。
+ * 不依赖 Android。std = 兼容图形（gfxstream，默认），turnip = 虚拟机里的 Vulkan 驱动直接用手机的 GPU，
+ * adreno = 也是直通，驱动换成手机自带的（{@link GpuAdreno}，试验；用不了就退回 turnip）。
  */
 final class GpuPass {
-  static final String STD = "std", TURNIP = "turnip";
+  static final String STD = "std", TURNIP = "turnip", ADRENO = "adreno";
   static final String TITLE = "GPU 直通（实验）", SECTION = "==GPU 直通==";
   /** 摘要里现场那几行最多这么多字（{@link GpuCheck} 的结果另算） */
   static final int LIVE_BUDGET = 3000;
@@ -38,12 +39,17 @@ final class GpuPass {
 
   /** 存盘的值 → 认识的值；不认识的（以后的版本写的）当兼容图形 */
   static String mode(String s) {
-    return TURNIP.equals(s) ? TURNIP : STD;
+    return TURNIP.equals(s) || ADRENO.equals(s) ? s : STD;
   }
 
   /** 这次开机要加的内核参数；附加内核参数里写了的 key 由 {@link RunMode#injectKnobs} 让开 */
   static List<String> args(String vmbufSock, boolean skiaVk) {
-    List<String> l = new ArrayList<>(Arrays.asList("kgslpt=1", "vmbuf=" + vmbufSock, "vm.gpu=turnip", "androidboot.hardwareegl=angle"));
+    return args(vmbufSock, skiaVk, false);
+  }
+
+  static List<String> args(String vmbufSock, boolean skiaVk, boolean adreno) {
+    List<String> l = new ArrayList<>(Arrays.asList("kgslpt=1", "vmbuf=" + vmbufSock, "vm.gpu=" + (adreno ? ADRENO : TURNIP), "androidboot.hardwareegl=angle"));
+    if (adreno) l.add(GpuAdreno.PROFILE_ARG);
     if (skiaVk) l.add(SKIAVK_ARG);
     return l;
   }

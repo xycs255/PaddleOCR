@@ -14,9 +14,9 @@ import org.junit.Test;
 
 /** 原因 → 先不带哪一样 → 什么时候停 */
 public class BootDoctorTest {
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM)), NONE = EnumSet.noneOf(Remedy.class);
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM)), NONE = EnumSet.noneOf(Remedy.class);
   /** 没开虚拟电池、虚拟基带：默认就是这样 */
-  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM));
+  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM));
   private static final String LATE = "图形服务（手机 GPU）", EARLY = "内核";
 
   private static BootVerdict v(Kind k, String service) {
@@ -24,6 +24,20 @@ public class BootDoctorTest {
     v.kind = k;
     v.service = service;
     return v;
+  }
+
+  /** 手机自带的驱动没开成：先换 Turnip，再没成才轮到兼容图形；多出来的这一步不占次数。厂商系统也是这两步，别的不换 */
+  @Test public void phoneDriverThenTurnipThenStd() {
+    for (boolean maker : new boolean[] {false, true}) {
+      BootDoctor d = new BootDoctor(null);
+      d.trial = maker;
+      BootVerdict v = v(Kind.UNKNOWN, "");
+      assertEquals(Remedy.ADRENO, d.next(v, false, false, EnumSet.of(Remedy.ADRENO, Remedy.SAFE, Remedy.RAMDISK), LATE).remedy);
+      assertEquals(Remedy.GPU, d.next(v, false, false, EnumSet.of(Remedy.GPU, Remedy.SAFE, Remedy.RAMDISK), LATE).remedy);
+      int more = 0;
+      while (d.next(v, false, false, EnumSet.of(Remedy.SAFE, Remedy.RAMDISK), LATE).again) more++;
+      assertEquals(maker ? 0 : BootDoctor.MAX - 1, more);
+    }
   }
 
   /** 一直同样地失败，按顺序试了哪些 */

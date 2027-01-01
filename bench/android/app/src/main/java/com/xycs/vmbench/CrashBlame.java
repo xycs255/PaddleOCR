@@ -41,7 +41,7 @@ final class CrashBlame {
   /** 只是把程序中止掉、不说明问题的库 */
   private static final Pattern PLUMBING = Pattern.compile("libc\\.so|libbase\\.so|liblog\\.so|libc\\+\\+(?:abi)?\\.so|linker64");
   private static final Pattern GFX = Pattern.compile("libGLES.*|libEGL.*|libvulkan.*|vulkan\\..*|.*gralloc.*|mapper\\..*|libui\\.so|libgui\\.so|libhwui\\.so|libskia.*|librenderengine.*"
-      + "|(?:lib)?surfaceflinger.*|.*composer.*|android\\.hardware\\.graphics\\..*|libOpenglSystemCommon.*|lib_renderControl.*|libnativewindow\\.so|libminigbm.*|libgbm.*|.*turnip.*|.*freedreno.*");
+      + "|(?:lib)?surfaceflinger.*|.*composer.*|android\\.hardware\\.graphics\\..*|libOpenglSystemCommon.*|lib_renderControl.*|libnativewindow\\.so|libminigbm.*|libgbm.*|.*turnip.*|.*freedreno.*|libgsl\\.so|libllvm-(?:glnext|qgl)\\.so|libadreno_utils\\.so");
   private static final Pattern JAVA_GFX = Pattern.compile("SurfaceControl|SurfaceFlinger|GraphicBuffer|HardwareRenderer|ThreadedRenderer|android\\.opengl|\\bEGL|gralloc");
 
   /** 这一次是不是停在图形的库里 */

@@ -24,9 +24,9 @@ import org.json.JSONObject;
  * 到过桌面的那次；其余没到桌面的都归这里。
  */
 final class BootDoctor {
-  /** 能少带的东西。AGAIN 是什么都不变再开一次，看是不是碰巧；BACK 是什么都带上，只在平时用的是记着的办法时才有 */
+  /** 能少带的东西。ADRENO 是直通还在、只把手机自带的驱动换成 Turnip；AGAIN 是什么都不变再开一次，看是不是碰巧；BACK 是什么都带上，只在平时用的是记着的办法时才有 */
   enum Remedy {
-    GPU("兼容图形"), DIRECT("不带「系统文件直接映射」"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), MODEM("不带虚拟基带"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
+    ADRENO("换回 Turnip 驱动"), GPU("兼容图形"), DIRECT("不带「系统文件直接映射」"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), MODEM("不带虚拟基带"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
 
     final String title;
 
@@ -68,7 +68,7 @@ final class BootDoctor {
    * 不占 MAX 的次数（不然不带 KernelSU、换兼容图形的再加上它，次数就用完了，轮不到安全模式）；系统自检没过也不怪它。
    */
   boolean onlyTune;
-  /** 不占次数的那一次，用过是 1 */
+  /** 不占次数的用过几次 */
   private int free;
   /** 上一次没开成是只崩过一次就停了的，崩在哪儿（{@link CrashBlame#key}）；不是是空串 */
   private String crashed = "";
@@ -101,10 +101,12 @@ final class BootDoctor {
 
   /**
    * 厂商系统唯一会自动换的一样：带着 GPU 直通没开到桌面，换成兼容图形再开一次。直通是用户自己打开的，开不成就卡在那儿的话，他不知道该关哪一样；
-   * 兼容图形那次没有直通可换，所以只有一次，再不行照厂商系统的规矩停下。看得出和图形没关系的不换。
+   * 兼容图形那次没有直通可换，所以只有一次，再不行照厂商系统的规矩停下。看得出和图形没关系的不换。用手机自带驱动的，中间多一步 Turnip。
    */
   private Remedy gpuOnce(BootVerdict v, Set<Remedy> on) {
-    return trial && !measured && boots < MAX && on.contains(Remedy.GPU) && !tried.contains(Remedy.GPU) && !v.notGpu() ? Remedy.GPU : null;
+    if (!trial || measured || boots >= MAX || v.notGpu()) return null;
+    for (Remedy r : new Remedy[] {Remedy.ADRENO, Remedy.GPU}) if (on.contains(r) && !tried.contains(r)) return r;
+    return null;
   }
 
   /** m = 这台记着的办法，没有是 null */
@@ -216,7 +218,7 @@ final class BootDoctor {
 
   private Plan more(BootVerdict v, Remedy r) {
     use(r);
-    if (r == Remedy.ACCEL && onlyTune) free = 1;
+    if (r == Remedy.ACCEL && onlyTune || r == Remedy.ADRENO) free++;  // 试验的驱动是多出来的一步，不能挤掉后面的
     else boots++;
     return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
   }
@@ -256,7 +258,7 @@ final class BootDoctor {
   String loopText(BootVerdict v, Set<Remedy> on) {
     Remedy r = !v.systemFault() || noRetry() ? null : faultRemedy(v, on, false);
     // 带着直通、还不知道崩在哪儿：查出来是图形的，App 会马上自己换兼容图形重启，先别说没救了
-    boolean looking = !v.blame().known() && on.contains(Remedy.GPU) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
+    boolean looking = !v.blame().known() && (on.contains(Remedy.GPU) || on.contains(Remedy.ADRENO)) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
     return v.cause() + (looking ? "。App 还在查崩在哪儿，过一两分钟还是这样就可以关机了。" : "。再等也开不到桌面，可以关机了。") + (v.systemFault() ? faultText(r) + (r == null ? "" : "关掉再开机时会先用：" + r.title + "。") : noRetry() ? "" : MAYBE) + ASK;
   }
 
@@ -276,20 +278,25 @@ final class BootDoctor {
   }
 
   // 系统文件直接映射、编译 bpf 程序、虚拟基带是还在试的功能，默认关：开着就先怪它们，最新的在前
-  private static final Remedy[] USUAL = {Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+  private static final Remedy[] USUAL = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
       // 安卓的 init 都没起来：先看改过启动过程的两样。虚拟基带是 init 起来以后才用的，但 vinit 要先换它的库
-      EARLY = {Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.BATTERY, Remedy.MODEM, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
+      EARLY = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.BATTERY, Remedy.MODEM, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
       // 等了十分钟才停掉的、一次开机里反复崩溃的，不像是碰巧：先不带加速
-      SLOW = {Remedy.GPU, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+      SLOW = {Remedy.ADRENO, Remedy.GPU, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
       // 系统自检里有装 bpf 程序的（bpfloader）和试它们的（netd1shot）
       SELF_TEST = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL}, FAULT = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL, Remedy.SAFE}, LAST = {Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.BATTERY};
+
+  /** 换的是图形那条路 */
+  static boolean gfx(Remedy r) {
+    return r == Remedy.GPU || r == Remedy.ADRENO;
+  }
 
   private Remedy pick(BootVerdict v, Set<Remedy> on, String at) {
     if (v.stuck()) return null;
     if (!v.selfTest()) resume();
     boolean early = at.equals(VmEngine.STAGES[0][1]) || at.equals(VmEngine.STAGES[1][1]);
     for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED || v.kind == BootVerdict.Kind.LOOP && v.ours ? SLOW : early ? EARLY : USUAL)
-      if (!tried.contains(r) && !(r == Remedy.GPU && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
+      if (!tried.contains(r) && !(gfx(r) && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
     return null;
   }
 

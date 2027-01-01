@@ -40,12 +40,27 @@ final class GpuGuard {
 
   /** 停在半路不动，App 自己重启它、好换成兼容图形 */
   volatile boolean gaveUp;
+  /** 这次用的是手机自带的驱动：还要听包装驱动说什么；不行时换的是 Turnip，不是兼容图形。平常是 null */
+  final GpuAdreno.Progress adreno;
   private boolean done, retry;
   private int deaths;
   private final java.util.ArrayDeque<Double> late = new java.util.ArrayDeque<>();
   /** init 主动杀的（「服务名 pid」）：hwcomposer 崩一次，init 会连带重启 surfaceflinger，那不是又崩了一次 */
   private final HashSet<String> killed = new HashSet<>();
   private String why;
+
+  GpuGuard() {
+    this(false);
+  }
+
+  GpuGuard(boolean adreno) {
+    this.adreno = adreno ? new GpuAdreno.Progress() : null;
+  }
+
+  /** 手机自带的驱动已经接手、这时才坏的，图形服务自己换不回 Turnip：还没到桌面就不用再等了 */
+  synchronized boolean dead() {
+    return adreno != null && why != null && why.equals(adreno.dead());
+  }
 
   private int fail(String w, boolean again) {
     if (why == null) retry = again;
@@ -60,7 +75,10 @@ final class GpuGuard {
 
   /** 控制台的一行。sec = 虚拟机开机第几秒，asked = 用户正在关机 / 重启 */
   synchronized int line(String raw, double sec, boolean asked) {
+    String no = adreno == null ? null : adreno.line(raw, sec);  // 不行了也接着听：摘要里要写
     if (asked || why != null) return NONE;
+    // 没加载成的：这次已经是 Turnip 在画，不用重启，下次直接用 Turnip 就行。用着用着出错的：到了桌面以后才替用户重启
+    if (no != null) return fail(no, done && adreno.lost());
     if (!done && raw.contains("VMGPU FAIL ")) {
       Matcher m = GUEST.matcher(CohostCheck.strip(raw));
       if (!m.find()) return NONE;
@@ -170,10 +188,17 @@ final class GpuGuard {
       case "nohal": t = "这个系统里没有要换掉的 Vulkan 驱动"; break;
       case "noangle": t = "这个系统里没有把 OpenGL 翻成 Vulkan 的库（ANGLE）"; break;
       case "install": t = "驱动放不进系统"; break;
+      case "alib": t = "手机的驱动没带全"; break;
+      case "amapper": t = "这个系统管画面缓冲的办法太新，手机的驱动还接不上"; break;
+      case "adir": t = "手机的驱动放不进系统"; break;
       default: t = "虚拟机里走不通";
     }
     String d = GpuPass.clean(detail);
     return t + "（" + GpuPass.clean(code) + (d.isEmpty() ? "" : " " + d) + "）";
+  }
+
+  static String failText(String vm, String why, boolean retry, boolean adreno) {
+    return !adreno ? failText(vm, why, retry) : "「" + vm + "」用手机自带的 GPU 驱动没成：" + why + "。" + (retry ? "这就换回 Turnip 再开一次" : "下次开机用 Turnip") + "；想再试，到这台的设置里点「再试一次」";
   }
 
   static String failText(String vm, String why, boolean retry) {

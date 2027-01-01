@@ -799,6 +799,9 @@ static void test_gpu(void) {
     CHECK(gpu_run(do_adreno, out, sizeof out) == 77 && strstr(out, "VMGPU FAIL adir none"), "%s", out);
     umount2(UE, MNT_DETACH);
     mkdir(ADIR, 0755); mkdir(ADIR "/sub", 0755); put(ADIR "/libdrmclearkeyplugin.so", "clearkey");
+    put(NEWROOT "/vendor/lib64/hw/mapper.ranchu.so", "aidl");
+    CHECK(gpu_run(do_adreno, out, sizeof out) == 77 && strstr(out, "VMGPU FAIL amapper mapper.ranchu.so"), "%s", out);
+    unlink(NEWROOT "/vendor/lib64/hw/mapper.ranchu.so");
     CHECK(gpu_run(do_adreno, out, sizeof out) == 0 && strstr(out, "放在 /vendor/lib64/mediadrm（6 个文件）") && strstr(out, "包装驱动盖到 /vendor/lib64/hw/vulkan.ranchu.so"), "%s", out);
     d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
     CHECK(!strcmp(d, "vulkan.ranchu.so"), "%s", d);

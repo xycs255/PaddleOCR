@@ -68,6 +68,7 @@ public class GpuPassTest {
     assertEquals(all, GpuPass.debug(all));
     assertEquals(GpuPass.STD, GpuPass.mode("venus"));
     assertEquals(GpuPass.TURNIP, GpuPass.mode("turnip"));
+    assertEquals(GpuPass.ADRENO, GpuPass.mode("adreno"));
   }
 
   /** 填的词原样传给驱动，说明只加在后面。不说「和默认一样」：别的显卡默认不是这样 */

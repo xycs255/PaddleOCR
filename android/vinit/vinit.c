@@ -1276,6 +1276,8 @@ static void gpu_adreno_dir(void) {
     char dst[128];
     for (size_t i = 0; i < sizeof ADRENO_DIRS / sizeof *ADRENO_DIRS && !adreno_dir; i++) if (exists(ADRENO_DIRS[i])) adreno_dir = ADRENO_DIRS[i];
     if (!adreno_dir) gpu_fail("adir", "none");
+    // 它先认 AIDL 的缓冲分配器，有的话就去找 mapper.<分配器的名字>，不来找我们的 mapper.qti：接不上，不如开机前就说
+    if (exists("/vendor/lib64/hw/mapper.ranchu.so")) gpu_fail("amapper", "mapper.ranchu.so");
     snprintf(dst, sizeof dst, NEWROOT "%s", adreno_dir);
     mkdir(AT, 0755);
     if (mount("tmpfs", AT, "tmpfs", MS_NODEV | MS_NOSUID, "mode=0755,size=192m") < 0) gpu_fail("adir", "tmpfs");
