@@ -1,5 +1,5 @@
-// 补丁 0004、0008、0009、0016、0017、0018 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）、
-// RB_RESOLVE_CR_CNTL（0x8816）和 RB_RESOLVE_CNTL_4（0x88f0，写回之前还要再写一次），TU_RB_POKE 认哪些写法。
+// 补丁 0004、0008、0009、0016、0017、0018、0019 合起来的规矩：哪种芯片、哪些 TU_DEBUG 词走分块渲染，每块写不写 RB_RESOLVE_GMEM_BUFFER_CNTL（0x88e6）、
+// RB_RESOLVE_CR_CNTL（0x8816）和 RB_RESOLVE_CNTL_4（0x88f0），写回之前三个再写一次；哪种芯片在命令缓冲开头和被抢占以后回来时也写；TU_RB_POKE 认哪些写法。
 // 被测的几个函数由 ../check.sh 从打好补丁的 tu_cmd_buffer.cc 里原样剪出来（gmem-default.inc），这里只补它们用到的类型。
 // 只看驱动写出的命令对不对；画面对不对只有手机知道。
 
@@ -49,6 +49,13 @@ static void tu_cs_emit_pkt4(struct tu_cs *cs, uint32_t reg, uint32_t n) { for (u
 static void tu_cs_emit(struct tu_cs *cs, uint32_t v) { cs->vals.push_back(v); }
 static void tu_cs_emit_write_reg(struct tu_cs *cs, uint16_t reg, uint32_t v) { tu_cs_emit_pkt4(cs, reg, 1), tu_cs_emit(cs, v); }
 
+/* 条件执行：三个字的包头，里面的照写 */
+#define CP_COND_REG_EXEC_0_MODE(m) 0
+#define CP_COND_REG_EXEC_0_BR 1u
+static int cond_open;
+static void tu_cond_exec_start(struct tu_cs *, uint32_t flags) { cond_open += flags == CP_COND_REG_EXEC_0_BR ? 1 : 100; }
+static void tu_cond_exec_end(struct tu_cs *) { cond_open--; }
+
 #include "rb-poke.inc" /* TU_RB_POKE：结构从 tu_util.h、解析从 tu_util.cc 剪出来 */
 
 #include "gmem-default.inc"
@@ -66,8 +73,8 @@ static const struct { const char *name; uint64_t id; struct fd_dev_info info; bo
 enum { SYS, GM, TUNE };
 /* 画的东西：平常的；四种分不了块的；分得了、但块太多又没有硬件分拣，驱动自己挑时会嫌慢的 */
 enum { PLAIN, NO_FIT, EMPTY, TESS, STOPPED, MANY_BINS, SHAPES };
-struct result { int mode; std::vector<uint32_t> bin, direct, cr, c4, store; };
-/* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么；cr、c4：一块之前往 0x8816、0x88f0 写了什么；store：写回之前往 0x88f0 写了什么 */
+struct result { int mode; std::vector<uint32_t> bin, direct, cr, c4, store, store_e6, store_cr; bool resume; };
+/* bin / direct：一块之前、直接画进内存的通道之前，往 0x88e6 写了什么；cr、c4：一块之前往 0x8816、0x88f0 写了什么；store、store_e6、store_cr：写回之前往 0x88f0、0x88e6、0x8816 写了什么；resume：命令缓冲开头、抢占回来时写不写 */
 static struct result ask(unsigned g, uint64_t flags, int shape = PLAIN)
 {
 	struct tu_physical_device p = { { 0, gpus[g].id }, &gpus[g].info };
@@ -75,7 +82,7 @@ static struct result ask(unsigned g, uint64_t flags, int shape = PLAIN)
 	struct tu_device d = { &p, &at };
 	const struct tu_tiling_config t = { shape != NO_FIT, { shape != MANY_BINS, true } };
 	struct tu_cmd_buffer cmd = {};
-	struct tu_cs a = { &d, {}, {} }, b = { &d, {}, {} }, s = { &d, {}, {} };
+	struct tu_cs a = { &d, {}, {} }, b = { &d, {}, {} }, s = { &d, {}, {} }, m = { &d, {}, {} };
 	tu_autotune::rp_ctx_t ctx = NULL;
 	struct result r;
 	cmd.device = &d, cmd.state.tiling = &t;
@@ -87,7 +94,11 @@ static struct result ask(unsigned g, uint64_t flags, int shape = PLAIN)
 		r.mode = TUNE;
 	tu8_emit_leftover_regs(&a, 1344, 1440);
 	tu8_emit_leftover_regs(&b, 0, 0);
-	tu8_emit_resolve_cntl4(&s);
+	tu8_emit_resolve_regs(&s);
+	/* 抢占回来时跑的那一段：写的和写回之前一模一样，只在画的那条线上跑，不超过留的地方（3 + 2 × (3 + TU_RB_POKES) 个字） */
+	r.resume = tu8_restores_resolve_regs(&p);
+	tu8_emit_resolve_amble(&m);
+	CHECK(m.regs == s.regs && m.vals == s.vals && !cond_open && m.regs.size() <= 3 + TU_RB_POKES, "%s：抢占回来时写的不对", gpus[g].name);
 	CHECK(a.regs.size() == a.vals.size() && b.regs.size() == b.vals.size() && s.regs.size() == s.vals.size(), "%s：包头和内容对不上", gpus[g].name);
 	for (size_t i = 0; i < a.regs.size(); i++)
 		if (a.regs[i] == 0x88e6)
@@ -106,6 +117,10 @@ static struct result ask(unsigned g, uint64_t flags, int shape = PLAIN)
 	for (size_t i = 0; i < s.regs.size(); i++)
 		if (s.regs[i] == 0x88f0)
 			r.store.push_back(s.vals[i]);
+		else if (s.regs[i] == 0x88e6)
+			r.store_e6.push_back(s.vals[i]);
+		else if (s.regs[i] == 0x8816)
+			r.store_cr.push_back(s.vals[i]);
 		else
 			CHECK(tu_rb_poke_count, "%s：写回之前没要求就写了 %x", gpus[g].name, s.regs[i]);
 	return r;
@@ -160,6 +175,19 @@ int main(void)
 		r = ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CNTL4);
 		CHECK(r.c4 == none && r.store == none && r.cr == (sliced ? one : none), "%s：nocntl4", n);
 		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_CR_CNTL).c4 == (sliced ? zero : none), "%s：nocrcntl 不该管 88f0", n);
+		/* 0019：写回之前三个都再写一次，和每块开头写的一样；故意弄错的（resolvefull）那时不能被改回去 */
+		for (const uint64_t f : { (uint64_t) 0, (uint64_t) TU_DEBUG_NO_RESOLVE_CNTL, (uint64_t) TU_DEBUG_NO_CR_CNTL, (uint64_t) TU_DEBUG_NO_CNTL4 }) {
+			r = ask(g, TU_DEBUG_GMEM | f);
+			CHECK(r.store_e6 == r.bin && r.store_cr == r.cr && r.store == r.c4, "%s：写回之前写的和每块开头不一样（%llx）", n, (unsigned long long) f);
+		}
+		CHECK(ask(g, TU_DEBUG_GMEM | TU_DEBUG_RESOLVE_FULL).store_e6 == none, "%s：resolvefull 写回之前被改了", n);
+		/* noresume：和 0017 时一样，只有 0x88f0 */
+		r = ask(g, TU_DEBUG_GMEM | TU_DEBUG_NO_RESUME);
+		CHECK(r.store_e6 == none && r.store_cr == none && r.store == (sliced ? zero : none) && r.bin == (sliced ? zero : none) && r.cr == (sliced ? one : none) && !r.resume, "%s：noresume", n);
+		/* 命令缓冲开头、抢占回来：只管分块画的那些。直接画到内存的（默认的别的型号、填了 sysmem 的）不多写 */
+		CHECK(ask(g, 0).resume == gpus[g].gmem, "%s：默认时抢占回来写不写", n);
+		CHECK(ask(g, TU_DEBUG_GMEM).resume == sliced, "%s：gmem 时抢占回来写不写", n);
+		CHECK(!ask(g, TU_DEBUG_SYSMEM).resume && !ask(g, TU_DEBUG_SYSMEM | TU_DEBUG_GMEM).resume, "%s：sysmem 时抢占回来不该写", n);
 		/* 抄寄存器的那个词自己不多写 */
 		r = ask(g, TU_DEBUG_GMEM | TU_DEBUG_RBNOTE);
 		CHECK(r.cr == (sliced ? one : none) && r.c4 == (sliced ? zero : none), "%s：rbnote", n);

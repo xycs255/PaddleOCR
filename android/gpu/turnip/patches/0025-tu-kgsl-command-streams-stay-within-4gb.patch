@@ -1,0 +1,79 @@
+tu/kgsl: command streams do not lie across a 4GB boundary
+
+Upstream commits 118ec7f45 (Connor Abbott) and cc656a6ce, df911094d (Danylo
+Piliaiev) describe the bug, which is in every firmware they know: when an IB1 is
+picked up again after a preemption, the upper half of its address is not
+carried, and an IB1 that lies across a 4GB boundary goes on with somebody
+else's memory as commands.
+
+Upstream puts those buffers into the lowest 4GB and notes that this breaks other
+things on a8xx. kgsl gives no other way to ask, so this looks at the address it
+chose. If the buffer lies across a boundary, a second one is allocated while
+the first is still held, and the first is freed. If that fails, the first is
+kept, as before.
+
+It is rare: one buffer in each 4GB of addresses at most.
+
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -239,6 +239,38 @@
+    return VK_SUCCESS;
+ }
+ 
++static bool
++kgsl_crosses_4gb(uint64_t iova, uint64_t size)
++{
++   return size && (iova >> 32) != ((iova + size - 1) >> 32);
++}
++
++/* All known firmware forgets to carry into the upper half of the address when
++ * it picks up an IB1 again after a preemption, and then goes on with the wrong
++ * commands if the IB1 lies across a 4GB boundary. Upstream asks for the lowest
++ * 4GB instead, which breaks other things on a8xx. Here the buffer is traded for
++ * another one: while it is still held, no other can lie across the same
++ * boundary.
++ */
++static void
++kgsl_stay_within_4gb(int fd, uint64_t size, unsigned int flags,
++                     struct kgsl_gpumem_alloc_id *req)
++{
++   if (!kgsl_crosses_4gb(req->gpuaddr, req->mmapsize))
++      return;
++
++   struct kgsl_gpumem_alloc_id other = {
++      .flags = flags,
++      .size = size,
++   };
++   if (safe_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &other))
++      return;
++
++   struct kgsl_gpumem_free_id drop = { .id = req->id };
++   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &drop);
++   *req = other;
++}
++
+ static VkResult
+ kgsl_bo_init(struct tu_device *dev,
+              struct vk_object_base *base,
+@@ -290,6 +322,9 @@
+    if (flags & TU_BO_ALLOC_REPLAYABLE)
+       req.flags |= KGSL_MEMFLAGS_USE_CPU_MAP;
+ 
++   /* The kernel writes the flags back. */
++   const unsigned int flags_in = req.flags;
++
+    int ret;
+ 
+    ret = safe_ioctl(dev->physical_device->local_fd,
+@@ -299,6 +334,11 @@
+                        "GPUMEM_ALLOC_ID failed (%s)", strerror(errno));
+    }
+ 
++   /* Every command stream has ALLOW_DUMP. */
++   if ((flags & TU_BO_ALLOC_ALLOW_DUMP) && !(flags & TU_BO_ALLOC_REPLAYABLE))
++      kgsl_stay_within_4gb(dev->physical_device->local_fd, size, flags_in,
++                           &req);
++
+    struct tu_bo* bo = tu_device_lookup_bo(dev, req.id);
+    assert(bo && bo->gem_handle == 0);
+ 

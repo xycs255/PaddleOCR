@@ -1,0 +1,223 @@
+tu: a830: write the resolve registers again whenever the GPU comes back to us
+
+RB_RESOLVE_GMEM_BUFFER_CNTL (0x88e6), RB_RESOLVE_CR_CNTL (0x8816) and
+RB_RESOLVE_CNTL_4 (0x88f0) are not saved with our context. Patches 0009, 0016
+and 0017 write them in front of every bin, and 0x88f0 once more in front of the
+stores. Two holes were left:
+
+- Another context (the phone's own driver, which composes the picture of the VM
+  at a higher priority) may get the GPU while a bin is drawn. What it leaves in
+  0x88e6 and 0x8816 was used by the stores of that bin, and 0x88f0 could still
+  change between our last write and the stores.
+- Command buffers that do not render to bins, and what one of them does before
+  its first bin, ran with whatever was there.
+
+Upstream commit 65dba12a4 describes the same kind of damage on other parts:
+resuming a GMEM pass after a preemption with registers that nobody restored
+gives stale tiles. Upstream does write 0x88f0 = 0 as a static register, but only
+on a6xx.
+
+So all three are written now
+- in the PREAMBLE amble, which the CP runs every time it comes back to our
+  context, also in the middle of a bin,
+- in the BIN_PREAMBLE amble (a preemption between two bins),
+- when a command buffer starts,
+- right in front of the stores and resolves, where it was 0x88f0 alone.
+
+The first three only on a part that renders to GMEM, by default (chip_id
+0x44050001) or because TU_DEBUG=gmem says so, and never with TU_DEBUG=sysmem:
+everything else stays as it was. The last one is for all sliced parts, like the
+writes it joins. When preemption is being timed (TU_AUTOTUNE
+preempt_optimize), our writes go in front of what that puts in the amble.
+
+  noresume         what it was before this patch
+
+noresolvecntl, nocrcntl, nocntl4 and resolvefull mean what they meant, in all
+places, and TU_RB_POKE still has the last word.
+
+Not seen on a phone: neither that one of the two holes was ever hit, nor this
+patch itself.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -974,6 +974,41 @@
+       tu_cs_emit_write_reg(cs, tu_rb_poke[i].reg, tu_rb_poke[i].value);
+ }
+ 
++/* All three resolve registers that are not saved with our context, as
++ * tu8_emit_leftover_regs() leaves them in front of a bin. For the places where
++ * somebody else may have had the GPU since then.
++ *
++ * TU_DEBUG=noresume brings back what patch 0017 did: in front of the stores
++ * only RB_RESOLVE_CNTL_4 is written.
++ */
++static void
++tu8_emit_resolve_regs(struct tu_cs *cs)
++{
++   if (!TU_DEBUG(NO_RESUME) &&
++       tu8_has_sliced_gmem(cs->device->physical_device)) {
++      if (!TU_DEBUG(NO_RESOLVE_CNTL) &&
++          (!TU_DEBUG(RESOLVE_FULL) || TU_DEBUG(RESOLVE_CNTL)))
++         tu_cs_emit_write_reg(cs, 0x88e6, 0);
++      if (!TU_DEBUG(NO_CR_CNTL))
++         tu_cs_emit_write_reg(cs, 0x8816, 1);
++   }
++
++   tu8_emit_resolve_cntl4(cs);
++}
++
++/* Whether those registers are also written when a command buffer starts and
++ * whenever the GPU comes back to us after a preemption. Only on the parts that
++ * render to GMEM, where these values have been used: the others stay as they
++ * were.
++ */
++static bool
++tu8_restores_resolve_regs(const struct tu_physical_device *phys_dev)
++{
++   return tu8_has_sliced_gmem(phys_dev) && !TU_DEBUG(NO_RESUME) &&
++          !TU_DEBUG(SYSMEM) &&
++          (tu8_gmem_by_default(phys_dev) || TU_DEBUG(GMEM));
++}
++
+ /* Registers of the a8xx resolve engine and of the bin offsets that nothing
+  * else in this driver writes: it runs with what the previous context left.
+  * Each group is a separate debug option, to find out which one matters.
+@@ -2198,7 +2233,7 @@
+     * too. Sysmem never does.
+     */
+    if (CHIP >= A8XX)
+-      tu8_emit_resolve_cntl4(cs);
++      tu8_emit_resolve_regs(cs);
+ 
+    /* Resolve should happen before store in case BLIT_EVENT_STORE_AND_CLEAR is
+     * used for a store.
+@@ -2500,6 +2535,9 @@
+       tu7_emit_tile_render_begin_regs<CHIP>(cs);
+    }
+ 
++   if (CHIP >= A8XX && !bv && tu8_restores_resolve_regs(dev->physical_device))
++      tu8_emit_resolve_regs(cs);
++
+    if (CHIP == A6XX) {
+       tu_cs_emit_pkt7(cs, CP_MEM_TO_REG, 3);
+       tu_cs_emit(cs, CP_MEM_TO_REG_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
+@@ -2508,11 +2546,24 @@
+    }
+ }
+ 
++/* Runs every time the GPU comes back to our context, also in the middle of a
++ * bin: what another program left in the resolve registers is gone before the
++ * next store.
++ */
++static void
++tu8_emit_resolve_amble(struct tu_cs *cs)
++{
++   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
++                          CP_COND_REG_EXEC_0_BR);
++   tu8_emit_resolve_regs(cs);
++   tu_cond_exec_end(cs);
++}
++
+ VkResult
+ tu_init_bin_preamble(struct tu_device *device)
+ {
+    struct tu_cs preamble_cs;
+-   VkResult result = tu_cs_begin_sub_stream(&device->sub_cs, 256, &preamble_cs);
++   VkResult result = tu_cs_begin_sub_stream(&device->sub_cs, 288, &preamble_cs);
+    if (result != VK_SUCCESS)
+       return vk_startup_errorf(device->instance, result, "bin restore");
+ 
+@@ -2540,12 +2591,30 @@
+       device->switch_away_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
+    }
+ 
++   /* Three registers and what TU_RB_POKE adds, two dwords each, in a condition
++    * of three.
++    */
++   const uint32_t resolve_size =
++      tu8_restores_resolve_regs(device->physical_device)
++         ? 3 + 2 * (3 + TU_RB_POKES) : 0;
++   if (resolve_size > 0) {
++      result = tu_cs_begin_sub_stream(&device->sub_cs, resolve_size, &preamble_cs);
++      if (result != VK_SUCCESS)
++         return vk_startup_errorf(device->instance, result, "resolve amble");
++
++      tu8_emit_resolve_amble(&preamble_cs);
++      device->resolve_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
++   }
++
+    uint32_t switch_back_size = device->autotune->get_switch_back_amble_size();
+    if (switch_back_size > 0) {
+-      result = tu_cs_begin_sub_stream(&device->sub_cs, switch_back_size, &preamble_cs);
++      result = tu_cs_begin_sub_stream(&device->sub_cs, switch_back_size + resolve_size,
++                                      &preamble_cs);
+       if (result != VK_SUCCESS)
+          return vk_startup_errorf(device->instance, result, "switch back amble");
+ 
++      if (resolve_size > 0)
++         tu8_emit_resolve_amble(&preamble_cs);
+       device->autotune->emit_switch_back_amble(&preamble_cs);
+       device->switch_back_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
+    }
+@@ -2611,6 +2680,12 @@
+    tu6_init_static_regs<CHIP>(cmd->device, cs);
+    tu_init_hw_rp<CHIP>(cs);
+ 
++   /* Not only before bins: clears and copies outside of them come through the
++    * same engine.
++    */
++   if (CHIP >= A8XX && tu8_restores_resolve_regs(phys_dev))
++      tu8_emit_resolve_regs(cs);
++
+    emit_rb_ccu_cntl<CHIP>(cs, cmd->device, false);
+    emit_vpc_attr_buf<CHIP>(cs, cmd->device, false);
+    cmd->state.ccu_state = TU_CMD_CCU_SYSMEM;
+@@ -2675,10 +2750,13 @@
+                             (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING));
+    }
+ 
+-   if (dev->switch_back_amble_entry.size > 0 && track_preempt_latency) {
++   const struct tu_cs_entry *switch_back =
++      track_preempt_latency && dev->switch_back_amble_entry.size > 0
++         ? &dev->switch_back_amble_entry : &dev->resolve_amble_entry;
++   if (switch_back->size > 0) {
+       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+-      tu_cs_emit_qw(cs, dev->switch_back_amble_entry.bo->iova + dev->switch_back_amble_entry.offset);
+-      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->switch_back_amble_entry.size / sizeof(uint32_t)) |
++      tu_cs_emit_qw(cs, switch_back->bo->iova + switch_back->offset);
++      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(switch_back->size / sizeof(uint32_t)) |
+                         CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
+    } else {
+       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -438,6 +438,9 @@
+ 
+    struct tu_cs_entry switch_away_amble_entry, switch_back_amble_entry;
+ 
++   /* The resolve registers alone, for when preemption is not being timed. */
++   struct tu_cs_entry resolve_amble_entry;
++
+    struct tu_bo *vis_stream_bo;
+    mtx_t vis_stream_mtx;
+ 
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -130,6 +130,7 @@
+    { "nocrcntl", TU_DEBUG_NO_CR_CNTL },
+    { "rbnote", TU_DEBUG_RBNOTE },
+    { "nocntl4", TU_DEBUG_NO_CNTL4 },
++   { "noresume", TU_DEBUG_NO_RESUME },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -91,6 +91,7 @@
+    TU_DEBUG_NO_CR_CNTL               = BITFIELD64_BIT(51),
+    TU_DEBUG_RBNOTE                   = BITFIELD64_BIT(52),
+    TU_DEBUG_NO_CNTL4                 = BITFIELD64_BIT(53),
++   TU_DEBUG_NO_RESUME                = BITFIELD64_BIT(54),
+ };
+ 
+ /* TU_DEBUG=rpnote: what tu_note() tells apart, each with its own number of

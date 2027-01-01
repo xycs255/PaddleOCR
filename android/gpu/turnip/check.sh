@@ -3,7 +3,8 @@
 #   1) kgsl 同步对象（patches/0002、0014 的 tu_kgsl_sync.h）：假 ioctl / poll 跑合并、等待、导出，对结果、fd 不漏不重复关；
 #      一条线程提交一条线程等，用 TSan 看
 #   2) u_gralloc_vm（patches/0001）：假 /dev/vmbuf，合法句柄和各种坏句柄、坏回答
-#   2.5) 补丁 0004、0009、0016、0017、0018：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块写不写那三个寄存器（把那几个函数从源码里剪出来跑）
+#   2.5) 补丁 0004、0009、0016–0019：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块开头、写回之前、抢占回来写不写那三个寄存器（把那几个函数从源码里剪出来跑）；
+#      补丁 0025：命令流的地址跨 4 GB 时换一块
 #   3) gpu-hello：在 lavapipe 上真的画、真的核对；再逐个注入错误，看它是不是在该报的那一步报 FAIL（分块渲染的只报情况，不算 FAIL）
 # 都不能代替手机：真的 Adreno、kgsl、gralloc 只有真机有。
 #
@@ -54,7 +55,7 @@ snip() { # <文件> <函数名…>：把这几个函数原样剪出来（返回�
     { split($0, p, "("); if (p[1] in want) { print prev; print; on = 1; got++ } prev = $0 }
     END { exit got != n }' "$f"
 }
-if snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_has_sliced_gmem tu8_gmem_by_default tu8_emit_resolve_cntl4 tu8_emit_leftover_regs use_sysmem_rendering >"$OUT/gmem-default.inc" &&
+if snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu8_has_sliced_gmem tu8_gmem_by_default tu8_emit_resolve_cntl4 tu8_emit_resolve_regs tu8_restores_resolve_regs tu8_emit_leftover_regs tu8_emit_resolve_amble use_sysmem_rendering >"$OUT/gmem-default.inc" &&
   { echo '#define BITFIELD64_BIT(b) (1ull << (b))'; sed -n '/^enum tu_debug_flags/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; } >"$OUT/tu_debug.inc" &&
   { echo '#include <stdlib.h>'; sed -n '/^#define TU_RB_POKES/,/^};/p' "$M/src/freedreno/vulkan/tu_util.h"; sed -n '/^struct tu_rb_poke tu_rb_poke/,/^unsigned tu_rb_poke_count/p' "$M/src/freedreno/vulkan/tu_util.cc"
     snip "$M/src/freedreno/vulkan/tu_util.cc" tu_rb_poke_init; } >"$OUT/rb-poke.inc" &&
@@ -72,18 +73,42 @@ badgmem() { # <哪儿改坏了> <sed 的写法>
 badgmem "按系列放开" 's/chip_id == 0x44050001;/chip_id >> 8 == 0x440500;/'
 badgmem "交给 autotune 挑" '/if (tu8_gmem_by_default(/,/return false;/d; s/^   if (tu8_has_sliced_gmem(cmd->device->physical_device)) {/   if (tu8_has_sliced_gmem(cmd->device->physical_device) \&\& !tu8_gmem_by_default(cmd->device->physical_device)) {/'
 badgmem "不认 sysmem" 's/if (TU_DEBUG(SYSMEM)) {/if (0) {/'
+badgmem "写回之前漏写 0x8816" '/^tu8_emit_resolve_regs/,/^}/{/0x8816/s/^.*$/         ;/}'
+badgmem "填了 sysmem 抢占回来还写" 's/!TU_DEBUG(SYSMEM) &&/true \&\&/'
+badgmem "没放开的型号抢占回来也写" 's/(tu8_gmem_by_default(phys_dev) || TU_DEBUG(GMEM))/true/'
+# 补丁 0019：三处都真的接上了（命令缓冲开头、两种 amble），计时用的那段里也有
+for p in 'tu_init_hw tu8_emit_resolve_regs(cs);' 'tu_init_hw &dev->resolve_amble_entry;' 'tu_emit_bin_preamble tu8_emit_resolve_regs(cs);' 'tu_init_bin_preamble device->resolve_amble_entry = tu_cs_end_sub_stream('; do
+  snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0019：${p%% *} 里没有 ${p#* }"
+done
+[ "$(snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu_init_bin_preamble | grep -cF 'tu8_emit_resolve_amble(&preamble_cs);')" = 2 ] || fail "补丁 0019：两种 amble 里应该都写"
 # 每一块都要经过它：分块的 tu6_emit_tile_select → tu6_emit_bin_size_gmem → tu6_emit_bin_size → tu8_emit_leftover_regs，在读回、画、写回之前
 for p in 'tu6_emit_bin_size tu8_emit_leftover_regs(cs,' 'tu6_emit_bin_size_gmem tu6_emit_bin_size<CHIP>(' 'tu6_emit_tile_select tu6_emit_bin_size_gmem<CHIP>(cmd, cs, tile->gmem_extent, BUFFERS_IN_GMEM' 'tu6_render_tile tu6_emit_tile_select<CHIP>('; do
   snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" "${p%% *}" | grep -F "${p#* }" >/dev/null || fail "补丁 0009：${p%% *} 里没有 ${p#* }"
 done
 # 补丁 0016 的 rbnote：写回的前后各抄一份，抄的那几句和写回之间不许插别的
 snip "$M/src/freedreno/vulkan/tu_cmd_buffer.cc" tu6_render_tile | tr -d '\n ' | grep -F 'tu8_emit_rbnote(cmd,cs,2,tile_idx);tu_cs_emit_call(cs,&cmd->tile_store_cs);tu8_emit_rbnote(cmd,cs,3,tile_idx);' >/dev/null || fail "补丁 0016：写回前后没有抄寄存器"
-# 补丁 0017：写回、解析都在 tu6_emit_gmem_stores 里，它一进去就写 0x88f0。别的地方多出一条写回的路，这里要报
+# 补丁 0017、0019：写回、解析都在 tu6_emit_gmem_stores 里，它一进去就写那三个寄存器。别的地方多出一条写回的路，这里要报
 V="$M/src/freedreno/vulkan"
-snip "$V/tu_cmd_buffer.cc" tu6_emit_gmem_stores | awk '/tu8_emit_resolve_cntl4\(cs\);/ { w = NR } /tu6_emit_gmem_resolves<CHIP>\(|tu_store_gmem_attachment<CHIP>\(/ { n++; if (!w) exit 1 } END { exit !(w && n == 2) }' || fail "补丁 0017：写回之前没有写 0x88f0"
+snip "$V/tu_cmd_buffer.cc" tu6_emit_gmem_stores | awk '/tu8_emit_resolve_regs\(cs\);/ { w = NR } /tu6_emit_gmem_resolves<CHIP>\(|tu_store_gmem_attachment<CHIP>\(/ { n++; if (!w) exit 1 } END { exit !(w && n == 2) }' || fail "补丁 0019：写回之前没有写那三个寄存器"
 calls() { cat "$V"/*.cc | grep -cF "$1<CHIP>("; }
 [ "$(calls tu_store_gmem_attachment) $(calls tu6_emit_gmem_resolves) $(calls tu6_emit_gmem_stores)" = "2 1 2" ] || fail "补丁 0017：写回多了别的路"
 snip "$V/tu_cmd_buffer.cc" tu6_emit_gmem_resolves | grep -F 'tu_store_gmem_attachment<CHIP>(' >/dev/null || fail "补丁 0017：解析换了地方"
+
+# 补丁 0025：命令流跨了 4 GB 就换一块（假 ioctl）
+K="$OUT/ib-4gb"; mkdir -p "$K"
+ib4gb() { g++ -std=c++20 -Wall -D__user= -I"$1" -I"$M/include" -I"$M/src/freedreno/vulkan" -o "$1/t" "$HERE/test/ib-4gb-test.cc" && "$1/t"; }
+if snip "$M/src/freedreno/vulkan/tu_knl_kgsl.cc" kgsl_crosses_4gb kgsl_stay_within_4gb >"$K/ib-4gb.inc" && ib4gb "$K"; then ok ib-4gb-test; else fail ib-4gb-test; fi
+badib() { # <哪儿改坏了> <sed 的写法>
+  local d="$OUT/badib"
+  rm -rf "$d"; mkdir -p "$d"
+  sed "$2" "$K/ib-4gb.inc" >"$d/ib-4gb.inc"
+  ! cmp -s "$K/ib-4gb.inc" "$d/ib-4gb.inc" || { fail "ib-4gb-test：找不到要改坏的地方（$1）"; return; }
+  ! ib4gb "$d" >"$d/out.txt" 2>&1 && grep -q '^不对：' "$d/out.txt" && ok "ib-4gb-test：$1，报得出来" || fail "ib-4gb-test：$1，没报出来"
+}
+badib "正好挨着边的也算跨" 's/size - 1/size/'
+badib "换了不还" 's/IOCTL_KGSL_GPUMEM_FREE_ID/0/'
+snip "$M/src/freedreno/vulkan/tu_knl_kgsl.cc" kgsl_bo_init | grep -F 'kgsl_stay_within_4gb(' >/dev/null || fail "补丁 0025：分配时没有用上"
+snip "$M/src/freedreno/vulkan/tu_cs.cc" tu_cs_add_bo | grep -F TU_BO_ALLOC_ALLOW_DUMP >/dev/null || fail "补丁 0025：命令流不再带 ALLOW_DUMP，认不出来了"
 
 # ---------- 3) gpu-hello ----------
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -o "$OUT/gpu-hello.arm64" \
