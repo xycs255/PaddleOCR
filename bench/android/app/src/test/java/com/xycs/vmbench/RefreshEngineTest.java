@@ -220,16 +220,20 @@ public class RefreshEngineTest {
     assertEquals(90, e.refreshView(c).want);
   }
 
-  /** hwc3 的补丁和渲染器那一半一起开一起关 */
+  /** hwc3 的补丁打上了，渲染器那一半才开；没带、认不出就关着 */
   @Test public void thePhoneComposes() throws Exception {
     VmGfx.testTune.put("one_go", 1);
-    kernel("echo sys.boot_completed=1");
+    kernel("echo 'vinit: compose patch skipped (unknown hwc3, 1234 bytes)'; echo sys.boot_completed=1");
     assertFalse("安全模式不带", boot().contains(VmGfx.COMPOSE_ARG));
     assertEquals(0, VmGfx.tune("one_go", -1));
     store.prefs().edit().putInt("runMode", 1).commit();
     String b = boot();
     assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "1"));
+    assertEquals("认不出这个系统的合成服务", 0, VmGfx.tune("one_go", -1));
+    kernel("echo 'vinit: compose patch ok'; echo sys.boot_completed=1");
+    boot();
     assertEquals(1, VmGfx.tune("one_go", -1));
+    kernel("echo sys.boot_completed=1");
     store.prefs().edit().putString("extraArgs", VmGfx.COMPOSE_ARG + "0").commit();
     b = boot();
     assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "0") && !b.contains(VmGfx.COMPOSE_ARG + "1"));

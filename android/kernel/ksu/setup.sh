@@ -12,7 +12,7 @@
 #     这里做一层转接，KSU 其余代码照旧按 pt_regs 写
 #   - include/ksu_arch.h：UML 的寄存器在 regs.gp[HOST_*]
 #   - reboot 的 kprobe 改成直接挂 reboot 系统调用；开机按音量键进安全模式的 kprobe 先不要
-#   - runtime/boot_event.c：到桌面后，模块的脚本和 ksud 进后台组（内核的 um_fifo_ui=1 才做）
+#   - runtime/boot_event.c、supercall/dispatch.c：到桌面后，模块的脚本和 ksud 进后台组（内核的 um_fifo_ui=1 才做）
 #   - include/util.h：内核里直接调系统调用，UML 版直接传参数
 # 另外 include/arch.h 改名 ksu_arch.h：UML 自己有个 arch.h（arch/um/include/shared），
 # 头文件搜索路径排在前面，会被它顶掉。

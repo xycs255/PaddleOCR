@@ -26,6 +26,7 @@ class FrameSlot {
     // good = 客户机正跟着这个节奏、相位也量好了；不是就先不写
     void grid(int64_t now, int64_t deadline, int64_t period, int64_t lead, int64_t bias, int64_t margin, bool good) {
         if (llabs(period - mPeriod) > period / 50) mSeen = mEarly = mLate = 0, mLast = 0;
+        if (mBroken && mStops < kStops && now - mStopped > kAgain) mBroken = false, mSeen = mEarly = mLate = 0;
         mAt = now, mDeadline = deadline, mPeriod = period, mLead = lead, mBias = bias, mMargin = margin;
         mGood = good && period >= 4000000 && period <= 34000000 && lead > 0 && lead <= 100000000;
     }
@@ -59,17 +60,21 @@ class FrameSlot {
         return mDeadline + k * mPeriod + mLead - mPeriod / 2;  // 差半个周期以内都认得出
     }
 
-    // 填了 want 的那一帧，手机是 latch 收下的。总不照着做就不再写；返回真 = 刚刚定下来的
-    bool took(int64_t want, int64_t latch) {
+    // 填了 want 的那一帧，手机是 latch 收下的；done 是它画完的时刻，0 = 交出去时就画完了，负的 = 不知道。
+    // 总不照着做就歇 10 秒再试，连着三回都这样就不再写；返回真 = 刚刚停下来
+    bool took(int64_t want, int64_t latch, int64_t done) {
         if (mBroken || !mGood || latch <= 0) return false;
-        const int64_t off = latch - (want + mPeriod / 2 - mLead + mBias);
-        if (++mSeen > 64) mSeen /= 2, mEarly /= 2, mLate /= 2;
+        const int64_t due = want + mPeriod / 2 - mLead + mBias, off = latch - due;
+        if (done < 0 || done > due - kSafe) return false;  // 到点时显卡还没画完：手机收得晚不怪它
+        if (++mSeen > 64) mSeen /= 2, mEarly /= 2, mLate /= 2, mStops = 0;  // 好好收了这么多帧，以前停过的不算了
         // 手机动画时收帧会早几毫秒，那不算：早一整拍、晚一整拍才是没照着做
         mEarly += off < -mPeriod * 3 / 4, mLate += off > mPeriod * 3 / 4;
         mBroken = (mEarly >= 6 && mEarly * 4 >= mSeen) || (mLate >= 24 && mLate * 4 >= mSeen * 3);
+        if (mBroken) mStopped = mAt, mStops++;
         return mBroken;
     }
     bool broken() const { return mBroken; }
+    bool over() const { return mBroken && mStops >= kStops; }  // 不再试了
 
   private:
     static int64_t up(int64_t v, int64_t p) { return v >= 0 ? (v + p - 1) / p : -(-v / p); }
@@ -77,12 +82,16 @@ class FrameSlot {
     static constexpr int64_t kSafe = 500000;        // 交过去、收下来路上的
     static constexpr int64_t kStale = 2500000000;   // 平时一秒报一次。太久没报就是手机那边停了，或者画面没接着
     static constexpr int64_t kPause = 300000000;
+    static constexpr int64_t kAgain = 10000000000;
+    static constexpr int kStops = 3;
     int64_t mAt = 0, mDeadline = 0, mPeriod = 0, mLead = 0, mBias = 0, mMargin = 0;
     bool mGood = false, mBroken = false, mAhead = false;
     int64_t mPosted = 0, mLast = 0;  // 上一帧什么时候交的、排在哪一次收帧（没写是 0）
     int64_t mRest = 0;
     int mRun = 0, mFast = 0;               // 最近是不是一拍一帧；连着几帧来得太快
     int mSeen = 0, mEarly = 0, mLate = 0;  // 手机说了收帧时刻的，其中早了、晚了一拍以上的
+    int64_t mStopped = 0;  // 上一次停下来的时候
+    int mStops = 0;        // 连着停过几回
 };
 
 }  // namespace vmgfx

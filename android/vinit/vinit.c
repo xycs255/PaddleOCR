@@ -1938,7 +1938,7 @@ static void top_share(void) {
 // （SCHED_FIFO 1，低于合成服务的 2），离开前台再改回来。安卓 10–17 都有，只在 system_server 起来时读一次，所以写在 on init。
 // 认不出这个开关的系统什么也不会发生；设成了没有，看「cohost: profile sched」行末的 ui，是这些线程一共跑了多少次。
 // 不到 4 个核不做：两条画面线程都在忙时别的就没有核了，只剩内核给普通线程留的一成。
-// 同一个参数还管一样：开机完成时，kernelsu.ko 把模块的脚本和 ksud 挪进后台组（kernel/ksu/uml*.patch 的 boot_event.c），不占上面 top_share 留的核
+// 同一个参数还管一样：ksud 报完开机完成、要起模块的 boot-completed 脚本时，kernelsu.ko 把它和还在跑的模块脚本挪进后台组（kernel/ksu/uml*.patch 的 boot_event.c），不占上面 top_share 留的核
 static void fifo_ui(void) {
     static const char RC[] = "\non init\n    setprop sys.use_fifo_ui 1\n";
     char v[8] = "";

@@ -681,7 +681,13 @@ static int paced(int frames, const char* label) {
     return n;
 }
 // 三块够不够看和手机错开多少：每 100 帧换一种，九种走完总有不够的，那时才建第四块
+// 手机放开以后再多用一拍：三块（写明时刻时四块）一定不够，不看机器忙不忙
+struct Hoard {
+    Hoard() { scPhone(kBeat, kBeat + 4000); }
+    ~Hoard() { scPhone(kBeat, kFreeUs); }
+};
 static bool fourth(const char* label) {
+    Hoard h;
     for (int i = 0; i < 10 && !stat("present_fourth"); i++) paced(100, label);
     return stat("present_fourth") == 1;
 }
@@ -704,7 +710,7 @@ static void pickTune() {
     CHECK(vmgfx_tune("thread_table", 1) == 0 && vmgfx_tune("thread_table", -1) == 1);
 }
 // 帧上写明哪次刷新上屏：手机留着不收的时候，画的不能是它手里的（fake_sc_early），一幅不少、次序不乱，会建第五块，不卡
-static std::atomic<int> gAsks{0}, gTook{0};
+static std::atomic<int> gAsks{0}, gTook{0}, gDone{0};
 static void timed(int frames) {
     static const VmgfxWhen hooks = {
         []() -> int64_t {
@@ -713,18 +719,21 @@ static void timed(int frames) {
             const int n = gAsks++;
             return n % 40 == 39 ? 0 : t.tv_sec * 1000000000ll + t.tv_nsec + n * 7919123ll % (2 * kBeat * 1000);  // 最多留两拍；有的不写
         },
-        [](int64_t want, int64_t latch) { gTook += latch >= want; },
+        [](int64_t want, int64_t latch, int64_t done) { gTook += latch >= want, gDone += done <= 0 || llabs(latch - done) < 1000000000; },  // 假手机不等显卡就收
     };
     const VmgfxWhen* was = g_vmgfx_when;
     g_vmgfx_when = &hooks;
     const int before = displays();
     const int64_t t = nowMs();
-    paced(frames, "写明上屏的时刻");
+    {
+        Hoard h;
+        paced(frames, "写明上屏的时刻");
+    }
     CHECK(gAsks == frames && nowMs() - t < frames * 40 + 2000);
-    CHECK(displays() == before + 1);  // 第五块
+    CHECK(displays() == before + 1 || (getenv("QUICK") && displays() == before));  // 第五块。带检查工具的慢，帧隔得远，可能用不上
     g_vmgfx_when = was;
     asyncOrder();
-    CHECK(gTook >= frames * 9 / 10);
+    CHECK(gTook >= frames * 9 / 10 && gDone == gTook);
 }
 static void pick() {
     const bool quick = getenv("QUICK");  // 带检查工具的慢，不看等了几次
@@ -787,7 +796,10 @@ static void pick() {
     CHECK(stat("present_fourth") == 0);
     const int asked = displays();
     failDisplay(1000), vmgfx_tune("pick_old", 0);
-    for (int i = 0; i < 10 && displays() == asked; i++) paced(100, "没有第四块");
+    {
+        Hoard h;
+        for (int i = 0; i < 10 && displays() == asked; i++) paced(100, "没有第四块");
+    }
     CHECK(displays() == asked + 1 && stat("present_fourth") == 0 && same() == shown && gOnLayer);
     failDisplay(0);
     paced(quick ? 50 : 1000, "还是没有");

@@ -22,11 +22,14 @@ constexpr int64_t kMs = 1000000, kBase = 5000000 * kMs, kLead = 11 * kMs, kEarly
 struct Phone {
     int64_t period;
     bool obeys = true;  // 认不认写明的时刻
-    struct Sent { int64_t at, want; int frame; };
+    int64_t gpu = 0;   // 显卡画一帧要多久：一帧画完才画下一帧，没画完的手机不收
+    int lag = 0;       // 手机比写明的总晚几次刷新才收
+    struct Sent { int64_t at, want, done; int frame; };
     std::deque<Sent> queue;
     Slot slot;
     int64_t beat = kBase;  // 下一次收帧
-    int shown = -1, repeats = 0, dropped = 0, back = 0;
+    int shown = -1, repeats = 0, dropped = 0, back = 0, stops = 0;
+    int64_t drawn = 0;
     std::vector<int64_t> waited;  // 每一帧从交出去到收下
     explicit Phone(int64_t p) : period(p) {}
     void report(int64_t now, int64_t margin = 7 * kMs, bool good = true) { slot.grid(now, kBase, period, kLead, 0, margin, good); }
@@ -34,14 +37,15 @@ struct Phone {
     void until(int64_t now) {
         for (; beat <= now; beat += period) {
             int got = 0;
-            while (!queue.empty() && queue.front().at <= beat && !(obeys && queue.front().want && queue.front().want >= beat + kLead)) {
+            while (!queue.empty() && std::max(queue.front().at, queue.front().done) <= beat &&
+                   !(obeys && queue.front().want && queue.front().want + lag * period >= beat + kLead)) {
                 const Sent s = queue.front();
                 queue.pop_front();
                 if (got++) dropped++;
                 back += s.frame < shown;
                 shown = s.frame;
                 waited.push_back(beat - s.at);
-                if (s.want) slot.took(s.want, beat);
+                if (s.want) stops += slot.took(s.want, beat, s.done);
             }
             if (!got) repeats++;
         }
@@ -49,7 +53,8 @@ struct Phone {
     int64_t send(int64_t now, int frame, Slot::Mode mode) {
         until(now - 1);
         const int64_t want = slot.ask(now, mode);
-        queue.push_back({now, want, frame});
+        if (gpu) drawn = std::max(drawn, now) + gpu;
+        queue.push_back({now, want, gpu ? drawn : 0, frame});
         return want;
     }
     int64_t longest() const { return waited.empty() ? 0 : *std::max_element(waited.begin(), waited.end()); }
@@ -189,6 +194,33 @@ int main() {
         int held = 0;
         for (int i = 0; i < 100; i++) held += p.send(start + i * P - 7 * kMs, i, Slot::kTight) > 0;
         CHECK(held < 30);
+    }
+    // 我们自己的显卡画得慢，手机等它画完才收：不是手机不照着收，不许停
+    for (int64_t gpu : {1, 5, 8, 10, 16})
+        for (int every : {1, 2}) {
+            Phone p(P);
+            p.gpu = gpu * kMs;
+            p.report(kBase);
+            stream(p, start, 120, Slot::kTight, every);
+            CHECK(p.stops == 0 && !p.slot.broken());
+        }
+    {  // 手机总晚一拍才收：停；歇 10 秒再试，连着三回就不再试。中间好好收过一阵的重新数
+        for (bool heals : {false, true}) {
+            Phone p(P);
+            p.lag = 1;
+            int64_t at = start;
+            for (int round = 1; round <= 5; round++, at += 1500 * P) {
+                p.until(at - 3 * P);
+                p.slot.grid(at - 2 * P, kBase, P, kLead, 0, 7 * kMs, true);
+                if (heals) p.lag = round == 3 || round == 4 ? 0 : 1;
+                CHECK(p.slot.broken() == (!heals && round > 3));
+                stream(p, at, 120, Slot::kTight);
+                CHECK(p.stops == (heals ? std::min(round, 2) + (round == 5) : std::min(round, 3)) && p.slot.over() == (!heals && round >= 3));
+                const int64_t soon = at + 130 * P;  // 没歇够就还不写
+                p.slot.grid(soon, kBase, P, kLead, 0, 7 * kMs, true);
+                CHECK((p.slot.ask(soon, Slot::kTight) == 0) == p.slot.broken());
+            }
+        }
     }
     {  // 手机不理写明的时刻：认得出来，以后不写；换一台虚拟机重新来
         Phone p(P);

@@ -37,7 +37,7 @@ index ccab982..ab3c762 100644
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t f) {
      g_gfxstream_dma_get_host_addr = f;
 diff --git a/host/common/include/gfxstream/host/dma_device.h b/host/common/include/gfxstream/host/dma_device.h
-index 3b0a5ef..6378f20 100644
+index 3b0a5ef..845905c 100644
 --- a/host/common/include/gfxstream/host/dma_device.h
 +++ b/host/common/include/gfxstream/host/dma_device.h
 @@ -14,6 +14,9 @@
@@ -90,8 +90,8 @@ index 3b0a5ef..6378f20 100644
 +struct VmgfxWhen {
 +    // 正要交一帧（送显线程上）：填给 ASurfaceTransaction_setDesiredPresentTime 的时刻，0 = 不填
 +    int64_t (*ask)();
-+    // 填了 want 的那一帧，手机是 latch 收下的（手机的回调线程上）
-+    void (*took)(int64_t want, int64_t latch);
++    // 填了 want 的那一帧，手机是 latch 收下的（手机的回调线程上）。done 是它画完的时刻，0 = 交出去时就画完了，负的 = 不知道
++    void (*took)(int64_t want, int64_t latch, int64_t done);
 +};
 +extern const VmgfxWhen* g_vmgfx_when;
 +
@@ -2485,10 +2485,10 @@ index c6ef5f7..969638e 100644
      // complete but is currently only returning a future when all CPU work is completed.
 diff --git a/host/gl/direct_present.cpp b/host/gl/direct_present.cpp
 new file mode 100644
-index 0000000..e557ed4
+index 0000000..1425bd4
 --- /dev/null
 +++ b/host/gl/direct_present.cpp
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,488 @@
 +#include "direct_present.h"
 +
 +#include <GLES2/gl2ext.h>
@@ -2698,8 +2698,11 @@ index 0000000..e557ed4
 +
 +void onComplete(void* context, ASurfaceTransactionStats* stats) {
 +    std::unique_ptr<Done> d(static_cast<Done*>(context));
++    if (d->want && api().latchTime) {
++        const int64_t done = d->gpu < 0 ? 0 : fenceTime(d->gpu);  // 里面的 0 是还没响
++        g_vmgfx_when->took(d->want, api().latchTime(stats), d->gpu >= 0 && !done ? -1 : done);
++    }
 +    noteShown(*d, stats);
-+    if (d->want && api().latchTime) g_vmgfx_when->took(d->want, api().latchTime(stats));
 +    const int fence = api().previousReleaseFence(stats, d->layer->control);
 +    if (d->previous < 0) {
 +        if (fence >= 0) close(fence);
@@ -2928,7 +2931,9 @@ index 0000000..e557ed4
 +    // 手机用完会关掉它那一份，自己的要另存；存不下来就当没导出来
 +    if (fence >= 0 && late && (*late = fcntl(fence, F_DUPFD_CLOEXEC, 0)) < 0) close(std::exchange(fence, -1));
 +    if (fence < 0) s_gles2.glFinish();  // 导不出来就等它画完，-1 = 已经画好了
-+    const int gpuDone = frame && fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
++    // 该上的那次刷新以前别收：早到的帧就不会和前一帧挤在一起。时刻一过它就和没写一样
++    const int64_t want = g_vmgfx_when && api().setDesiredPresentTime ? g_vmgfx_when->ask() : 0;
++    const int gpuDone = (frame || want) && fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
 +    const int w = mBuffers->width, h = mBuffers->height;
 +    ASurfaceControl* c = mLayer->control;
 +    api().setBuffer(t, c, mBuffers->one[mDrawing].ahb->buffer(), fence);  // fence 归它
@@ -2945,8 +2950,6 @@ index 0000000..e557ed4
 +        std::lock_guard<std::mutex> lock(mBuffers->lock);
 +        mBuffers->one[mDrawing].busy = true;
 +    }
-+    // 该上的那次刷新以前别收：早到的帧就不会和前一帧挤在一起。时刻一过它就和没写一样
-+    const int64_t want = g_vmgfx_when && api().setDesiredPresentTime ? g_vmgfx_when->ask() : 0;
 +    mTimed = want > 0;
 +    if (mTimed) api().setDesiredPresentTime(t, want), ahbStats().presentAt++;
 +    api().setOnComplete(t, new Done{mLayer, mBuffers, mLast, frame, gpuDone, want}, onComplete);
@@ -2976,7 +2979,7 @@ index 0000000..e557ed4
 +}  // namespace gfxstream
 diff --git a/host/gl/direct_present.h b/host/gl/direct_present.h
 new file mode 100644
-index 0000000..c9c8b6a
+index 0000000..06d7467
 --- /dev/null
 +++ b/host/gl/direct_present.h
 @@ -0,0 +1,102 @@
@@ -3071,7 +3074,7 @@ index 0000000..c9c8b6a
 +
 +// 合成、送显、建栅栏在送显线程上一次做完（VMGFX_ONE_GO，0 = 老路）。整个进程不变
 +bool oneGo();
-+// 这一台虚拟机用不用它：App 在安全模式、自动恢复时改成 0（vmgfx_tune 的 one_go），下一帧起算
++// 这一台虚拟机用不用它：App 开机时先改成 0，vinit 说合成服务的补丁打上了才改成 1（vmgfx_tune 的 one_go），下一帧起算
 +std::atomic<int>& oneGoNow();
 +
 +// color_buffer_gl.cpp：把 AHB 变成 EGLImage、绑到当前的纹理上（检查能不能当渲染目标）
@@ -4013,10 +4016,23 @@ index 814a08c..345edfa 100644
      // get the current context
      EglContext* rebindCtx = thread->eglContext.get();
 diff --git a/host/gl/glestranslator/egl/egl_imp.cpp b/host/gl/glestranslator/egl/egl_imp.cpp
-index c5cfe0c..8f2386f 100644
+index c5cfe0c..0cf3b26 100644
 --- a/host/gl/glestranslator/egl/egl_imp.cpp
 +++ b/host/gl/glestranslator/egl/egl_imp.cpp
-@@ -41,6 +41,7 @@
+@@ -24,8 +24,12 @@
+ #include <common/gles_macros.h>
+ #include <stdio.h>
+ #include <sys/stat.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/types.h>
+ 
++#include <optional>
++
+ #include "client_api_exts.h"
+ #include "egl_config.h"
+ #include "egl_context.h"
+@@ -41,6 +45,7 @@
  #include "common/texture_data.h"
  #include "common/texture_utils.h"
  #include "common/translator_ifaces.h"
@@ -4024,7 +4040,7 @@ index c5cfe0c..8f2386f 100644
  #include "gfxstream/host/graphics_driver_lock.h"
  #include "thread_info.h"
  #include "gfxstream/shared_library.h"
-@@ -1026,11 +1027,9 @@ static EGLContext eglCreateOrLoadContext(EGLDisplay display, EGLConfig config,
+@@ -1026,11 +1031,9 @@ static EGLContext eglCreateOrLoadContext(EGLDisplay display, EGLConfig config,
                                    stream));
      if(ctx->nativeType()) {
          return dpy->addContext(ctx);
@@ -4038,7 +4054,7 @@ index c5cfe0c..8f2386f 100644
  }
  
  EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay display, EGLConfig config,
-@@ -1493,6 +1492,10 @@ EGLAPI EGLSyncKHR EGLAPIENTRY eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, con
+@@ -1493,11 +1496,21 @@ EGLAPI EGLSyncKHR EGLAPIENTRY eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, con
  
      const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);
      GLsync res = iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -4049,6 +4065,18 @@ index c5cfe0c..8f2386f 100644
      return (EGLSyncKHR)res;
  }
  
+ EGLAPI EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {
+-    gfxstream::base::AutoLock mutex(*graphicsDriverLock());
++    // vmgfx：只是等，不切换上下文。拿着这把锁等，转发的应用要切上下文就得跟着等显卡。VMGFX_ONE_GO=0 照原来的
++    static const bool locked = [] {
++        const char* v = getenv("VMGFX_ONE_GO");
++        return v && !strcmp(v, "0");
++    }();
++    std::optional<gfxstream::base::AutoLock> mutex;
++    if (locked) mutex.emplace(*graphicsDriverLock());
+     if (!g_eglInfo->isEgl2EglSyncSafeToUse()) {
+         return EGL_CONDITION_SATISFIED_KHR;
+     }
 diff --git a/host/gl/glestranslator/egl/egl_os_api_egl.cpp b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
 index 9a63e1c..c10df61 100644
 --- a/host/gl/glestranslator/egl/egl_os_api_egl.cpp

@@ -572,7 +572,7 @@ diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
 diff -ruN a/runtime/boot_event.c b/runtime/boot_event.c
 --- a/runtime/boot_event.c
 +++ b/runtime/boot_event.c
-@@ -68,6 +68,78 @@
+@@ -68,6 +68,82 @@
      ksu_module_mounted = true;
  }
  
@@ -585,10 +585,13 @@ diff -ruN a/runtime/boot_event.c b/runtime/boot_event.c
 +/*
 + * 到桌面以后，模块的脚本和 ksud 让路（um_fifo_ui=1，App 的「应用优先用核」）：init 起的 ksud 在根组，它起的脚本也在，
 + * 能用全部的核，每个进程还各算一份，正好占掉 vinit 给正在用的应用留的那几个。
-+ * 放在「开机完成」这一刻：post-fs-data、services 照旧用全部的核，开机要等的不变慢。ksud 先挪自己，boot-completed 的脚本
-+ * 一生下来就在后台组；services 阶段起的、还在等开机完成的脚本一起挪，以后它们起的都跟着。
++ * 时机：ksud 报完「开机完成」，要起 boot-completed 脚本以前，都会来问一次安全模式（supercall/dispatch.c），就在那一刻做，
++ * 脚本一生下来就在后台组。不在报开机完成那一刻做：Nova 的 ksud 报完先补起内置 zygisk，补起来的常驻进程不能跟着进后台组。
++ * post-fs-data、services 照旧用全部的核，开机要等的不变慢；services 阶段起的、还在等开机完成的脚本一起挪，以后它们起的都跟着。
 + * 只挪还在根组的脚本：脚本早先起的常驻程序应用启动时要等它回话，别处 su 出来的跟着自己的应用，都不动。
 + */
++static pid_t ksu_um_reporter;  /* 报了开机完成、还没起脚本的那个 ksud */
++
 +static int ksu_um_scripts(pid_t *pid, int max)
 +{
 +    struct task_struct *p;
@@ -631,13 +634,14 @@ diff -ruN a/runtime/boot_event.c b/runtime/boot_event.c
 +    }
 +}
 +
-+static void ksu_um_scripts_yield(void)
++void ksu_um_scripts_yield(void)
 +{
-+    const int *on = (const int *)find_kernel_symbol_exact("um_fifo_ui");
++    const int *on;
 +    pid_t pid[32];
 +    int i, n, pass, moved = 0;
 +
-+    if (!on || !READ_ONCE(*on))
++    if (cmpxchg(&ksu_um_reporter, task_tgid_nr(current), 0) != task_tgid_nr(current) ||
++        !(on = (const int *)find_kernel_symbol_exact("um_fifo_ui")) || !READ_ONCE(*on))
 +        return;
 +    ksu_um_to_background(task_tgid_vnr(current));
 +    /* 脚本正好在这时候生孩子，孩子会漏掉：再看一遍 */
@@ -651,14 +655,27 @@ diff -ruN a/runtime/boot_event.c b/runtime/boot_event.c
  void on_boot_completed(void)
  {
      ksu_boot_completed = true;
-@@ -75,4 +147,7 @@
+@@ -75,4 +151,7 @@
      track_throne(true);
      ksu_selinux_hide_drop_backup_if_unused();
      ksu_avc_spoof_late_init();
 +#ifdef CONFIG_UML
-+    ksu_um_scripts_yield();
++    WRITE_ONCE(ksu_um_reporter, task_tgid_nr(current));
 +#endif
  }
+diff -ruN a/runtime/ksud_boot.h b/runtime/ksud_boot.h
+--- a/runtime/ksud_boot.h
++++ b/runtime/ksud_boot.h
+@@ -14,4 +14,9 @@
+ extern bool ksu_module_mounted;
+ extern bool ksu_boot_completed;
+ 
++#ifdef CONFIG_UML
++/* ksud 要起 boot-completed 脚本了：模块的脚本让路，见 boot_event.c */
++void ksu_um_scripts_yield(void);
++#endif
++
+ #endif // __KSU_H_KSUD_BOOT
 diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
 --- a/runtime/ksud_integration.c
 +++ b/runtime/ksud_integration.c
@@ -782,6 +799,19 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
  
      if (module_rc_buf) {
          free_module_rc();
+diff -ruN a/supercall/dispatch.c b/supercall/dispatch.c
+--- a/supercall/dispatch.c
++++ b/supercall/dispatch.c
+@@ -192,6 +192,9 @@
+ {
+     struct ksu_check_safemode_cmd cmd;
+ 
++#ifdef CONFIG_UML
++    ksu_um_scripts_yield();
++#endif
+     cmd.in_safe_mode = ksu_is_safe_mode();
+ 
+     if (cmd.in_safe_mode) {
 diff -ruN a/supercall/supercall.c b/supercall/supercall.c
 --- a/supercall/supercall.c
 +++ b/supercall/supercall.c

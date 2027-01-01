@@ -597,13 +597,13 @@ const gfxstream::host::VmgfxWhen kSlotHooks = {
         gSlotAsked = true;
         return gSlot.ask(now, mode);
     },
-    [](int64_t want, int64_t latch) {
-        bool stop;
+    [](int64_t want, int64_t latch, int64_t done) {
+        bool stop, over;
         {
             std::lock_guard<std::mutex> lock(gPaceLock);
-            stop = gSlot.took(want, latch);
+            stop = gSlot.took(want, latch, done), over = gSlot.over();
         }
-        if (stop) logf("画面写明哪次刷新上屏：手机没照着收，这次开机不写了，余量回到平常的");
+        if (stop) logf("画面写明哪次刷新上屏：手机没照着收，%s，余量回到平常的", over ? "这次开机不写了" : "歇 10 秒再试");
     },
 };
 int gVsyncTold = 0;  // 这台虚拟机连上以后「跟着手机的 vsync」说过几次。拿着 gPaceLock

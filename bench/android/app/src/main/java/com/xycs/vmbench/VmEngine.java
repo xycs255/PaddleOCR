@@ -2802,6 +2802,11 @@ public final class VmEngine {
     note("屏幕刷新率：这个系统的合成服务打不上补丁（" + line.substring(at + 17).trim() + "），不能边开边换；下次开机按选的来");
   }
 
+  /** vinit 说图层直接在手机上合成的补丁打上了：渲染器那一半也打开，下一帧起算 */
+  private void composeLine(String line) {
+    if (line.contains("vinit: compose patch ok")) VmGfx.tune("one_go", 1);
+  }
+
   /** 手机屏幕的情况：画面页在前台时跟着报（界面线程） */
   void phoneScreen(android.view.Display d, boolean front) {
     if (d != null) refresh.phone(PhoneScreen.rates(d), d.getRefreshRate(), front);
@@ -3171,7 +3176,7 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
-    VmGfx.tune("one_go", "1".equals(RunMode.knobValue(cmd, COMPOSE_KEY)) ? 1 : 0);  // 虚拟机里没带补丁，渲染器这边也走老路
+    VmGfx.tune("one_go", 0);  // vinit 说补丁打上了才走新路（composeLine）：没带、认不出这个系统的合成服务，渲染器这边照旧
     batteryBy = GuestDefaults.batteryBy(cmd, ex);
     String carried = carried(c, rom != null, gpuSelftest, gfxSock != null, accel.size() - (accel.contains(RunMode.DIRECT_TITLE) ? 1 : 0), noBuzz, cmd);
     writeLog(carried);
@@ -5504,6 +5509,7 @@ public final class VmEngine {
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    composeLine(line);
     sf.line(line);
     opens.line(line);
     if (line.startsWith(WifiDrops.DOWN)) wifiDropped(c);

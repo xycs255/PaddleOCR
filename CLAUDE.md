@@ -189,6 +189,13 @@
   - 每次开机写一行「这次带没带：」（`Carried.java`、`VmEngine.carried`），带了哪些、没带的为什么，摘要里有。加新的可选功能要在 `carried` 里加一项，看最后的命令行，不看打算；原因里不能有「：」（摘要按「名字：」认别的行）。
   - 后三样（vsync 默认开）和「合成多留一个周期」（`SfTiming`）、「应用优先用核」（`topShare`，默认开）在厂商系统里由 `MakerExtras.java` 看着：没带着到过桌面的，头一次没开成就放下并再开一次；反复崩、停住不动的由 App 重启（`extrasRestart`，也只这一次）；只在同址模式带。再给厂商系统新开一个会影响开机的开关，也放进去。传感器、相机有意不带，「隐私权限」页写着。
   - 摘要里「滑动、手机内存、桌面性能账、图形上下文」四节由 `LogDigest.front` 挪到最前面；别处加新的节要算在总长里，不要再加长。放不下时谁先缩在 `LogDigest.squeeze`，加了可能变长的节就补进去；「出错行」「最后」任何时候都要在（`CrowdedDigestTest`）。
+- **v180 的三样**（都默认开，安全模式不带，没在手机上跑过；设计见 `android/docs/refresh-rate.md` 第 4、6 节，怎么退回见 `android/README.md` 的 v180）：
+  - **图层直接在手机上合成**（`oneGo`，`VmGfx.ONE_GO_TITLE`，只在同址模式带，厂商系统归 `MakerExtras` 看着）：一个开关管三样，别拆开：vinit 给 hwc3 的补丁（`vm.hwc.compose=1`，`HWC_COMPOSE`，按 SHA-256 认）、合成和送显一次做完（`VMGFX_ONE_GO`）、不等显卡读完图层。只打补丁不开后两样会更慢。
+    渲染器那一半每次开机先关着，`VmEngine.composeLine` 看到 `vinit: compose patch ok` 才打开，改那句话两边要一起改。给客户机的栅栏必须建在合成的那个图形上下文里，换地方建就会撕裂。加一种主机画不了的图层，要在补丁的「画不画得了」里明说，不能让渲染器悄悄丢掉。改了跑 `check-gfx.sh present`（里面的 layers）和 `vintf-test.sh`。
+  - **画面早一点交，到点再换**（`presentAt`，`VMGFX_PRESENT_AT=0` 退回，`frameslot.h`）：每帧填 `setDesiredPresentTime`，余量固定 7 毫秒，图层由渲染器画时 9.5。拿不准就不填；填的时刻最多四拍以内。判断手机照没照着收要先看这一帧到点时画完没有（`took()` 的 `done`），不然自己显卡慢会怪到手机头上。停了歇 10 秒再试，连着三回才真停。
+    `vmgfx_vsync` 多了 `lead` 参数，App 和 `libvmgfx.so` 必须一起换。余量写成固定数时它不起作用。2.5 毫秒（`kEarly`）是估的，等手机日志再改。改了跑 `check-gfx.sh present`。
+  - **画面线程用实时优先级**（补丁 0210，`um_fifo_ui=1`，归「应用优先用核」`topShare` 管）：vinit 写 `sys.use_fifo_ui=1`，少于 4 个核不写；内核给普通线程的保底是每 30 毫秒 3 毫秒，冷启动变慢就放宽到 5。看 `cohost: profile sched` 行末的 `ui N`，0 就是没生效；新字段只能接在行末。
+    同一个参数还让 `kernelsu.ko` 在 ksud 报完开机完成、来问安全模式那一刻把它和模块脚本挪进后台组（`ksu_um_scripts_yield`，两家的补丁都有）：别提前到报开机完成那一刻，Nova 的 ksud 中间要补起内置 zygisk，常驻进程会跟着留在后台组。改了要重编 `kernelsu-*.ko`，跑 `android/vinit/bg-test.sh`。
 - **界面**（v149 的样子，v168 按样稿重排；v168 的没在真机看过）。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角，动效的时长在 `Theme.kt` 的 `Motion`；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
   - 叫法：底栏是「设备、系统、设置」。没有「系统库」「实验室」「引擎与性能」「开发者选项」这几个名字了，对应「系统」「开发与测试」「设置 → 运行方式」「开发与测试」；「附加内核参数」在界面里叫「启动参数」，引擎的日志里还是老名字。说到手机自己的开发者选项时写明是「手机的」。老位置到新位置的表在 `android/README.md` 的 v168。
   - 开关点了要马上变：改完调 `AppState.refresh()`，那一块放在 `LiveTick` 里（参数没变的组件会被 Compose 跳过，停在旧样子）。选一项的行，标题加进 `SwitchRedrawTest`。
