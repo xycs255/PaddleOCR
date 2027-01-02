@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -130,7 +131,10 @@ fun NoteText(text: String, modifier: Modifier = Modifier, center: Boolean = fals
 // ---------------- 行 ----------------
 
 /** 行首的图标块：白图标 + [TileColor] 里的颜色 */
-class Tile(val icon: ImageVector, val color: Color)
+data class Tile(val icon: ImageVector, val color: Color)
+
+/** 点不动的行：图标、标题、右边的都淡到四成。说明写着为什么不能用，照样看得清，不淡 */
+private fun Modifier.faded(enabled: Boolean) = if (enabled) this else alpha(0.4f)
 
 /** 画图标块：行里 36，卡片标题旁边 42 */
 @Composable
@@ -158,7 +162,7 @@ private fun Modifier.rowFeel(src: MutableInteractionSource, enabled: Boolean): M
 /**
  * 一行：[图标块] 标题（+副标题） [右边的值] [end] [箭头]。高至少 58。
  * 能点的默认带箭头，arrow = false 去掉；end 放小按钮、开关、勾。lead = 图标块以外的行首（头像、版本号）。
- * red 只给删除。enabled = false 变灰、点不动，原因写在 sub 或 value 里。字很大时右边的值挪到标题下面
+ * red 只给删除。enabled = false 变淡、点不动，原因写在 sub 或 value 里。字很大时右边的值挪到标题下面
  */
 @Composable
 fun GlassRow(
@@ -176,23 +180,23 @@ fun GlassRow(
       .heightIn(min = 58.dp).padding(horizontal = LocalRowInset.current, vertical = 9.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    if (lead != null) lead() else if (tile != null) TileBox(tile)
+    if (lead != null || tile != null) Box(Modifier.faded(enabled)) { if (lead != null) lead() else TileBox(tile!!) }
     Column(Modifier.weight(1f)) {
-      RowHead(title, if (!enabled) p.grey else if (red) p.red else p.ink, tag)
+      RowHead(title, if (red) p.red else p.ink, tag, Modifier.faded(enabled))
       if (sub != null) Txt(sub, Ty.Sub, subColor ?: p.grey)
       if (below) Txt(value, Ty.Value, valueColor ?: p.grey)
     }
     if (value != null && !below) Txt(value, Ty.Value, valueColor ?: p.grey, Modifier.widthIn(max = 170.dp), align = TextAlign.End)
     if (end != null) end()
-    if (arrow) AppIcon(Ic.Chevron, null, p.grey, 16.dp)
+    if (arrow) Box(Modifier.faded(enabled)) { AppIcon(Ic.Chevron, null, p.grey, 16.dp) }
   }
 }
 
 @Composable
-private fun RowHead(title: String, color: Color, tag: String?) {
-  if (tag == null) return Txt(title, Ty.Row, color)
+private fun RowHead(title: String, color: Color, tag: String?, modifier: Modifier = Modifier) {
+  if (tag == null) return Txt(title, Ty.Row, color, modifier)
   // 一行放不下就把标签放到下一行，不去挤标题
-  FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+  FlowRow(modifier, itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     Txt(title, Ty.Row, color)
     SoftTag(tag)
   }
@@ -211,9 +215,9 @@ fun SwitchRow(
       .heightIn(min = 58.dp).padding(horizontal = LocalRowInset.current, vertical = 9.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    if (lead != null) lead() else if (tile != null) TileBox(tile)
+    if (lead != null || tile != null) Box(Modifier.faded(enabled)) { if (lead != null) lead() else TileBox(tile!!) }
     Column(Modifier.weight(1f)) {
-      RowHead(title, if (enabled) p.ink else p.grey, tag)
+      RowHead(title, p.ink, tag, Modifier.faded(enabled))
       if (sub != null) Txt(sub, Ty.Sub, p.grey)
     }
     AppSwitch(checked, null, enabled)
@@ -230,9 +234,9 @@ fun PickRow(title: String, on: Boolean, onClick: () -> Unit, modifier: Modifier 
       .heightIn(min = 58.dp).padding(horizontal = LocalRowInset.current, vertical = 9.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    if (lead != null) lead()
+    if (lead != null) Box(Modifier.faded(enabled)) { lead() }
     Column(Modifier.weight(1f)) {
-      Txt(title, Ty.Row, if (enabled) p.ink else p.grey)
+      Txt(title, Ty.Row, p.ink, Modifier.faded(enabled))
       if (sub != null) Txt(sub, Ty.Sub, p.grey)
     }
     CheckDot(on)
@@ -389,7 +393,7 @@ fun TextButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
 
 /** 正在使用位置 / 相机 / 传感器的那一条：橙圆 + 一句 + 右边（多久）。橙色全 App 只有它和「正在使用」的小字用 */
 @Composable
-fun InUseBar(icon: ImageVector, text: String, right: String?, onClick: () -> Unit, modifier: Modifier = Modifier, end: (@Composable () -> Unit)? = null) {
+fun InUseBar(icon: ImageVector, text: String, right: String?, onClick: () -> Unit, modifier: Modifier = Modifier, tight: Boolean = false, end: (@Composable () -> Unit)? = null) {
   val p = LocalPal.current
   Row(
     modifier.fillMaxWidth().tap(onClick, ring = 28.dp).semantics { liveRegion = LiveRegionMode.Polite }.glass(28.dp).heightIn(min = 56.dp)
@@ -397,7 +401,7 @@ fun InUseBar(icon: ImageVector, text: String, right: String?, onClick: () -> Uni
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     Box(Modifier.size(36.dp).clip(CircleShape).background(p.orange), contentAlignment = Alignment.Center) { AppIcon(icon, null, Color.White, 20.dp) }
-    val below = right != null && bigText()
+    val below = right != null && (tight || bigText())
     Column(Modifier.weight(1f)) {
       Txt(text, Ty.Button)
       if (below) Txt(right!!, Ty.Sub, p.grey)

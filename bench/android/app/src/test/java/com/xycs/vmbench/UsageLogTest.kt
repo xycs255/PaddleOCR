@@ -64,5 +64,14 @@ class UsageLogTest {
     UsageLog.clear(b.id)
     assertEquals(emptyList<Use>(), UsageLog.list(b.id))
     assertEquals(emptyList<String>(), dir.list()!!.toList())
+    // 在界面上删虚拟机：不用等别的那台再用到位置，当场就没了
+    val c = store.create("备用机")
+    UsageLog.begin(c.id, L, t)
+    assertEquals(1, UsageLog.list(c.id).size)
+    deleteVmConfirm(c)
+    AppState.dialog!!.onConfirm("")
+    AppState.dialog = null
+    UsageLog.list(b.id)  // 等后台写完
+    assertEquals(emptyList<String>(), dir.list()!!.toList())
   }
 }

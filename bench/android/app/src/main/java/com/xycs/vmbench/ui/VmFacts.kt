@@ -28,7 +28,7 @@ fun vmPhase(c: VmConfig): VmPhase {
 }
 
 /** 一份失败记录：文件、失败时刻、停在第几步（0 起）、大小 */
-class FailInfo(val file: File, val atMs: Long, val stage: Int, val bytes: Long)
+data class FailInfo(val file: File, val atMs: Long, val stage: Int, val bytes: Long)
 
 private val FAIL_NAME = Regex("fail-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})-s(\\d+)")
 private val failCache = HashMap<String, Pair<Long, List<FailInfo>>>()
@@ -87,6 +87,9 @@ fun failReason(status: String): String = status.removePrefix("开机失败：").
 val BOOT_STEPS: Array<String> get() = STEPS.map { Words.get(it) }.toTypedArray()
 
 private val STEPS = intArrayOf(R.string.phone_step1, R.string.phone_step2, R.string.phone_step3, R.string.phone_step4, R.string.phone_step5, R.string.phone_step6)
+
+/** 六步各从引擎的哪一步开始（第 0 步在进程起来以前，没有时刻） */
+internal val STEP_FROM = intArrayOf(-1, 0, 2, 3, 4, 7, VmEngine.DONE)
 
 /** 引擎的 stage（0 到 9，已经走到哪）→ 六步里正在做的那一步（0 到 5；开完是 6）。进程还没起来时用 0 */
 fun bootStep6(stage: Int): Int = when {

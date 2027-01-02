@@ -260,7 +260,7 @@ class RomCheckShotTest {
       shot("7-opening")
       // 离开、转屏、切到后台、界面被系统重建：都接着查
       AppState.reset(Route.DevGroup(DevPart.Test))
-      page().let { assertTrue(it, it.contains("正在测试…")) }
+      page().let { assertTrue(it, it.contains("正在测试")) }
       AppState.reset(Route.Library)
       page().let { assertTrue(it, it.contains("正在检查") && !it.contains("刷机包、系统镜像")) }
       shot("7-library", 1100)
@@ -311,7 +311,7 @@ class RomCheckShotTest {
     }
     assertEquals(null, s.start(uri))
     pump { !s.busy() }
-    page().let { assertTrue(it, it.contains("需要先复制到本机") && it.contains("检查完成后自动删除副本")) }
+    page().let { assertTrue(it, it.contains("请先复制到本机") && it.contains("检查完成后自动删除副本")) }
     tap("复制并检查")
     pump { s.done > 32 shl 20 }
     page().let { assertTrue(it, it.contains("正在复制文件") && it.contains("6.0 GB")) }
@@ -354,7 +354,7 @@ class RomCheckShotTest {
     AppState.dialog = null
     hold.countDown()
     pump { !engine.romImport.active }
-    page().let { assertTrue(it, it.contains("导入完成") && it.contains("首次开机时可选择自动尝试适配")) }
+    page().let { assertTrue(it, it.contains("导入完成") && it.contains("首次开机时可选择自动适配")) }
     shot("13-imported", 1100)
     tap("新建虚拟机")
     assertEquals(listOf(Route.Home, Route.Library, Route.NewSystem), AppState.stack.toList())  // 退回来是系统页，不是导入页
@@ -431,7 +431,7 @@ class RomCheckShotTest {
     val c = store.create("主力机")
     engine.current = c
     set(engine, "busy", true)
-    page().let { assertTrue(it, it.contains("需先关闭虚拟机") && it.contains("关闭“主力机”") && !it.contains("导入（占用 ")) }
+    page().let { assertTrue(it, it.contains("请先关闭虚拟机") && it.contains("关闭“主力机”") && !it.contains("导入（占用 ")) }
     shot("17-turn-off", 1100)
     tap("关闭“主力机”")
     assertNotNull(AppState.dialog)

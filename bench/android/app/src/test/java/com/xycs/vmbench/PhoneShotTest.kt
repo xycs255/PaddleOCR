@@ -180,7 +180,7 @@ class PhoneShotTest {
     AppState.reset(Route.Detail(c.id))
     var t = page()
     draw("$tag-off")
-    has(t, "已关机", "开机", "上次开机", "隐私权限", "位置 大致 · 相机 图片 · 传感器 关闭", "虚拟机设置", "快照", "无", "设备信息", "故障排查")
+    has(t, "已关机", "开机", "上次开机", "隐私权限", "位置 大致 · 相机 图片", "虚拟机设置", "快照", "无", "设备信息", "故障排查")
     hasNot(t, "Bootloader", "截图", "打开")
     run(c)
     engine.rssMb = 3277
@@ -254,12 +254,12 @@ class PhoneShotTest {
     // ---- 设置 ----
     AppState.reset(Route.VmSettings(c.id))
     t = page()
-    has(t, "需先关闭虚拟机", "处理器", "内存", "屏幕", "显卡", "启动灵卓时自动开机", "刷新率", "分辨率", "联网", "Wi-Fi", "备份与重置", "高级")
+    has(t, "请先关闭虚拟机", "处理器", "内存", "屏幕", "显卡", "打开灵卓时自动开机", "刷新率", "分辨率", "联网", "Wi-Fi", "备份与重置", "高级")
     draw("$tag-set-on")
     AppState.reset(Route.VmSettings(c.id), Route.VmAdvanced(c.id))
     has(page(), "运行模式", "SELinux", "跳过开机引导", "允许 adb 连接", "应用优化")
     AppState.reset(Route.VmSettings(c.id), Route.VmBackup(c.id))
-    has(page(), "导出备份", "复制虚拟机", "恢复出厂设置", "删除虚拟机", "需先关闭虚拟机")
+    has(page(), "导出备份", "复制虚拟机", "恢复出厂设置", "删除虚拟机", "请先关闭虚拟机")
     AppState.reset(Route.VmSettings(c.id))
     off()
     c.memMb = 4096
@@ -351,7 +351,7 @@ class PhoneShotTest {
     draw("narrow-switch")
     has(t, "切换到此虚拟机", "同时只能运行一台，“主力机”正在运行", "未开过机")
     tap("切换到此虚拟机")
-    has(AppState.dialog!!.title, "关闭主力机并开启我的虚拟手机二号工作专用？")
+    has(AppState.dialog!!.title, "切换到“我的虚拟手机二号工作专用”？")
     AppState.dialog = null
     AppState.reset(Route.Detail(c.id))
     page()

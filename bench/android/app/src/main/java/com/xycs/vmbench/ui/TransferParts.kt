@@ -54,14 +54,14 @@ internal fun TransferRecords(c: VmConfig) {
   var cleared by remember { mutableStateOf(0) }  // 清空不经过引擎，自己触发重画
   val list = rememberOff<List<TransferLog.Item>?>(null, c.id, AppState.tick, cleared) { TransferLog.of(c.dir).list() } ?: return
   if (list.isEmpty()) return NoteText(stringResource(R.string.phone_tr_empty))
-  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-    GroupLabel(stringResource(R.string.phone_tr_recent), Modifier.weight(1f))
+  Row(Modifier.fillMaxWidth()) {
+    GroupLabel(stringResource(R.string.phone_tr_recent), Modifier.weight(1f).alignByBaseline())
     if (list.any { it.state != TransferLog.RUN }) TextButton(stringResource(R.string.phone_tr_clear), {
       AppState.confirm(Words.get(R.string.phone_tr_clear_ask), Words.get(R.string.phone_tr_clear_sub), Words.get(R.string.phone_tr_clear)) {
         TransferLog.of(c.dir).clear()
         cleared++
       }
-    })
+    }, Modifier.alignByBaseline())
   }
   GlassGroup { list.forEach { RecordRow(it) } }
 }

@@ -152,7 +152,7 @@ internal val DEV: List<DevSection> = listOf(
     toggle(GuestDefaults.PREF_BATTERY_DEV, R.string.setting_dev_battery, GuestDefaults.BATTERY_DEV_DEF, "电量 电压 电池 voltage", put = { makerSwitch(GuestDefaults.PREF_BATTERY_DEV, it) }) {
       line(w(if (pref(GuestDefaults.PREF_BATTERY, true)) R.string.setting_dev_battery_sub else R.string.setting_dev_battery_need), dropped())
     },
-    DevGo("selinux", R.string.system_s_selinux, "", { w(R.string.setting_dev_selinux_sub) }, needVm = true) { AppState.jump(Route.VmSettings(it!!.id), VmAt.SELINUX) },
+    DevGo("selinux", R.string.system_s_selinux, "", { w(R.string.setting_dev_selinux_sub) }, needVm = true) { AppState.jump(vmPage(it!!.id, VmAt.SELINUX), VmAt.SELINUX) },
   )),
   DevSection(DevPart.Boot, "maker", R.string.setting_dev_maker, listOf(
     toggle(VmEngine.NO_STOPS_PREF, R.string.setting_dev_nostops, false, "不带写死的停用名单 厂商系统 自己试 停用名单 组件 oplus vendor", R.string.setting_dev_nostops_sub),

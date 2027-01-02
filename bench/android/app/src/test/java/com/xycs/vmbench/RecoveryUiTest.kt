@@ -90,8 +90,8 @@ class RecoveryUiTest {
     val k = Class.forName("com.xycs.vmbench.VmEngine\$Retry").declaredConstructors[0].apply { isAccessible = true }
     set("retry", k.newInstance(c, null, 0, false, "", false, null))
     t = page(Route.Detail(c.id))
-    assertTrue(t, t.contains("正在开机") && t.contains("意外停止，正在重新启动") && t.contains("内核已停止"))
-    assertFalse(t, t.contains("重新开机\n"))
+    assertTrue(t, t.contains("正在开机") && t.contains("意外停止，正在重新开机") && t.contains("内核已停止"))
+    assertFalse(t, t.contains("\n重新开机\n"))
     // 换另一台的空档：开机页是那台的，关掉的这台不是
     val o = store.create("另一台")
     set("retry", k.newInstance(o, null, 0, false, "", true, null))
@@ -169,7 +169,7 @@ class RecoveryUiTest {
     assertTrue(page(Route.VmAdvanced(c.id)).contains("严格"))
     SelinuxMode.Record(engine.recoveryKey(c), "停在「挂载分区」", 1, false, 3, listOf("a → b：file { read } ×3")).save(File(c.dir, SelinuxMode.FILE))
     t = page(Route.VmAdvanced(c.id))
-    assertTrue(t, t.contains("严格模式启动失败，已改用宽容"))
+    assertTrue(t, t.contains("严格模式开机失败，已改用宽容"))
     t = page(Route.Detail(c.id))
     assertTrue(t, t.contains("SELinux 已改用宽容模式"))
     tap("重试严格模式")

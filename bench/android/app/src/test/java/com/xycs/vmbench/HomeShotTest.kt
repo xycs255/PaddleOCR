@@ -106,10 +106,13 @@ class HomeShotTest {
     val m = a.resources.configuration
     val w = m.screenWidthDp * 2
     val h = m.screenHeightDp * 2
-    fun lay(v: View, hs: Int) {
-      v.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, hs))
+    fun lay(v: View, hs: Int, more: Int = 0) {
+      v.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h + more, hs))
       v.layout(0, 0, w, v.measuredHeight)
     }
+    // 手机图有多高看页面有多高：刚从 [nodes] 那张很高的纸换回来，要先排一次、等它重算
+    lay(root, View.MeasureSpec.EXACTLY, 2)
+    idle()
     lay(root, View.MeasureSpec.EXACTLY)
     val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val k = Canvas(b)
@@ -211,7 +214,7 @@ class HomeShotTest {
     draw("home-$tag-other")
     has(t, "测试机", "已关机", "管理测试机", "切换到主力机")
     tap("开机")
-    has(AppState.dialog!!.title, "关闭主力机并开启测试机？")
+    has(AppState.dialog!!.title, "切换到“测试机”？")
     draw("home-$tag-switch")
     AppState.dialog = null
     tap("切换到主力机")
@@ -302,6 +305,16 @@ class HomeShotTest {
     Readings.setForTest(Reading(LocRead.Coarse, true, true, since, since, since))
     draw(name)
     close()
+  }
+
+  /** 手机图用剩下的高度，放不下的从最后一块起整块往下挪 */
+  @Test fun fit() {
+    val p = listOf(56, 52, 56, 100)
+    assertEquals(280 to 4, homeFit(700, p, 12, 150, 360, 280))
+    assertEquals(188 to 4, homeFit(500, p, 12, 150, 360, 280))
+    assertEquals(250 to 3, homeFit(450, p, 12, 150, 360))
+    assertEquals(360 to 2, homeFit(560, listOf(56, 52, 300), 12, 150, 360))
+    assertEquals(150 to 0, homeFit(200, p, 12, 150, 360))
   }
 
   @Test @Config(qualifiers = "+w320dp-h640dp-xhdpi") fun narrow() = one("home-narrow")

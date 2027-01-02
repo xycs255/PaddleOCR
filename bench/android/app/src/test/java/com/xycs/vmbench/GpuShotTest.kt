@@ -109,7 +109,7 @@ class GpuShotTest {
     gpuPassOn(c)
     val d = AppState.dialog!!
     assertTrue(d.message!!, d.message!!.contains("可直接访问本机 GPU") && d.message!!.contains("对所有虚拟机生效"))
-    assertEquals("启用并切换", d.confirm)
+    assertEquals("开启并切换", d.confirm)
     assertFalse(c.gpuPass())
     shot(root, "2-confirm", 2673)
     d.onConfirm("")
@@ -126,7 +126,7 @@ class GpuShotTest {
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "5-failed")
     val t = texts(root)
-    assertTrue(t, t.contains("GPU 直通启动失败") && t.contains("重试"))
+    assertTrue(t, t.contains("使用 GPU 直通开机失败") && t.contains("重试"))
     e.gpuTryAgain(c)
     e.setRunMode(0)
     shot(root, "6-safe-mode")
@@ -188,7 +188,7 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8c-glyph-ok")
-    assertTrue(texts(root), texts(root).contains("已修复。在本机和虚拟机中写入错误值后") && texts(root).contains("“自动分块渲染”保持开启即可"))
+    assertTrue(texts(root), texts(root).contains("已修复。修复有效，本机和虚拟机均正常") && texts(root).contains("可保持“自动分块渲染”开启"))
     // 分块快不快：只有手机上那一步
     val s = GpuCheck.Report(System.currentTimeMillis(), r.app, "没开虚拟机", GpuCheck.SPEED)
     s.end = CohostCheck.Report.DONE
@@ -204,7 +204,7 @@ class GpuShotTest {
     shot(root, "0")
     AppState.reset(Route.Developer, Route.GpuCheck(c.id))
     shot(root, "8d-speed")
-    assertTrue(texts(root), texts(root).contains("约 1 分钟") && texts(root).split("分块渲染速度\n").size >= 3 && texts(root).contains("分块渲染：列表快 31%，半透明叠层差不多，模糊慢 12%") && texts(root).contains("仅测试速度，不检查画面和耗电"))
+    assertTrue(texts(root), texts(root).contains("约 1 分钟") && texts(root).split("分块渲染速度\n").size >= 3 && texts(root).contains("分块渲染：列表快 31%，半透明叠层相近，模糊慢 12%") && texts(root).contains("仅测试速度 · 仅测试本机"))
     File(c.logs(), "keep1").renameTo(File(c.logs(), GpuCheck.FILE))
     File(c.logs(), "keep2").renameTo(File(c.logs(), GpuCheck.GLYPH_FILE))
     // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
@@ -229,9 +229,9 @@ class GpuShotTest {
     e.current = c
     vm(FakeVm())
     shot(root, "12-needs-reopen")
-    assertTrue(texts(root), texts(root).contains("重启灵卓后启用 GPU 直通") && texts(root).contains("重启"))
+    assertTrue(texts(root), texts(root).contains("重启灵卓后开启 GPU 直通") && texts(root).contains("重启"))
     restartVm(c)
-    assertEquals("关机并重开", AppState.dialog!!.confirm)
+    assertEquals("重启", AppState.dialog!!.confirm)
     e.importingSys = true
     restartVm(c)
     assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message!!.contains("正在导入系统"))

@@ -28,8 +28,12 @@ private val CANNOT = listOf(
   Rule("没有安卓版内核", R.string.phone_said_no_kernel), Rule("^先关机", R.string.phone_said_off_first), Rule("^正在准备开机", R.string.phone_said_preparing), Rule("虚拟机停了", R.string.phone_said_stopped), Rule("^手机空间不够|^手机剩余空间不到", R.string.phone_tr_full), Rule("画中画", R.string.phone_pip_none),
 )
 
+/** 开不了是因为系统还没下载 */
+internal fun lacksSystem(why: String?): Boolean = why != null && why.startsWith("还没下载系统")
+
 internal fun said(t: String, other: Int = R.string.phone_said_other): String {
   if (!HAN.containsMatchIn(t)) return t
+  if (lacksSystem(t) && engine.downloading) return Words.get(R.string.phone_said_get_first)
   CANNOT.say(t)?.let { return it }
   Regex("还要约 ([\\d.]+ GB)").find(t)?.let { return Words.get(R.string.phone_said_space, it.groupValues[1]) }
   Regex("^(.*)，等它做完$").find(t)?.let { return Words.get(R.string.phone_said_job, jobText(it.groupValues[1])) }

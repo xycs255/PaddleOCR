@@ -20,7 +20,7 @@
   <string name="base_off">Off</string>
   <string name="base_selected">Selected</string>
   <string name="base_to_settings">Open settings</string>
-  <string name="base_after_restart">After restart</string>
+  <string name="base_after_restart">Restart to apply</string>
   <string name="base_dot">%1$s · %2$s</string>
   <string name="base_pair">%1$s and %2$s</string>
   <string name="base_triple">%1$s, %2$s, and %3$s</string>

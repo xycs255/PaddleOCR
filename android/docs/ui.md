@@ -32,6 +32,8 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 - 里面是一个 `LazyColumn`：每块一个 `item("key")`，左右 16、上下隔 12 都已经留好，不要再加。没东西写就不要放 `item`，空的也占 12。
 - 顶栏在滚动时把后面的内容淡掉，页面不用管。
 - 横屏、平板上内容最宽 600，居中，`SubPage` 管。
+- 三个主页的底栏浮在内容上：滚到它后面的内容由 `fadeUnderBar` 淡掉，页面不用管。底栏占多高是 `LocalNavInset`，页面有多高是 `LocalPageHeight`。
+- 首页的手机图用剩下的高度（`homeFit`）：下面放不下的从最后一块起整块挪到底栏下面，不露半截字。加新的一块要放进 `HomeMainBlock` 的 `below`，别写死手机图的高度。
 - `AppPage` 是上面两个的骨架，页面不直接用。旧零件（`OldKit.kt`）在 v181 已经全删了。
 
 从搜索、首页跳到某一行：那一行（或那张卡外面的 `Column`）带 `Modifier.flash("项 key/行名")`，用 `AppState.jump(路由, "项 key/行名")`。
@@ -62,6 +64,8 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 | 输入框 | `AppTextField`（`Controls.kt`）；要用户填一项用 `AppState.ask(…)` |
 | 确认框 | `AppState.dialog = DialogSpec(…)`、`AppState.alert(…)` |
 | 底部面板 | `AppState.sheet = SheetSpec(title) { close -> … }`；里面直接放 `GlassRow`，左右的边面板管 |
+
+点不动的行（`enabled = false`）图标、标题、箭头淡到四成，副标题和右边的值不淡：那里写着为什么不能用。还没量到的数不显示，不写「—」。
 
 颜色、字号、圆角都从 `LocalPal.current`、`Ty`、`Dim` 拿，页面里不写数值；动效时长在 `Motion`。
 
@@ -94,6 +98,8 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 - 引擎里拿来判断的字、日志、诊断摘要、存盘的记录、发给我们看的报告都是中文，不动。引擎给的那句中文要显示时套一层 `Say.of(那句)`：按 `SayTable` 对到资源，几句连在一起的会拆开，认不得的那句照原样显示。只在显示的那一下套，不要拿翻完的去比较、存盘、写日志。
   - 引擎里加了或改了给人看的话，在 `SayTable` 里加一行（左边是引擎的原文，变的地方用空位，写法见文件开头），两份 `strings_engine.xml` 各加一条。`SayTest` 查左边的字在引擎里还有没有、空位和占位符对不对得上。
   - 界面里引擎的话常见的几种有现成的：不能开机、不能改的原因用 `said`，导入和备份的用 `sayWhy`，测试页的 `RunCard` 自己套 `whyText`，结果卡和结果行自己套 `Say.of`。英文里可能换不全的用 `engineText`（换成一句笼统的）或 `engineNote`（不显示）。系统的名字用 `sysName`。
+  - 内核要求自检的说明写在 `android/vinit/kcheck_table.h`，也在 `SayTable` 里；「，补丁 N」在界面上去掉（`KernelCheckScreen.kt`）。加一条检查就要加一条对照，`SayTest.kernelChecksInEnglish` 会报。
+  - 报告里写「212ms」这种的，界面上用 `gapUnits` 换成「212 毫秒」，报告不动。
   - 用户自己起的名字（虚拟机、快照、备份）和虚拟机里的原文不要套。
   - 主进程以外的进程先 `Words.init(ctx)` 再用。
 - 给虚拟机定语言用 `Words.phone(ctx)`，跟手机走，不跟 App 里选的走。

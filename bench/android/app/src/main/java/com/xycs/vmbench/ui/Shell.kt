@@ -73,6 +73,9 @@ import top.yukonga.miuix.kmp.material.GlassShadows
 /** 三个导航页的内容底下留多少：底栏浮在内容上面，内容能滚到它后面去。由 PageMove 量好给 [AppPage] */
 val LocalNavInset = compositionLocalOf { 0.dp }
 
+/** 三个导航页的这一页有多高；0 = 不在页面栈里 */
+internal val LocalPageHeight = compositionLocalOf { 0.dp }
+
 /** 光晕已经有人画了（页面栈里的页由 PageMove 统一画）；没有的时候 [AppPage] 自己画 */
 internal val LocalAurora = compositionLocalOf { false }
 
@@ -117,7 +120,7 @@ fun AppPage(
     val fade = Modifier.fadeUnderBar(
       { page[0]?.size ?: IntSize.Zero },
       { val a = page[0]; val b = list.box; if (a?.isAttached == true && b?.isAttached == true) a.localPositionOf(b, Offset.Zero).let { it.y } else 0f },
-      { state.canScrollBackward },
+      { state.canScrollBackward }, if (reserveNav) LocalNavInset.current - Dim.Bottom else 0.dp, { state.canScrollForward },
     )
     Box(Modifier.weight(1f).fillMaxWidth()) {
       CompositionLocalProvider(LocalPageList provides list, LocalRowInset provides 16.dp) {
@@ -191,6 +194,9 @@ fun PageTitle(title: String, sub: String? = null) {
 @Composable
 fun TabPage(title: String, actions: @Composable RowScope.() -> Unit = {}, float: (@Composable () -> Unit)? = null, listState: LazyListState? = null, content: LazyListScope.() -> Unit) =
   AppPage({ TabBar(title, actions) }, listState = listState, reserveNav = true, float = float, content = content)
+
+/** [TabBar] 高多少 */
+internal val TAB_BAR = 66.dp
 
 @Composable
 internal fun TabBar(title: String, actions: @Composable RowScope.() -> Unit = {}) {

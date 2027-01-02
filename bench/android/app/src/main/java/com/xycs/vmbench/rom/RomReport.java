@@ -128,9 +128,8 @@ public final class RomReport {
   public static final String NOT_PROMISE = "这里只读了包，没有开过机。能导入不等于一定能开机。";
   public static final String ONLY_CHECK = "导入厂商的系统还在试验：只收 OTA 完整包，能不能导入看上面那一句。没试过的机型和版本很可能到不了桌面。";
   public static final String DONT_FLASH = "不要把这个包刷进真手机：版本不对可能刷坏，资料也会丢。";
-  public static final String MAKER_DATA = "厂商的系统自带厂商的数据收集，装进虚拟机也会一起带进来。";
   public static final List<String> NOTICES =
-      Collections.unmodifiableList(Arrays.asList(NOT_PROMISE, ONLY_CHECK, DONT_FLASH, MAKER_DATA));
+      Collections.unmodifiableList(Arrays.asList(NOT_PROMISE, ONLY_CHECK, DONT_FLASH));
 
   public final Result result;
   /** 一句结论 */

@@ -119,7 +119,7 @@ private fun Daily(c: VmConfig, landscape: Boolean, close: () -> Unit) {
       tool(Ic.Rotate, if (turned) R.string.phone_port else R.string.phone_land) { rotateVm(c, !turned) },
       tool(Ic.SendOut, R.string.phone_send) { sendFileToVm() },
       tool(Ic.Download, R.string.phone_fetch) { AppState.go(Route.GuestFiles(c.id)) },
-      tool(Ic.Window, R.string.phone_pip) { enterPipNow() },
+      tool(Ic.Window, R.string.phone_pip_short) { enterPipNow() },
       tool(Ic.History, R.string.phone_snap) { takeSnapshot(c) },
       tool(Ic.Pulse, R.string.phone_check) { AppState.go(Route.SelfCheck(c.id)) },
     ),

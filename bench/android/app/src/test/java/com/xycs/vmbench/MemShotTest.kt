@@ -109,7 +109,7 @@ class MemShotTest {
     assertTrue(texts(root), texts(root).contains("改为自动（4.5 GB）") && texts(root).contains("知道了"))
     AppState.reset(Route.Detail(c.id))
     shot(root, "7-hint-detail", 2700)
-    assertTrue(texts(root), texts(root).contains("内存不足，应用曾被系统关闭"))
+    assertTrue(texts(root), texts(root).contains("内存不足，灵卓曾被系统关闭"))
     assertEquals(9728, VmConfig.load(c.dir).memMb)
     click(root, "改为自动（4.5 GB）")
     shot(root, "8-hint-done", 2700)

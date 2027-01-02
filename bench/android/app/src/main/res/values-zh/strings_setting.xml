@@ -15,12 +15,12 @@
   <string name="setting_mode_fast">快速模式</string>
   <string name="setting_mode_safe">安全模式</string>
   <string name="setting_mode_now">当前为%1$s，重启后切换为%2$s</string>
-  <string name="setting_mode_fell">快速模式启动失败</string>
+  <string name="setting_mode_fell">快速模式开机失败</string>
   <string name="setting_mode_fell_sub">已改为安全模式</string>
-  <string name="setting_mode_recover">“%1$s”正在恢复启动</string>
+  <string name="setting_mode_recover">正在恢复“%1$s”</string>
   <string name="setting_mode_recover_sub">暂时使用安全模式</string>
   <string name="setting_limit_need">需要停用子进程限制</string>
-  <string name="setting_limit_need_sub">未停用时快速模式无法启动</string>
+  <string name="setting_limit_need_sub">未停用时无法使用快速模式</string>
   <string name="setting_limit_need_test">未停用时无法测试</string>
   <string name="setting_keep">后台运行</string>
   <string name="setting_keep_sub">避免后台被系统关闭</string>
@@ -90,7 +90,7 @@
   <string name="setting_lic_about">关于页背景效果</string>
   <string name="setting_lic_from">来自 %1$s</string>
   <string name="setting_lic_texts">许可证全文</string>
-  <string name="setting_lic_note">Android 系统镜像不包含在应用内</string>
+  <string name="setting_lic_note">灵卓不包含 Android 系统镜像</string>
   <string name="setting_lic_fail">无法读取许可证</string>
   <string name="setting_pt_ui">界面</string>
   <string name="setting_pt_kernel">内核与 Root</string>
@@ -136,12 +136,12 @@
   <string name="setting_dev_turn_on">开启</string>
   <string name="setting_dev_start">开始</string>
   <string name="setting_dev_maker">厂商系统</string>
-  <string name="setting_dev_failed_off">启动失败后已自动关闭</string>
-  <string name="setting_dev_no_vm">需先创建虚拟机</string>
-  <string name="setting_dev_not_running">需先启动虚拟机</string>
-  <string name="setting_dev_running_vm">需先关闭虚拟机</string>
+  <string name="setting_dev_failed_off">开机失败后已自动关闭</string>
+  <string name="setting_dev_no_vm">请先创建虚拟机</string>
+  <string name="setting_dev_not_running">请先开机</string>
+  <string name="setting_dev_running_vm">请先关闭虚拟机</string>
   <string name="setting_dev_busy">其他任务正在进行</string>
-  <string name="setting_dev_testing">正在测试…</string>
+  <string name="setting_dev_testing">正在测试</string>
 
   <!-- 内核与启动 -->
   <string name="setting_dev_kernel">内核</string>
@@ -155,18 +155,18 @@
   <string name="setting_dev_args_add">添加 %1$s</string>
   <string name="setting_dev_opts">启动选项</string>
   <string name="setting_dev_ksu_safe">KernelSU 安全模式</string>
-  <string name="setting_dev_ksu_safe_sub">停用所有模块 · 仅下次启动</string>
+  <string name="setting_dev_ksu_safe_sub">停用所有模块 · 仅下次开机</string>
   <string name="setting_dev_verbose">详细开机日志</string>
-  <string name="setting_dev_verbose_sub">启动变慢</string>
+  <string name="setting_dev_verbose_sub">开机变慢</string>
   <string name="setting_dev_bpf">跳过 bpf 加载</string>
-  <string name="setting_dev_bpf_sub">仅下次启动 · 可能无法联网</string>
+  <string name="setting_dev_bpf_sub">仅下次开机 · 可能无法联网</string>
   <string name="setting_dev_bpf_ask">跳过 bpf 加载？</string>
-  <string name="setting_dev_bpf_body">下次启动时对所有虚拟机生效，可能无法联网，系统服务可能崩溃。仅在Android 16 反复重启时使用</string>
+  <string name="setting_dev_bpf_body">下次开机时对所有虚拟机生效，可能无法联网，系统服务可能崩溃。仅在 Android 16 反复重启时使用</string>
   <string name="setting_dev_jit">编译 bpf 程序</string>
   <string name="setting_dev_jit_test">仅自测</string>
   <string name="setting_dev_battery">虚拟电池</string>
   <string name="setting_dev_battery_sub">提供电压和剩余容量</string>
-  <string name="setting_dev_battery_need">需先在更多设置中开启电量同步</string>
+  <string name="setting_dev_battery_need">请先在“更多设置”中开启“电量”</string>
   <string name="setting_dev_selinux_sub">在各虚拟机中设置</string>
   <string name="setting_dev_nostops">不停用预设组件</string>
   <string name="setting_dev_nostops_sub">仅用于兼容性测试</string>
@@ -220,7 +220,7 @@
   <string name="setting_dev_tlb_ask">开启批量内存映射？</string>
   <string name="setting_dev_tlb_body">未在手机上验证，应用可能崩溃或读取到错误数据</string>
   <string name="setting_dev_self">快速模式自检</string>
-  <string name="setting_dev_self_sub">启动时附加 %1$s</string>
+  <string name="setting_dev_self_sub">开机时附加 %1$s</string>
 
   <!-- 内存 -->
   <string name="setting_dev_direct">系统文件直接映射</string>
@@ -231,11 +231,11 @@
   <string name="setting_dev_direct_bad">文件准备失败</string>
   <string name="setting_dev_direct_has">已占用 %1$s</string>
   <string name="setting_dev_direct_hit">上次映射 %1$d%%</string>
-  <string name="setting_dev_direct_refused">上次启动未使用</string>
+  <string name="setting_dev_direct_refused">上次开机未使用</string>
   <string name="setting_dev_direct_del">删除已准备的文件</string>
   <string name="setting_dev_flow_cache">内存紧张时清理文件缓存</string>
   <string name="setting_dev_flow_trim">内存紧张时关闭虚拟机后台应用</string>
-  <string name="setting_dev_flow_note">“%1$s”选择第 4 档后显示更多选项</string>
+  <string name="setting_dev_flow_note">“%1$s”选择第 4 档或以上时显示更多选项</string>
   <string name="setting_dev_mem_auto">自动内存上限提高到 6 GB</string>
 
   <!-- 画面 -->
@@ -292,7 +292,7 @@
   <string name="setting_dev_cmp_ask">对比运行模式？</string>
   <string name="setting_dev_cmp_body">虚拟机将重启，已打开的应用会关闭，约 5 分钟</string>
   <string name="setting_dev_net">网络诊断</string>
-  <string name="setting_dev_vib">测试震动</string>
+  <string name="setting_dev_vib">测试振动</string>
   <string name="setting_dev_slide">滑动测试</string>
   <string name="setting_dev_slide_sub">约 20 秒</string>
   <string name="setting_dev_gap">与本机对比</string>
@@ -304,18 +304,18 @@
   <string name="setting_dev_disk">磁盘加密测速</string>
   <string name="setting_dev_disk_sub">约 1 分 30 秒</string>
   <string name="setting_dev_rom">厂商包检查</string>
-  <string name="setting_dev_rom_sub">仅读取，不启动</string>
+  <string name="setting_dev_rom_sub">仅读取，不开机</string>
   <string name="setting_dev_m0">基准测试</string>
   <string name="setting_dev_m0_sub">虚拟机与本机</string>
   <string name="setting_dev_bench">机制测试</string>
   <string name="setting_dev_bench_sub">系统调用、缺页、进程切换</string>
   <string name="setting_dev_kperf">性能探针</string>
-  <string name="setting_dev_kperf_watch">正在观察虚拟机线程…</string>
+  <string name="setting_dev_kperf_watch">正在观察虚拟机线程</string>
   <string name="setting_dev_scene">捕获“设置”崩溃</string>
   <string name="setting_dev_scene_sub">1–3 分钟，期间不要操作虚拟机</string>
-  <string name="setting_dev_m1">同址模式 M1</string>
+  <string name="setting_dev_m1">快速模式 M1</string>
   <string name="setting_dev_m1_sub">入口往返耗时</string>
-  <string name="setting_dev_c0">同址模式 C0</string>
+  <string name="setting_dev_c0">快速模式 C0</string>
   <string name="setting_dev_g0">GPU 探测 G0</string>
   <string name="setting_dev_g0_sub">约 20 秒</string>
   <string name="setting_dev_g0_ask">运行 GPU 探测 G0？</string>
@@ -352,7 +352,7 @@
   <string name="setting_t_when">%1$s · 灵卓 %2$s</string>
   <string name="setting_t_old">旧版本的测试结果</string>
   <string name="setting_t_step">第 %1$d 步，共 %2$d 步</string>
-  <string name="setting_t_prep">正在准备…</string>
+  <string name="setting_t_prep">正在准备</string>
   <string name="setting_t_phone">本机</string>
   <string name="setting_t_vm">虚拟机</string>
   <string name="setting_t_pass">通过</string>
@@ -364,23 +364,23 @@
   <string name="setting_t_noisy">不稳定</string>
   <string name="setting_t_unjudged">未判定</string>
   <string name="setting_t_note">注意：%1$s</string>
-  <string name="setting_t_hold">请保持亮屏并停留在此页面，不要充电</string>
+  <string name="setting_t_hold">请保持亮屏，停留在此页面，并断开充电器</string>
   <string name="setting_t_group">%1$s（%2$d）</string>
 
   <!-- 不能测的原因 -->
-  <string name="setting_no_limit">需先停用子进程限制</string>
-  <string name="setting_no_starting">虚拟机正在启动</string>
+  <string name="setting_no_limit">请先停用子进程限制</string>
+  <string name="setting_no_starting">虚拟机正在开机</string>
   <string name="setting_no_stopping">虚拟机正在关机</string>
   <string name="setting_no_import">正在导入系统</string>
   <string name="setting_no_download">正在下载系统</string>
-  <string name="setting_no_system">需先下载内置系统</string>
+  <string name="setting_no_system">请先下载内置系统</string>
   <string name="setting_no_old">需要 Android 10 或更高版本</string>
   <string name="setting_no_old_vm">虚拟机的系统不支持</string>
   <string name="setting_no_aes">处理器不支持 AES</string>
   <string name="setting_no_part">当前版本不包含此组件</string>
   <string name="setting_no_space">存储空间不足</string>
   <string name="setting_no_hot">本机温度过高</string>
-  <string name="setting_no_reopen">需先重启灵卓</string>
+  <string name="setting_no_reopen">请先重启灵卓</string>
   <string name="setting_no_wait">请等待 %1$d 秒</string>
   <string name="setting_no_now">暂时无法测试</string>
 
@@ -395,11 +395,11 @@
   <string name="setting_each_hold">可切换到其他应用</string>
   <string name="setting_each_time">耗时</string>
   <string name="setting_each_times">× 为相对基础项的倍数，小于 1 表示更快</string>
-  <string name="setting_each_use">使用加速启动</string>
-  <string name="setting_each_use_ask">使用加速启动？</string>
-  <string name="setting_each_use_body">开启 %1$d 项加速并启动“%2$s”</string>
+  <string name="setting_each_use">使用加速开机</string>
+  <string name="setting_each_use_ask">使用加速开机？</string>
+  <string name="setting_each_use_body">开启 %1$d 项加速，“%2$s”将开机</string>
   <string name="setting_each_use_mode">运行模式将改为快速模式</string>
-  <string name="setting_each_typed">需先移除启动参数中的 cohost=</string>
+  <string name="setting_each_typed">请先移除启动参数中的 cohost=</string>
 
   <!-- 内核能力、磁盘 -->
   <string name="setting_kcheck_sub">检测 Android 10–17 所需能力 · 1 分钟以内</string>
@@ -416,7 +416,7 @@
   <string name="setting_kperf_state_0">平时</string>
   <string name="setting_kperf_state_1">高性能模式</string>
   <string name="setting_kperf_state_2">已加入游戏列表</string>
-  <string name="setting_kperf_state_note">需先将本机切换到所选状态</string>
+  <string name="setting_kperf_state_note">请先将本机切换到所选状态</string>
   <string name="setting_kperf_cap">仅测量处理器频率</string>
   <string name="setting_kperf_cap_sub">约 25 秒</string>
   <string name="setting_kperf_watch">虚拟机线程限频</string>
@@ -443,7 +443,7 @@
 
   <!-- 与本机对比 -->
   <string name="setting_gap_base">使用 24 小时内的本机结果</string>
-  <string name="setting_gap_first">先测试本机，再启动虚拟机</string>
+  <string name="setting_gap_first">先测试本机，再将虚拟机开机</string>
   <plurals name="setting_gap_time">
     <item quantity="other">约 %1$d 分钟</item>
   </plurals>
@@ -456,6 +456,9 @@
   <string name="setting_gap_full">全套</string>
   <string name="setting_gap_full_sub">增加应用启动、滑动、绘图和触摸，临时安装测试应用</string>
   <string name="setting_gap_line">%1$s；标准 %2$s</string>
+  <string name="setting_gap_ns">%1$s 纳秒</string>
+  <string name="setting_gap_ms">%1$s 毫秒</string>
+  <string name="setting_gap_us">%1$s 微秒</string>
   <string name="setting_gap_note">标准线为灵卓设定的目标</string>
   <string name="setting_gap_ledger">帧记录</string>
   <string name="setting_gap_ledger_sub">记录画面变慢的原因 · 1 分钟</string>
@@ -495,11 +498,11 @@
   <string name="setting_lab_extra">虚拟机额外耗时</string>
   <string name="setting_lab_pair">本机 %1$s · 虚拟机 %2$s</string>
   <string name="setting_lab_bar">虚拟机耗时为本机的 %1$s 倍</string>
-  <string name="setting_lab_clock">取时间</string>
+  <string name="setting_lab_clock">读取时间</string>
   <string name="setting_lab_mmap">映射内存</string>
   <string name="setting_lab_forkexit">创建进程</string>
   <string name="setting_lab_no_table">无测试记录</string>
-  <string name="setting_lab_partial">部分同址</string>
+  <string name="setting_lab_partial">部分快速模式</string>
   <string name="setting_lab_result">测试结果</string>
   <string name="setting_lab_syscall">系统调用</string>
   <string name="setting_lab_fault">缺页</string>
@@ -507,7 +510,7 @@
   <string name="setting_lab_pipe">管道往返</string>
   <string name="setting_t_expanded">已展开</string>
   <string name="setting_t_collapsed">已收起</string>
-  <string name="setting_t_running">正在测试…</string>
+  <string name="setting_t_running">正在测试</string>
 
   <!-- 存储 -->
   <string name="setting_st_used">已用</string>
@@ -537,7 +540,7 @@
   <string name="setting_st_wipe_ask2">确认全部删除？</string>
   <string name="setting_st_wipe_body2">数据无法恢复</string>
   <string name="setting_st_wipe_yes">全部删除</string>
-  <string name="setting_st_wiping">正在删除…</string>
+  <string name="setting_st_wiping">正在删除</string>
   <string name="setting_st_wipe_bad">部分数据未能删除，请重试</string>
 
   <!-- 故障排查 -->
@@ -558,7 +561,7 @@
   <!-- 日志 -->
   <string name="setting_log">日志</string>
   <string name="setting_log_share">分享日志</string>
-  <string name="setting_log_busy">正在整理…</string>
+  <string name="setting_log_busy">正在整理</string>
   <string name="setting_log_note">分享时在 Download 保存一份，可能包含应用名称</string>
   <string name="setting_log_ask">分享日志？</string>
   <string name="setting_log_copy">复制摘要</string>
@@ -570,6 +573,7 @@
   <string name="setting_log_filter">筛选</string>
   <string name="setting_log_all">全部</string>
   <string name="setting_log_steps">开机步骤</string>
+  <string name="setting_log_steps_none">无本次运行的开机步骤</string>
   <string name="setting_log_errors">错误</string>
   <string name="setting_log_errors_n">错误 %1$d</string>
   <string name="setting_log_hist">历史</string>
@@ -613,7 +617,7 @@
   <plurals name="setting_log_file_lines">
     <item quantity="other">%1$d 行</item>
   </plurals>
-  <string name="setting_log_loading">正在读取…</string>
+  <string name="setting_log_loading">正在读取</string>
   <string name="setting_stage0">内核</string>
   <string name="setting_stage1">挂载分区</string>
   <string name="setting_stage2">Android init</string>
@@ -623,7 +627,7 @@
   <string name="setting_stage6">Zygote</string>
   <string name="setting_stage7">图形服务</string>
   <string name="setting_stage8">开机动画</string>
-  <string name="setting_stage9">启动完成</string>
+  <string name="setting_stage9">开机完成</string>
 
   <!-- 使用说明（和界面上的按钮对得上，改了按钮名字这里也要改） -->
   <string name="setting_h_start">入门</string>
@@ -631,7 +635,7 @@
   <string name="setting_h_data">隐私与数据</string>
   <string name="setting_h_fix">系统与故障</string>
   <string name="setting_h_create">创建虚拟机</string>
-  <string name="setting_h_create_1">点击首页右上角的添加按钮</string>
+  <string name="setting_h_create_1">点按首页右上角的添加按钮</string>
   <string name="setting_h_create_2">Android 14 原版下载 %1$s，占用约 1.5 GB</string>
   <string name="setting_h_create_3">首次开机需要几分钟</string>
   <string name="setting_h_create_4">下载中断后自动重试</string>
@@ -644,8 +648,8 @@
   <string name="setting_h_limit_2">开启“停用子进程限制”</string>
   <string name="setting_h_limit_3">未停用时，虚拟机可能被系统关闭</string>
   <string name="setting_h_screen">画面操作</string>
-  <string name="setting_h_screen_1">点击右侧把手：打开按键栏</string>
-  <string name="setting_h_screen_2">向内拖动把手：收起画面</string>
+  <string name="setting_h_screen_1">点按右侧把手：展开按键条</string>
+  <string name="setting_h_screen_2">向内拖动把手：退出全屏</string>
   <string name="setting_h_screen_3">返回手势和音量键：作用于虚拟机</string>
   <string name="setting_h_sound">声音</string>
   <string name="setting_h_sound_1">由本机播放，不支持录音</string>
@@ -683,8 +687,8 @@
   <string name="setting_h_ksu_2">管理器需要单独安装</string>
   <string name="setting_h_ksu_3">模块导致无法开机：Root › 停用全部模块</string>
   <string name="setting_h_imp">导入系统</string>
-  <string name="setting_h_imp_1">支持 OTA 完整包、system.img 和压缩包</string>
-  <string name="setting_h_imp_2">不支持 Android 10–13 的 GSI</string>
+  <string name="setting_h_imp_1">支持完整 OTA 包、system.img 和压缩包</string>
+  <string name="setting_h_imp_2">Android 10–13 可在“下载系统”中获取，不支持 GSI</string>
   <string name="setting_h_imp_3">导入前自动检查兼容性</string>
   <string name="setting_h_check_1">开机后可用，约 2 分钟</string>
   <string name="setting_h_check_2">检查声音、网络、剪贴板等功能</string>
@@ -694,7 +698,7 @@
   <!-- 远程测试 -->
   <string name="setting_remote">远程测试</string>
   <string name="setting_rl_off_now">立即关闭</string>
-  <string name="setting_rl_ending">正在关闭…</string>
+  <string name="setting_rl_ending">正在关闭</string>
   <string name="setting_rl_phase_off">已关闭</string>
   <string name="setting_rl_phase_starting">开启中</string>
   <string name="setting_rl_phase_on">已开启</string>
@@ -713,7 +717,7 @@
   <string name="setting_rl_no_engine">主进程未连接</string>
   <string name="setting_rl_open">开启远程测试</string>
   <string name="setting_rl_open_btn">开启</string>
-  <string name="setting_rl_checking">正在检查…</string>
+  <string name="setting_rl_checking">正在检查</string>
   <string name="setting_rl_time">时长</string>
   <string name="setting_rl_min">%1$d 分钟</string>
   <string name="setting_rl_t0">读取</string>
@@ -734,7 +738,7 @@
   <string name="setting_rl_pass">通过</string>
   <string name="setting_rl_pair">%1$s：%2$s</string>
   <string name="setting_rl_local">本机试跑</string>
-  <string name="setting_rl_ping">连通</string>
+  <string name="setting_rl_ping">连接检查</string>
   <string name="setting_rl_facts">设备信息</string>
   <string name="setting_rl_engine">引擎状态</string>
   <string name="setting_rl_more">更多动作</string>
@@ -777,9 +781,9 @@
   <string name="setting_rl_risk">权限</string>
   <string name="setting_rl_headless">息屏时允许开机</string>
   <string name="setting_rl_headless_sub">未经真机验证</string>
-  <string name="setting_rl_net">允许启动联网的虚拟机</string>
+  <string name="setting_rl_net">允许开启联网的虚拟机</string>
   <string name="setting_rl_text">回传日志文字</string>
-  <string name="setting_rl_text_first">需要先预览</string>
+  <string name="setting_rl_text_first">请先预览</string>
   <string name="setting_rl_text_ask">回传日志文字？</string>
   <string name="setting_rl_text_body">敏感内容会被抹去，但仍可能包含虚拟机中的文字</string>
   <string name="setting_rl_allow">允许</string>
@@ -801,7 +805,7 @@
   <string name="setting_rl_bad_param_of">参数不正确：%1$s</string>
   <string name="setting_rl_run_bad">无法运行</string>
   <string name="setting_rl_run_ask">运行 %1$s？</string>
-  <string name="setting_rl_run_heavy">GPU 满载，请保持亮屏并停留在本应用</string>
+  <string name="setting_rl_run_heavy">GPU 满载，请保持亮屏并停留在灵卓</string>
   <string name="setting_rl_run_vm">虚拟机和引擎会受影响</string>
   <string name="setting_rl_start">开始</string>
   <string name="setting_rl_ramp_ask">运行内存斜坡？</string>
@@ -867,7 +871,7 @@
   <string name="setting_re_write_blocked">结果无法写入仓库，已关闭</string>
   <string name="setting_re_error">出现错误，已关闭</string>
   <string name="setting_rr_sdk_too_old">需要 Android 8.0 及以上</string>
-  <string name="setting_rr_notif_off">通知已关闭，需要先允许通知</string>
+  <string name="setting_rr_notif_off">通知已关闭，请先允许通知</string>
   <string name="setting_rr_no_token">未保存令牌</string>
   <string name="setting_rr_no_key">未生成密钥</string>
   <string name="setting_rr_bad_settings">仓库设置不完整</string>
@@ -891,7 +895,7 @@
   <string name="setting_rr_bad_branch">分支名格式不正确</string>
   <string name="setting_rr_same_branch">命令分支和结果分支不能相同</string>
   <string name="setting_rr_bad_kid">密钥编号格式不正确</string>
-  <string name="setting_rr_text_not_previewed">需要先预览回传的文字</string>
+  <string name="setting_rr_text_not_previewed">请先预览回传的文字</string>
   <string name="setting_rr_timeout">无响应，请重试</string>
   <string name="setting_rr_unknown">未知操作</string>
   <string name="setting_rr_busy">上一个操作未完成</string>
@@ -910,7 +914,7 @@
   <string name="setting_rr_timeout_inner">动作超时</string>
   <string name="setting_rr_cancelled_queued">排队时被取消</string>
   <string name="setting_rr_user">已手动取消</string>
-  <string name="setting_rb_fg">需要亮屏并停留在本应用</string>
+  <string name="setting_rb_fg">需要亮屏并停留在灵卓</string>
   <string name="setting_rb_screen">需要停留在虚拟机画面</string>
   <string name="setting_rb_root">未找到 su</string>
   <string name="setting_rb_root_denied">未获得 root 授权</string>
@@ -919,10 +923,10 @@
   <string name="setting_rb_thermal">本机温度过高，无法运行重型测试</string>
   <string name="setting_rb_no_vm">找不到虚拟机</string>
   <string name="setting_rb_not_booted">虚拟机未完成开机</string>
-  <string name="setting_rb_vm_running">需要先关闭虚拟机</string>
-  <string name="setting_rb_relaunch">需要先重启本应用</string>
+  <string name="setting_rb_vm_running">请先关闭虚拟机</string>
+  <string name="setting_rb_relaunch">请先重启灵卓</string>
   <string name="setting_rb_no_renderer">渲染器未加载</string>
-  <string name="setting_rb_guest_net">未允许启动联网的虚拟机</string>
+  <string name="setting_rb_guest_net">未允许开启联网的虚拟机</string>
   <string name="setting_rb_ramp_off">未允许内存斜坡</string>
   <string name="setting_rb_phantom">快速模式需要停用子进程限制</string>
   <string name="setting_rb_busy">其他测试正在运行</string>
@@ -939,7 +943,7 @@
   <string name="setting_rc_name_match">仓库名一致</string>
   <string name="setting_rc_repo_private">仓库为私有</string>
   <string name="setting_rc_token_scope">令牌仅授权一个仓库</string>
-  <string name="setting_ra_lab_ping">连通检查</string>
+  <string name="setting_ra_lab_ping">连接检查</string>
   <string name="setting_ra_lab_selftest">通道自检</string>
   <string name="setting_ra_lab_off">结束会话</string>
   <string name="setting_ra_device_facts">型号、电量、温度、内存</string>
@@ -949,14 +953,14 @@
   <string name="setting_ra_frame_stats">帧率统计</string>
   <string name="setting_ra_history_list">最近的命令</string>
   <string name="setting_ra_cancel">取消命令</string>
-  <string name="setting_ra_vm_boot">启动虚拟机</string>
+  <string name="setting_ra_vm_boot">虚拟机开机</string>
   <string name="setting_ra_vm_stop">关机或强制停止</string>
   <string name="setting_ra_vm_restart">重启虚拟机</string>
   <string name="setting_ra_bench_m0">M0 基准测试</string>
   <string name="setting_ra_bench_m0_both">两种模式的 M0 基准测试，5 到 10 分钟</string>
   <string name="setting_ra_bench_mech">系统调用、缺页、进程切换</string>
-  <string name="setting_ra_cohost_m1">同址模式 M1：往返耗时</string>
-  <string name="setting_ra_cohost_c0">同址模式 C0：探测</string>
+  <string name="setting_ra_cohost_m1">快速模式 M1：往返耗时</string>
+  <string name="setting_ra_cohost_c0">快速模式 C0：探测</string>
   <string name="setting_ra_gpu_g0a">GPU 直通 G0A：只读探测，约 20 秒</string>
   <string name="setting_ra_gpu_g2">GPU 转发 G2：自检</string>
   <string name="setting_ra_vm_netdiag">网络诊断</string>

@@ -30,9 +30,6 @@ import java.util.Locale
 // 开机中（样稿 GBoot）：手机图（六段圆环，图形起来后换成真画面）、用了多久、六步清单、开机后打开画面、查看日志 / 停止开机。
 // 引擎记的是十步，界面并成六步（bootStep6）；每步用了几秒 = stageAt[] 的差。
 
-/** 六步各从引擎的哪一步开始（第 0 步在进程起来以前，没有时刻） */
-private val FROM = intArrayOf(-1, 0, 2, 3, 4, 7, VmEngine.DONE)
-
 private data class BootHead(val name: String, val stopping: Boolean, val stage: Int, val live: Boolean) {
   val step: Int get() = if (stage < 0) 0 else bootStep6(stage).coerceAtMost(5)
 }
@@ -47,7 +44,7 @@ fun DetailBooting(c: VmConfig, fact: State<VmFact>) {
       BootHead(c.name, e.shuttingDown, if (up) e.stage else -1, up && e.stage >= 8)
     }
   }
-  SubPage(head.name, who = head.name, head = false) {
+  SubPage(head.name, who = head.name, actions = { DetailMore(c, booting = true) }, head = false) {
     item("head") { BootTop(c, head, fact) }
     item("steps") {
       Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
@@ -108,7 +105,7 @@ private fun BootSteps(h: BootHead) {
     BOOT_STEPS.forEachIndexed { i, title ->
       val done = i < h.step
       val now = i == h.step && !h.stopping
-      val used = if (!done || i == 0) null else (e.stageAt[FROM[i + 1]] - e.stageAt[FROM[i]]).takeIf { it > 0 }?.let { stringResource(R.string.phone_secs, String.format(Locale.ROOT, "%.1f", it)) }
+      val used = if (!done || i == 0) null else (e.stageAt[STEP_FROM[i + 1]] - e.stageAt[STEP_FROM[i]]).takeIf { it > 0 }?.let { stringResource(R.string.phone_secs, String.format(Locale.ROOT, "%.1f", it)) }
       // 读屏：整行合成一句，分得清做完、正在做、没到
       val say = stringResource(R.string.phone_step_desc, i + 1, title, stringResource(if (done) R.string.phone_step_done else if (now) R.string.phone_step_now else R.string.phone_step_wait))
       Row(

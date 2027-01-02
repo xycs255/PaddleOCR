@@ -137,8 +137,8 @@ private fun TopCards() {
 private fun BigCard(t: Tile, title: String, sub: String, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
   GlassCard(modifier.heightIn(min = 112.dp), onClick = if (enabled) onClick else null) {
     TileBox(t, 38.dp)
-    Spacer(Modifier.weight(1f).heightIn(min = 10.dp))
-    Txt(title, Ty.Row)
+    Spacer(Modifier.height(14.dp))
+    Txt(title, Ty.Row, maxLines = 2)
     Txt(sub, Ty.Sub, LocalPal.current.grey)
   }
 }

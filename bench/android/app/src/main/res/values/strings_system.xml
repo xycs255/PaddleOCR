@@ -290,7 +290,7 @@
   <string name="system_cancelled_sub">Canceled. Nothing was imported</string>
   <string name="system_get_sub">Android 10–17</string>
   <string name="system_opening">Opening file</string>
-  <string name="system_no_flash">Don’t flash to a phone</string>
+  <string name="system_no_flash">Don’t flash this file to a real phone</string>
   <string name="system_no_flash_sub">May damage the device and erase data</string>
   <string name="system_step_look">Identify file</string>
   <string name="system_step_check">Check compatibility</string>
@@ -330,7 +330,7 @@
   <string name="system_use_switch">Change to this system</string>
   <string name="system_use_backup">Back to backup</string>
   <string name="system_later">Later</string>
-  <string name="system_rom_note">You can let the app try fixes the first time it starts</string>
+  <string name="system_rom_note">Numen can try compatibility fixes the first time it starts</string>
   <string name="system_bad">Can’t import this file</string>
   <string name="system_bad_check">Check failed</string>
   <string name="system_bad_import">Import failed</string>
@@ -375,13 +375,13 @@
   <string name="system_backup_trust">Only import backups you trust</string>
   <string name="system_backup_trust_sub">Backups aren’t encrypted and could be altered</string>
   <string name="system_backup_other">Not a Numen backup file</string>
-  <string name="system_backup_newer">The backup is from a newer version. Update the app first</string>
+  <string name="system_backup_newer">The backup is from a newer version. Update Numen first</string>
   <string name="system_backup_renum">IDs matched an existing VM and were replaced. Some apps may need you to sign in again</string>
 
   <!-- 自动尝试 -->
   <string name="system_try_once">You can try again in Compatibility fixes until the VM has been started normally</string>
   <string name="system_try_ask">Try fixes automatically?</string>
-  <string name="system_try_sub">The VM restarts several times and turns off components that keep crashing. Takes about 15 minutes with the screen on. It may still not work\nIf you start normally, this VM can’t try automatically later</string>
+  <string name="system_try_sub">The VM restarts several times and turns off components that keep crashing. Takes about 15 minutes with the screen on. It may still not work\nIf you start normally, fixes can’t be tried automatically later</string>
   <string name="system_try_yes">Try fixes</string>
   <string name="system_try_no">Start normally</string>
   <string name="system_try_cannot">Can’t try right now</string>
@@ -390,8 +390,8 @@
   <string name="system_try_battery">Battery low. Charge the phone first</string>
   <string name="system_try_hot">The phone is too warm. Try again later</string>
   <string name="system_try_space">Not enough storage. At least 3 GB needed</string>
-  <string name="system_reopen_ask">Restart the app?</string>
-  <string name="system_reopen_sub">Display settings changed since the last start. It continues after the app restarts</string>
+  <string name="system_reopen_ask">Restart Numen?</string>
+  <string name="system_reopen_sub">Display settings changed since the last start. It continues after Numen restarts</string>
   <string name="system_reopen_try">Restart and begin</string>
   <string name="system_close_ask">Shut down %1$s?</string>
   <string name="system_close_sub">Only one VM can run at a time. Start %1$s after it shuts down</string>
@@ -490,7 +490,7 @@
   <string name="system_gpu_fast">GPU passthrough needs fast mode</string>
   <string name="system_gpu_old">Needs a system with Android 14 or later</string>
   <string name="system_gpu_no_driver">This version has no passthrough driver</string>
-  <string name="system_gpu_reopen">Restart the app to use GPU passthrough</string>
+  <string name="system_gpu_reopen">Restart Numen to turn on GPU passthrough</string>
   <string name="system_gpu_fence">The picture may flicker with this system</string>
   <string name="system_gpu_risk">Apps in the VM can access this phone’s GPU directly</string>
   <string name="system_gpu_risk_sub">Only install apps you trust</string>
@@ -501,7 +501,7 @@
   <string name="system_gpu_tile_sub">Turn off if text or parts of the picture are broken</string>
   <string name="system_gpu_tile_over">Set by GPU debug options</string>
   <string name="system_gpu_cannot">Can’t turn on GPU passthrough</string>
-  <string name="system_gpu_pinned">The startup parameters set a different cohost mode</string>
+  <string name="system_gpu_pinned">Boot arguments set a different cohost mode</string>
   <string name="system_gpu_ask">Turn on GPU passthrough?</string>
   <string name="system_gpu_ask_bad">The test on %1$s didn’t pass</string>
   <string name="system_gpu_ask_risk">If it fails, this phone may freeze or restart</string>
@@ -514,7 +514,7 @@
   <string name="system_hz_old">This version supports 60 Hz only</string>
   <string name="system_hz_safe">Safe mode supports 60 Hz only</string>
   <string name="system_hz_guest">This system supports 60 Hz only</string>
-  <string name="system_hz_fixed">Set by the startup parameters</string>
+  <string name="system_hz_fixed">Set by boot arguments</string>
   <string name="system_hz_phone">This phone supports 60 Hz only</string>
   <string name="system_hz_now">Now %1$s Hz</string>
   <string name="system_hz_cannot">This phone doesn’t support %1$s Hz</string>
@@ -539,7 +539,7 @@
   <string name="system_net">Internet</string>
   <string name="system_wifi">Wi-Fi</string>
   <string name="system_eth">Ethernet</string>
-  <string name="system_auto_boot">Start when the app opens</string>
+  <string name="system_auto_boot">Start when Numen opens</string>
   <string name="system_enter">Open screen after startup</string>
   <string name="system_system">System</string>
   <string name="system_backup">Backup and reset</string>
@@ -593,7 +593,7 @@
   <string name="system_sel_loose">Permissive</string>
   <string name="system_sel_default">Permissive (default)</string>
   <string name="system_sel_sub">Enforcing hasn’t been verified on a phone. Falls back to permissive if starting fails\nRestart to apply</string>
-  <string name="system_sel_args">Set to permissive by the startup parameters</string>
+  <string name="system_sel_args">Set to permissive by boot arguments</string>
   <string name="system_sel_differs">The actual state differs from this setting</string>
   <string name="system_sel_failed">Enforcing failed to start. Using permissive</string>
   <string name="system_guide">Skip setup wizard</string>
@@ -676,8 +676,8 @@
   <string name="system_wf_off">Wi-Fi is off in the VM</string>
   <string name="system_wf_air">Airplane mode is on in the VM</string>
   <string name="system_wf_wired">Using Ethernet this time</string>
-  <string name="system_wf_next">Wi-Fi after restart</string>
-  <string name="system_wf_next_eth">Ethernet after restart</string>
+  <string name="system_wf_next">Restart to use Wi-Fi</string>
+  <string name="system_wf_next_eth">Restart to use Ethernet</string>
   <string name="system_wf_failed">Couldn’t connect. Using Ethernet</string>
   <string name="system_wn_empty">Enter a name</string>
   <string name="system_wn_long">The name is too long</string>
@@ -693,7 +693,7 @@
   <string name="system_w_busy">Restart after the current task finishes</string>
   <string name="system_comma">", "</string>
   <string name="system_undone">Undone</string>
-  <string name="system_after_reopen">Restart the app to apply</string>
+  <string name="system_after_reopen">Restart Numen to apply</string>
 
   <!-- 设备信息 -->
   <string name="system_info">Device info</string>

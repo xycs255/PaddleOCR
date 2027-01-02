@@ -87,17 +87,21 @@ internal fun rememberFact(c: VmConfig): State<VmFact> {
 
 // ---------------- 几个页共用的小东西 ----------------
 
-/** 右上角「更多」：重命名、删除 */
+/** 右上角「更多」：重命名、删除；正在开机时那一页没有设置的入口，放在这里，也不能删 */
 @Composable
-internal fun DetailMore(c: VmConfig) = RoundButton(Ic.MoreV, stringResource(R.string.base_more), { showDetailMenu(c) })
+internal fun DetailMore(c: VmConfig, booting: Boolean = false) = RoundButton(Ic.MoreV, stringResource(R.string.base_more), { showDetailMenu(c, booting) })
 
-private fun showDetailMenu(c: VmConfig) {
+private fun showDetailMenu(c: VmConfig, booting: Boolean) {
   AppState.sheet = SheetSpec(c.name) { close ->
+    if (booting) GlassRow(stringResource(R.string.phone_settings), tile = Tile(Ic.Gear, TileColor.Grey), onClick = {
+      close()
+      AppState.go(Route.VmSettings(c.id))
+    })
     GlassRow(stringResource(R.string.phone_rename), tile = Tile(Ic.Pen, TileColor.Indigo), onClick = {
       close()
       renameVm(c) { AppState.refresh() }
     })
-    GlassRow(stringResource(R.string.base_delete), tile = Tile(Ic.Trash, TileColor.Grey), red = true, onClick = {
+    if (!booting) GlassRow(stringResource(R.string.base_delete), tile = Tile(Ic.Trash, TileColor.Grey), red = true, onClick = {
       close()
       deleteVmConfirm(c)
     })
@@ -131,7 +135,7 @@ internal fun rememberAvailRamMb(): State<Long?> = produceState<Long?>(null) {
 // ---------------- 开着 / 关着 ----------------
 
 /** 头上那一块要的：都是内存里的东西。算出来一样就不重画，放真画面的那层靠它不跟着 tick 动 */
-private data class PhoneTop(val name: String, val on: Boolean, val stopping: Boolean, val other: String?, val waiting: Boolean, val lastRun: Long)
+private data class PhoneTop(val name: String, val on: Boolean, val stopping: Boolean, val other: String?, val waiting: Boolean, val lastRun: Long, val getting: Boolean)
 
 @Composable
 private fun DetailPhone(c: VmConfig, fact: State<VmFact>) {
@@ -139,7 +143,7 @@ private fun DetailPhone(c: VmConfig, fact: State<VmFact>) {
     derivedStateOf {
       AppState.tick
       val on = engine.isRunning(c)
-      PhoneTop(c.name, on, on && engine.shuttingDown, otherRunning(c)?.name, waitingToStart(c), c.lastRun)
+      PhoneTop(c.name, on, on && engine.shuttingDown, otherRunning(c)?.name, waitingToStart(c), c.lastRun, engine.downloading)
     }
   }
   SubPage(c.name, actions = { DetailMore(c) }, float = { PendingBar(c) }, head = false) {
@@ -147,6 +151,7 @@ private fun DetailPhone(c: VmConfig, fact: State<VmFact>) {
       // 没有要说的就不占地方
       Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
         PhoneTopBlock(c, top, fact)
+        if (!top.on && lacksSystem(fact.value.why)) LiveTick { if (imageNow()) HomeDownload(false, false) }
         PhoneNotes(c, top.on)
       }
     }
@@ -166,7 +171,7 @@ private fun PhoneTopBlock(c: VmConfig, t: PhoneTop, fact: State<VmFact>) {
     PhoneBeside(124.dp, false, { w ->
       // 正在关机时画面还在，接着放
       PhoneThumb(c, w, if (t.on) VmPhase.Running else VmPhase.Stopped, allowLive = true, desc = desc, onClick = if (t.on) ({ AppState.go(Route.Screen(c.id)) }) else null)
-    }, { PhoneButtons(c, t, why == null) }) {
+    }, { PhoneButtons(c, t, why) }) {
       DotText(stringResource(if (t.stopping) R.string.phone_stopping else if (t.on) R.string.phone_running else R.string.phone_off), if (t.on && !t.stopping) p.green else p.grey, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
       Txt(t.name, Ty.PhoneName, modifier = Modifier.padding(top = 4.dp, bottom = 2.dp).sharedName(c.id, t.name, Ty.PhoneName).semantics { heading() }, maxLines = 3)
       if (fact.value.system.isNotEmpty()) Txt(shortSystem(fact.value.system), Ty.Value, p.grey)
@@ -189,7 +194,7 @@ private fun Uptime() {
 }
 
 @Composable
-private fun PhoneButtons(c: VmConfig, t: PhoneTop, canStart: Boolean) {
+private fun PhoneButtons(c: VmConfig, t: PhoneTop, why: String?) {
   val wide = Modifier.fillMaxWidth()
   Column(Modifier.padding(top = if (bigText()) 0.dp else 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
     when {
@@ -205,7 +210,8 @@ private fun PhoneButtons(c: VmConfig, t: PhoneTop, canStart: Boolean) {
         }
       }
       t.other != null -> SwitchHereButton(t.name, t.other, t.waiting, wide) { startVm(c) }
-      else -> MainButton(stringResource(R.string.phone_start), { startVm(c) }, wide, enabled = canStart)
+      lacksSystem(why) && !t.getting -> MainButton(stringResource(R.string.phone_make_get), { engine.install() }, wide)
+      else -> MainButton(stringResource(R.string.phone_start), { startVm(c) }, wide, enabled = why == null)
     }
   }
 }
@@ -303,15 +309,15 @@ private fun rememberUsed(c: VmConfig): State<Long?> = produceState<Long?>(null, 
   }
 }
 
-private fun dataStat(name: String, used: Long?): Stat {
+private fun dataStat(name: String, used: Long): Stat {
   val all = VmStore.USERDATA_BYTES
-  val (v, u) = used?.let { sizeParts(it) } ?: ("—" to "")
+  val (v, u) = sizeParts(used)
   val of = "${all shr 30} GB"
   // 一样的单位只写一遍：4.6 / 8 GB；不一样的都写：672 MB / 8 GB
-  return Stat(name, v, if (used == null || u == "GB") "/ $of" else "$u / $of", if (used != null) (used.toFloat() / all).coerceIn(0f, 1f) else 0f)
+  return Stat(name, v, if (u == "GB") "/ $of" else "$u / $of", (used.toFloat() / all).coerceIn(0f, 1f))
 }
 
-/** 处理器、内存、存储；没开着只有存储。点开看细的 */
+/** 处理器、内存、存储；没开着只有存储。还没量到的不显示，一样都没有时整张卡不放。点开看细的 */
 @Composable
 private fun PhoneStats(c: VmConfig, on: Boolean) {
   val used by rememberUsed(c)
@@ -320,18 +326,16 @@ private fun PhoneStats(c: VmConfig, on: Boolean) {
   val cpu1 = stringResource(R.string.phone_cpu)
   val mem1 = stringResource(R.string.phone_mem)
   val name = c.name
-  GlassCard(onClick = { AppState.sheet = SheetSpec(name) { UsageSheet(c) } }) {
-    LiveTick {
-      val e = engine
-      val cells = ArrayList<Stat>()
-      if (on) {
-        cells += Stat(cpu1, if (e.cpuPct >= 0) "${e.cpuPct}%" else "—", "· " + stringResource(R.string.phone_cores, c.cpus), if (e.cpuPct >= 0) e.cpuPct / 100f else 0f)
-        val rss = e.rssMb
-        cells += Stat(mem1, if (rss > 0) gb(rss) else "—", "/ ${gb(all)} GB", if (rss > 0 && all > 0) (rss.toFloat() / all).coerceIn(0f, 1f) else 0f)
-      }
-      cells += dataStat(store1, used)
-      StatCells(cells)
+  LiveTick {
+    val e = engine
+    val cells = ArrayList<Stat>()
+    if (on) {
+      if (e.cpuPct >= 0) cells += Stat(cpu1, "${e.cpuPct}%", "· " + stringResource(R.string.phone_cores, c.cpus), e.cpuPct / 100f)
+      val rss = e.rssMb
+      if (rss > 0) cells += Stat(mem1, gb(rss), "/ ${gb(all)} GB", if (all > 0) (rss.toFloat() / all).coerceIn(0f, 1f) else 0f)
     }
+    used?.let { cells += dataStat(store1, it) }
+    if (cells.isNotEmpty()) GlassCard(onClick = { AppState.sheet = SheetSpec(name) { UsageSheet(c) } }) { StatCells(cells) }
   }
 }
 
@@ -372,7 +376,7 @@ private fun PhoneTools(c: VmConfig) {
   val busy = stringResource(R.string.phone_installing)
   val shot = stringResource(R.string.phone_shot)
   val type = stringResource(R.string.phone_type)
-  val pip = stringResource(R.string.phone_pip)
+  val pip = stringResource(R.string.phone_pip_short)
   GlassCard(pad = 8.dp) {
     ToolGrid(4, listOf(
       { m -> LiveTick { ToolCell(Ic.Install, if (engine.importing) busy else install, { importApk() }, m) } },

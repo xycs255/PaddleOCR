@@ -584,7 +584,7 @@ class LibraryShotTest {
     // 不复制了：替他起的名字换回来
     tap("不复制")
     assertNull(AppState.draft.cloneFrom)
-    assertEquals("虚拟手机", AppState.draft.name)
+    assertEquals("虚拟机", AppState.draft.name)
     // 屏幕、Root 各有一张面板。运行方式是共用的，不在这里
     not(page(), "快速模式", "运行方式")
     tap("屏幕")

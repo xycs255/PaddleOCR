@@ -461,6 +461,11 @@ final class CohostCheck {
 
     /** 每个测速项一行：各步的耗时，和「同址基础」比的倍数（×0.50 = 只要一半时间）。没有测速数据返回 null */
     String table() {
+      return table(s -> s);
+    }
+
+    /** say = 表头换成界面的语言；报告里照原样 */
+    String table(java.util.function.UnaryOperator<String> say) {
       List<Step> cols = new ArrayList<>();
       Set<String> items = new LinkedHashSet<>();
       for (Step s : STEPS) {
@@ -473,8 +478,8 @@ final class CohostCheck {
       Result base = get(BASE);
       List<String[]> rows = new ArrayList<>();
       String[] head = new String[cols.size() + 1];
-      head[0] = "项目";
-      for (int i = 0; i < cols.size(); i++) head[i + 1] = cols.get(i).col;
+      head[0] = say.apply("项目");
+      for (int i = 0; i < cols.size(); i++) head[i + 1] = say.apply(cols.get(i).col);
       rows.add(head);
       for (String it : items) {
         String[] row = new String[cols.size() + 1];

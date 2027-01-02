@@ -547,12 +547,12 @@ class ScreenRailTest {
       assertTrue(restartNeedsReopen(c))
       openPower(c)
       step(200)
-      has("应用将重新打开", "关机并重开", "关机")
+      has("未保存的内容将丢失，灵卓将重启以应用画面设置", "重启", "关机")
       shot("power-reopen")
       engine.importingSys = true
       AppState.refresh()
       step(200)
-      has("图形设置暂不生效：正在导入系统", "重启")
+      has("画面设置暂不生效：正在导入系统", "重启")
       not("关机并重开")
       engine.importingSys = false
       // 面板开着的时候自己关了机

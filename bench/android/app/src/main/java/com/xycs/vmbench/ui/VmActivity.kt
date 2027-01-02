@@ -101,6 +101,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         runOnUiThread { HomeFacts.set(f) }
       } catch (e: Exception) {  // 首页自己还会再算
       }
+      Say.warm()  // 对照表有两千多条，先在这里建好，第一次用到时界面不顿
     }, "home-facts").start()
     if (state == null) startRoute(intent)
     applyKeepOn()

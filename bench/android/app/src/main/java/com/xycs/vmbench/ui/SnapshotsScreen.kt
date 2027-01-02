@@ -21,6 +21,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -72,7 +73,7 @@ fun SnapshotsScreen(c: VmConfig) {
   var open by remember { mutableStateOf<String?>(null) }  // 展开的那份；null = 第一份，空的 = 都收起来
   val rows = d?.rows.orEmpty()
   SubPage(
-    stringResource(R.string.phone_snaps), if (rows.isEmpty()) null else stringResource(R.string.phone_snap_total, snapCountText(rows.size) ?: "", VmStore.sizeText(rows.sumOf { it.used })), who = c.name,
+    stringResource(R.string.phone_snaps), if (rows.isEmpty()) null else pluralStringResource(R.plurals.phone_snap_total, rows.size, rows.size, VmStore.sizeText(rows.sumOf { it.used })), who = c.name,
     bottom = { SnapBar(c, d, now, pending) },
   ) {
     if (pending && now.job == null) item("pending") {

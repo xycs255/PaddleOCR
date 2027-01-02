@@ -323,7 +323,7 @@ class RemoteLabShotTest {
     configured()
     go(a, Route.AppSettings, Route.Developer, Route.RemoteLab)
     scrollDown(a)
-    assertTrue(click(a, "连通"))
+    assertTrue(click(a, "连接检查"))
     assertEquals(listOf("lab.ping"), local.submitted)
     assertNotNull(local.rows.firstOrNull())
     shot(a, "lab-11-local-run")

@@ -575,6 +575,11 @@ public class GpuPassTest {
       "GPU speed.blur.busy PASS say=slow gain=-12 noise=3 gm=2.24/2.40 sys=2.00/2.10 frames=990/990 over=0/0 rounds=6",
       "GPU speed PASS info=ok list=fast:31 shade=same blur=slow:12 size=1440x3168 target=linear bins=3x5 pass=54/0 rounds=6 ms=61000", "GPU done pass=6 fail=0 skip=1"};
 
+  /** 一份量好了的分块测速，SayTest 拿去看英文 */
+  static GpuCheck.Part speedPart() {
+    return speed(0, SPEED_OK).parts[0];
+  }
+
   private static GpuCheck.Report speed(int code, String... lines) {
     GpuCheck.Report r = new GpuCheck.Report(1_700_000_000_000L, "176", "没开虚拟机", GpuCheck.SPEED);
     GpuCheck.Judge j = new GpuCheck.Judge(GpuCheck.PHONE, GpuCheck.SPEED);

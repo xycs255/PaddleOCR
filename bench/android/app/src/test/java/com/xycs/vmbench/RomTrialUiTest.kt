@@ -196,10 +196,10 @@ class RomTrialUiTest {
     has(t, "厂商系统适配\n74 处更改")
     tap("开机")
     val d = AppState.dialog!!
-    assertEquals("自动尝试适配？", d.title)
-    has(d.message!!, "直接开机后，此虚拟机无法再自动尝试")
+    assertEquals("自动适配？", d.title)
+    has(d.message!!, "直接开机后，此虚拟机无法再自动适配")
     has(d.message!!, "约 15 分钟", "多次开机", "保持亮屏", "不保证可用")
-    assertEquals(listOf("自动尝试", "取消", "直接开机"), listOf(d.confirm, d.cancel, d.extra))
+    assertEquals(listOf("自动适配", "取消", "直接开机"), listOf(d.confirm, d.cancel, d.extra))
     assertFalse("还没答应就不开", engine.busy)
     AppState.dialog = null
     tap("开机")
@@ -211,7 +211,7 @@ class RomTrialUiTest {
     until { boots == 1 && engine.hasConsole() && engine.stage > 0 }
     assertEquals(Route.Detail(c.id), AppState.top)
     t = page()
-    has(t, "正在自动尝试", "次数\n1 / 3", "已用时间\n0 / 15 分钟", "本次更改\n以原始状态开机", "保持亮屏", "停止", "查看日志", "正在开机")
+    has(t, "正在自动适配", "次数\n1 / 3", "已用时间\n0 / 15 分钟", "本次更改\n以原始状态开机", "保持亮屏", "停止", "查看日志", "正在开机")
     not(t, "上次结果", "停止开机", "进入手机")
     assertTrue("屏幕一直亮着", ctl.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
     shot("1-first")
@@ -232,7 +232,7 @@ class RomTrialUiTest {
     // 从哪儿都进不了画面，小窗也不行
     shadowOf(ctl.get().packageManager).setSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE, true)
     t = page(Route.Detail(c.id), Route.Floating(c.id))
-    has(t, "自动尝试结束后可用")
+    has(t, "自动适配结束后可用")
     pipPending = true
     AppState.go(Route.Screen(c.id))
     page()
@@ -244,7 +244,7 @@ class RomTrialUiTest {
     assertEquals("正在自己试，试完才能进画面", engine.slideTest.cannot())
     has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在“", "本次：禁止启动“DemoService”")
     t = page(Route.Home)
-    has(t, "正在自动尝试", "查看进度")
+    has(t, "正在自动适配", "查看进度")
     not(t, "打开")
     page(Route.Detail(c.id))
     live(130_000)
@@ -260,7 +260,7 @@ class RomTrialUiTest {
     assertTrue(note().str(Notification.EXTRA_TITLE).endsWith("运行中"))
     tap("查看")
     t = page()
-    has(t, "可以使用", "有效更改", "停用 DemoService", "com.oplus.demo\n可能有效", "重启后生效", "开机时的更改", "ro.demo.codecs", "设为 /vendor/etc/media_codecs.xml", "复制尝试报告", "虚拟机已正常使用，无法自动尝试")
+    has(t, "可以使用", "有效更改", "停用 DemoService", "com.oplus.demo\n可能有效", "重启后生效", "开机时的更改", "ro.demo.codecs", "设为 /vendor/etc/media_codecs.xml", "复制适配报告", "虚拟机已正常使用，无法自动适配")
     shot("4-list", 1500)
     tap("停用 DemoService")
     has(page(), "com.oplus.demo\n已关闭")
@@ -288,10 +288,10 @@ class RomTrialUiTest {
     startTrial(c)
     until { !engine.busy && !engine.running() && engine.trialOver(c) }
     val t = page(Route.Detail(c.id))
-    has(t, "开机失败", "可用的自动调整均已尝试", "复制尝试报告", "重新开机", "厂商系统适配")
+    has(t, "开机失败", "可用的自动调整均已尝试", "复制适配报告", "重新开机", "厂商系统适配")
     val r = engine.trialView(c).report
     has(r, "PKX110 · ColorOS 16.0.7", "算数 2 次，一共开机 2 次", "第 1 次开机：停在「", "第 2 次开机：停在「", "不启动「DemoService」（com.oplus.demo）：撤掉了：停了以后还是一样", "结果：没开到桌面")
-    has(t, "正常开机后将无法再次自动尝试")
+    has(t, "正常开机后将无法再次自动适配")
     assertTrue("不到一屏：\n$r", r.lines().size <= 12 && r.length < 700)
     shot("5-failed", 1300)
     var copied = ""
@@ -301,22 +301,22 @@ class RomTrialUiTest {
         copied = text
       }
     }
-    tap("复制尝试报告")
+    tap("复制适配报告")
     AppState.host = old
     assertEquals(r, copied)
     page(Route.Detail(c.id), Route.Adapt(c.id))
-    has(page(), "未能进入桌面", "再次尝试", "有效更改", "无效，已撤销")
+    has(page(), "未能进入桌面", "再次适配", "有效更改", "无效，已撤销")
     kernel("while read x; do :; done")
-    tap("再次尝试")
+    tap("再次适配")
     until { engine.trialOn(c) && engine.hasConsole() }
     has(page(), "次数\n1 / 3")
     tap("停止")
-    assertEquals("停止尝试？", AppState.dialog!!.title)
+    assertEquals("停止适配？", AppState.dialog!!.title)
     AppState.dialog!!.onConfirm("")
     AppState.dialog = null
     until { !engine.busy && !engine.running() }
     assertEquals(RomAdapt.Run.PAUSED, engine.trialView(c).state)
-    has(page(Route.Detail(c.id)), "尝试未完成", "正常开机后不再自动尝试")
+    has(page(Route.Detail(c.id)), "适配未完成", "正常开机后不再自动适配")
     shot("6-stopped")
   }
 
@@ -370,7 +370,7 @@ class RomTrialUiTest {
     assertFalse(engine.trialOn(c) || engine.trialAsk(c))
     assertNotNull("开过就算用过，和弹窗里说的一样", engine.trialCannot(c))
     assertEquals(RomAdapt.Run.NONE, engine.trialView(c).state)
-    assertFalse(page(Route.Detail(c.id)).contains("复制尝试报告"))
+    assertFalse(page(Route.Detail(c.id)).contains("复制适配报告"))
   }
 
   /** 另一台开着：不能直接换过来开（那样就没法自己试了），先关那台，关好再问 */
@@ -387,14 +387,14 @@ class RomTrialUiTest {
     until { !engine.busy && !engine.running() }
     assertEquals("没有自己换过来", 1, boots)
     startVm(c)
-    assertEquals("自动尝试适配？", AppState.dialog!!.title)
+    assertEquals("自动适配？", AppState.dialog!!.title)
   }
 
   /** 要重开 App 才能开的：答应过的重开以后接着试，不再问；没问过的先问 */
   @Test fun afterReopeningTheApp() {
     kernel("while read x; do :; done")
     startOnOpen(c)
-    assertEquals("自动尝试适配？", AppState.dialog!!.title)
+    assertEquals("自动适配？", AppState.dialog!!.title)
     assertFalse(engine.busy)
     AppState.dialog = null
     store.prefs().edit().putString("trialNext", c.id).commit()
@@ -421,9 +421,9 @@ class RomTrialUiTest {
   @Test @Config(fontScale = 1.6f) fun bigLetters() {
     kernel("while read x; do :; done")
     val t = page(Route.Detail(c.id), Route.Adapt(c.id))
-    has(t, "未尝试", "自动尝试", "其他更改", "73 个")
+    has(t, "未尝试", "自动适配", "其他更改", "73 个")
     shot("7-big-list", 1200)
-    tap("自动尝试")
+    tap("自动适配")
     until { engine.trialOn(c) && engine.hasConsole() }
     shot("7-big", 1200)
     assertTrue(RomTrial.TOTAL_MS == 15 * 60_000L)  // 页面上写的「大约 15 分钟」
@@ -441,7 +441,7 @@ class RomTrialUiTest {
     Setup.beginNew()
     for (i in 0 until 200) if (AppState.dialog == null) { idle(1700); Thread.sleep(10) }
     assertNotNull("${AppState.stack.toList()} ${Setup.createError}", AppState.dialog)
-    assertEquals("自动尝试适配？", AppState.dialog!!.title)
+    assertEquals("自动适配？", AppState.dialog!!.title)
     assertFalse(engine.busy || engine.running())
     val made = store.list().single()
     assertEquals(VmConfig.gsi(id), made.system)

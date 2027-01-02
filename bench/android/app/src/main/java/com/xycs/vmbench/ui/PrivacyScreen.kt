@@ -416,11 +416,13 @@ private fun askPoint(c: VmConfig, was: String = if (c.lat == 0.0 && c.lng == 0.0
   }
 }
 
-/** 详情页那一行：「位置 大致 · 相机 图片 · 传感器 关闭」。api = 这台系统的（VmFact） */
+/** 详情页那一行：只写开着的，「位置 大致 · 相机 图片」；都关着写「均已关闭」。api = 这台系统的（VmFact） */
 internal fun privacyLine(c: VmConfig, api: Int, maker: Boolean = false): String {
   val loc = if (DevHub.canLocate(api)) LOC_NAME[LOC.indexOf(c.location).coerceAtLeast(0)] else LOC_NAME[0]
   val cam = if (CamHub.works(api) && !maker) CAM_NAME[CAM.indexOf(c.camera).coerceAtLeast(0)] else CAM_NAME[0]
-  return Words.get(R.string.phone_privacy_line, Words.get(loc), Words.get(cam), Words.get(if (c.sensors == DevHub.REAL && !maker) R.string.phone_sen_on else R.string.phone_loc_off))
+  val sen = if (c.sensors == DevHub.REAL && !maker) R.string.phone_sen_on else R.string.phone_loc_off
+  val on = listOf(R.string.phone_privacy_loc to loc, R.string.phone_privacy_cam to cam, R.string.phone_privacy_sen to sen).filter { it.second != R.string.phone_loc_off }
+  return if (on.isEmpty()) Words.get(R.string.phone_privacy_none) else on.joinToString(" · ") { Words.get(it.first, Words.get(it.second)) }
 }
 
 /** 虚拟机现在正在用的，选的地方、图片代替也算：「加速度计 50 次/秒、真实位置」；没在用是空的 */

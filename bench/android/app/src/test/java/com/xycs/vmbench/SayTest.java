@@ -39,9 +39,9 @@ public class SayTest {
 
   @Test
   public void chinese() {
-    eq("启动中：启动内核", "启动中：内核");
+    eq("正在开机：启动内核", "启动中：内核");
     eq("正在重启", "重启中……");
-    eq("需要先关机", "先关机");
+    eq("请先关机", "先关机");
     eq("开机失败：本机内存不足", "开机失败：手机内存不够。");
     eq("导入失败：无权读写此文件", "导入失败：系统不让读写这个文件");
     eq("正在下载“Android 14”，同时只能下载一个", "正在下载「Android 14」，一次只下一个");
@@ -66,10 +66,10 @@ public class SayTest {
   public void joined() {
     eq("12 passed, 1 failed, 2 with warnings", "通过 12 项，没过 1 项，留意 2 项");
     eq("Connection lost. Retrying in 15s (attempt 3).", "网络断了，15 秒后自动重试（第 3 次）");
-    eq("Android 16, 17 lacks required kernel features and probably won’t start", "安卓 16、17 缺开机必需的内核能力，多半开不了机");
+    eq("Missing required kernel features, may not start: Android 16, 17", "安卓 16、17 缺开机必需的内核能力，多半开不了机");
     eq("Shut down 小明的手机 first", "「小明的手机」还开着，先关掉它");
     eq("From the VM: Vibrated\n\nThis phone: Muted", "第一下，从虚拟手机里发的：已经叫手机振。\n\n手机这边：手机静音着");
-    eq("Fast mode failed to start (startup timed out)", "快速模式没开成（开了很久没到桌面）");
+    eq("Fast mode couldn’t start (startup timed out)", "快速模式没开成（开了很久没到桌面）");
   }
 
   /** 认不得的那句原样，别的句子照样译；没有中文的、空的不动 */
@@ -99,12 +99,14 @@ public class SayTest {
         b.append('\n').append(new String(Files.readAllBytes(p), StandardCharsets.UTF_8));
       }
     }
+    b.append(kcheckTable());  // 内核要求自检的说明写在 C 那边
     String src = b.toString().replaceAll("\"\\s*\\+\\s*\"", "");
     // 源码里是几段拼出来的
     Set<String> joined = new HashSet<>(Arrays.asList("系统的服务", "系统的一个服务没启动成功", "系统的一个服务反复退出", "开了很久没开到桌面", "虚拟机里的程序要求重启或关机",
         "或者请复制诊断摘要发给开发者", "在手机的 Download/灵卓 里", "原版系统带着第", "只看了不到", "虚拟机的时间快", "虚拟机的时间慢", "抽样有很多种颜色",
         "它要的库都在系统这一边", "个核心程序要的库都在系统这一边", "重开 App就好", "虚拟机关机再开就好", "手机上的 App 自己能解析", "手机上的 App 自己也解析不了",
-        "% 到", "倍或多", "手机上没画错", "虚拟机里画坏了", "手机没让清掉缓存", "网络程序没在运行", "网络程序还没说过解析的结果", "但安卓还没确认能上网"));
+        "% 到", "倍或多", "手机上没画错", "虚拟机里画坏了", "手机没让清掉缓存", "网络程序没在运行", "网络程序还没说过解析的结果", "但安卓还没确认能上网", "万页", "的时候卡死了", "的时候崩溃了", "的时候出错了",
+        "的那边还没开始画就卡死了", "的那边还没开始画就崩溃了", "的那边还没开始画就出错了"));
     List<String> lost = new ArrayList<>();
     for (SayTable.Row r : SayTable.ROWS) {
       for (String p : r.zh.split("\\{\\w?\\}|[，。；：、（）「」]| ?\\d+ ?")) {
@@ -113,6 +115,44 @@ public class SayTest {
       }
     }
     assertEquals("引擎里没有这些字了，改 SayTable 的左边", new ArrayList<>(), lost);
+  }
+
+  private static String kcheckTable() throws IOException {
+    return new String(Files.readAllBytes(new File("../../../android/vinit/kcheck_table.h").toPath()), StandardCharsets.UTF_8);
+  }
+
+  private static void allEnglish(List<String> zh) {
+    List<String> bad = new ArrayList<>();
+    for (String s : zh) if (Say.han(Say.of(s))) bad.add(s + " → " + Say.of(s));
+    assertEquals(new ArrayList<>(), bad);
+  }
+
+  /** 内核要求自检每一条的说明（界面上去掉「，补丁 N」再译），英文里一条都不漏 */
+  @Test
+  @Config(qualifiers = "+en")
+  public void kernelChecksInEnglish() throws IOException {
+    List<String> l = new ArrayList<>();
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?m)^ *\\{\"[a-z].*\"([^\"]*[\u4e00-\u9fff][^\"]*)\"\\},?\\s*(//.*)?$").matcher(kcheckTable());
+    while (m.find()) l.add(m.group(1).replaceAll("，补丁 \\d+", ""));
+    assertTrue("只认出 " + l.size() + " 条", l.size() > 80);
+    allEnglish(l);
+  }
+
+  /** 性能探针、分块测速的结果也全是英文 */
+  @Test
+  @Config(qualifiers = "+en")
+  public void probesInEnglish() {
+    List<String> l = new ArrayList<>();
+    KPerf.Report r = KPerf.Report.parse(KPerfTest.all());
+    for (KPerf.Item i : r.items()) l.add(i.why);
+    for (String exp : new String[] {"e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "hint"}) {
+      for (String end : new String[] {"end=timeout ms=1", "end=signal sig=11 ms=4", "err=seccomp nr=282\n" + exp + " end=seccomp ms=4", "end=nofork ms=0", "end=ok ms=4"}) {
+        for (KPerf.Item i : KPerf.Report.parse(KPerfTest.pre(KPerfTest.HEAD + exp + " begin limit_s=9\n" + exp + " " + end + "\n")).items()) l.add(i.why);
+      }
+    }
+    assertTrue(l.size() > 40);
+    l.addAll(GpuSpeed.rows(GpuPassTest.speedPart()));
+    allEnglish(l);
   }
 
   /** 左边不重样，空位和资源对得上，没有空位的资源里没有占位符 */

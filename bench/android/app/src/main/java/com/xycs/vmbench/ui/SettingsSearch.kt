@@ -84,7 +84,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm(R.string.system_hz, "屏幕 120hz 90hz 60hz 高刷 帧率 流畅 fps smooth screen", VmAt.HZ)
     vm(R.string.system_res, "画面大小 清晰度 屏幕 模糊 1080p 720p 2k 原生 黑边 screen size blurry", VmAt.SIZE)
     vm(R.string.system_dpi, "dpi 字体 图标 密度 太小 太大 density font scale", VmAt.DPI)
-    vm(R.string.system_vib, "振动 触感 马达 haptic vibrate", VmAt.VIB)
+    vm(R.string.system_vib, "振动 震动 触感 马达 haptic vibrate", VmAt.VIB)
     vm(R.string.system_secure, "截图 录屏 投屏 隐私 防截屏和录屏 screenshot record cast secure", VmAt.SECURE)
     vm(R.string.system_mem, "运存 ram gb", VmAt.MEM)
     vm(R.string.system_cpu, "cpu 核心 核数 cores", VmAt.CPU)

@@ -492,7 +492,7 @@ class GsiShotTest {
       startGsi(x)
       pump { labels(); store.list().size == 1 && engine.job == null && said.isNotEmpty() }
       val c = store.list()[0]
-      assertTrue(c.isGsi() && c.net && c.name == "虚拟手机")
+      assertTrue(c.isGsi() && c.net && c.name == "虚拟机")
       assertNull(Make.id)
       assertNull(engine.gsi.doneId)
       assertTrue(said.toString(), said.any { it.contains("安装包中缺少内核") })  // 去开机了；测试里没有内核

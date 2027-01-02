@@ -280,6 +280,7 @@ fun deleteVmConfirm(c: VmConfig) {
   AppState.confirm(Words.get(R.string.system_delete_vm_ask, c.name), listOfNotNull(Words.get(R.string.system_delete_vm_sub), snaps).joinToString("\n"), Words.get(R.string.base_delete), danger = true) {
     if (refuse()) return@confirm
     store.delete(c)
+    UsageLog.clear(c.id)  // 使用记录不在它的目录里，要另外删
     engine.direct.poke()  // 它的系统没人用了，准备好的那份也删掉
     AppState.reset()
   }

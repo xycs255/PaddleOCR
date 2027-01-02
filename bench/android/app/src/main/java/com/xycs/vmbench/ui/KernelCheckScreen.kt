@@ -70,7 +70,10 @@ private fun KernelResult(c: VmConfig) {
   }
 }
 
+/** 「…，补丁 0144」：哪个补丁加的是我们自己看的，界面上不写 */
+private val PATCH = Regex("，补丁 \\d+")
+
 @Composable
 private fun KernelMisses(l: List<KernelCheck.Miss>) {
-  if (l.isNotEmpty()) GlassGroup { for (m in l) GlassRow(engineNote(m.what) ?: m.id, sub = "${Say.of(m.range())} · ${m.id} · ${m.err}", arrow = false) }
+  if (l.isNotEmpty()) GlassGroup { for (m in l) GlassRow(engineNote(PATCH.replace(m.what, "")) ?: m.id, sub = "${Say.of(m.range())} · ${m.id} · ${m.err}", arrow = false) }
 }

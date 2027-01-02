@@ -30,10 +30,10 @@ import kotlinx.coroutines.flow.first
 // 开机失败（样稿 GFail）：为什么、停在第几步、再开一次（真会换方式时写清楚换什么）、可能原因、停用模块再开、恢复快照、日志、失败记录。
 // 开完机以后才停的（意外停止）也是这一页。
 
-private class FailedCause(val tile: Tile, val title: String, val body: String?)
+private data class FailedCause(val tile: Tile, val title: String, val body: String?)
 
 /** 要读文件、问系统才知道的，后台一次读好。tried = 这次没成是自动尝试的最后结果；不是是 null */
-private class FailFacts(
+private data class FailFacts(
   val hist: List<FailInfo>, val stage: Int?, val reason: String?, val tried: VmEngine.TrialView?, val way: String?, val change: Boolean, val first: String?,
   val causes: List<FailedCause>, val snaps: Int,
 )
@@ -128,10 +128,10 @@ private fun FailedStart(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
     if (other != null || waitingToStart(c)) SwitchHereButton(c.name, other?.name.orEmpty(), waitingToStart(c), wide) { startVm(c) }
     else MainButton(stringResource(if (!f.change) R.string.phone_fail_retry else if (safe) R.string.phone_fail_safe else R.string.phone_fail_way), { startVm(c) }, wide, enabled = why == null)
     // 有记着的换法时，原方式是另一条路
-    if (f.way != null && other == null) GlassButton(stringResource(R.string.phone_fail_same), {
+    if (f.way != null) GlassButton(stringResource(R.string.phone_fail_same), {
       engine.recoveryForget(c)
       startVm(c)
-    }, wide, enabled = why == null)
+    }, wide, enabled = why == null && other == null)
     val note = when {
       why != null -> said(why)
       other != null -> stringResource(R.string.phone_one_only, other.name)

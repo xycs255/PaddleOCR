@@ -6,7 +6,7 @@
   <string name="phone_new">新建虚拟机</string>
   <string name="phone_running">运行中</string>
   <string name="phone_booting">正在开机</string>
-  <string name="phone_trying">正在自动尝试</string>
+  <string name="phone_trying">正在自动适配</string>
   <string name="phone_stopping">正在关机</string>
   <string name="phone_off">已关机</string>
   <string name="phone_failed">开机失败</string>
@@ -19,7 +19,7 @@
   <string name="phone_why">查看原因</string>
   <string name="phone_force">强制停止</string>
   <string name="phone_stop_boot">停止开机</string>
-  <string name="phone_stop_try">停止尝试</string>
+  <string name="phone_stop_try">停止适配</string>
   <string name="phone_power">电源</string>
   <string name="phone_open_x">打开%1$s</string>
   <string name="phone_progress_x">查看%1$s的开机进度</string>
@@ -107,14 +107,17 @@
   <string name="phone_cam_block">本机已禁止使用相机</string>
   <string name="phone_cam_fail">相机无法使用</string>
   <string name="phone_denied">未获得权限</string>
-  <string name="phone_denied_loc">请在本应用的权限设置中允许位置，然后重试</string>
-  <string name="phone_denied_cam">请在本应用的权限设置中允许相机，然后重试</string>
-  <string name="phone_denied_cam_now">%1$s中的应用正在使用相机。请在本应用的权限设置中允许相机</string>
+  <string name="phone_denied_loc">请在灵卓的权限设置中允许位置，然后重试</string>
+  <string name="phone_denied_cam">请在灵卓的权限设置中允许相机，然后重试</string>
+  <string name="phone_denied_cam_now">%1$s中的应用正在使用相机。请在灵卓的权限设置中允许相机</string>
   <string name="phone_rough_first">已使用大致位置</string>
-  <string name="phone_rough_first_sub">请在本应用的权限设置中开启“使用确切位置”，然后重试</string>
+  <string name="phone_rough_first_sub">请在灵卓的权限设置中开启“使用确切位置”，然后重试</string>
   <string name="phone_sen_first">传感器已开启</string>
   <string name="phone_sen_first_sub">下次开机时会关闭一次虚拟机内的自动旋转，可在虚拟机中重新开启</string>
-  <string name="phone_privacy_line">位置 %1$s · 相机 %2$s · 传感器 %3$s</string>
+  <string name="phone_privacy_loc">位置 %1$s</string>
+  <string name="phone_privacy_cam">相机 %1$s</string>
+  <string name="phone_privacy_sen">传感器 %1$s</string>
+  <string name="phone_privacy_none">均已关闭</string>
 
   <!-- 使用记录 -->
   <string name="phone_usage">使用记录</string>
@@ -138,22 +141,23 @@
 
   <!-- 引擎的几句话（对照表在 ui/Said.kt） -->
   <string name="phone_said_other">暂时无法操作</string>
-  <string name="phone_said_wait_boot">请等待 Android 启动完成</string>
+  <string name="phone_said_wait_boot">请等待开机完成</string>
   <string name="phone_said_closing">虚拟机正在关机</string>
   <string name="phone_said_rebooting">虚拟机正在重启</string>
   <string name="phone_said_testing">正在测试，请在完成后重试</string>
   <string name="phone_said_root_busy">Root 操作正在进行</string>
   <string name="phone_said_running">已在运行</string>
   <string name="phone_said_other_on">“%1$s”正在运行，请先关机</string>
-  <string name="phone_said_starting">正在启动</string>
-  <string name="phone_said_again">意外停止，正在重新启动</string>
+  <string name="phone_said_starting">正在开机</string>
+  <string name="phone_said_again">意外停止，正在重新开机</string>
   <string name="phone_said_no_system">未下载系统</string>
+  <string name="phone_said_get_first">系统下载完成后可开机</string>
   <string name="phone_said_system_gone">系统已删除，请在虚拟机设置中更换或重新导入</string>
   <string name="phone_said_importing">正在导入系统</string>
   <string name="phone_said_restore">快照恢复未完成，请在“快照”中继续</string>
   <string name="phone_said_limit">请先在本机的“开发者选项”中停用子进程限制</string>
   <string name="phone_said_probe">正在检查 GPU</string>
-  <string name="phone_said_probe_stuck">GPU 检查没有响应，请重启本应用</string>
+  <string name="phone_said_probe_stuck">GPU 检查无响应，请重启灵卓</string>
   <string name="phone_said_no_kernel">安装包中缺少内核</string>
   <string name="phone_said_off_first">请先关机</string>
   <string name="phone_said_preparing">正在准备开机，请稍后重试</string>
@@ -211,14 +215,14 @@
   <!-- 换的开机方式 -->
   <string name="phone_way_gpu">兼容图形</string>
   <string name="phone_way_direct">不使用系统文件直接映射</string>
-  <string name="phone_way_accel">不使用同址加速</string>
+  <string name="phone_way_accel">不使用快速模式加速项</string>
   <string name="phone_way_battery">不使用虚拟电池</string>
   <string name="phone_way_jit">不编译 BPF 程序</string>
   <string name="phone_way_modem">不使用虚拟基带</string>
   <string name="phone_way_again">原有设置</string>
   <string name="phone_way_safe">安全模式</string>
   <string name="phone_way_root">不加载 KernelSU</string>
-  <string name="phone_way_args">不使用附加内核参数</string>
+  <string name="phone_way_args">不使用启动参数</string>
   <string name="phone_way_back">原方式</string>
 
   <!-- 传输的步骤、结果 -->
@@ -275,13 +279,14 @@
   <string name="phone_shot">截图</string>
   <string name="phone_type">输入文字</string>
   <string name="phone_pip">小窗</string>
+  <string name="phone_pip_short">小窗</string>
   <string name="phone_files_clip">文件与剪贴板</string>
   <string name="phone_info">设备信息</string>
   <string name="phone_root">Root</string>
   <string name="phone_root_on">已生效</string>
-  <string name="phone_root_bad">未加载</string>
+  <string name="phone_root_bad">未生效</string>
   <string name="phone_root_out">本次未加载</string>
-  <string name="phone_root_wait">正在检测</string>
+  <string name="phone_root_wait">正在检查</string>
   <string name="phone_root_none">未安装</string>
   <string name="phone_root_set">已安装</string>
   <string name="phone_model_same">跟随系统</string>
@@ -298,11 +303,11 @@
   <string name="phone_after_x">“%1$s”关机后自动开机</string>
   <string name="phone_switch">切换到此虚拟机</string>
   <string name="phone_switching">正在切换</string>
-  <string name="phone_switch_desc">关闭%1$s，开启%2$s</string>
+  <string name="phone_switch_desc">关闭“%1$s”，切换到“%2$s”</string>
   <string name="phone_see_log">查看日志</string>
   <string name="phone_err_running">运行时出现系统错误</string>
-  <string name="phone_mem_hint">内存不足，应用曾被系统关闭</string>
-  <string name="phone_mem_hint_clean">应用曾被本机清理关闭</string>
+  <string name="phone_mem_hint">内存不足，灵卓曾被系统关闭</string>
+  <string name="phone_mem_hint_clean">灵卓曾被本机清理功能关闭</string>
   <string name="phone_mem_hint_sub">%1$s · 虚拟机内存 %2$s，本机共 %3$s</string>
   <string name="phone_mem_to">改为 %1$s</string>
   <string name="phone_mem_to_auto">改为自动（%1$s）</string>
@@ -370,7 +375,7 @@
   <string name="phone_fail_ram">本机可用内存不足</string>
   <string name="phone_fail_ram_sub">需要 %1$s，可用 %2$s</string>
   <string name="phone_fail_limit">子进程限制未停用</string>
-  <string name="phone_fail_limit_sub">请在“开发者选项”中停用</string>
+  <string name="phone_fail_limit_sub">请在本机的“开发者选项”中停用</string>
   <string name="phone_fail_mods">停用 Root 模块后开机</string>
   <string name="phone_fail_restore">恢复快照</string>
   <string name="phone_fail_share">分享日志</string>
@@ -380,23 +385,23 @@
   <string name="phone_fail_first">首次失败 · %1$s</string>
   <string name="phone_fail_detail">错误详情</string>
   <string name="phone_fail_copy">复制</string>
-  <string name="phone_fail_trial">正常开机后将无法再次自动尝试</string>
+  <string name="phone_fail_trial">正常开机后将无法再次自动适配</string>
 
   <!-- 电源、切换、停用模块 -->
   <string name="phone_unsaved">未保存的内容将丢失</string>
   <string name="phone_restart_x">重启“%1$s”？</string>
   <string name="phone_restart_apply">未保存的内容将丢失，更改的设置将生效</string>
-  <string name="phone_restart_reopen">未保存的内容将丢失。应用将重新打开，以使图形设置生效</string>
-  <string name="phone_restart_busy">未保存的内容将丢失。图形设置暂不生效：%1$s</string>
-  <string name="phone_restart_both">关机并重开</string>
+  <string name="phone_restart_reopen">未保存的内容将丢失，灵卓将重启以应用画面设置</string>
+  <string name="phone_restart_busy">未保存的内容将丢失。画面设置暂不生效：%1$s</string>
+  <string name="phone_restart_both">重启</string>
   <string name="phone_pause_dl">正在进行的下载将暂停</string>
-  <string name="phone_busy_reopen">需要重新打开应用。%1$s</string>
+  <string name="phone_busy_reopen">需要重启灵卓。%1$s</string>
   <string name="phone_busy_import">正在导入系统</string>
   <string name="phone_busy_rom">正在检查系统</string>
-  <string name="phone_switch_ask">关闭%1$s并开启%2$s？</string>
-  <string name="phone_switch_sub">同时只能运行一台，%1$s中未保存的内容将丢失</string>
-  <string name="phone_switch_reopen">应用将重新打开一次</string>
-  <string name="phone_switch_yes">关机并开启</string>
+  <string name="phone_switch_ask">切换到“%2$s”？</string>
+  <string name="phone_switch_sub">“%1$s”将关机，未保存的内容将丢失</string>
+  <string name="phone_switch_reopen">灵卓将重启</string>
+  <string name="phone_switch_yes">关机并切换</string>
   <string name="phone_mods_ask">停用全部模块？</string>
   <string name="phone_mods_sub">模块将保持停用，可在管理器中重新启用。Root 不受影响</string>
   <string name="phone_mods_restart">停用并重启</string>
@@ -404,7 +409,9 @@
 
   <!-- 快照 -->
   <string name="phone_op_failed">未能完成</string>
-  <string name="phone_snap_total">%1$s，共 %2$s</string>
+  <plurals name="phone_snap_total">
+    <item quantity="other">%1$d 份，共 %2$s</item>
+  </plurals>
   <string name="phone_snap_none">没有快照</string>
   <string name="phone_snap_none_short">无</string>
   <string name="phone_snap_rename">重命名</string>
@@ -419,7 +426,7 @@
   <string name="phone_snap_restore">恢复</string>
   <string name="phone_snap_off_restore">关机并恢复</string>
   <string name="phone_snap_export">导出</string>
-  <string name="phone_snap_note">删除虚拟机或卸载灵卓时，快照一并删除。长期保存请导出备份</string>
+  <string name="phone_snap_note">删除虚拟机或卸载灵卓时，快照一并删除</string>
   <string name="phone_snap_need">预计占用 %1$s，本机可用 %2$s</string>
   <string name="phone_snap_lack">空间不足，还需 %1$s。预计占用 %2$s，本机可用 %3$s</string>
   <string name="phone_snap_count">正在计算所需空间</string>
@@ -437,7 +444,7 @@
   <string name="phone_snap_fs1">上次未正常关机</string>
   <string name="phone_snap_fs2">数据盘含有错误，副本同样含有错误</string>
   <string name="phone_snap_taken">已创建快照</string>
-  <string name="phone_snap_taken_reopen">已创建快照，应用重新打开后自动开机</string>
+  <string name="phone_snap_taken_reopen">已创建快照，灵卓重启后自动开机</string>
   <string name="phone_snap_taken_start">已创建快照，正在开机</string>
   <string name="phone_snap_take_bad">创建快照失败</string>
   <string name="phone_snap_restore_ask">恢复到“%1$s”？</string>
@@ -503,7 +510,7 @@
   <string name="phone_clip">共享剪贴板</string>
   <string name="phone_clip_sub">仅限文字，包括密码</string>
   <string name="phone_clip_wait">开机后自动连接</string>
-  <string name="phone_clip_on">已连接。在本机复制后，返回本应用时同步</string>
+  <string name="phone_clip_on">已连接，在本机复制后返回灵卓时同步</string>
   <string name="phone_clip_start">正在连接</string>
   <string name="phone_clip_bad">剪贴板连接失败</string>
   <string name="phone_clip_retry">重试</string>
@@ -582,7 +589,7 @@
   <string name="phone_hz_old">此版本仅支持 60 Hz</string>
   <string name="phone_hz_safe">此系统在安全模式下仅支持 60 Hz</string>
   <string name="phone_hz_guest">此系统仅支持 60 Hz</string>
-  <string name="phone_hz_fixed">已由内核参数固定</string>
+  <string name="phone_hz_fixed">已由启动参数指定</string>
   <string name="phone_hz_bad">刷新率切换失败</string>
   <string name="phone_hz_seen">系统实际为 %1$d Hz</string>
   <string name="phone_hz_given">本机当前提供 %1$d Hz</string>
@@ -598,8 +605,8 @@
   <string name="phone_pip_keep">关闭小窗不会关机</string>
   <string name="phone_pip_split">如需边用边操作，可使用系统的分屏或自由窗口</string>
   <string name="phone_pip_none">本机不支持小窗</string>
-  <string name="phone_pip_bad">无法打开小窗，请在应用设置中允许画中画</string>
-  <string name="phone_pip_trial">自动尝试结束后可用</string>
+  <string name="phone_pip_bad">无法打开小窗，请在灵卓的应用设置中允许画中画</string>
+  <string name="phone_pip_trial">自动适配结束后可用</string>
 
   <!-- 欢迎 -->
   <string name="phone_hello">欢迎使用灵卓</string>
@@ -621,8 +628,8 @@
   <string name="phone_hello_custom">自定义创建</string>
 
   <!-- 新建 -->
-  <string name="phone_default_name">虚拟手机</string>
-  <string name="phone_default_first">我的虚拟手机</string>
+  <string name="phone_default_name">虚拟机</string>
+  <string name="phone_default_first">我的虚拟机</string>
   <string name="phone_new_title">新建虚拟机</string>
   <string name="phone_new_name">名称</string>
   <string name="phone_new_name_limit">最多 24 个字符</string>
@@ -649,7 +656,7 @@
   <string name="phone_new_q_high">清晰</string>
   <string name="phone_new_q_native">原生</string>
   <string name="phone_new_long">1080p 长屏</string>
-  <string name="phone_new_reopen">创建后更改需重新打开应用</string>
+  <string name="phone_new_reopen">创建后更改需重启灵卓</string>
   <string name="phone_new_root_no">不安装</string>
   <string name="phone_new_root_gone">此版本未包含</string>
   <string name="phone_new_model">机型</string>
@@ -698,7 +705,7 @@
   <string name="phone_make_dl_why">请检查网络和存储空间后重试</string>
   <string name="phone_make_wait">正在等待网络</string>
   <string name="phone_make_keep">后台运行已关闭</string>
-  <string name="phone_make_keep_sub">下载完成前请勿离开本应用</string>
+  <string name="phone_make_keep_sub">下载完成前请勿离开灵卓</string>
   <string name="phone_make_bad">创建失败</string>
   <string name="phone_make_copy_bad">复制失败</string>
   <string name="phone_make_bad_why">请检查存储空间后重试</string>
@@ -711,10 +718,10 @@
   <string name="phone_make_sys_gone">所选系统已删除，请重新创建</string>
 
   <!-- 各页共用的动作和提示（Actions、Shots、VmActivity） -->
-  <string name="phone_reopen_ask">重新打开灵卓？</string>
-  <string name="phone_reopen_ask_sub">画面设置与上次打开的虚拟机不同，重新打开后自动开机</string>
-  <string name="phone_reopen_yes">重新打开并开机</string>
-  <string name="phone_reopening">正在重新打开</string>
+  <string name="phone_reopen_ask">重启灵卓？</string>
+  <string name="phone_reopen_ask_sub">画面设置与上次打开的虚拟机不同，重启后自动开机</string>
+  <string name="phone_reopen_yes">重启并开机</string>
+  <string name="phone_reopening">正在重启</string>
   <string name="phone_reopen_later">返回灵卓后请重试</string>
   <string name="phone_force_ask">强制停止？</string>
   <string name="phone_force_ask_sub">未保存的内容将丢失</string>
@@ -735,7 +742,7 @@
   <string name="phone_shot_done">已保存到相册：%1$s</string>
   <string name="phone_doc_full">文件已存在</string>
   <string name="phone_doc_full_sub">请更换名称或位置</string>
-  <string name="phone_gpu_hold">上次使用 GPU 直通时应用意外关闭，未自动开机</string>
+  <string name="phone_gpu_hold">上次使用 GPU 直通时灵卓意外关闭，未自动开机</string>
   <string name="phone_picker_bad">无法打开文件选择器</string>
   <string name="phone_share_file">内容较长，将以文件分享</string>
   <string name="phone_share_tail">内容过长，仅分享末尾部分</string>

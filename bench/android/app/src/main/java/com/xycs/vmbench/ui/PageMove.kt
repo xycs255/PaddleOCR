@@ -733,7 +733,7 @@ private fun PageWithNav(r: Route, modifier: Modifier) {
           val loose = c.copy(minWidth = 0, minHeight = 0)
           val nav = subcompose("nav") { BottomNav(r, Modifier.navigationBarsPadding()) }.map { it.measure(loose) }
           val high = nav.maxOfOrNull { it.height } ?: 0
-          val page = subcompose("page") { CompositionLocalProvider(LocalNavInset provides high.toDp() + Dim.Bottom) { RouteHost(r) } }.map { it.measure(c) }
+          val page = subcompose("page") { CompositionLocalProvider(LocalNavInset provides high.toDp() + Dim.Bottom, LocalPageHeight provides c.maxHeight.toDp()) { RouteHost(r) } }.map { it.measure(c) }
           layout(c.maxWidth, c.maxHeight) {
             page.forEach { it.place(0, 0) }
             nav.forEach { it.place((c.maxWidth - it.width) / 2, c.maxHeight - it.height) }

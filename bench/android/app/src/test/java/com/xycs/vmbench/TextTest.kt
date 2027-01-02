@@ -22,7 +22,8 @@ class TextTest {
     return out
   }
 
-  private fun marks(s: String) = Regex("%\\d\\$\\w|%%").findAll(s).map { it.value }.sorted().toList()
+  /** 用到哪几个占位符。复数的几句连在一起看，同一个编号只算一次 */
+  private fun marks(s: String) = Regex("%\\d\\$\\w|%%").findAll(s).map { it.value }.distinct().sorted().toList()
 
   @Test fun bothLanguagesMatch() {
     val seen = HashSet<String>()

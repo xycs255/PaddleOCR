@@ -293,8 +293,8 @@ class JourneyTest {
     startVm(y)
     assertFalse("没确认就关了", p.killed || engine.shuttingDown)
     val d = AppState.dialog!!
-    assertEquals("关闭主力机并开启名字特别长的那一台？", d.title)
-    assertEquals("关机并开启", d.confirm)
+    assertEquals("切换到“名字特别长的那一台”？", d.title)
+    assertEquals("关机并切换", d.confirm)
     assertTrue(d.message, d.message!!.contains("未保存的内容将丢失"))
     engine.current = y
     assertEquals("名字特别长的那一台", otherRunning(x)!!.name)

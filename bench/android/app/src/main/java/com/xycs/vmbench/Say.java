@@ -46,6 +46,11 @@ public final class Say {
     return s;
   }
 
+  /** 先把对照表建好；后台线程调 */
+  static void warm() {
+    of("正在启动");
+  }
+
   static boolean han(String s) {
     for (int i = 0; i < s.length(); i++) if (s.charAt(i) >= '\u4e00' && s.charAt(i) <= '\u9fff') return true;
     return false;

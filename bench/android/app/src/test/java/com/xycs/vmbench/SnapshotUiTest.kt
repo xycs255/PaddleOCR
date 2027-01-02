@@ -212,10 +212,10 @@ class SnapshotUiTest {
         if (!down) {
           assertEquals(listOf<String?>(c.id), again)
           assertNull("不该再等人点", AppState.dialog)
-          assertTrue(said.toString(), said.any { "重新打开后自动开机" in it })
+          assertTrue(said.toString(), said.any { "重启后自动开机" in it })
         } else {  // 会打断下载的还是要问
           assertEquals(1, again.size)
-          assertEquals("重新打开灵卓？", AppState.dialog!!.title)
+          assertEquals("重启灵卓？", AppState.dialog!!.title)
           assertTrue(said.toString(), said.any { it == "已创建快照" })
         }
       }

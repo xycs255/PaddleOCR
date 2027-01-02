@@ -142,7 +142,10 @@ private fun GpuResult(c: VmConfig, kind: Int) {
     ResultTitle(gpuKindName(kind), { text() }, Say.of(rep.title()) to { text() })
     ResultCard(rep.summary(), testedText(rep.time, rep.app, rep.vm), rep.old) {
       engineNote(rep.advice())?.let { Txt(it, Ty.Value) }
-      if (kind == GpuCheck.SPEED) Txt((GpuSpeed.rows(rep.parts[0]) + GpuSpeed.NOTE).mapNotNull(::engineNote).joinToString("\n"), Ty.Small, p.grey)
+      if (kind == GpuCheck.SPEED) {
+        val notes = intArrayOf(R.string.engine_gs_note1, R.string.engine_gs_note4, R.string.engine_gs_note7).map { Words.get(it) }
+        Txt((GpuSpeed.rows(rep.parts[0]).mapNotNull(::engineNote) + notes.joinToString(" · ")).joinToString("\n"), Ty.Small, p.grey)
+      }
     }
     GlassGroup {
       rep.parts.take(rep.steps()).forEachIndexed { n, i ->

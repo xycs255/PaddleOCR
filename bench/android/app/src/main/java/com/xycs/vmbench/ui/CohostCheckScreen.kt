@@ -54,7 +54,7 @@ private fun CohostResult(c: VmConfig) {
         ResultRow(CohostCheck.MARK[i.state], i.name(), i.why, i.notes, i.lines.joinToString("\n"), if (rep.started(n)) ({ AppState.go(Route.LogFile(c.id, VmEngine.cohostCheckLog(c, n).path)) }) else null)
       }
     }
-    rep.table()?.let { t ->
+    rep.table(Say::of)?.let { t ->
       GroupLabel(stringResource(R.string.setting_each_time))
       RawBox(t.trimEnd())
       NoteText(stringResource(R.string.setting_each_times))

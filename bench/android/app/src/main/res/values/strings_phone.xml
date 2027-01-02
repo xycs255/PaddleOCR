@@ -18,7 +18,7 @@
   <string name="phone_progress">View progress</string>
   <string name="phone_why">View reason</string>
   <string name="phone_force">Force stop</string>
-  <string name="phone_stop_boot">Stop starting</string>
+  <string name="phone_stop_boot">Cancel startup</string>
   <string name="phone_stop_try">Stop trying</string>
   <string name="phone_power">Power</string>
   <string name="phone_open_x">Open %1$s</string>
@@ -91,9 +91,9 @@
   <string name="phone_old">Not supported on Android 13 or earlier</string>
   <string name="phone_maker">Not available on imported manufacturer systems</string>
   <string name="phone_no_cam">This phone has no camera</string>
-  <string name="phone_restart_to">Takes effect after restart</string>
+  <string name="phone_restart_to">Restart to apply</string>
   <string name="phone_restart_gone">Shows black until restart</string>
-  <string name="phone_left_out">Startup parameters are too long. Remove some in Developer options › Kernel, then restart</string>
+  <string name="phone_left_out">Boot arguments are too long. Remove some in Developer options › Kernel and startup, then restart</string>
   <string name="phone_dead">Not connected in this system</string>
   <string name="phone_away">Stops in background because Keep running is off</string>
   <string name="phone_pause">Pauses in background</string>
@@ -107,17 +107,20 @@
   <string name="phone_cam_block">Camera blocked by this phone</string>
   <string name="phone_cam_fail">Camera unavailable</string>
   <string name="phone_denied">Permission denied</string>
-  <string name="phone_denied_loc">Allow Location in this app’s permissions, then try again</string>
-  <string name="phone_denied_cam">Allow Camera in this app’s permissions, then try again</string>
-  <string name="phone_denied_cam_now">An app in %1$s is using the camera. Allow Camera in this app’s permissions to continue</string>
+  <string name="phone_denied_loc">Allow Location in Numen’s permissions, then try again</string>
+  <string name="phone_denied_cam">Allow Camera in Numen’s permissions, then try again</string>
+  <string name="phone_denied_cam_now">An app in %1$s is using the camera. Allow Camera in Numen’s permissions to continue</string>
   <string name="phone_rough_first">Using approximate location</string>
-  <string name="phone_rough_first_sub">Turn on Use precise location in this app’s permissions, then try again</string>
+  <string name="phone_rough_first_sub">Turn on Use precise location in Numen’s permissions, then try again</string>
   <string name="phone_sen_first">Sensors on</string>
   <string name="phone_sen_first_sub">Auto-rotate in the VM is turned off once on the next start. You can turn it back on there</string>
-  <string name="phone_privacy_line">Location %1$s · Camera %2$s · Sensors %3$s</string>
+  <string name="phone_privacy_loc">Location %1$s</string>
+  <string name="phone_privacy_cam">Camera %1$s</string>
+  <string name="phone_privacy_sen">Sensors %1$s</string>
+  <string name="phone_privacy_none">All off</string>
 
   <!-- 使用记录 -->
-  <string name="phone_usage">History</string>
+  <string name="phone_usage">Usage history</string>
   <string name="phone_usage_note">Last 7 days only, stored on this phone</string>
   <string name="phone_usage_empty">No history</string>
   <string name="phone_usage_clear">Clear history</string>
@@ -138,7 +141,7 @@
 
   <!-- 引擎的几句话（对照表在 ui/Said.kt） -->
   <string name="phone_said_other">Not available right now</string>
-  <string name="phone_said_wait_boot">Wait for Android to start</string>
+  <string name="phone_said_wait_boot">Wait for startup to finish</string>
   <string name="phone_said_closing">VM is shutting down</string>
   <string name="phone_said_rebooting">VM is restarting</string>
   <string name="phone_said_testing">A test is running. Try again when it finishes</string>
@@ -148,12 +151,13 @@
   <string name="phone_said_starting">Starting</string>
   <string name="phone_said_again">Stopped unexpectedly. Starting again</string>
   <string name="phone_said_no_system">System not downloaded</string>
+  <string name="phone_said_get_first">Available after the system downloads</string>
   <string name="phone_said_system_gone">System deleted. Choose another in settings or import it again</string>
   <string name="phone_said_importing">Importing a system</string>
   <string name="phone_said_restore">Snapshot restore isn’t finished. Continue in Snapshots</string>
-  <string name="phone_said_limit">Turn off child process limit in Developer options first</string>
+  <string name="phone_said_limit">Turn off child process restrictions in this phone’s Developer options first</string>
   <string name="phone_said_probe">GPU check in progress</string>
-  <string name="phone_said_probe_stuck">GPU check stopped responding. Restart the app</string>
+  <string name="phone_said_probe_stuck">GPU check isn’t responding. Restart Numen</string>
   <string name="phone_said_no_kernel">This APK doesn’t include the kernel</string>
   <string name="phone_said_off_first">Shut down the VM first</string>
   <string name="phone_said_preparing">Getting ready to start. Try again later</string>
@@ -211,14 +215,14 @@
   <!-- 换的开机方式 -->
   <string name="phone_way_gpu">compatible graphics</string>
   <string name="phone_way_direct">without direct system file mapping</string>
-  <string name="phone_way_accel">without same-address acceleration</string>
+  <string name="phone_way_accel">without Fast mode boosts</string>
   <string name="phone_way_battery">without virtual battery</string>
   <string name="phone_way_jit">without BPF compilation</string>
   <string name="phone_way_modem">without virtual modem</string>
   <string name="phone_way_again">same settings</string>
   <string name="phone_way_safe">safe mode</string>
   <string name="phone_way_root">without KernelSU</string>
-  <string name="phone_way_args">without extra kernel parameters</string>
+  <string name="phone_way_args">without boot arguments</string>
   <string name="phone_way_back">original settings</string>
 
   <!-- 传输的步骤、结果 -->
@@ -265,7 +269,7 @@
   <string name="phone_up">Running for %1$s</string>
   <string name="phone_day_hour">%1$d d %2$d h</string>
   <string name="phone_last_run">Last started: %1$s</string>
-  <string name="phone_turn_off">Shut down</string>
+  <string name="phone_turn_off">Power off</string>
   <string name="phone_enter_x">Open the screen of %1$s</string>
   <string name="phone_off_x">%1$s, off</string>
   <string name="phone_store">Storage</string>
@@ -275,16 +279,17 @@
   <string name="phone_shot">Screenshot</string>
   <string name="phone_type">Enter text</string>
   <string name="phone_pip">Mini window</string>
+  <string name="phone_pip_short">Window</string>
   <string name="phone_files_clip">Files &amp; clipboard</string>
   <string name="phone_info">Device info</string>
   <string name="phone_root">Root</string>
   <string name="phone_root_on">Active</string>
-  <string name="phone_root_bad">Not loaded</string>
+  <string name="phone_root_bad">Not active</string>
   <string name="phone_root_out">Skipped this time</string>
   <string name="phone_root_wait">Checking</string>
   <string name="phone_root_none">Not installed</string>
   <string name="phone_root_set">Installed</string>
-  <string name="phone_model_same">System default</string>
+  <string name="phone_model_same">Default</string>
   <string name="phone_model_own">Custom</string>
   <string name="phone_snaps_n">%1$d</string>
   <string name="phone_mem_free">Available on this phone</string>
@@ -298,11 +303,11 @@
   <string name="phone_after_x">Starts when “%1$s” shuts down</string>
   <string name="phone_switch">Switch to this</string>
   <string name="phone_switching">Switching</string>
-  <string name="phone_switch_desc">Shut down %1$s and start %2$s</string>
+  <string name="phone_switch_desc">Shut down %1$s and switch to %2$s</string>
   <string name="phone_see_log">View log</string>
   <string name="phone_err_running">System error while running</string>
-  <string name="phone_mem_hint">App was closed because memory ran low</string>
-  <string name="phone_mem_hint_clean">App was closed by this phone’s cleanup</string>
+  <string name="phone_mem_hint">Numen was closed because memory ran low</string>
+  <string name="phone_mem_hint_clean">Numen was closed by this phone’s cleanup</string>
   <string name="phone_mem_hint_sub">%1$s · VM memory %2$s of %3$s</string>
   <string name="phone_mem_to">Change to %1$s</string>
   <string name="phone_mem_to_auto">Change to automatic (%1$s)</string>
@@ -370,7 +375,7 @@
   <string name="phone_fail_ram">Not enough free memory on this phone</string>
   <string name="phone_fail_ram_sub">%1$s needed, %2$s available</string>
   <string name="phone_fail_limit">Child process restrictions are on</string>
-  <string name="phone_fail_limit_sub">Turn them off in Developer options</string>
+  <string name="phone_fail_limit_sub">Turn off in this phone’s Developer options</string>
   <string name="phone_fail_mods">Start with root modules off</string>
   <string name="phone_fail_restore">Restore snapshot</string>
   <string name="phone_fail_share">Share log</string>
@@ -380,23 +385,23 @@
   <string name="phone_fail_first">First failure · %1$s</string>
   <string name="phone_fail_detail">Error details</string>
   <string name="phone_fail_copy">Copy</string>
-  <string name="phone_fail_trial">Automatic trial isn’t available after a normal start</string>
+  <string name="phone_fail_trial">Fixes can’t be tried automatically after a normal start</string>
 
   <!-- 电源、切换、停用模块 -->
   <string name="phone_unsaved">Unsaved content will be lost</string>
   <string name="phone_restart_x">Restart “%1$s”?</string>
   <string name="phone_restart_apply">Unsaved content will be lost. Changed settings take effect</string>
-  <string name="phone_restart_reopen">Unsaved content will be lost. The app will reopen to apply graphics settings</string>
-  <string name="phone_restart_busy">Unsaved content will be lost. Graphics settings won’t apply yet: %1$s</string>
-  <string name="phone_restart_both">Shut down and reopen</string>
+  <string name="phone_restart_reopen">Unsaved content will be lost. Numen will restart to apply display settings</string>
+  <string name="phone_restart_busy">Unsaved content will be lost. Display settings won’t apply yet: %1$s</string>
+  <string name="phone_restart_both">Restart</string>
   <string name="phone_pause_dl">Downloads in progress will pause</string>
-  <string name="phone_busy_reopen">The app needs to reopen. %1$s</string>
+  <string name="phone_busy_reopen">Numen needs to restart. %1$s</string>
   <string name="phone_busy_import">Importing a system</string>
   <string name="phone_busy_rom">Checking a system</string>
-  <string name="phone_switch_ask">Shut down %1$s and start %2$s?</string>
-  <string name="phone_switch_sub">Only one can run at a time. Unsaved content in %1$s will be lost</string>
-  <string name="phone_switch_reopen">The app will reopen once</string>
-  <string name="phone_switch_yes">Shut down and start</string>
+  <string name="phone_switch_ask">Switch to %2$s?</string>
+  <string name="phone_switch_sub">%1$s will shut down. Unsaved content will be lost</string>
+  <string name="phone_switch_reopen">Numen will restart</string>
+  <string name="phone_switch_yes">Shut down and switch</string>
   <string name="phone_mods_ask">Turn off all modules?</string>
   <string name="phone_mods_sub">Modules stay off until turned on again in the root manager. Root still works</string>
   <string name="phone_mods_restart">Turn off and restart</string>
@@ -404,7 +409,10 @@
 
   <!-- 快照 -->
   <string name="phone_op_failed">Couldn’t finish</string>
-  <string name="phone_snap_total">%1$s, %2$s in total</string>
+  <plurals name="phone_snap_total">
+    <item quantity="one">1 snapshot, %2$s</item>
+    <item quantity="other">%1$d snapshots, %2$s</item>
+  </plurals>
   <string name="phone_snap_none">No snapshots</string>
   <string name="phone_snap_none_short">None</string>
   <string name="phone_snap_rename">Rename</string>
@@ -419,7 +427,7 @@
   <string name="phone_snap_restore">Restore</string>
   <string name="phone_snap_off_restore">Shut down and restore</string>
   <string name="phone_snap_export">Export</string>
-  <string name="phone_snap_note">Snapshots are deleted along with the VM or the app. Export a backup to keep them</string>
+  <string name="phone_snap_note">Snapshots are deleted with the VM or when Numen is uninstalled</string>
   <string name="phone_snap_need">About %1$s needed, %2$s available on this phone</string>
   <string name="phone_snap_lack">%1$s more space needed. About %2$s required, %3$s available</string>
   <string name="phone_snap_count">Calculating size</string>
@@ -437,7 +445,7 @@
   <string name="phone_snap_fs1">Last session wasn’t shut down properly</string>
   <string name="phone_snap_fs2">The data disk contains errors, and so will this copy</string>
   <string name="phone_snap_taken">Snapshot created</string>
-  <string name="phone_snap_taken_reopen">Snapshot created. The app will reopen and start the VM</string>
+  <string name="phone_snap_taken_reopen">Snapshot created. Numen will restart and start the VM</string>
   <string name="phone_snap_taken_start">Snapshot created. Starting</string>
   <string name="phone_snap_take_bad">Couldn’t create snapshot</string>
   <string name="phone_snap_restore_ask">Restore “%1$s”?</string>
@@ -503,7 +511,7 @@
   <string name="phone_clip">Share clipboard</string>
   <string name="phone_clip_sub">Text only, including passwords</string>
   <string name="phone_clip_wait">Connects after startup</string>
-  <string name="phone_clip_on">Connected. Return to this app after copying on this phone</string>
+  <string name="phone_clip_on">Connected. Syncs when you return to Numen after copying on this phone</string>
   <string name="phone_clip_start">Connecting</string>
   <string name="phone_clip_bad">Clipboard isn’t available</string>
   <string name="phone_clip_retry">Retry</string>
@@ -582,7 +590,7 @@
   <string name="phone_hz_old">This version supports 60 Hz only</string>
   <string name="phone_hz_safe">This system supports 60 Hz only in safe mode</string>
   <string name="phone_hz_guest">This system supports 60 Hz only</string>
-  <string name="phone_hz_fixed">Set by kernel arguments</string>
+  <string name="phone_hz_fixed">Set by boot arguments</string>
   <string name="phone_hz_bad">Couldn’t change refresh rate</string>
   <string name="phone_hz_seen">System is drawing at %1$d Hz</string>
   <string name="phone_hz_given">This phone is providing %1$d Hz</string>
@@ -598,8 +606,8 @@
   <string name="phone_pip_keep">Closing the window doesn’t shut down the VM</string>
   <string name="phone_pip_split">To control it alongside other apps, use split screen or your phone’s freeform windows</string>
   <string name="phone_pip_none">Not supported on this phone</string>
-  <string name="phone_pip_bad">Couldn’t open. Allow picture-in-picture in app settings</string>
-  <string name="phone_pip_trial">Available after the startup trial</string>
+  <string name="phone_pip_bad">Couldn’t open. Allow picture-in-picture in Numen’s app settings</string>
+  <string name="phone_pip_trial">Available after compatibility fixes finish</string>
 
   <!-- 欢迎 -->
   <string name="phone_hello">Welcome to Numen</string>
@@ -613,7 +621,7 @@
   <string name="phone_hello_wifi">Wi-Fi connected</string>
   <string name="phone_hello_no_wifi">No Wi-Fi</string>
   <string name="phone_hello_limit">Child process limit</string>
-  <string name="phone_hello_limit_sub">Turn off so the system doesn’t close it in the background</string>
+  <string name="phone_hello_limit_sub">Turn off to keep Numen running in the background</string>
   <string name="phone_hello_limit_off">Turned off</string>
   <string name="phone_hello_go">Settings</string>
   <string name="phone_hello_create">Create VM</string>
@@ -649,8 +657,8 @@
   <string name="phone_new_q_high">Sharp</string>
   <string name="phone_new_q_native">Native</string>
   <string name="phone_new_long">1080p tall</string>
-  <string name="phone_new_reopen">Changing this later reopens the app</string>
-  <string name="phone_new_root_no">Not install</string>
+  <string name="phone_new_reopen">Changing this later restarts Numen</string>
+  <string name="phone_new_root_no">Don’t install</string>
   <string name="phone_new_root_gone">Not included in this version</string>
   <string name="phone_new_model">Model</string>
   <string name="phone_new_net">Internet</string>
@@ -698,7 +706,7 @@
   <string name="phone_make_dl_why">Check your connection and storage, then try again</string>
   <string name="phone_make_wait">Waiting for network</string>
   <string name="phone_make_keep">Running in background is off</string>
-  <string name="phone_make_keep_sub">Keep the app open until the download finishes</string>
+  <string name="phone_make_keep_sub">Keep Numen open until the download finishes</string>
   <string name="phone_make_bad">Couldn’t create</string>
   <string name="phone_make_copy_bad">Couldn’t copy</string>
   <string name="phone_make_bad_why">Check your storage, then try again</string>
@@ -711,17 +719,17 @@
   <string name="phone_make_sys_gone">The selected system was deleted. Create it again</string>
 
   <!-- 各页共用的动作和提示（Actions、Shots、VmActivity） -->
-  <string name="phone_reopen_ask">Reopen Numen?</string>
-  <string name="phone_reopen_ask_sub">Display settings differ from the last VM. It starts after reopening</string>
-  <string name="phone_reopen_yes">Reopen and start</string>
-  <string name="phone_reopening">Reopening</string>
+  <string name="phone_reopen_ask">Restart Numen?</string>
+  <string name="phone_reopen_ask_sub">Display settings differ from the last VM. It starts after Numen restarts</string>
+  <string name="phone_reopen_yes">Restart and start</string>
+  <string name="phone_reopening">Restarting</string>
   <string name="phone_reopen_later">Return to Numen and try again</string>
   <string name="phone_force_ask">Force stop?</string>
   <string name="phone_force_ask_sub">Unsaved content will be lost</string>
   <string name="phone_stop_ask">Stop starting?</string>
   <string name="phone_stop_ask_sub">Next time it starts from the beginning</string>
   <string name="phone_stop_yes">Stop</string>
-  <string name="phone_stop_no">Keep starting</string>
+  <string name="phone_stop_no">Continue</string>
   <string name="phone_off_ask">Shut down %1$s?</string>
   <string name="phone_install_busy">Another app is being installed</string>
   <string name="phone_type_sub">Tap a text field in the VM first. Chinese and emoji are entered through the VM’s clipboard</string>
@@ -735,7 +743,7 @@
   <string name="phone_shot_done">Saved to gallery: %1$s</string>
   <string name="phone_doc_full">File already exists</string>
   <string name="phone_doc_full_sub">Choose another name or location</string>
-  <string name="phone_gpu_hold">The app closed unexpectedly with GPU passthrough on. The VM wasn’t started</string>
+  <string name="phone_gpu_hold">Numen closed unexpectedly with GPU passthrough on. The VM wasn’t started</string>
   <string name="phone_picker_bad">Can’t open the file picker</string>
   <string name="phone_share_file">Too long. Sharing as a file</string>
   <string name="phone_share_tail">Too long. Only the last part is shared</string>

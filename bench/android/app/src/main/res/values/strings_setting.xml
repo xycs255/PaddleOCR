@@ -10,22 +10,22 @@
   <string name="setting_theme_label">Appearance</string>
   <string name="setting_accent">Accent color</string>
   <string name="setting_mode">Run mode</string>
-  <string name="setting_mode_sub">Faster, less isolated · After restart</string>
-  <string name="setting_mode_sub_safe">Slower, more isolated · After restart</string>
+  <string name="setting_mode_sub">Faster, less isolated · Restart to apply</string>
+  <string name="setting_mode_sub_safe">Slower, more isolated · Restart to apply</string>
   <string name="setting_mode_fast">Fast</string>
   <string name="setting_mode_safe">Safe</string>
-  <string name="setting_mode_now">Running now: %1$s. Changes to %2$s after restart</string>
-  <string name="setting_mode_fell">Fast mode didn’t start</string>
-  <string name="setting_mode_fell_sub">Switched to Safe</string>
-  <string name="setting_mode_recover">%1$s is in recovery</string>
-  <string name="setting_mode_recover_sub">Uses Safe for now</string>
+  <string name="setting_mode_now">Now %1$s. Restart to switch to %2$s</string>
+  <string name="setting_mode_fell">Fast mode couldn’t start</string>
+  <string name="setting_mode_fell_sub">Switched to Safe mode</string>
+  <string name="setting_mode_recover">Recovering %1$s</string>
+  <string name="setting_mode_recover_sub">Using Safe mode for now</string>
   <string name="setting_limit_need">Turn off child process limit</string>
-  <string name="setting_limit_need_sub">Fast can’t start without it</string>
+  <string name="setting_limit_need_sub">Required for Fast mode</string>
   <string name="setting_limit_need_test">Tests can’t run without it</string>
   <string name="setting_keep">Keep running</string>
   <string name="setting_keep_sub">Stays open in background</string>
   <string name="setting_limit">Child process limit</string>
-  <string name="setting_limit_sub">Needed for Fast</string>
+  <string name="setting_limit_sub">Required for Fast mode</string>
   <string name="setting_limit_done">Off</string>
   <string name="setting_limit_not">On</string>
   <string name="setting_awake">Keep screen on</string>
@@ -65,12 +65,12 @@
   <string name="setting_memgive">Free memory automatically</string>
   <string name="setting_memgive_sub">In background when memory is low</string>
   <string name="setting_memgive_off">Turned off after a crash</string>
-  <string name="setting_lean">Slim manufacturer system</string>
-  <string name="setting_lean_sub">Fewer animations and background apps · After restart</string>
+  <string name="setting_lean">Lighter manufacturer systems</string>
+  <string name="setting_lean_sub">Fewer animations and background apps · Restart to apply</string>
   <string name="setting_crash">Stop services that keep crashing</string>
-  <string name="setting_crash_sub">Manufacturer systems only · After restart</string>
+  <string name="setting_crash_sub">Manufacturer systems only · Restart to apply</string>
   <string name="setting_now">Applies now</string>
-  <string name="setting_after_app">After reopening Numen</string>
+  <string name="setting_after_app">Restart Numen to apply</string>
 
   <!-- 关于 -->
   <string name="setting_about_name">Numen</string>
@@ -79,7 +79,7 @@
   <string name="setting_source">Source code</string>
   <string name="setting_licenses">Open-source licenses</string>
   <string name="setting_parts">Third-party components</string>
-  <string name="setting_parts_value">miuix, KernelSU…</string>
+  <string name="setting_parts_value">miuix, KernelSU and more</string>
   <string name="setting_phone">This phone</string>
   <string name="setting_phone_more">%1$s %2$s\nAndroid %3$s (API %4$s)\n%5$s\nNumen %6$s</string>
   <string name="setting_lic_kernel">Kernel and kernel patches</string>
@@ -92,7 +92,7 @@
   <string name="setting_lic_about">About page background</string>
   <string name="setting_lic_from">From %1$s</string>
   <string name="setting_lic_texts">License text</string>
-  <string name="setting_lic_note">Android system images aren’t included in the app</string>
+  <string name="setting_lic_note">Android system images aren’t included in Numen</string>
   <string name="setting_lic_fail">Can’t read license text</string>
   <string name="setting_pt_ui">Interface</string>
   <string name="setting_pt_kernel">Kernel and root</string>
@@ -112,10 +112,10 @@
   <string name="setting_dev_reset_done_all">All restored to defaults</string>
   <string name="setting_dev_boot">Kernel and startup</string>
   <string name="setting_dev_boot_sub">Boot arguments, safe mode, virtual battery</string>
-  <string name="setting_dev_boot_head">For all VMs · After restart</string>
+  <string name="setting_dev_boot_head">For all VMs · Restart to apply</string>
   <string name="setting_dev_accel">Acceleration</string>
   <string name="setting_dev_accel_sub">General tuning, feature tests</string>
-  <string name="setting_dev_accel_head">Fast only · After restart</string>
+  <string name="setting_dev_accel_head">Fast mode only · Restart to apply</string>
   <string name="setting_dev_memory">Memory</string>
   <string name="setting_dev_memory_sub">System file mapping, allocation</string>
   <string name="setting_dev_memory_head">Includes experimental features</string>
@@ -127,7 +127,7 @@
   <string name="setting_dev_cache">Error handling and caches</string>
   <string name="setting_dev_buffers">Buffers and timing</string>
   <string name="setting_dev_maker_hz">Manufacturer system refresh rate</string>
-  <string name="setting_dev_maker_hz_head">OnePlus, OPPO and realme · After restart</string>
+  <string name="setting_dev_maker_hz_head">OnePlus, OPPO and realme · Restart to apply</string>
   <string name="setting_dev_record">Diagnostic records</string>
   <plurals name="setting_dev_items">
     <item quantity="one">1 item</item>
@@ -144,7 +144,7 @@
   <string name="setting_dev_not_running">Start a VM first</string>
   <string name="setting_dev_running_vm">Shut down the VM first</string>
   <string name="setting_dev_busy">Another task is running</string>
-  <string name="setting_dev_testing">Testing…</string>
+  <string name="setting_dev_testing">Testing</string>
 
   <!-- 内核与启动 -->
   <string name="setting_dev_kernel">Kernel</string>
@@ -169,7 +169,7 @@
   <string name="setting_dev_jit_test">Test only</string>
   <string name="setting_dev_battery">Virtual battery</string>
   <string name="setting_dev_battery_sub">Reports voltage and capacity</string>
-  <string name="setting_dev_battery_need">Turn on Battery in More first</string>
+  <string name="setting_dev_battery_need">Turn on Battery in More settings first</string>
   <string name="setting_dev_selinux_sub">Set for each VM</string>
   <string name="setting_dev_nostops">Keep preset components running</string>
   <string name="setting_dev_nostops_sub">Only for compatibility tests</string>
@@ -229,7 +229,7 @@
   <string name="setting_dev_direct">Map system files directly</string>
   <string name="setting_dev_direct_data">Data only</string>
   <string name="setting_dev_direct_all">Data and programs</string>
-  <string name="setting_dev_direct_sub">Up to 1.5 GB per system · Fast only · After restart</string>
+  <string name="setting_dev_direct_sub">Up to 1.5 GB per system · Fast mode only · Restart to apply</string>
   <string name="setting_dev_direct_doing">Preparing %1$d%%</string>
   <string name="setting_dev_direct_bad">Couldn’t prepare files</string>
   <string name="setting_dev_direct_has">Uses %1$s</string>
@@ -238,7 +238,7 @@
   <string name="setting_dev_direct_del">Delete prepared files</string>
   <string name="setting_dev_flow_cache">Drop file cache when memory is low</string>
   <string name="setting_dev_flow_trim">Close VM background apps when memory is low</string>
-  <string name="setting_dev_flow_note">More options with “%1$s” at level 4</string>
+  <string name="setting_dev_flow_note">More options appear with “%1$s” at level 4 or higher</string>
   <string name="setting_dev_mem_auto">Raise automatic memory to 6 GB</string>
 
   <!-- 画面 -->
@@ -249,7 +249,7 @@
   <string name="setting_dev_gfx_2">Sync</string>
   <string name="setting_dev_gpu_debug">GPU debug options</string>
   <string name="setting_dev_gpu_debug_hint">For example, sysmem</string>
-  <string name="setting_dev_gpu_debug_body">Separate with commas. gmem and sysmem override the VM’s tiling setting. Applies after restart</string>
+  <string name="setting_dev_gpu_debug_body">Separate with commas. gmem and sysmem override the VM’s tiling setting. Restart to apply</string>
   <string name="setting_dev_gpu_debug_bad">Use lowercase letters, numbers and underscores</string>
   <string name="setting_dev_one_go">Compose layers on this phone</string>
   <string name="setting_dev_ctx_retry">Retry when graphics context fails</string>
@@ -296,7 +296,7 @@
   <string name="setting_dev_cmp_body">The VM restarts and open apps close. Takes about 5 minutes</string>
   <string name="setting_dev_net">Network diagnostics</string>
   <string name="setting_dev_vib">Test vibration</string>
-  <string name="setting_dev_slide">Scroll test</string>
+  <string name="setting_dev_slide">Scrolling test</string>
   <string name="setting_dev_slide_sub">About 20 sec</string>
   <string name="setting_dev_gap">Compare with this phone</string>
   <string name="setting_dev_gap_sub">About 4 min</string>
@@ -313,7 +313,7 @@
   <string name="setting_dev_bench">Low-level benchmark</string>
   <string name="setting_dev_bench_sub">System calls, page faults, switching</string>
   <string name="setting_dev_kperf">Performance probe</string>
-  <string name="setting_dev_kperf_watch">Watching VM threads…</string>
+  <string name="setting_dev_kperf_watch">Watching VM threads</string>
   <string name="setting_dev_scene">Capture Settings crash</string>
   <string name="setting_dev_scene_sub">1–3 min, leave the VM alone</string>
   <string name="setting_dev_m1">Fast mode M1</string>
@@ -337,7 +337,7 @@
   <string name="setting_dev_g0b_body">Keep Numen open for 1–2 minutes. A full-screen test picture shows for over 10 seconds</string>
   <string name="setting_dev_g0b_ramp">The memory ramp uses up to 512 MB. Background apps may close</string>
   <string name="setting_dev_ramp">Memory ramp in G0B</string>
-  <string name="setting_dev_ramp_sub">Up to 512 MB · Off after reopening Numen</string>
+  <string name="setting_dev_ramp_sub">Up to 512 MB · Turns off when Numen restarts</string>
   <string name="setting_dev_ramp_ask">Turn on memory ramp?</string>
   <string name="setting_dev_ramp_body">Background apps may close</string>
 
@@ -355,7 +355,7 @@
   <string name="setting_t_when">%1$s · Numen %2$s</string>
   <string name="setting_t_old">From an earlier version</string>
   <string name="setting_t_step">Step %1$d of %2$d</string>
-  <string name="setting_t_prep">Preparing…</string>
+  <string name="setting_t_prep">Preparing</string>
   <string name="setting_t_phone">This phone</string>
   <string name="setting_t_vm">VM</string>
   <string name="setting_t_pass">Passed</string>
@@ -383,7 +383,7 @@
   <string name="setting_no_part">Not included in this version</string>
   <string name="setting_no_space">Not enough storage</string>
   <string name="setting_no_hot">This phone is too hot</string>
-  <string name="setting_no_reopen">Reopen Numen first</string>
+  <string name="setting_no_reopen">Restart Numen first</string>
   <string name="setting_no_wait">Wait %1$d sec</string>
   <string name="setting_no_now">Not available now</string>
 
@@ -462,6 +462,9 @@
   <string name="setting_gap_full">Full</string>
   <string name="setting_gap_full_sub">Adds app launch, scrolling, drawing and touch. Installs a test app temporarily</string>
   <string name="setting_gap_line">%1$s; target %2$s</string>
+  <string name="setting_gap_ns">%1$s ns</string>
+  <string name="setting_gap_ms">%1$s ms</string>
+  <string name="setting_gap_us">%1$s µs</string>
   <string name="setting_gap_note">Targets are set by Numen</string>
   <string name="setting_gap_ledger">Frame record</string>
   <string name="setting_gap_ledger_sub">Records what slows frames · 1 min</string>
@@ -490,7 +493,7 @@
   <!-- 基准测试 -->
   <string name="setting_lab_history">Test history</string>
   <string name="setting_lab_phone">This phone only</string>
-  <string name="setting_lab_last">Last test %1$s · %2$s</string>
+  <string name="setting_lab_last">Last tested %1$s · %2$s</string>
   <string name="setting_lab_base">This phone %1$s</string>
   <string name="setting_lab_never">Not tested</string>
   <string name="setting_lab_overall">Overall</string>
@@ -505,7 +508,7 @@
   <string name="setting_lab_mmap">Map memory</string>
   <string name="setting_lab_forkexit">Create process</string>
   <string name="setting_lab_no_table">No tests yet</string>
-  <string name="setting_lab_partial">Partial shared address</string>
+  <string name="setting_lab_partial">Partial Fast mode</string>
   <string name="setting_lab_result">Results</string>
   <string name="setting_lab_syscall">System call</string>
   <string name="setting_lab_fault">Page fault</string>
@@ -513,7 +516,7 @@
   <string name="setting_lab_pipe">Pipe round trip</string>
   <string name="setting_t_expanded">Expanded</string>
   <string name="setting_t_collapsed">Collapsed</string>
-  <string name="setting_t_running">Testing…</string>
+  <string name="setting_t_running">Testing</string>
 
   <!-- 存储 -->
   <string name="setting_st_used">Used</string>
@@ -543,7 +546,7 @@
   <string name="setting_st_wipe_ask2">Delete everything?</string>
   <string name="setting_st_wipe_body2">This can’t be undone</string>
   <string name="setting_st_wipe_yes">Delete all</string>
-  <string name="setting_st_wiping">Deleting…</string>
+  <string name="setting_st_wiping">Deleting</string>
   <string name="setting_st_wipe_bad">Some data couldn’t be deleted. Try again</string>
 
   <!-- 故障排查 -->
@@ -565,7 +568,7 @@
   <!-- 日志 -->
   <string name="setting_log">Logs</string>
   <string name="setting_log_share">Share logs</string>
-  <string name="setting_log_busy">Preparing…</string>
+  <string name="setting_log_busy">Preparing</string>
   <string name="setting_log_note">Sharing also saves a copy to Download. It may include app names</string>
   <string name="setting_log_ask">Share logs?</string>
   <string name="setting_log_copy">Copy summary</string>
@@ -577,6 +580,7 @@
   <string name="setting_log_filter">Filter</string>
   <string name="setting_log_all">All</string>
   <string name="setting_log_steps">Steps</string>
+  <string name="setting_log_steps_none">No steps from this session</string>
   <string name="setting_log_errors">Errors</string>
   <string name="setting_log_errors_n">Errors %1$d</string>
   <string name="setting_log_hist">History</string>
@@ -621,12 +625,12 @@
     <item quantity="one">1 line</item>
     <item quantity="other">%1$d lines</item>
   </plurals>
-  <string name="setting_log_loading">Loading…</string>
+  <string name="setting_log_loading">Loading</string>
   <string name="setting_stage0">Kernel</string>
   <string name="setting_stage1">Mount partitions</string>
   <string name="setting_stage2">Android init</string>
   <string name="setting_stage3">servicemanager</string>
-  <string name="setting_stage4">/data mounted</string>
+  <string name="setting_stage4">Mount /data</string>
   <string name="setting_stage5">APEX</string>
   <string name="setting_stage6">Zygote</string>
   <string name="setting_stage7">Graphics service</string>
@@ -640,7 +644,7 @@
   <string name="setting_h_fix">Systems and problems</string>
   <string name="setting_h_create">Create a VM</string>
   <string name="setting_h_create_1">Tap Add at the top right of the home screen</string>
-  <string name="setting_h_create_2">Android 14 downloads %1$s and uses about 1.5 GB</string>
+  <string name="setting_h_create_2">Android 14 is a %1$s download and uses about 1.5 GB</string>
   <string name="setting_h_create_3">The first startup takes a few minutes</string>
   <string name="setting_h_create_4">Interrupted downloads resume automatically</string>
   <string name="setting_h_many">Multiple VMs</string>
@@ -652,8 +656,8 @@
   <string name="setting_h_limit_2">Turn on Disable child process restrictions</string>
   <string name="setting_h_limit_3">Otherwise Android may close the VM</string>
   <string name="setting_h_screen">Screen controls</string>
-  <string name="setting_h_screen_1">Tap the handle on the right to open controls</string>
-  <string name="setting_h_screen_2">Drag the handle inward to leave the screen</string>
+  <string name="setting_h_screen_1">Tap the handle on the right to show buttons</string>
+  <string name="setting_h_screen_2">Drag the handle inward to exit full screen</string>
   <string name="setting_h_screen_3">Back gestures and volume keys control the VM</string>
   <string name="setting_h_sound">Sound</string>
   <string name="setting_h_sound_1">Plays on this phone. Recording isn’t supported</string>
@@ -676,10 +680,10 @@
   <string name="setting_h_files_3">Clipboard sync is off by default and supports text only</string>
   <string name="setting_h_priv">Privacy permissions</string>
   <string name="setting_h_priv_1">Location, camera and sensors are off by default</string>
-  <string name="setting_h_priv_2">Location can be set, approximate or precise</string>
+  <string name="setting_h_priv_2">Choose a custom, approximate, or precise location</string>
   <string name="setting_h_priv_3">An image can replace the camera. Requires Android 14 or later</string>
   <string name="setting_h_cap">Block screenshots</string>
-  <string name="setting_h_cap_1">In VM settings › Screen</string>
+  <string name="setting_h_cap_1">VM settings › Display</string>
   <string name="setting_h_cap_2">Blocks this phone’s screenshots, recording and casting</string>
   <string name="setting_h_cap_3">Screenshots and recording in Tools still work</string>
   <string name="setting_h_back">Snapshots and backups</string>
@@ -692,7 +696,7 @@
   <string name="setting_h_ksu_3">If a module stops startup, use Root › Turn off all modules</string>
   <string name="setting_h_imp">Import systems</string>
   <string name="setting_h_imp_1">Supports full OTA packages, system.img and archives</string>
-  <string name="setting_h_imp_2">Android 10–13 GSIs aren’t supported</string>
+  <string name="setting_h_imp_2">For Android 10–13, use Download systems. GSIs aren’t supported</string>
   <string name="setting_h_imp_3">Compatibility is checked before import</string>
   <string name="setting_h_check_1">Available while the VM is running. Takes about 2 minutes</string>
   <string name="setting_h_check_2">Checks sound, network, clipboard and more</string>
@@ -702,7 +706,7 @@
   <!-- 远程测试 -->
   <string name="setting_remote">Remote testing</string>
   <string name="setting_rl_off_now">Turn off now</string>
-  <string name="setting_rl_ending">Turning off…</string>
+  <string name="setting_rl_ending">Turning off</string>
   <string name="setting_rl_phase_off">Off</string>
   <string name="setting_rl_phase_starting">Starting</string>
   <string name="setting_rl_phase_on">On</string>
@@ -722,7 +726,7 @@
   <string name="setting_rl_no_engine">Main process not connected</string>
   <string name="setting_rl_open">Turn on remote testing</string>
   <string name="setting_rl_open_btn">Turn on</string>
-  <string name="setting_rl_checking">Checking…</string>
+  <string name="setting_rl_checking">Checking</string>
   <string name="setting_rl_time">Duration</string>
   <string name="setting_rl_min">%1$d min</string>
   <string name="setting_rl_t0">Read</string>
@@ -744,7 +748,7 @@
   <string name="setting_rl_pass">Passed</string>
   <string name="setting_rl_pair">%1$s: %2$s</string>
   <string name="setting_rl_local">Run on this phone</string>
-  <string name="setting_rl_ping">Connection</string>
+  <string name="setting_rl_ping">Connection check</string>
   <string name="setting_rl_facts">Device info</string>
   <string name="setting_rl_engine">Engine status</string>
   <string name="setting_rl_more">More actions</string>
@@ -812,7 +816,7 @@
   <string name="setting_rl_bad_param_of">Invalid parameter: %1$s</string>
   <string name="setting_rl_run_bad">Couldn’t run</string>
   <string name="setting_rl_run_ask">Run %1$s?</string>
-  <string name="setting_rl_run_heavy">GPU runs at full load. Keep the screen on and this app open</string>
+  <string name="setting_rl_run_heavy">GPU runs at full load. Keep the screen on and Numen open</string>
   <string name="setting_rl_run_vm">VMs and the engine are affected</string>
   <string name="setting_rl_start">Start</string>
   <string name="setting_rl_ramp_ask">Run memory ramp?</string>
@@ -921,7 +925,7 @@
   <string name="setting_rr_timeout_inner">Action timed out</string>
   <string name="setting_rr_cancelled_queued">Canceled while in queue</string>
   <string name="setting_rr_user">Canceled by user</string>
-  <string name="setting_rb_fg">Open this app and keep the screen on</string>
+  <string name="setting_rb_fg">Keep the screen on and Numen open</string>
   <string name="setting_rb_screen">Open the VM screen</string>
   <string name="setting_rb_root">su not found</string>
   <string name="setting_rb_root_denied">Root access denied</string>
@@ -931,7 +935,7 @@
   <string name="setting_rb_no_vm">VM not found</string>
   <string name="setting_rb_not_booted">VM hasn’t finished starting</string>
   <string name="setting_rb_vm_running">Shut down the VM first</string>
-  <string name="setting_rb_relaunch">Restart this app first</string>
+  <string name="setting_rb_relaunch">Restart Numen first</string>
   <string name="setting_rb_no_renderer">Renderer not loaded</string>
   <string name="setting_rb_guest_net">Starting VMs with network access isn’t allowed</string>
   <string name="setting_rb_ramp_off">Memory ramp not allowed</string>
@@ -966,8 +970,8 @@
   <string name="setting_ra_bench_m0">M0 benchmark</string>
   <string name="setting_ra_bench_m0_both">M0 benchmark in both modes, 5 to 10 min</string>
   <string name="setting_ra_bench_mech">System calls, page faults, process switching</string>
-  <string name="setting_ra_cohost_m1">Shared address M1: round-trip time</string>
-  <string name="setting_ra_cohost_c0">Shared address C0: probe</string>
+  <string name="setting_ra_cohost_m1">Fast mode M1: round-trip time</string>
+  <string name="setting_ra_cohost_c0">Fast mode C0: probe</string>
   <string name="setting_ra_gpu_g0a">GPU passthrough G0A: read-only probe, 20 sec</string>
   <string name="setting_ra_gpu_g2">GPU forwarding G2: self-check</string>
   <string name="setting_ra_vm_netdiag">Network diagnostics</string>

@@ -251,6 +251,7 @@ private fun confirmDeleteAll(busy: Boolean) {
         }
         android.os.Handler(android.os.Looper.getMainLooper()).post {
           if (ok) {
+            UsageLog.clear("")  // 虚拟机都没了，使用记录也删
             Setup.clearPending()
             engine.cancelDownload()  // 把「已下 N MB」清掉
             engine.gsi.forget()

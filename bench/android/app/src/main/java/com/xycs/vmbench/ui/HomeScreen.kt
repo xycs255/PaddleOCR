@@ -1,14 +1,16 @@
 package com.xycs.vmbench
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
@@ -28,8 +30,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -37,8 +41,10 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.Locale
 import kotlin.math.absoluteValue
 import kotlinx.coroutines.flow.conflate
@@ -81,6 +87,8 @@ data class HomeVm(
   /** 在等它关机，关好了开这台 */
   val waitFor: String? = null,
   val never: Boolean = false,
+  /** 正在下载系统：「未下载系统」要换一句话说 */
+  val getting: Boolean = false,
 )
 
 /** vms 按建的先后；first = 先停在哪台：开着的那台，没有就是最近用过的 */
@@ -111,7 +119,7 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts): HomeModel {
     HomeVm(
       c.id, c.name, state, shortSystem(f?.system ?: ""), if (run == null && !failed) f?.why else null,  // 上次没开成的先去看原因，那一页会说开不了的理由
       failed, failed && f?.crashed == true, if (on) bootStep6(e.stage) else 0, c.noCapture, if (mine) stillKey(c) else "", e.screenSize(c).let { it[1].toFloat() / it[0] }, trying,
-      if (waitingToStart(c)) run?.name else null, c.lastRun <= 0,
+      if (waitingToStart(c)) run?.name else null, c.lastRun <= 0, e.downloading,
     )
   }, vms.indexOf(run ?: vms.maxByOrNull { it.lastRun }).coerceAtLeast(0))
 }
@@ -173,41 +181,78 @@ private fun KeepPage(pager: PagerState, m: HomeModel) {
   }
 }
 
-/** 手机图（能左右滑）+ 名字、状态 + 按钮 + 正在使用 + 处理器和内存。横屏时手机图在左、别的在右 */
+/** 手机图最矮、最高多少（样稿里 360） */
+private val LOW = 150.dp
+private val HIGH = 360.dp
+
+/**
+ * 手机图（连头上留给影子的那一截）多高、下面的几块有几块放得进一屏。parts = 下面每一块的高；cap = 全都放得下时最多多高。
+ * 放不下的从最后一块起整块挪到底栏下面去，不露半截；头几块怎么都放不下时手机图就用最矮的。单位都一样就行
+ */
+internal fun homeFit(room: Int, parts: List<Int>, gap: Int, low: Int, high: Int, cap: Int = high): Pair<Int, Int> {
+  for (n in parts.size downTo 1) {
+    val left = room - parts.take(n).sumOf { it + gap }
+    if (left >= low) return minOf(left, if (n == parts.size) cap else high) to n
+  }
+  return low to 0
+}
+
+/** 手机图（能左右滑）+ 名字、状态 + 按钮 + 正在使用 + 处理器和内存。横屏时手机图在左、别的在右。手机图用剩下的高度，底栏不压在字上 */
 @Composable
 private fun HomeMainBlock(m: HomeModel, pager: PagerState, v: HomeVm) {
   val k = LocalConfiguration.current
   val side = k.screenWidthDp >= 560 && k.screenHeightDp < 520
-  // 样稿里高 360（屏高 844）；矮的屏幕跟着缩，字大时也让一点给下面
-  val high = (k.screenHeightDp * (if (side) 0.62f else if (bigText()) 0.34f else 0.43f)).dp.coerceIn(150.dp, 360.dp)
-  val below = @Composable {
-    HomeTitle(v)
-    HomeActions(v)
-    HomeInUse(v)
-    HomeStats(v)
-  }
-  if (side) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
-    Phones(m, pager, high, Modifier.weight(0.42f))
-    Column(Modifier.weight(0.58f), verticalArrangement = Arrangement.spacedBy(12.dp)) { below() }
-  } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    // 两边的手机图伸到屏幕边上，不受页面边距管
-    Phones(m, pager, high, Modifier.layout { mm, c ->
-      val out = Dim.Edge.roundToPx()
-      val b = mm.measure(c.copy(minWidth = c.maxWidth + 2 * out, maxWidth = c.maxWidth + 2 * out))
-      layout(c.maxWidth, b.height) { b.place(-out, 0) }
-    })
-    below()
+  val big = bigText()
+  val nav = LocalNavInset.current
+  val page = LocalPageHeight.current.takeIf { it > 0.dp } ?: k.screenHeightDp.dp
+  val room = page - WindowInsets.statusBars.asPaddingValues().calculateTopPadding() - TAB_BAR - nav
+  // 开着、正在使用、两张数据卡都在时下面大概多高：手机图按它定，开关机、有人用位置时不忽大忽小
+  val full = with(LocalDensity.current) { (54.sp.toDp() + 2.dp) + 52.dp + (if (big) 90.dp else 56.dp) + (if (big) 230.dp else 48.sp.toDp() + 62.dp) + Dim.Gap * 4 }
+  SubcomposeLayout(Modifier.fillMaxWidth()) { c ->
+    val gap = Dim.Gap.roundToPx()
+    val under = nav.roundToPx()
+    val space = room.roundToPx()
+    val w = c.maxWidth
+    val from = if (side) ((w - 20.dp.roundToPx()) * 0.42f).toInt() else 0
+    val wide = if (side) w - from - 20.dp.roundToPx() else w
+    val parts = subcompose("below") {
+      HomeTitle(v)
+      HomeActions(v)
+      HomeInUse(v, side || k.screenWidthDp < 360)
+      HomeStats(v)
+    }.map { it.measure(Constraints(minWidth = wide, maxWidth = wide)) }
+    val sizes = parts.map { it.height }
+    val (high, fit) = if (side) space.coerceAtLeast(LOW.roundToPx()) to homeFit(space + gap, sizes, gap, 0, 0).second
+    else {
+      val left = (room - full).roundToPx()
+      homeFit(space, sizes, gap, LOW.roundToPx(), HIGH.roundToPx(), if (left >= LOW.roundToPx()) minOf(left, HIGH.roundToPx()) else HIGH.roundToPx())
+    }
+    // 两边的手机图伸到屏幕边上，不受页面边距管；横屏时一页占满左边那一栏，不露出旁边那台
+    val out = if (side) 0 else Dim.Edge.roundToPx()
+    val phones = subcompose("phones") { Phones(m, pager, high.toDp(), side, Modifier) }.map { it.measure(Constraints.fixedWidth(if (side) from else w + 2 * out)) }
+    val ys = ArrayList<Int>()
+    var y = if (side) ((space - sizes.take(fit).sumOf { it + gap } + gap) / 2).coerceAtLeast(0) else high + gap
+    for ((i, h) in sizes.withIndex()) {
+      if (i == fit && fit > 0) y = maxOf(y, space + if (side) under else gap)  // 横屏时底栏不够宽，盖不住：挪到屏幕外面去
+      ys += y
+      y += h + gap
+    }
+    layout(w, maxOf(y - gap, high)) {
+      phones.forEach { it.place(-out, 0) }
+      parts.forEachIndexed { i, p -> p.place(w - wide, ys[i]) }
+    }
   }
 }
 
 private val SHADOW = 76.dp
 
-/** 手机图，中间的最大，两边的小一圈、淡一半 */
+/** 手机图，中间的最大，两边的小一圈、淡一半。high 里头上空一截给影子，不然影子被框切出一条直边；alone = 一页占满，看不到旁边的 */
 @Composable
-private fun Phones(m: HomeModel, pager: PagerState, high: Dp, modifier: Modifier) {
+private fun Phones(m: HomeModel, pager: PagerState, high: Dp, alone: Boolean, modifier: Modifier) {
   val scope = rememberCoroutineScope()
   val still = rememberReduceMotion()
-  val w = high / PHONE_RATIO
+  val top = high * 0.07f
+  val w = (high - top) / PHONE_RATIO
   BoxWithConstraints(modifier) {
     val gap = w * 0.25f
     HorizontalPager(
@@ -215,17 +260,17 @@ private fun Phones(m: HomeModel, pager: PagerState, high: Dp, modifier: Modifier
         // 手机图的影子伸到下面一块里：滑动的框多留一截，占的地方不算它
         val b = mm.measure(c)
         layout(b.width, b.height - SHADOW.roundToPx()) { b.place(0, 0) }
-      }, ((maxWidth - w) / 2).coerceAtLeast(0.dp).let { PaddingValues(it, 8.dp, it, SHADOW + 4.dp) }, PageSize.Fixed(w), beyondViewportPageCount = 1,
+      }, (if (alone) 0.dp else ((maxWidth - w) / 2).coerceAtLeast(0.dp)).let { PaddingValues(it, top, it, SHADOW) }, if (alone) PageSize.Fill else PageSize.Fixed(w), beyondViewportPageCount = 1,
       pageSpacing = gap, key = { m.vms.getOrNull(it)?.id ?: it }, userScrollEnabled = m.vms.size > 1, verticalAlignment = Alignment.CenterVertically,
     ) { i ->
       val v = m.vms.getOrNull(i) ?: return@HorizontalPager
       val mine = i == pager.targetPage
-      HomePicture(v, w, mine, Modifier.graphicsLayer {
+      Box(if (alone) Modifier.fillMaxWidth() else Modifier, contentAlignment = Alignment.Center) { HomePicture(v, w, mine, Modifier.graphicsLayer {
         val d = (pager.currentPage - i + pager.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
         scaleX = 1f - 0.24f * d
         scaleY = scaleX
         alpha = 1f - 0.5f * d
-      }) { scope.launch { if (still) pager.scrollToPage(i) else pager.animateScrollToPage(i) } }
+      }) { scope.launch { if (still) pager.scrollToPage(i) else pager.animateScrollToPage(i) } } }
     }
   }
 }
@@ -303,9 +348,9 @@ private fun HomeActions(v: HomeVm) {
   }
 }
 
-/** 正在使用位置 / 相机 / 传感器：几样写成一条，时间是最久的那样。没在用不占地方 */
+/** 正在使用位置 / 相机 / 传感器：几样写成一条，时间是最久的那样。没在用不占地方。tight = 地方窄，时间写在第二行 */
 @Composable
-private fun HomeInUse(v: HomeVm) {
+private fun HomeInUse(v: HomeVm, tight: Boolean) {
   if (v.run != HomeRun.On) return
   val r = Readings.now
   if (!VmGfx.canDevices()) return NoteText(stringResource(R.string.phone_use_unknown), center = true)
@@ -316,7 +361,7 @@ private fun HomeInUse(v: HomeVm) {
     r.camera -> Ic.Camera to "ask/camera"
     else -> Ic.Sensors to "ask/sensors"
   }
-  InUseBar(icon, usingText(r), spanText(now - r.since()), { AppState.jump(Route.Privacy(v.id), at) })
+  InUseBar(icon, usingText(r), spanText(now - r.since()), { AppState.jump(Route.Privacy(v.id), at) }, tight = tight)
 }
 
 /** 处理器（最近几分钟的图）和内存；每 5 秒一次，引擎本来就在量 */
@@ -343,7 +388,7 @@ private fun HomeStats(v: HomeVm) {
         StatCard(stringResource(R.string.phone_mem), used, "/ $of GB", m, stringResource(R.string.phone_mem_desc, used, of), bar = (rss.toFloat() / all).coerceIn(0f, 1f))
       }
     }
-    if (bigText()) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    if (bigText()) {  // 两块分开算高：只放得下一块时另一块整块在下面
       one(Modifier.fillMaxWidth())
       two(Modifier.fillMaxWidth())
     } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -433,7 +478,7 @@ private fun HomeResume() {
 
 /** 系统镜像在下 / 暂停着（和系统页里是同一张卡）；点卡片去看步骤 */
 @Composable
-private fun HomeDownload(creating: Boolean, ready: Boolean) {
+internal fun HomeDownload(creating: Boolean, ready: Boolean) {
   AppState.tick
   ImageNowCard(
     ready, Modifier, always = true, note = if (creating) stringResource(R.string.phone_then_create, Setup.pendingName) else null,

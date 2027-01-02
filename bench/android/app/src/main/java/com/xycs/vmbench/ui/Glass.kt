@@ -109,24 +109,32 @@ internal fun AuroraBack(content: @Composable () -> Unit) {
   androidx.compose.runtime.CompositionLocalProvider(LocalBackdrop provides back, content = content)
 }
 
-/** 列表滚到标题栏下面时上沿淡出去，不是一刀切断：把这一段光晕盖回来，越往下越透明。page = 整页多大，y = 这块在页面里多高的地方 */
+/** 列表滚到标题栏下面时上沿淡出去，不是一刀切断：把这一段光晕盖回来，越往下越透明。page = 整页多大，y = 这块在页面里多高的地方。
+ * nav = 底下浮着的底栏占多高：滚到它后面的内容也这样淡掉，字不和底栏叠在一起；more = 下面还有没有 */
 @Composable
-internal fun Modifier.fadeUnderBar(page: () -> IntSize, y: () -> Float, show: () -> Boolean): Modifier {
+internal fun Modifier.fadeUnderBar(page: () -> IntSize, y: () -> Float, show: () -> Boolean, nav: Dp = 0.dp, more: () -> Boolean = { false }): Modifier {
   val dark = LocalPal.current.dark
   return drawWithContent {
     drawContent()
-    if (!show()) return@drawWithContent
+    fun cover(top: Float, high: Float, brush: Brush) {
+      val box = androidx.compose.ui.geometry.Rect(0f, top, size.width, top + high)
+      drawIntoCanvas { k ->
+        k.saveLayer(box, Paint())
+        k.save()
+        k.clipRect(box)
+        k.translate(0f, -y())
+        aurora(dark, Size(page().width.toFloat(), page().height.toFloat()))
+        k.restore()
+        drawRect(brush, Offset(0f, top), Size(size.width, high), blendMode = BlendMode.DstIn)
+        k.restore()
+      }
+    }
     val h = 18.dp.toPx()
-    val box = androidx.compose.ui.geometry.Rect(0f, 0f, size.width, h)
-    drawIntoCanvas { k ->
-      k.saveLayer(box, Paint())
-      k.save()
-      k.clipRect(box)
-      k.translate(0f, -y())
-      aurora(dark, Size(page().width.toFloat(), page().height.toFloat()))
-      k.restore()
-      drawRect(Brush.verticalGradient(listOf(Color.Black, Color.Transparent), 0f, h), size = Size(size.width, h), blendMode = BlendMode.DstIn)
-      k.restore()
+    if (show()) cover(0f, h, Brush.verticalGradient(listOf(Color.Black, Color.Transparent), 0f, h))
+    if (nav > 0.dp && more()) {
+      val n = nav.toPx()
+      val top = size.height - n
+      cover(top, n, Brush.verticalGradient(0f to Color.Transparent, 0.45f to Color.Black, startY = top, endY = top + n))
     }
   }
 }

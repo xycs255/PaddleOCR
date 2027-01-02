@@ -235,7 +235,7 @@ class VmSetupUiTest {
     }
     assertTrue("选项没找全：$n", n >= 19)
     assertEquals(bad.joinToString("\n"), 0, bad.size)
-    for (s in listOf("联网", "启动灵卓时自动开机", "开机后打开画面", "允许 adb 连接")) {
+    for (s in listOf("联网", "打开灵卓时自动开机", "开机后打开画面", "允许 adb 连接")) {
       if (s == "允许 adb 连接") {
         tap("联网")  // 上面刚关掉，没有联网不能开
         show(Route.VmSettings(c.id), Route.VmAdvanced(c.id))
@@ -260,7 +260,7 @@ class VmSetupUiTest {
     not("重启灵卓后生效", "撤销")
     assertEquals(was, was.keys.associateWith { picked(it) })
     assertTrue("联网回去了", on("联网"))
-    assertTrue("这两样不用等重启，撤销不管它们", on("启动灵卓时自动开机"))
+    assertTrue("这两样不用等重启，撤销不管它们", on("打开灵卓时自动开机"))
   }
 
   @Test fun theBarSaysWhatWaitsAndHow() {
@@ -278,7 +278,7 @@ class VmSetupUiTest {
     pick("分辨率", "1080p")
     has("重启灵卓后生效", "内存 自动、处理器 2 核、分辨率 1080p")
     tap("重启")
-    assertEquals("关机并重开", AppState.dialog!!.confirm)
+    assertEquals("重启", AppState.dialog!!.confirm)
     AppState.dialog = null
     // 有后台活在做：不能现在重开 App
     set("job", "拍快照")
@@ -345,7 +345,7 @@ class VmSetupUiTest {
     for (s in listOf("系统", "导出备份", "复制虚拟机", "恢复出厂设置", "删除虚拟机")) {
       if (s == "导出备份") show(Route.VmSettings(c.id), Route.VmBackup(c.id))
       val n = nodes().last { it.config.getOrNull(SemanticsProperties.Role) != Role.Tab && it.config.contains(SemanticsProperties.Disabled) && words(it).firstOrNull() == s }
-      has("需先关闭虚拟机")
+      has("请先关闭虚拟机")
       assertTrue(words(n).toString(), n.config.contains(SemanticsProperties.Disabled))
     }
     show(Route.Detail(c.id), Route.VmSettings(c.id))
@@ -393,7 +393,7 @@ class VmSetupUiTest {
     }
     pick("刷新率", "60")
     assertEquals(60, d.refresh)
-    has("创建后更改需重新打开应用")
+    has("创建后更改需重启灵卓")
     pick("显示大小", "400")
     AppState.sheet = null
     idle(); tall()
@@ -486,7 +486,7 @@ class VmSetupUiTest {
     tap("不复制")
     has("处理器", "机型", "其他系统")
     assertNull(AppState.draft.cloneFrom)
-    assertEquals("虚拟手机", AppState.draft.name)
+    assertEquals("虚拟机", AppState.draft.name)
   }
 
   // ---------------- 出问题了、日志、快照 ----------------
@@ -497,7 +497,7 @@ class VmSetupUiTest {
     has("设备信息", "虚拟机设置", "故障排查")
     tap("故障排查")
     assertEquals(Route.Trouble(c.id), AppState.top)
-    has("分享日志", "同时保存到 Download", "日志", "自检", "需先启动虚拟机")
+    has("分享日志", "同时保存到 Download", "日志", "自检", "请先开机")
     tap("日志")
     assertEquals(Route.Log(c.id), AppState.top)
     has("复制摘要", "分享日志", "在 Download 保存一份")

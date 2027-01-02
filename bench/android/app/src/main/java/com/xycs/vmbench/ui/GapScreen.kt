@@ -80,6 +80,15 @@ private fun GapResult() {
   }
 }
 
+private val UNIT = Regex("(\\d)(ms|us|ns|fps|Mops|MB/s)\\b")
+private val TIME = mapOf("ms" to R.string.setting_gap_ms, "us" to R.string.setting_gap_us, "ns" to R.string.setting_gap_ns)
+
+/** 报告里写「212ms」，界面上数字和单位分开：「212 毫秒」 */
+internal fun gapUnits(s: String): String = UNIT.replace(s) { m ->
+  val (n, u) = m.destructured
+  TIME[u]?.let { Words.get(it, n) } ?: "$n $u"
+}
+
 @Composable
 private fun GapTable(rep: Gap.Report) {
   ResultCard(rep.score.summary(), testedText(rep.time, rep.app, rep.env()), rep.old) {
@@ -87,7 +96,7 @@ private fun GapTable(rep: Gap.Report) {
   }
   val l = rep.score.results()
   if (l.isNotEmpty()) GlassGroup {
-    for (x in l) ResultRow(GapScore.MARK[x.mark], x.line.name, stringResource(R.string.setting_gap_line, Say.of(GapScore.numbers(x)), Say.of(GapScore.lineText(x.line))), listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }))
+    for (x in l) ResultRow(GapScore.MARK[x.mark], x.line.name, stringResource(R.string.setting_gap_line, gapUnits(Say.of(GapScore.numbers(x))), gapUnits(Say.of(GapScore.lineText(x.line)))), listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }))
   }
 }
 

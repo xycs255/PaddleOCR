@@ -51,6 +51,16 @@ class DevTableTest {
     idle()
   }
 
+  /** 跳过去的那一页真的有这一块，不然点了只是打开一页，不滚也不闪 */
+  @Test fun selinuxOpensThePageThatHasIt() {
+    go(Route.Developer)
+    (DEV.flatMap { it.rows }.first { it.key == "selinux" } as DevGo).run(c)
+    assertEquals(Route.VmAdvanced(c.id), AppState.top)
+    idle()
+    lay()
+    assertTrue(texts().toString(), texts().any { "SELinux" in it })
+  }
+
   @After fun close() {
     AppState.dialog = null
     engine.autoSwipe = true
@@ -228,8 +238,8 @@ class DevTableTest {
     lay(9000)
     val t = texts()
     for (x in listOf("送显缓冲", "前台应用优先", "固定虚拟机核心", "合成余量")) assertTrue("$x：$t", x in t)
-    assertTrue("$t", t.any { it.startsWith("“4096”更流畅：") } && t.any { it == "需先启动虚拟机" })
-    assertTrue("$t", t.any { "默认设置未更改" in it })
+    assertTrue("$t", t.any { it == "“4096”更流畅" } && t.any { it == "请先开机" })
+    assertTrue("$t", t.any { "设置未更改" in it })
     shot("slide-compare")
   }
 
@@ -300,7 +310,7 @@ class DevTableTest {
   /** 新加速到第 4 档，内存那页多出两项，那句「会多出两项」就不说了；这时才搜得到它们 */
   @Test fun twoMoreInMemory() {
     val name = "内存紧张时清理文件缓存"
-    val note = "“厂商系统加速”选择第 4 档后显示更多选项"
+    val note = "“厂商系统加速”选择第 4 档或以上时显示更多选项"
     go(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Memory))
     lay(6000)
     texts().let { t -> assertTrue(t.toString(), name !in t && note in t) }
@@ -321,8 +331,8 @@ class DevTableTest {
     fun has(q: String, vararg want: String) = all.find(q).map { it.title }.let { t -> for (w in want) assertTrue("搜「$q」该有「$w」：$t", w in t) }
     first("120Hz", "刷新率")
     first("分辨率", "分辨率")
-    first("震动", "震动")
-    has("振动", "震动", "测试震动")
+    first("震动", "振动")
+    has("振动", "振动", "测试振动")
     first("优化应用", "应用优化")
     has("编译", "应用优化")
     has("启动慢", "应用优化")

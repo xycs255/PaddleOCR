@@ -22,6 +22,7 @@ internal val OPT_TITLE: String get() = Words.get(R.string.system_opt)
 internal fun AppCompilePart(c: VmConfig) {
   val v = rememberOff<AppCompile.View?>(null, c.id, AppState.tick) { AppCompile.view(engine, c) }
   val auto = AppCompile.isAuto(engine)
+  val up = v == null || v.state != State.OFF || "关着" in v.line  // 没开机时上面写着「开机后可用」，按钮点不了
   val failed = v?.failed ?: emptyList()
   val p = LocalPal.current
   var open by remember(c.id) { mutableStateOf(false) }
@@ -37,8 +38,7 @@ internal fun AppCompilePart(c: VmConfig) {
       if (going) ProgressBar((v.done.toFloat() / v.total).coerceIn(0f, 1f), desc = OPT_TITLE)
       if (v.canCancel && (v.canPause || v.canResume)) Two(bigText(), { m -> SmallButton(stringResource(R.string.base_cancel), { act { AppCompile.cancel(engine, c) } }, m) }, { m -> MoveButton(c, v, m) })
       else if (v.canPause || v.canResume) MoveButton(c, v, Modifier.fillMaxWidth())
-      // 没开机时也留着，点了说为什么不行
-      else GlassButton(stringResource(R.string.system_opt_go), { act(R.string.system_opt_later) { AppCompile.start(engine, c) } }, Modifier.fillMaxWidth())
+      else GlassButton(stringResource(R.string.system_opt_go), { act(R.string.system_opt_later) { AppCompile.start(engine, c) } }, Modifier.fillMaxWidth(), enabled = up)
     }
     SwitchRow(stringResource(R.string.system_opt_auto), auto, {
       AppCompile.setAuto(engine, it)

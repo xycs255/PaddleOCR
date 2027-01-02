@@ -28,6 +28,13 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -140,6 +147,13 @@ private fun LogPage(who: String?, title: String, actions: @Composable RowScope.(
   }
 }
 
+/** 下面还有没显示的：底下一截淡出去，不是一刀切断 */
+private fun Modifier.fadeEnd(s: ScrollState) = graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithContent {
+  drawContent()
+  val h = 28.dp.toPx()
+  if (s.canScrollForward) drawRect(Brush.verticalGradient(listOf(Color.Black, Color.Transparent), size.height - h, size.height), Offset(0f, size.height - h), Size(size.width, h), blendMode = BlendMode.DstIn)
+}
+
 /** 一整页里控制台的高：够高就占满剩下的，不够就固定 */
 @Composable
 private fun ColumnScope.consoleSize(tall: Boolean) = if (tall) Modifier.weight(1f) else Modifier.height(360.dp)
@@ -199,8 +213,11 @@ private val STAGE = intArrayOf(
   R.string.setting_stage5, R.string.setting_stage6, R.string.setting_stage7, R.string.setting_stage8, R.string.setting_stage9,
 )
 
-/** 开机第几步的名字（下标 = VmEngine 的 stage） */
-private fun stageName(i: Int) = Words.get(STAGE[i.coerceIn(0, STAGE.lastIndex)])
+/** 停在六步里的哪一步（下标 = VmEngine 的 stage），和开机页写的一样 */
+private fun stepName(stage: Int) = BOOT_STEPS[bootStep6(stage.coerceAtLeast(0)).coerceAtMost(5)]
+
+/** 六步里每一步要等到的东西，看日志时对得上；第一步在内核起来以前，没有 */
+private fun stepParts(i: Int): String? = if (i == 0) null else STAGE.slice((if (i == 1) 0 else STEP_FROM[i] + 1)..STEP_FROM[i + 1]).joinToString(" · ") { Words.get(it) }
 
 // ---------------- 日志页 ----------------
 
@@ -235,14 +252,15 @@ fun LogsScreen(c: VmConfig) {
       if (failed) LiveTick { FailedNote(c) }
       if (tab != 3) LiveTick { SummaryCard(c, mine, phase) }
     }
-    val rest = if (tall) Modifier.weight(1f).verticalScroll(rememberScrollState()) else Modifier
+    val more = rememberScrollState()
+    val rest = if (tall) Modifier.weight(1f).fadeEnd(more).verticalScroll(more) else Modifier
     when (tab) {
-      1 -> Column(rest) { if (mine) LiveTick { BootStepsCard() } }
+      1 -> Column(rest) { if (mine) LiveTick { BootStepsCard() } else NoteText(stringResource(R.string.setting_log_steps_none), center = true) }
       3 -> Column(rest, verticalArrangement = Arrangement.spacedBy(Dim.Gap)) { HistoryList(hist, c.id) }
       // 换来源（全部 / 错误、换台、引擎当前台变了）就整张卡重来：跟随、暂停的那份、滚动位置都不留
       else -> key(tab == 2, mine, c.id) { ConsoleCard(c, mine, errorsOnly = tab == 2, consoleSize(tall)) }
     }
-    LiveTick { if (mine && engine.hasConsole()) CommandDock { setTab(0) } }
+    if (tab != 1) LiveTick { if (mine && engine.hasConsole()) CommandDock { setTab(0) } }  // 步骤那页没有输出可看，地方留给清单
     if (!typing) LogButtons(c)
   }
 }
@@ -282,7 +300,7 @@ private fun LogMenu(c: VmConfig) = RoundButton(Ic.MoreV, stringResource(R.string
 private fun SummaryCard(c: VmConfig, mine: Boolean, phase: VmPhase) {
   val p = LocalPal.current
   val e = engine
-  val n = VmEngine.STAGES.size
+  val n = BOOT_STEPS.size
   val old = rememberOff(0, c.id, phase) { failedHistory(c).firstOrNull()?.stage ?: 0 }
   val failStage = if (mine) e.stage else old
   val sec = if (phase == VmPhase.Running) e.bootedAfter else c.bootSec
@@ -296,9 +314,9 @@ private fun SummaryCard(c: VmConfig, mine: Boolean, phase: VmPhase) {
   }
   val sub = when {
     phase == VmPhase.Running || phase == VmPhase.Stopped -> if (sec > 0) stringResource(R.string.setting_log_took, sec) else null
-    phase == VmPhase.Booting -> e.stage.coerceIn(0, n - 1).let { stringResource(R.string.setting_log_step_of, it + 1, n, stageName(it)) }
+    phase == VmPhase.Booting -> bootStep6(e.stage.coerceAtLeast(0)).coerceAtMost(5).let { stringResource(R.string.setting_log_step_of, it + 1, n, BOOT_STEPS[it]) }
     phase == VmPhase.Failed && failStage >= VmEngine.DONE -> stringResource(R.string.setting_log_late)
-    phase == VmPhase.Failed -> stringResource(R.string.setting_log_stuck, stageName(failStage))
+    phase == VmPhase.Failed -> stringResource(R.string.setting_log_stuck, stepName(failStage))
     else -> null
   }
   GlassCard(gap = 10.dp) {
@@ -311,8 +329,8 @@ private fun SummaryCard(c: VmConfig, mine: Boolean, phase: VmPhase) {
       if (sub != null && (stack || phase == VmPhase.Booting)) Txt(sub, Ty.Small, p.grey)
     }
     when {
-      phase == VmPhase.Booting -> SegmentBar(n, done = e.stage, current = e.stage, doneColor = p.accent)
-      phase == VmPhase.Failed -> SegmentBar(n, done = failStage, doneColor = p.accent)
+      phase == VmPhase.Booting -> SegmentBar(n, done = bootStep6(e.stage), current = bootStep6(e.stage), doneColor = p.accent)
+      phase == VmPhase.Failed -> SegmentBar(n, done = bootStep6(failStage), doneColor = p.accent)
       phase == VmPhase.Running || (phase == VmPhase.Stopped && c.bootSec > 0) -> SegmentBar(n, done = n, doneColor = p.accent)
     }
   }
@@ -419,21 +437,20 @@ private fun rememberConsoleLines(c: VmConfig, mine: Boolean, errorsOnly: Boolean
 
 // ---------------- 开机步骤 ----------------
 
-/** 10 步清单：走完的写用时，正在做的写「进行中」 */
+/** 六步清单，和开机页一样；下面小字是每一步要等的东西。走完的写用时，正在做的写「进行中」 */
 @Composable
 private fun BootStepsCard() {
   val e = engine
-  val stage = e.stage
-  val n = VmEngine.STAGES.size
+  val step = bootStep6(e.stage.coerceAtLeast(0))
   val running = e.running()
   GlassGroup {
-    for (i in 0 until n) {
-      val done = i < stage || stage >= VmEngine.DONE
-      val now = !done && i == stage
+    BOOT_STEPS.forEachIndexed { i, title ->
+      val done = i < step
+      val now = i == step
       GlassRow(
-        stringResource(STAGE[i]), lead = { StepDot(done, now && running, i + 1) },
+        title, sub = stepParts(i), lead = { StepDot(done, now && running, i + 1) },
         value = when {
-          done && i < n - 1 && e.stageAt[i + 1] > 0 -> stringResource(R.string.setting_log_sec, String.format(Locale.ROOT, "%.1f", maxOf(0.0, e.stageAt[i + 1] - e.stageAt[i])))
+          done && i > 0 && e.stageAt[STEP_FROM[i + 1]] > 0 -> stringResource(R.string.setting_log_sec, String.format(Locale.ROOT, "%.1f", maxOf(0.0, e.stageAt[STEP_FROM[i + 1]] - e.stageAt[STEP_FROM[i]])))
           now -> stringResource(if (running) R.string.setting_log_doing else R.string.setting_log_here)
           else -> null
         },
@@ -457,7 +474,7 @@ private fun HistRows(l: List<HistItem>, icon: ImageVector, vmId: String) = Glass
   if (l.isEmpty()) GlassRow(stringResource(R.string.setting_log_hist_none))
   for (h in l) GlassRow(
     if (h.stage == null) h.at else failName(h.stage), value = h.size, tile = Tile(icon, if (h.stage == null) TileColor.Blue else TileColor.Grey),
-    sub = if (h.stage == null) null else if (h.stage >= VmEngine.DONE) h.at else h.at + " · " + stringResource(R.string.setting_log_stuck, stageName(h.stage)),
+    sub = if (h.stage == null) null else if (h.stage >= VmEngine.DONE) h.at else h.at + " · " + stringResource(R.string.setting_log_stuck, stepName(h.stage)),
     onClick = { AppState.go(Route.LogFile(vmId, h.file.path)) },
   )
 }
