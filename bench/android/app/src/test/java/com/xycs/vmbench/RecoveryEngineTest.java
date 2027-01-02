@@ -298,8 +298,9 @@ public class RecoveryEngineTest {
     e.boost.setStock(false);
     boot();
     b = boots();
-    assertEquals(4, b.length);
-    assertTrue("最后退到安全模式", !b[3].contains("cohost=") && plain(b[3]));
+    assertEquals("上次能开的那套不带加速：直接退回那套，不用原样再试一次", 3, b.length);
+    assertTrue(b[1], plain(b[1]) && b[1].contains("cohost=all"));
+    assertTrue("最后退到安全模式", !b[2].contains("cohost=") && plain(b[2]));
     assertTrue("没开到桌面归自动恢复，不自己关", e.tune.on());
   }
 
