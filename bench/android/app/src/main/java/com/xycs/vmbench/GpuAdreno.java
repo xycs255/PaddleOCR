@@ -60,7 +60,7 @@ final class GpuAdreno {
       this.build = build;
     }
 
-    /** 接在「用手机自带的驱动」后面；都见过是空串 */
+    /** 接在「用手机自带的驱动」「… 开机」后面；都见过是空串 */
     String oddText() {
       return odd.isEmpty() ? "" : "（要的库里没见过：" + String.join("、", odd) + "）";
     }
@@ -314,7 +314,8 @@ final class GpuAdreno {
 
     private String fail(double sec, String step, String why) {
       news = true;
-      if (this.why != null) return null;
+      // 提交、缓冲有一次没成，后来真丢了显卡：说后面这个更要紧的
+      if (this.why != null && !(step.equals("lost") && dead() != null && !lost())) return null;
       whyAt = sec;
       this.step = step;
       this.why = why;
@@ -332,6 +333,7 @@ final class GpuAdreno {
       while (i < ok.length && ok[i]) b.append(i > 0 ? " " : "").append(names[i]).append('✓').append(at(at[i++]));
       String w = why != null ? why : ended;
       if (i < ok.length) b.append(i > 0 ? " " : "").append(names[i]).append(w == null ? "…" : "✗").append(w == null ? "" : at(whyAt));
+      else if (why != null) b.append(" 后来✗").append(at(whyAt));
       if (w != null) b.append("（").append(w).append("）");
       if (why != null && !ready) b.append("，已改用 Turnip");  // 包装驱动自己换的，不用等重启
       if (!device.isEmpty()) b.append("；").append(device).append("，驱动 ").append(driver);

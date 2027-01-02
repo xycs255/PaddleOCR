@@ -862,7 +862,13 @@ public class GpuEngineTest {
     assertEquals("adreno", how(0));
     String odd = "（要的库里没见过：libnew1.so（libgsl.so）、libnew2.so（libgsl.so））";
     assertTrue(log(), log().contains("图形方式：GPU 直通，用手机自带的驱动" + odd));
-    assertTrue(e.digestNow(c), e.digestNow(c).contains("最近一次开机：GPU 直通，手机自带的驱动" + odd));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains(" 开机" + odd + "，手机自带驱动：加载✓"));
+    // 没成、换 Turnip 再开，App 也重开过：摘要里还在
+    kernels("exit 1", UP, UP);
+    boot();
+    assertEquals("turnip", how(1));
+    open();
+    assertTrue(e.digestNow(c), e.digestNow(c).contains(" 开机" + odd + "，手机自带驱动：加载✗"));
   }
 
   /** 还没到桌面、驱动已经接手才坏的：图形服务自己换不回去，不干等，马上重启换 Turnip */
@@ -891,6 +897,39 @@ public class GpuEngineTest {
     assertEquals("turnip", how(1));
     assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("显卡出错"));
     assertNull(e.gpuFailure(c));
+  }
+
+  /** 到了桌面以后有一次提交没成：只记下，不重启；后来真丢了显卡，还是要替用户重启 */
+  @Test public void submitFailedThenLost() throws Exception {
+    adrenoPhone();
+    String bad = FINE + "echo '" + BOOT + "'; sleep 0.5; " + say("submit r=-3") + "sleep 0.5; ";
+    kernels(bad + "exit 0", "exit 1", "exit 1");
+    boot();
+    assertEquals(1, boots().length);
+    assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("submit r=-3"));
+    e.gpuTryAgain(c);
+    kernels(bad + say("lost at=QueueSubmit") + "exec sleep 20", UP, UP);
+    boot();
+    assertEquals(2, boots().length);
+    assertEquals("turnip", how(1));
+    assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("显卡出错"));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 开着的时候点了「再试一次」，这次还是没成：照样认得出是哪版 App，换了版本就作废 */
+  @Test public void retriedWhileRunning() throws Exception {
+    adrenoPhone();
+    kernels(FINE + "echo '" + BOOT + "'; while [ ! -e " + lib + "/go ]; do sleep 0.1; done; " + say("submit r=-3") + "sleep 0.5; exit 0", UP, UP);
+    e.start(c);
+    until("到桌面", () -> store.prefs().contains("gpuRunning"));
+    e.gpuTryAgain(c);
+    Files.write(new File(lib, "go").toPath(), new byte[0]);
+    until("记下", () -> e.gpuAdrenoFailure(c) != null);
+    idle();
+    android.content.Context app = RuntimeEnvironment.getApplication();
+    shadowOf(app.getPackageManager()).getInternalMutablePackageInfo(app.getPackageName()).versionCode++;
+    open();
+    assertNull(e.gpuAdrenoFailure(c));
   }
 
   /** 开机途中手机重启、App 被杀：怪手机自带的驱动，不怪直通；留下的 ramdisk 也删掉 */

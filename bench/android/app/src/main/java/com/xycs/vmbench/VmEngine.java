@@ -5322,7 +5322,7 @@ public final class VmEngine {
 
   /** 清掉「上次没成」，下次开机再试直通；手机自带的驱动没成的也清掉 */
   void gpuTryAgain(VmConfig c) {
-    store.prefs().edit().remove(GPU_FAIL + c.id).remove(GPU_SOFT + c.id).remove(ADRENO_FAIL + c.id).remove(ADRENO_BUILD + c.id).remove(ADRENO_KILLED + c.id).apply();
+    store.prefs().edit().remove(GPU_FAIL + c.id).remove(GPU_SOFT + c.id).remove(ADRENO_FAIL + c.id).remove(ADRENO_KILLED + c.id).apply();  // ADRENO_BUILD 留着：可能正开着，没成的时候还要靠它认是哪版
     changed();
   }
 
@@ -5385,8 +5385,10 @@ public final class VmEngine {
     if (k.why == null && adrenoFailed(c, k) == null) store.prefs().edit().remove(ADRENO_FAIL + c.id).remove(ADRENO_BUILD + c.id).apply();
   }
 
+  /** 没见过的库也写在这里：换成 Turnip 再开以后、App 重开以后还看得到 */
   private String adrenoText(GpuAdreno.Progress p, String ended) {
-    return stamp(gpuStepsAt) + " 开机，" + p.summary(ended) + p.details();
+    GpuAdreno.Check k = gpuAdreno;
+    return stamp(gpuStepsAt) + " 开机" + (k == null ? "" : k.oddText()) + "，" + p.summary(ended) + p.details();
   }
 
   /** 最近一次用手机自带的驱动是什么时候开的机、做到了哪一步，后面几行是没放行的命令；没用过是 null。给摘要的 */
@@ -5578,7 +5580,7 @@ public final class VmEngine {
     GpuCheck.Report sp = gpuCheckReport(c, GpuCheck.SPEED);
     if (!c.gpuPass() && n == null && soft == null && r == null && gl == null && sp == null && !(booted && gpuNow)) return null;
     StringBuilder b = new StringBuilder(GpuPass.SECTION + "\n设置：" + (c.gpuPass() ? "GPU 直通" + (c.gpuAdreno() ? "，" + GpuAdreno.TITLE : "") + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (c.gpuTileOff ? "，分块画 关" : "") : "兼容图形"));
-    if (booted) b.append("；最近一次开机：").append(gpuNow ? "GPU 直通" + (gpuAdreno != null ? "，手机自带的驱动" + gpuAdreno.oddText() : gpuAdrenoNo != null ? "，Turnip（" + gpuAdrenoNo + "）" : "") : "兼容图形" + (gpuWhy != null ? "（" + gpuWhy + "）" : ""));
+    if (booted) b.append("；最近一次开机：").append(gpuNow ? "GPU 直通" + (gpuAdreno != null ? "，手机自带的驱动" : gpuAdrenoNo != null ? "，Turnip（" + gpuAdrenoNo + "）" : "") : "兼容图形" + (gpuWhy != null ? "（" + gpuWhy + "）" : ""));
     b.append('\n');
     if (!gpuDebug().isEmpty()) b.append("驱动调试选项：").append(GpuPass.debugShown(gpuDebug())).append('\n');
     String steps = gpuAdrenoSteps(c);

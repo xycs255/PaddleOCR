@@ -112,6 +112,9 @@ public class GpuAdrenoTest {
     assertNull(p.line(said("surfaceflinger buf 1080x2376 fmt=1 stride=1088"), 21));
     assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 20.0s 缓冲✓ 21.0s 第一帧✗（图形服务退出了）；Adreno (TM) 830，驱动 512.800.72", p.summary("图形服务退出了"));
     assertNull(p.line(said("surfaceflinger firstframe"), 22));
+    GpuAdreno.Progress q = new GpuAdreno.Progress();
+    for (String s : new String[] {"ok=all v=1 api=1.3 device=Adreno", "buf 1x1 fmt=1 stride=1", "firstframe", "submit r=-3"}) q.line(said("surfaceflinger " + s), s.startsWith("submit") ? 300 : 20);
+    assertTrue(q.summary(null), q.summary(null).contains("第一帧✓ 20.0s 后来✗ 300.0s（图形服务交给显卡的画面没被收下"));
     assertNull(p.line(said("com.a.b ok=cxx fail=gsl r=0 why=x"), 23));
     assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 20.0s 缓冲✓ 21.0s 第一帧✓ 22.0s；Adreno (TM) 830，驱动 512.800.72；1 个程序自己换成了 Turnip", p.summary(null));
   }
@@ -222,5 +225,29 @@ public class GpuAdrenoTest {
     assertEquals(GpuGuard.FAIL, g.line(said("surfaceflinger ok= fail=cxx r=0 why=x"), 1, false));
     assertFalse("这次已经是 Turnip 在画，不用重启", g.retry());
     assertEquals(GpuGuard.NONE, new GpuGuard().line(said("surfaceflinger ok= fail=cxx r=0 why=x"), 1, false));
+    // 到了桌面以后提交没成只记下，接着看：图形服务反复崩、丢了显卡，都要重启
+    String ready = said("surfaceflinger ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830"), submit = said("surfaceflinger submit r=-3");
+    for (boolean crash : new boolean[] {true, false}) {
+      g = new GpuGuard(true);
+      g.line(ready, 20, false);
+      g.booted();
+      assertEquals(GpuGuard.FAIL, g.line(submit, 300, false));
+      assertEquals(GpuGuard.NONE, g.line(submit, 301, false));
+      assertFalse(g.retry());
+      int last = GpuGuard.NONE;
+      if (crash) for (int i = 0; i < GpuGuard.LATE; i++) {
+        assertEquals(GpuGuard.NONE, last);
+        last = g.line("init: Service 'surfaceflinger' (pid " + (500 + i) + ") received signal 6", 310 + i, false);
+      } else last = g.line(said("surfaceflinger lost at=QueueSubmit"), 310, false);
+      assertEquals(GpuGuard.FAIL, last);
+      assertTrue(g.retry());
+      assertEquals("只再记一次", GpuGuard.NONE, g.line(said("surfaceflinger lost at=QueueSubmit"), 320, false));
+      if (!crash) assertTrue(g.adreno.summary(g.why()), g.adreno.summary(g.why()).contains("显卡出错") && !g.adreno.summary(g.why()).contains("submit"));
+    }
+    // 本来就没加载成、已经是 Turnip 在画的：照旧，不再重启
+    g = new GpuGuard(true);
+    g.line(said("surfaceflinger ok= fail=cxx r=0 why=x"), 1, false);
+    g.booted();
+    for (int i = 0; i < 9; i++) assertEquals(GpuGuard.NONE, g.line(said("com.a lost at=QueueSubmit"), 300 + i, false));
   }
 }

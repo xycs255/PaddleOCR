@@ -43,6 +43,8 @@ final class GpuGuard {
   /** 这次用的是手机自带的驱动：还要听包装驱动说什么；不行时换的是 Turnip，不是兼容图形。平常是 null */
   final GpuAdreno.Progress adreno;
   private boolean done, retry;
+  /** 到了桌面以后手机自带的驱动有一次没成，只记下、没重启。画面多半还在，所以接着看：后来真丢了显卡、图形服务反复崩，还要替用户重启 */
+  private boolean minor;
   private int deaths;
   private final java.util.ArrayDeque<Double> late = new java.util.ArrayDeque<>();
   /** init 主动杀的（「服务名 pid」）：hwcomposer 崩一次，init 会连带重启 surfaceflinger，那不是又崩了一次 */
@@ -63,12 +65,13 @@ final class GpuGuard {
   }
 
   private int fail(String w, boolean again) {
-    if (why == null) retry = again;
+    if (why == null || minor) retry = again;
     return fail(w);
   }
 
   private int fail(String w) {
-    if (why != null) return NONE;
+    if (why != null && !minor) return NONE;
+    minor = false;
     why = w;
     return FAIL;
   }
@@ -76,9 +79,13 @@ final class GpuGuard {
   /** 控制台的一行。sec = 虚拟机开机第几秒，asked = 用户正在关机 / 重启 */
   synchronized int line(String raw, double sec, boolean asked) {
     String no = adreno == null ? null : adreno.line(raw, sec);  // 不行了也接着听：摘要里要写
-    if (asked || why != null) return NONE;
+    if (asked || why != null && !minor) return NONE;
     // 没加载成的：这次已经是 Turnip 在画，不用重启，下次直接用 Turnip 就行。用着用着出错的：到了桌面以后才替用户重启
-    if (no != null) return fail(no, done && adreno.lost());
+    if (no != null) {
+      int act = fail(no, done && adreno.lost());
+      minor = done && !retry && adreno.dead() != null;
+      return act;
+    }
     if (!done && raw.contains("VMGPU FAIL ")) {
       Matcher m = GUEST.matcher(CohostCheck.strip(raw));
       if (!m.find()) return NONE;
@@ -109,7 +116,7 @@ final class GpuGuard {
 
   /** 到了桌面以后取到的崩溃记录。desk = 到桌面时虚拟机开机第几秒。系统界面的画图线程反复崩，图形服务自己不会退出，只有这里看得到 */
   synchronized int crashes(Tombstones.Found f, long desk) {
-    if (!done || why != null || f == null) return NONE;
+    if (!done || why != null && !minor || f == null) return NONE;
     java.util.List<Tombstones.Crash> l = new java.util.ArrayList<>(f.crashes);
     l.addAll(f.older);
     long newest = 0;
