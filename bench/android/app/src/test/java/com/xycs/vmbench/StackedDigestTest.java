@@ -66,8 +66,11 @@ public class StackedDigestTest {
     log.add("[  19.1] vinit: rom ok svc edgetpu_app_service 一直崩（SIGILL，这颗处理器没有它要的指令），停掉了");
     String d = LogDigest.digest(log, "", null);
     assertTrue(d, d.contains("\n系统缺的：系统里没有硬件服务管理器，开机时用安卓 14 原版的补上了；停掉了一起来就崩的厂商服务 edgetpu_app_service，它们要的处理器指令这部手机没有\n"));
+    log.add("[  28.1] E/hwservicemanager(  267): getFrameworkHalManifest: status from fetching VINTF information: -2");
+    assertTrue(LogDigest.digest(log, "", null).contains("补上了，但它没读成系统清单，Wi-Fi、声音的服务会崩；"));
     log.add("[  29.1] init: Service 'hwservicemanager' (pid 301) received SIGABRT");
-    assertTrue(LogDigest.digest(log, "", null).contains("补上了，但它自己退出过 1 次；"));
+    log.add("[  39.1] init: Service 'hwservicemanager' (pid 302) received SIGTERM");
+    assertTrue(LogDigest.digest(log, "", null).contains("补上了，但它自己退出过 1 次，也没读成系统清单，Wi-Fi、声音的服务会崩；"));
   }
 
   /** vinit 说的亮度补丁、媒体模块补丁（安卓 17 放视频）那一行留在摘要里，好认出打上没有；没有那一行就不提 */

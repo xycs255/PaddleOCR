@@ -1078,10 +1078,56 @@ static void rom_back(void) {
 // 严格模式另外要一条规则（sel/hidl.cil，用上了才加），不然换域时链接器不认 LD_LIBRARY_PATH。
 #define HIDL_DIR "/system_ext/bin"
 #define HIDL_CTX "/system/etc/selinux/plat_hwservice_contexts"
+
+// 给它的系统清单（v188.1）。哪个老接口服务登记得了、找得到，它都照清单办，连它自己（android.hidl.manager）也是。系统那份它读不了：
+// 安卓 14 的 libvintf 只认到 7.0，15 起写的是 8.0、9.0。读不成就当什么都没有，WifiService 和 audioserver 一找它就崩。
+// 所以给一份自己的，只有它去读。没有写 max-level：有它的系统里，这几样对我们这份底座（target-level 7）也都是开着的（对过安卓 16 QPR2 的 GSI）。
+// 列了而没人登记的，来找的人会一直等，所以只列真会来登记的：manager、token 是它自己；解码（media.swcodec，不登记就没有软件解码）和
+// 企业 Wi-Fi 的证书（wificond）是系统自己的程序。memory 是直接加载的库，不用等。
+// 没有列：netd、相机、传感器的老接口，系统会来登记，不成只打一行字，这份底座也没人用；stats、displayservice、suspend，GSI 上也不给；
+// allocator（音效的内存，系统里没有这个程序，音效用不了，声音不受影响）。
+#define HIDL_XML "/system_ext/bin/.xml"
+#define HIDL_ONE(name, transport, fq) "    <hal format=\"hidl\">\n        <name>" name "</name>\n        " transport "\n        <fqname>" fq "</fqname>\n    </hal>\n"
+#define HIDL_HW "<transport>hwbinder</transport>"
+static const char HIDL_LIST[] = "<manifest version=\"1.0\" type=\"framework\">\n"
+    HIDL_ONE("android.hidl.manager", HIDL_HW, "@1.2::IServiceManager/default")
+    HIDL_ONE("android.hidl.token", HIDL_HW, "@1.0::ITokenManager/default")
+    HIDL_ONE("android.hidl.memory", "<transport arch=\"32+64\">passthrough</transport>", "@1.0::IMapper/ashmem")
+    HIDL_ONE("android.hardware.media.c2", HIDL_HW, "@1.2::IComponentStore/software")
+    HIDL_ONE("android.system.wifi.keystore", HIDL_HW, "@1.0::IKeystore/default")
+    "</manifest>\n";
+
+// 让它读上面那份：改它自己那份 libvintf 里的两处路径。系统的清单改成没有的名字，它就去读老位置，老位置改成 HIDL_XML。
+// 老位置只读这一个文件，不看碎片目录、product、system_ext 的，那些版本新了也不碍事。
+// 名字这么怪是因为编译器把 20 个字的后 4 个写在指令里，只有前 16 个从这里读：结尾还得是 .xml【用真的 libvintf 14 跑过】。
+// 字符串不是刚好各有一处就不改，返回 -1
+static int rom_hidl_lib(void) {
+    static const char LIB[] = HIDL_DIR "/vmhidl/libvintf.so", COPY[] = ROM_DIR "/libvintf.so";
+    static const char TO[][2][32] = { { "/system/etc/vintf/manifest.xml", "/system/etc/vintf/-anifest.xml" }, { "/system/manifest.xml", HIDL_XML } };
+    static char b[2 << 20];
+    char p[32];
+    struct stat st;
+    int f = rom_file(rom_root, LIB), ok = 0;
+    ssize_t n = f < 0 || fstat(f, &st) < 0 ? -1 : slurp(rom_fd(f, p), b, sizeof b);
+    if (f >= 0) close(f);
+    for (int i = 0; i < 2 && n > 0; i++) {
+        size_t k = strlen(TO[i][0]) + 1;   // 连结尾的 0
+        char *at = memmem(b, n, TO[i][0], k);
+        if (!at || at == b || at[-1] || memmem(at + 1, b + n - at - 1, TO[i][0], k)) return -1;
+        memcpy(at, TO[i][1], k);
+    }
+    if (n <= 0 || mount("tmpfs", ROM_DIR, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=3m") < 0) return -1;   // /debug_ramdisk 是 noexec
+    int c = open(COPY, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (c >= 0) ok = write(c, b, n) == n && !fchown(c, st.st_uid, st.st_gid) && !fchmod(c, st.st_mode & 07777) && !rom_mount(c, rom_open(LIB, O_PATH));
+    if (c >= 0) close(c);
+    umount2(ROM_DIR, MNT_DETACH);
+    return ok ? 0 : -1;
+}
+
 static int rom_hidl_on;   // 补上了。sel.h 要看
 static void rom_hidl(char *const names[], int nnames) {
     static const char *const AT[] = { HIDL_DIR "/hwservicemanager", "/system/system_ext/bin/hwservicemanager", "/system/bin/hwservicemanager" };
-    static const char RC[] = "\nservice hwservicemanager " HIDL_DIR "/hwservicemanager\n    class animation\n    user system\n    group system readproc\n    disabled\n"
+    static const char XML[] = "/debug_ramdisk/rom-hidl.xml", RC[] = "\nservice hwservicemanager " HIDL_DIR "/hwservicemanager\n    class animation\n    user system\n    group system readproc\n    disabled\n"
         "    seclabel u:r:hwservicemanager:s0\n    setenv LD_LIBRARY_PATH " HIDL_DIR "/vmhidl\n"
         "    onrestart setprop hwservicemanager.ready false\n    onrestart class_restart --only-enabled main\n"
         "    onrestart class_restart --only-enabled hal\n    onrestart class_restart --only-enabled early_hal\n"
@@ -1096,9 +1142,10 @@ static void rom_hidl(char *const names[], int nnames) {
     if (!type) { rom_bad("hidl", AT[0], why, 0); return; }
     int base = open(ROM_DISK, O_PATH | O_DIRECTORY | O_CLOEXEC);
     struct rom_new add[] = { { "hwservicemanager", base < 0 ? -1 : rom_file(base, "/system/bin/hwservicemanager") },
-                             { "vmhidl", base < 0 ? -1 : rom_openat(base, "/system/lib64", O_PATH | O_DIRECTORY) } };
+                             { "vmhidl", base < 0 ? -1 : rom_openat(base, "/system/lib64", O_PATH | O_DIRECTORY) }, { strrchr(HIDL_XML, '/') + 1, -1 } };
     if (add[0].file < 0 || add[1].file < 0) rom_bad("hidl", AT[0], "盘里没有要的文件", errno);
-    else if (rom_adds(HIDL_DIR, add, 2) < 0) rom_bad("hidl", AT[0], "添不进去", errno);
+    else if (rom_write(XML, -1, HIDL_LIST, sizeof HIDL_LIST - 1) < 0 || (add[2].file = rom_open(XML, O_PATH)) < 0) rom_bad("hidl", AT[0], "写不了清单", errno);
+    else if (rom_adds(HIDL_DIR, add, 3) < 0) rom_bad("hidl", AT[0], "添不进去", errno);
     else {
         // 哪个服务是什么标签的表，没有它谁都登记不了（宽容也一样）。系统自己的优先，连这个也删了的才添 14 的
         int c = rom_open(HIDL_CTX, O_PATH), b = c < 0 ? rom_file(base, HIDL_CTX) : -1;
@@ -1110,9 +1157,12 @@ static void rom_hidl(char *const names[], int nnames) {
         if (old >= 0) close(old);
         append_file(init_rc(), "init-hidl.rc", RC, sizeof RC - 1);
         rom_hidl_on = 1;
-        rom_good("hidl", AT[0], "系统里没有，用安卓 14 原版的");
+        // 改不了的（不是我们认识的那份 14），清单就放在它本来要找的老位置。只有它读：系统自己的新位置读得到，不会去看那里
+        int lib = rom_hidl_lib();
+        if (lib < 0 && rom_add("/system", "manifest.xml", add[2].file) < 0) rom_bad("hidl", "/system/manifest.xml", "清单放不进去", errno);
+        rom_good("hidl", AT[0], lib < 0 ? "系统里没有，用安卓 14 原版的，清单在 /system" : "系统里没有，用安卓 14 原版的，带了清单");
     }
-    for (int i = 0; i < 2; i++) if (add[i].file >= 0) close(add[i].file);
+    for (int i = 0; i < 3; i++) if (add[i].file >= 0) close(add[i].file);
     if (base >= 0) close(base);
     if (umount2(ROM_DISK, MNT_DETACH) < 0) rom_bad("hidl", AT[0], "用完的盘卸不掉", errno);
 }
