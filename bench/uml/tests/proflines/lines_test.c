@@ -56,6 +56,7 @@ static int um_lock_nap_us = 100;
 static int cohost_prof_on = 1, prof_live;
 /* ---- the counters: each is a different number */
 static atomic_long_t um_fork_early_pages, um_fork_early_runs; static struct um_lazy_stats um_lazy; static struct um_sync_stats um_sync_stats; static struct um_flush_stats um_flush_stats;
+static struct um_gc_stats um_gc_stats; static struct um_uffd_stats um_uffd_stats;
 static atomic_long_t um_tlb_mmaps, um_tlb_mm_drops, um_prof_max[UM_PROF_MAXES];
 static unsigned long um_kvm_shootdowns, cohost_kvm_logged_pages, kvm_logged;
 static struct cohost_kvm_stat cohost_kvm_stat[2];
@@ -124,6 +125,8 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < (int) (sizeof(um_lazy) / sizeof(long)); i++) ((long *) &um_lazy)[i] = NEXT;
 	for (i = 0; i < (int) (sizeof(um_sync_stats) / sizeof(long)); i++) ((long *) &um_sync_stats)[i] = NEXT;
 	for (i = 0; i < (int) (sizeof(um_flush_stats) / sizeof(long)); i++) ((long *) &um_flush_stats)[i] = NEXT;
+	for (i = 0; i < 5; i++) ((long *) &um_gc_stats)[i] = NEXT;
+	for (i = 0; i < (int) (sizeof(um_uffd_stats) / sizeof(long)); i++) ((long *) &um_uffd_stats)[i] = NEXT;
 	um_fork_early_pages.c = NEXT; um_fork_early_runs.c = NEXT; um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT; kvm_logged = NEXT; cohost_kvm_logged_pages = NEXT;
 	for (i = 0; i < 2; i++) for (j = 0; j < KVS_CNTS; j++) cohost_kvm_stat[i].cnt[j] = NEXT;
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
@@ -161,6 +164,7 @@ static void lines(void)
 		for (i = 0; i < 2; i++) { cohost_kvm_stat[i].max = 54322000 + i * 1000; cohost_kvm_stat[i].wait_max = 65433000 + i * 1000;
 			v[PROF_KVM + i * KVS_CNTS + KVS_TICKS] = first[PROF_KVM + i * KVS_CNTS + KVS_TICKS] + (6000 + i) * 1000000L;
 			v[PROF_KVM + i * KVS_CNTS + KVS_WAIT_TICKS] = first[PROF_KVM + i * KVS_CNTS + KVS_WAIT_TICKS] + (6100 + i) * 1000000L; }
+		um_gc_stats.max = 54329000; v[PROF_GC_TICKS] = first[PROF_GC_TICKS] + 6200 * 1000000L;
 		for (i = 5; i < NODE_STATS; i++) node[i] = (i * 100) << 8;
 		zst[0] = 321 << 8; zst[1] = 17 << 8;
 		zones[0].per_cpu_pageset = pcps[0]; zones[1].per_cpu_pageset = pcps[1];
@@ -174,7 +178,7 @@ static void lines(void)
 		prof_put_cnt(&t, v, "waits", true);
 		while (t.n < 9) prof_section(&t, "x", 1);
 		prof_put_more(&t, v, 0);
-		if (t.n != 15 + HAS_DIRECT) die("%d lines", t.n);
+		if (t.n != 16 + HAS_DIRECT) die("%d lines", t.n);
 		for (i = 7; i < t.n; i++) {
 			n = strlen(t.line[i]);
 			if (!k || getenv("SHOW")) printf("%3d %s\n", n, t.line[i]);
@@ -185,13 +189,22 @@ static void lines(void)
 		/* with "sched" and "pin" of another patch behind them there is room for all three */
 		prof_section(&t, "sched", 1); prof_section(&t, "pin", 1);
 		static const char *const last[] = { "mem2 mb ", "sched", "pin" };
-		for (i = 0; i < 3; i++) if (strncmp(t.line[14 + HAS_DIRECT + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[14 + HAS_DIRECT + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
+		for (i = 0; i < 3; i++) if (strncmp(t.line[15 + HAS_DIRECT + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[15 + HAS_DIRECT + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
 		if (SECTIONS > PROF_LINES) die("%d sections, room for %d", SECTIONS, PROF_LINES);
 		if (HAS_SCHED != HAS_PIN || HAS_SCHED != HAS_SCHED_OR_PIN) die("sched or pin is there, but not in the report");
 		/* graphics buffers, behind the faults they are to be compared with; not a word without one */
 		char gfx[200]; snprintf(gfx, sizeof(gfx), "; gfx maps %ld pages %ld dirty %ld", v[PROF_GFAS + GF_MAPS], v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]);
 		if (!strstr(t.line[9], PROF_HEAD "faults ") || !strstr(t.line[9], gfx)) die("no \"%s\": %s", gfx, t.line[9]);
 		{ static struct prof_text u; x = v[PROF_GFAS + GF_MAPS]; v[PROF_GFAS + GF_MAPS] = 0; prof_put_more(&u, v, 0); v[PROF_GFAS + GF_MAPS] = x; if (strstr(u.line[0], "gfx")) die("gfx, and there is none: %s", u.line[0]); }
+		/* what garbage collectors did, and not a word if none has run */
+		{ static struct prof_text u; char gc[300]; long was[3];
+		  snprintf(gc, sizeof(gc), PROF_HEAD "gc moves %ld pages %ld ms 6200 longest us 54329 ahead %ld late %ld; copied pages %ld blocks %ld large %ld singles %ld unused %ld", v[PROF_GC_MOVES], v[PROF_GC_PAGES], v[PROF_GC_AHEAD], v[PROF_GC_LATE],
+			v[PROF_UFFD_PAGES], v[PROF_UFFD_BLOCKS], v[PROF_UFFD_LARGE], v[PROF_UFFD_SINGLES], v[PROF_UFFD_UNUSED]);
+		  for (i = 0; i < t.n && strcmp(t.line[i], gc); i++);
+		  if (i == t.n || v[PROF_GC_LATE] < 123456 || v[PROF_UFFD_UNUSED] < 123456) die("no such line: %s", gc);
+		  was[0] = v[PROF_GC_MOVES]; was[1] = v[PROF_UFFD_PAGES]; was[2] = v[PROF_UFFD_SINGLES]; v[PROF_GC_MOVES] = v[PROF_UFFD_PAGES] = v[PROF_UFFD_SINGLES] = 0; memset(&u, 0, sizeof(u)); prof_put_more(&u, v, 0);
+		  v[PROF_GC_MOVES] = was[0]; v[PROF_UFFD_PAGES] = was[1]; v[PROF_UFFD_SINGLES] = was[2]; for (i = 0; i < u.n; i++) if (strstr(u.line[i], PROF_HEAD "gc")) die("gc, and there is none: %s", u.line[i]);
+		  v[PROF_GC_TICKS] = v[PROF_FLT]; }
 		/* and at the very end the pages that fork copied ahead; the app reads the kinds before by their three numbers */
 		{ static struct prof_text u; char early[100]; const char *e; snprintf(early, sizeof(early), "; early %ld runs %ld", v[PROF_EARLY_PAGES], v[PROF_EARLY_RUNS]);
 		  if (!(e = strstr(t.line[9], early)) || strcmp(e, early) || v[PROF_EARLY_PAGES] < 123456 || v[PROF_EARLY_RUNS] < 123456) die("no \"%s\" at the end: %s", early, t.line[9]);
@@ -234,10 +247,10 @@ static void lines(void)
 	for (i = 0; i < t.n; i++) { n = strlen(t.line[i]); if (n >= PROF_COLS || strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("a line of %d with long numbers", n);
 		for (const char *p = t.line[i]; *p; p += k ?: 1) { k = strspn(p, "0123456789"); if (k > 6 && k != 13 && k != 16 && k != 19) die("a number is cut off"); }
 		if (t.line[i][n - 1] == '/') die("an item is cut off"); }
-	if (t.n != 6 + HAS_DIRECT) die("%d lines with long numbers", t.n);
+	if (t.n != 7 + HAS_DIRECT) die("%d lines with long numbers", t.n);
 	um_direct_mode = 0; memset(&t, 0, sizeof(t)); prof_put_more(&t, v, 0);
 	for (i = 0; i < t.n; i++) if (strstr(t.line[i], PROF_HEAD "direct")) die("um_direct=0, and it says something");
-	if (t.n != 6) die("%d lines without um_direct", t.n);
+	if (t.n != 7) die("%d lines without um_direct", t.n);
 	/* the phone's log of 4608 MB at 120 s: free 156, file 1428, anon 2002, slab 249, tables 123, and 514 that nothing said */
 	memset(node, 0, sizeof(node)); memset(&t, 0, sizeof(t)); memset(v, 0, sizeof(v));
 	phys = 4608 << 8; ram = 4472 << 8; percpu = 21 << 8; nr_threads = 3478;

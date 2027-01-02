@@ -1,0 +1,389 @@
+Subject: [PATCH] um: um_uffd_contig=1 -- what a UFFDIO_COPY fills lies together in the guest's RAM
+
+ART's collector of Android 14 and later (concurrent mark-compact) stops all threads of an
+app and moves the whole heap away with one mremap(MREMAP_DONTUNMAP). The host unmaps it
+at the old place, and that munmap() costs a little for each page and a lot for each host
+mapping: on a PC with a memfd 1.03 us for a page with one page to a mapping, 0.44 with 4,
+0.24 with 16, 0.08 with 512.
+
+What an app has written itself lies together since um_anon_contig. What survives a
+collection does not: UFFDIO_COPY puts it on new pages, and they came one by one. In the
+log of a phone the first collections of system_server stopped it for 0.5 us for each page
+of its heap, all later ones for 1.4 and more.
+
+Now they come from blocks, of 2 MiB down to two pages, if the allocator has them lying
+around: no reclaim, no compaction. Each page is still charged, filled, checked and mapped
+by itself, and nothing but its place is another one. What a call does not use goes back
+when it ends. Single pages that are asked for one below the other, which the collector
+does as well, share a block of up to 16; what is left of it waits with the thread. And
+the host maps what one call has filled with one mmap(), and fills in its page tables at
+the same time, as it does for um_anon_contig.
+
+"uffd_block" in /proc/cohost counts them. thread_struct has grown: modules have
+to be built again.
+
+tests/gcpause runs the kernel's code: the same random mremap(), UFFDIO_COPY, fork, writes
+and swapping with the switch off and on, and what the guest reads is byte for byte the
+same. There, after one collection, a heap of 8 MiB is 3 host mappings and not 2048.
+
+Off by default, the App sets it. Only built, no phone has run it yet.
+
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -447,6 +447,11 @@ static inline void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned
+ 		um_prot_unshadow(vma, addr, pte);
+ }
+ 
++/* um_uffd_contig=, kernel/fault_block.c: where mm/userfaultfd.c gets its pages from */
++#define arch_mfill_page(vma, addr, left)	um_uffd_page(vma, addr, left)
++#define arch_mfill_done(mm, start, bytes, len)	um_uffd_done(mm, start, bytes, len)
++#define arch_mfill_end()			um_uffd_release(&current->thread.flt)
++
+ /* um_mremap_lazy=, kernel/tlb.c: how mm/mremap.c moves page tables */
+ #define arch_move_begin(vma, old, new, len)	um_move_begin(vma, new, len)
+ #define arch_move_set_ptes(how, mm, addr, ptep, pte, nr) \
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -78,6 +78,11 @@ struct um_move_stats {
+ 	atomic_long_t calls, pages, tables;
+ };
+ extern struct um_move_stats um_move_stats;
++/* um_uffd_contig, kernel/fault_block.c: pages from blocks; blocks, and of 16 pages and more; pages without; given back */
++struct um_uffd_stats {
++	atomic_long_t pages, blocks, large, singles, unused;
++};
++extern struct um_uffd_stats um_uffd_stats;
+ /* "flush_skip" */
+ struct um_flush_stats {
+ 	atomic_long_t young, young_sent;	/* cohost_young_flush */
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -44,6 +44,16 @@ struct um_fault_task {
+ 	/* um_stream_task=1: this thread's stream of faults, kernel/trap.c */
+ 	unsigned long stream_next;
+ 	unsigned int stream_level;
++	/*
++	 * um_uffd_contig=1: what is left of a block for UFFDIO_COPY: uf_nr pages from
++	 * uf_page on, the first one for uf_lo; 0: none. uf_last: the one page of the
++	 * last call, 0: it had none or more.
++	 */
++	struct page *uf_page;
++	unsigned long uf_lo, uf_last;
++	unsigned int uf_nr;
++	unsigned int uf_fail;		/* in this call: there is no block of this order, nor above */
++	unsigned int uf_down;		/* calls for the one page below the last one's, in a row */
+ };
+ 
+ extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+@@ -66,6 +76,14 @@ extern void um_populate_run(unsigned long addr, unsigned long end, unsigned long
+ 			    unsigned long to);
+ extern void um_block_show(struct seq_file *m, const char *prefix);
+ 
++/* um_uffd_contig=: the same file */
++extern int um_uffd_contig;
++extern struct page *um_uffd_page(struct vm_area_struct *vma, unsigned long addr,
++				 unsigned long left);
++extern void um_uffd_done(struct mm_struct *mm, unsigned long start, unsigned long bytes,
++			 unsigned long len);
++extern void um_uffd_release(struct um_fault_task *t);
++
+ /* less is free than the low watermarks ask for: kernel/trap.c */
+ extern bool um_free_is_low(void);
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -1795,6 +1795,7 @@ void arch_release_task_struct(struct task_struct *tsk)
+ {
+ 	struct cohost_child *c = tsk->thread.cohost_child;
+ 
++	um_uffd_release(&tsk->thread.flt);
+ 	if (!c)
+ 		return;
+ 	tsk->thread.cohost_child = NULL;
+diff --git a/arch/um/kernel/fault_block.c b/arch/um/kernel/fault_block.c
+--- a/arch/um/kernel/fault_block.c
++++ b/arch/um/kernel/fault_block.c
+@@ -46,10 +46,11 @@
+ #include <linux/userfaultfd_k.h>
+ #include <linux/workqueue.h>
+ 
++#include <asm/tlbflush.h>
+ #include <asm/um_fault.h>
+ #include <os.h>
+ 
+-int um_anon_contig, um_anon_around;
++int um_anon_contig, um_anon_around, um_uffd_contig;
+ 
+ /* os_populate() does nothing before this has run once: in the kernel process, not in a fault */
+ static void populate_work_fn(struct work_struct *w)
+@@ -74,11 +75,12 @@ static const struct kernel_param_ops block_ops = {
+ };
+ __module_param_call("", um_anon_contig, &block_ops, &um_anon_contig, 0644, -1, 0);
+ __module_param_call("", um_anon_around, &block_ops, &um_anon_around, 0644, -1, 0);
++__module_param_call("", um_uffd_contig, &block_ops, &um_uffd_contig, 0644, -1, 0);
+ 
+ static int __init block_init(void)
+ {
+ 	block_up = true;
+-	if (um_anon_contig > 0 || um_anon_around > 0)
++	if (um_anon_contig > 0 || um_anon_around > 0 || um_uffd_contig > 0)
+ 		queue_work(system_dfl_wq, &populate_work);
+ 	return 0;
+ }
+@@ -304,6 +306,154 @@ void um_populate_run(unsigned long addr, unsigned long end, unsigned long from,
+ 		os_populate(from, to - from);
+ }
+ 
++/*
++ * um_uffd_contig=1 (kernel command line, or /sys/module/kernel/parameters at run
++ * time; 0, off, by default): the anonymous pages of a UFFDIO_COPY lie together in
++ * the guest's RAM, as far as the allocator has blocks for them.
++ *
++ * Who wants that: ART's collector of Android 14 and later (concurrent mark-compact).
++ * With all threads of an app stopped it moves the whole heap away with one mremap(),
++ * and the host has to unmap it there: a munmap(), whose cost is a small one for each
++ * page and a large one for each host mapping (measured on a PC with a memfd, us for
++ * a page: 1.03 with one page to a mapping, 0.44 with 4, 0.24 with 16, 0.08 with 512).
++ * Pages that the app has written itself lie together, since um_anon_contig. But what
++ * survives a collection is copied to new pages by UFFDIO_COPY, and those came one by
++ * one from the allocator: on a phone the first collections of system_server stopped
++ * it for 0.5 us for each page of its heap, and all later ones for 1.4 and more.
++ *
++ * Nothing but the pages' places changes. Each one is charged, filled, checked and
++ * mapped by mm/userfaultfd.c as before, one at a time. A block comes only if it is
++ * there for the taking; then the next smaller order is asked, down to two pages, and
++ * without any it is the page that it always was. What is not used goes back at the
++ * end of the call.
++ *  - Blocks do not cross 2 MiB of the guest's addresses, so that large ranges get
++ *    blocks of 2 MiB that are aligned in both: what the host can map with a large page
++ *    of its own, if it has one there.
++ *  - Calls for a single page that come one after the other downwards are the collector
++ *    as well (what was allocated while it was marking): then the rest of a block waits
++ *    for the next call, at most 15 pages, until the range is unregistered
++ *    (um_uffd_release(), also when the task is freed).
++ * From a block pages are taken at one of its ends only, so what is left is one run.
++ */
++#define UFFD_ORDER_MAX		min(PMD_SHIFT - PAGE_SHIFT, MAX_PAGE_ORDER)
++#define UFFD_ORDER_SINGLE	4
++
++struct um_uffd_stats um_uffd_stats;
++
++static struct page *uffd_take(struct um_fault_task *t, unsigned long addr)
++{
++	struct page *page = t->uf_page;
++	unsigned int nr = t->uf_nr;
++
++	if (!nr)
++		return NULL;
++	if (addr == t->uf_lo) {
++		t->uf_lo += PAGE_SIZE;
++		t->uf_page++;
++	} else if (addr == t->uf_lo + (nr - 1) * PAGE_SIZE) {
++		page += nr - 1;
++	} else {
++		return NULL;
++	}
++	t->uf_nr = nr - 1;
++	atomic_long_inc(&um_uffd_stats.pages);
++	return page;
++}
++
++/* what is left goes back; also of a task that is gone */
++void um_uffd_release(struct um_fault_task *t)
++{
++	unsigned int i, nr = t->uf_nr;
++
++	if (likely(!nr))
++		return;
++	t->uf_nr = 0;
++	for (i = 0; i < nr; i++)
++		__free_page(t->uf_page + i);
++	atomic_long_add(nr, &um_uffd_stats.unused);
++}
++
++/* mm/userfaultfd.c: a page for addr, its reference is the caller's. NULL: it gets one itself */
++struct page *um_uffd_page(struct vm_area_struct *vma, unsigned long addr, unsigned long left)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	unsigned long room = min(left, PMD_SIZE - (addr & ~PMD_MASK)) >> PAGE_SHIFT;
++	bool down = false;
++	struct page *page;
++	int order;
++
++	if (READ_ONCE(um_uffd_contig) <= 0 || vma->vm_mm != current->mm ||
++	    !vma->vm_mm->context.cohost) {
++		um_uffd_release(t);
++		return NULL;
++	}
++	page = uffd_take(t, addr);
++	if (page)
++		return page;
++	um_uffd_release(t);
++
++	order = min_t(int, ilog2(room), UFFD_ORDER_MAX);
++	if (left == PAGE_SIZE) {
++		/* the page below the last call's, and not for the first time: more of them will come */
++		t->uf_down = addr + PAGE_SIZE == t->uf_last ? t->uf_down + 1 : 0;
++		if (t->uf_down < 2)
++			goto single;
++		room = (addr >> PAGE_SHIFT) % (1 << UFFD_ORDER_SINGLE) + 1;
++		room = min(room, ((addr - vma->vm_start) >> PAGE_SHIFT) + 1);
++		order = ilog2(room);
++		down = true;
++	}
++	/* in one call an order that there is none of is asked for again with the next 2 MiB only */
++	if (!(addr & ~PMD_MASK) || !t->uf_fail)
++		t->uf_fail = NR_PAGE_ORDERS;
++	order = min_t(int, order, t->uf_fail - 1);
++	for (; order > 0; order--) {
++		page = alloc_pages((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOWARN, order);
++		if (page)
++			break;
++		t->uf_fail = order;
++	}
++	if (order <= 0)
++		goto single;
++	split_page(page, order);
++	/* the kernel is about to write all of it */
++	os_populate((unsigned long) page_address(page), PAGE_SIZE << order);
++	t->uf_page = page;
++	t->uf_nr = 1U << order;
++	t->uf_lo = down ? addr - ((PAGE_SIZE << order) - PAGE_SIZE) : addr;
++	atomic_long_inc(&um_uffd_stats.blocks);
++	if (order >= 4)
++		atomic_long_inc(&um_uffd_stats.large);
++	return uffd_take(t, addr);
++single:
++	atomic_long_inc(&um_uffd_stats.singles);
++	return NULL;
++}
++
++/*
++ * A call is over, for mm: of the len bytes at start, bytes were copied. The next sync
++ * maps them, and the host may fill in its page tables for them at once: the kernel has
++ * just written every one (um_populate_run()).
++ */
++void um_uffd_done(struct mm_struct *mm, unsigned long start, unsigned long bytes,
++		  unsigned long len)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	bool single = len == PAGE_SIZE && bytes == len;
++
++	/* only what lies below the page that was asked for waits for the next call */
++	if (t->uf_nr && !(single && t->uf_lo + t->uf_nr * PAGE_SIZE == start))
++		um_uffd_release(t);
++	t->uf_fail = 0;
++	t->uf_last = single ? start : 0;
++	if (READ_ONCE(um_uffd_contig) <= 0 || mm != current->mm || !mm->context.cohost ||
++	    bytes < 4 * PAGE_SIZE)
++		return;
++	if (!t->pop_to || start != t->pop_to)
++		t->pop_from = start;
++	t->pop_to = start + bytes;
++}
++
+ void um_block_show(struct seq_file *m, const char *prefix)
+ {
+ 	struct os_populate_stats p;
+@@ -321,6 +471,10 @@ void um_block_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&blk_streams), atomic_long_read(&blk_arounds),
+ 		   atomic_long_read(&blk_pages), atomic_long_read(&blk_unused),
+ 		   atomic_long_read(&blk_nomem));
++	seq_printf(m, "%suffd_block contig %d pages %ld blocks %ld large %ld singles %ld unused %ld\n",
++		   prefix, READ_ONCE(um_uffd_contig), atomic_long_read(&um_uffd_stats.pages),
++		   atomic_long_read(&um_uffd_stats.blocks), atomic_long_read(&um_uffd_stats.large),
++		   atomic_long_read(&um_uffd_stats.singles), atomic_long_read(&um_uffd_stats.unused));
+ 	seq_printf(m, "%spopulate mode %d calls %lu fails %lu host_ns %lu %lu %lu\n", prefix,
+ 		   p.mode, p.calls, p.fails, p.ns[0], p.ns[1], p.ns[2]);
+ }
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -267,6 +267,8 @@ int arch_dup_task_struct(struct task_struct *dst,
+ 	}
+ 	/* where src runs is not where dst will, and dst owns no borrower */
+ 	dst->thread.cohost_home = NULL;
++	/* nor pages that wait for a UFFDIO_COPY: a fork that fails before copy_thread() frees dst */
++	dst->thread.flt.uf_nr = 0;
+ 	dst->thread.cohost_child = NULL;
+ 	dst->thread.cohost_pending = 0;
+ 	dst->thread.cohost_test_exec = 0;
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -75,6 +75,19 @@ static struct folio *anon_alloc_folio(struct vm_area_struct *vma,
+ 	return folio;
+ }
+ 
++/*
++ * Where UFFDIO_COPY gets its anonymous pages from: the architecture may have
++ * better ones than any (page: an order-0 page like alloc_page()'s, or NULL; left:
++ * bytes from addr to the end of what was asked for). done: nothing more comes for
++ * this call; start: of it, bytes: that were copied. end: of a range, so mostly of
++ * all that was to be copied.
++ */
++#ifndef arch_mfill_page
++#define arch_mfill_page(vma, addr, left)	NULL
++#define arch_mfill_done(mm, start, bytes, len)	do { } while (0)
++#define arch_mfill_end()			do { } while (0)
++#endif
++
+ static const struct vm_uffd_ops anon_uffd_ops = {
+ 	.can_userfault	= anon_can_userfault,
+ 	.alloc_folio	= anon_alloc_folio,
+@@ -559,6 +572,26 @@ static int mfill_copy_folio_retry(struct mfill_state *mfill_state,
+ 	return 0;
+ }
+ 
++static struct folio *mfill_alloc_folio(struct mfill_state *state,
++				       const struct vm_uffd_ops *ops)
++{
++	struct folio *folio;
++	struct page *page;
++
++	if (ops != &anon_uffd_ops)
++		return ops->alloc_folio(state->vma, state->dst_addr);
++	page = arch_mfill_page(state->vma, state->dst_addr,
++			       state->dst_start + state->len - state->dst_addr);
++	if (!page)
++		return ops->alloc_folio(state->vma, state->dst_addr);
++	folio = page_folio(page);
++	if (mem_cgroup_charge(folio, state->vma->vm_mm, GFP_KERNEL)) {
++		folio_put(folio);
++		return NULL;
++	}
++	return folio;
++}
++
+ static int __mfill_atomic_pte(struct mfill_state *state,
+ 			      const struct vm_uffd_ops *ops)
+ {
+@@ -573,7 +606,7 @@ static int __mfill_atomic_pte(struct mfill_state *state,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	folio = ops->alloc_folio(state->vma, state->dst_addr);
++	folio = mfill_alloc_folio(state, ops);
+ 	if (!folio)
+ 		return -ENOMEM;
+ 
+@@ -1026,6 +1059,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+ 	}
+ 
+ 	mfill_put_vma(&state);
++	arch_mfill_done(ctx->mm, dst_start, copied, len);
+ out:
+ 	VM_WARN_ON_ONCE(copied < 0);
+ 	VM_WARN_ON_ONCE(err > 0);
+@@ -3770,6 +3804,7 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
+ 	if (!mmget_not_zero(mm))
+ 		goto out;
+ 
++	arch_mfill_end();
+ 	mmap_write_lock(mm);
+ 	ret = -EINVAL;
+ 	vma_iter_init(&vmi, mm, start);

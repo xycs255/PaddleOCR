@@ -1,0 +1,385 @@
+Subject: [PATCH] um: um_gc_pause=1 -- a garbage collector with all threads stopped does not wait for a CPU
+
+ART's concurrent mark-compact collector stops all threads of an app, moves the heap with
+mremap() and lets them go on. The thread that does it has less CPU than others by its
+nice value. Is the phone short of CPUs, it loses its own in the middle, and the app on the
+screen stands still until it is its turn again. In the log of a phone with little memory
+the longest pause was 1055 ms, and 87% of the time of the long ones was not the work.
+
+The mremap() tells: MREMAP_DONTUNMAP | MREMAP_FIXED, a megabyte or more, nothing else does
+that. From there on the thread is SCHED_FIFO 1, until it wakes somebody up with futex(),
+which is how ART lets the others go on, or copies its first page with UFFDIO_COPY, or 20 ms
+have gone by since the mremap(). Only for processes with an oom_score_adj of 100 or less:
+what somebody sees, and the system. Its nice value stays, which is what ART looks at; a
+child it makes meanwhile does not inherit it; and a policy that somebody else gives it
+meanwhile stays.
+
+"cohost: profile gc" says, with 0 too: how many such mremap()s, how many pages, how long,
+and the longest one; how often a thread went ahead, and how often only the tick ended it;
+then the counts of um_uffd_contig. PROF_LINES is 20.
+
+Off by default, the App sets it. Only built, no phone has run it yet.
+
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -17,6 +17,7 @@ struct task_struct;
+ 
+ #include <asm/cpuinfo.h>
+ #include <asm/um_fault.h>
++#include <asm/um_gc_pause.h>
+ 
+ struct mm_struct;
+ 
+@@ -58,6 +59,7 @@ struct thread_struct {
+ 	unsigned long refault_addr, refault_pc, refault_nsys;
+ 	/* 0135: its guest page faults, kernel/fault_stat.c */
+ 	struct um_fault_task flt;
++	struct um_gc_task gc;		/* um_gc_pause=1, kernel/gc_pause.c */
+ 	/* sched_info.run_delay when it last got a CPU: cohost_prof_run() */
+ 	unsigned long long run_delay;
+ 
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -78,6 +78,12 @@ struct um_move_stats {
+ 	atomic_long_t calls, pages, tables;
+ };
+ extern struct um_move_stats um_move_stats;
++/* mremap()s that move a heap, kernel/gc_pause.c: pages, os_prof_clock() ticks; threads that went ahead */
++struct um_gc_stats {
++	atomic_long_t moves, pages, ticks, ahead, late;
++	unsigned long long max;
++};
++extern struct um_gc_stats um_gc_stats;
+ /* um_uffd_contig, kernel/fault_block.c: pages from blocks; blocks, and of 16 pages and more; pages without; given back */
+ struct um_uffd_stats {
+ 	atomic_long_t pages, blocks, large, singles, unused;
+diff --git a/arch/um/include/asm/um_gc_pause.h b/arch/um/include/asm/um_gc_pause.h
+new file mode 100644
+--- /dev/null
++++ b/arch/um/include/asm/um_gc_pause.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * um_gc_pause=1: whoever moves the heap with all threads of an app stopped does
++ * not wait for a CPU meanwhile. kernel/gc_pause.c; included by
++ * asm/processor-generic.h, mm/mremap.c and kernel/futex/syscalls.c.
++ */
++#ifndef __UM_GC_PAUSE_H
++#define __UM_GC_PAUSE_H
++
++#include <linux/types.h>
++
++/* in thread_struct: only the task itself touches it, or the tick on its CPU */
++struct um_gc_task {
++	struct callback_head work;	/* the end, if the tick calls for it */
++	unsigned long until;		/* jiffies; only if moving is 0 */
++	unsigned char on, queued, moving;
++	unsigned char policy, reset;	/* what it was before */
++};
++
++extern unsigned long long um_gc_move_begin(unsigned long flags, unsigned long old_len,
++					   unsigned long new_len);
++extern void um_gc_move_end(unsigned long long t0, unsigned long len);
++extern void __um_gc_pause_end(void);
++extern void __um_gc_pause_tick(void);
++
++/* the thread has woken somebody up, or goes on with the copying: the others run again */
++#define um_gc_pause_end()						\
++	do {								\
++		if (unlikely(current->thread.gc.on) &&			\
++		    !current->thread.gc.moving)				\
++			__um_gc_pause_end();				\
++	} while (0)
++
++/* the timer interrupt, for the task it came on top of */
++#define um_gc_pause_tick()						\
++	do {								\
++		if (unlikely(current->thread.gc.on))			\
++			__um_gc_pause_tick();				\
++	} while (0)
++
++#endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o \
++obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o gc_pause.o cpu_policy.o lock_nap.o \
+ 	maps_count.o launch_stat.o fork_copy.o stackwin.o
+ 
+ obj-$(CONFIG_UML_DIRECT) += direct.o
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -991,7 +991,7 @@ void cohost_prof_room(int tables, bool all)
+  * As many as all the sections of a report may begin: with fewer the last ones
+  * are left out and nothing says so. tests/proflines adds them up.
+  */
+-#define PROF_LINES	19
++#define PROF_LINES	20
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -1378,6 +1378,8 @@ enum {
+ 	PROF_FLT_END = PROF_FLT + 3 * UM_FLT_KINDS - 1,
+ 	PROF_MMAPS, PROF_LAZY, PROF_AROUND_MMAPS, PROF_AROUND_PAGES,
+ 	PROF_EARLY_PAGES, PROF_EARLY_RUNS,	/* um_fork_copy */
++	PROF_GC_MOVES, PROF_GC_PAGES, PROF_GC_TICKS, PROF_GC_AHEAD, PROF_GC_LATE,
++	PROF_UFFD_PAGES, PROF_UFFD_BLOCKS, PROF_UFFD_LARGE, PROF_UFFD_SINGLES, PROF_UFFD_UNUSED,
+ 	PROF_SHOOTDOWNS, PROF_PAUSES, PROF_CAPPED,
+ 	PROF_YOUNG, PROF_YOUNG_SENT, PROF_SPURIOUS, PROF_SPURIOUS_SENT,
+ 	PROF_FOREIGN, PROF_FOREIGN_IDLE,
+@@ -1429,6 +1431,16 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_AROUND_PAGES] = atomic_long_read(&um_lazy.around_pages);
+ 	v[PROF_EARLY_PAGES] = atomic_long_read(&um_fork_early_pages);
+ 	v[PROF_EARLY_RUNS] = atomic_long_read(&um_fork_early_runs);
++	v[PROF_GC_MOVES] = atomic_long_read(&um_gc_stats.moves);
++	v[PROF_GC_PAGES] = atomic_long_read(&um_gc_stats.pages);
++	v[PROF_GC_TICKS] = atomic_long_read(&um_gc_stats.ticks);
++	v[PROF_GC_AHEAD] = atomic_long_read(&um_gc_stats.ahead);
++	v[PROF_GC_LATE] = atomic_long_read(&um_gc_stats.late);
++	v[PROF_UFFD_PAGES] = atomic_long_read(&um_uffd_stats.pages);
++	v[PROF_UFFD_BLOCKS] = atomic_long_read(&um_uffd_stats.blocks);
++	v[PROF_UFFD_LARGE] = atomic_long_read(&um_uffd_stats.large);
++	v[PROF_UFFD_SINGLES] = atomic_long_read(&um_uffd_stats.singles);
++	v[PROF_UFFD_UNUSED] = atomic_long_read(&um_uffd_stats.unused);
+ 	v[PROF_SHOOTDOWNS] = READ_ONCE(um_kvm_shootdowns);
+ 	v[PROF_PAUSES] = atomic_long_read(&s->pauses);
+ 	v[PROF_CAPPED] = atomic_long_read(&s->capped);
+@@ -1670,7 +1682,7 @@ static void prof_put_mem2(struct prof_text *t, const long *v)
+ }
+ 
+ /*
+- * Seven lines that say why, where "waits" only says how long. v: the counters since
++ * Eight lines that say why, where "waits" only says how long. v: the counters since
+  * the last report.
+  */
+ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+@@ -1751,6 +1763,23 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 		  v[PROF_KERN_DROPS], v[PROF_KERN_FAILS], v[PROF_KFAULT_DROPS]);
+ 	prof_put_rooms(t, buf);
+ 
++	/*
++	 * The mremap()s with which garbage collectors move a heap, all threads of the app
++	 * stopped (um_mremap_lazy, um_gc_pause), pages: of address space, and the longest
++	 * since the start. Then the pages they have copied what survived to: in blocks
++	 * (um_uffd_contig), and one by one.
++	 */
++	if (v[PROF_GC_MOVES] || v[PROF_UFFD_PAGES] || v[PROF_UFFD_SINGLES]) {
++		prof_section(t, "gc", 1);
++		prof_item(t, " moves %ld pages %ld ms %lu longest us %llu ahead %ld late %ld",
++			  v[PROF_GC_MOVES], v[PROF_GC_PAGES], prof_ms(v[PROF_GC_TICKS]),
++			  os_prof_ns(READ_ONCE(um_gc_stats.max)) / 1000, v[PROF_GC_AHEAD],
++			  v[PROF_GC_LATE]);
++		prof_item(t, "; copied pages %ld blocks %ld large %ld singles %ld unused %ld",
++			  v[PROF_UFFD_PAGES], v[PROF_UFFD_BLOCKS], v[PROF_UFFD_LARGE],
++			  v[PROF_UFFD_SINGLES], v[PROF_UFFD_UNUSED]);
++	}
++
+ 	prof_put_mem(t, v);
+ 	prof_put_mem2(t, v);
+ }
+diff --git a/arch/um/kernel/fault_block.c b/arch/um/kernel/fault_block.c
+--- a/arch/um/kernel/fault_block.c
++++ b/arch/um/kernel/fault_block.c
+@@ -441,6 +441,8 @@ void um_uffd_done(struct mm_struct *mm, unsigned long start, unsigned long bytes
+ 	struct um_fault_task *t = &current->thread.flt;
+ 	bool single = len == PAGE_SIZE && bytes == len;
+ 
++	um_gc_pause_end();
++
+ 	/* only what lies below the page that was asked for waits for the next call */
+ 	if (t->uf_nr && !(single && t->uf_lo + t->uf_nr * PAGE_SIZE == start))
+ 		um_uffd_release(t);
+diff --git a/arch/um/kernel/gc_pause.c b/arch/um/kernel/gc_pause.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/kernel/gc_pause.c
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_gc_pause=1 (kernel command line, or /sys/module/kernel/parameters at run time;
++ * 0, off, by default): an app's garbage collector does not wait for a CPU while all
++ * the other threads of the app wait for it.
++ *
++ * ART's concurrent mark-compact collector (Android 14 and later) stops them, moves the
++ * heap away with mremap(), and lets them go on. Who does that is HeapTaskDaemon, which
++ * Android gives less CPU than others (nice 4 and the like). If more threads want to run
++ * than there are CPUs, it loses its own in the middle, and the app on the screen stands
++ * still until it is its turn again. In the log of a phone that was short of CPUs and
++ * memory, 87% of the time of the long pauses was not the work itself.
++ *
++ * Nobody tells the kernel that threads were stopped, but that mremap() does, and nothing
++ * else uses it that way: MREMAP_DONTUNMAP with MREMAP_FIXED, of 1 MiB and more. So from
++ * there on the thread is SCHED_FIFO 1, what Android itself gives to the threads that
++ * draw (um_fifo_ui), and it is what it was again
++ *  - when it wakes somebody up, futex(): that is how ART lets the others go on;
++ *  - or copies the first page, UFFDIO_COPY: that comes after the pause;
++ *  - or after GC_PAUSE_MS of neither: the tick sees to it. (Not while it is in the
++ *    mremap() itself: that ends, and it is what everybody waits for.)
++ * Only if somebody sees it: oom_score_adj up to 100, the app on top, what is visible
++ * otherwise, and the system's own processes. What goes on in the background must not
++ * take a CPU from those.
++ *
++ * The thread cannot see it in its nice value, which ART looks at, and a child it makes
++ * meanwhile does not inherit it. If somebody else gives it another policy meanwhile,
++ * that one stays.
++ */
++#include <linux/jiffies.h>
++#include <linux/mman.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/sched/rt.h>
++#include <linux/sched/signal.h>
++#include <linux/sizes.h>
++#include <linux/task_work.h>
++#include <uapi/linux/sched/types.h>
++
++#include <asm/cohost.h>
++#include <asm/tlbflush.h>
++#include <asm/um_gc_pause.h>
++#include <cohost_prof.h>
++
++#define GC_PAUSE_MS	20
++#define GC_PAUSE_ADJ	100
++
++static int um_gc_pause;
++core_param(um_gc_pause, um_gc_pause, int, 0644);
++
++struct um_gc_stats um_gc_stats;
++
++static void gc_pause_late(struct callback_head *work)
++{
++	struct um_gc_task *g = &current->thread.gc;
++
++	g->queued = 0;
++	if (g->on && !g->moving && time_after_eq(jiffies, g->until)) {
++		atomic_long_inc(&um_gc_stats.late);
++		__um_gc_pause_end();
++	}
++}
++
++static void gc_pause_start(struct um_gc_task *g)
++{
++	struct sched_param sp = { .sched_priority = 1 };
++	struct task_struct *p = current;
++
++	if (READ_ONCE(um_gc_pause) <= 0 || (p->policy != SCHED_NORMAL && p->policy != SCHED_BATCH) || thread_group_empty(p) ||
++	    READ_ONCE(p->signal->oom_score_adj) > GC_PAUSE_ADJ)
++		return;
++	g->policy = p->policy;
++	g->reset = p->sched_reset_on_fork;
++	if (sched_setscheduler_nocheck(p, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp))
++		return;
++	g->on = 1;
++	atomic_long_inc(&um_gc_stats.ahead);
++}
++
++void __um_gc_pause_end(void)
++{
++	struct um_gc_task *g = &current->thread.gc;
++	struct sched_param sp = { };
++
++	g->on = 0;
++	if (current->policy == SCHED_FIFO && current->rt_priority == 1)
++		sched_setscheduler_nocheck(current, g->policy | (g->reset ? SCHED_RESET_ON_FORK : 0),
++					   &sp);
++}
++
++/* in the timer interrupt: the rest is for the way back to the guest */
++void __um_gc_pause_tick(void)
++{
++	struct um_gc_task *g = &current->thread.gc;
++
++	if (g->moving || g->queued || time_before(jiffies, g->until))
++		return;
++	g->queued = 1;
++	init_task_work(&g->work, gc_pause_late);
++	if (task_work_add(current, &g->work, TWA_RESUME))
++		g->queued = 0;		/* it exits */
++}
++
++/* mm/mremap.c, before it takes the mmap lock. What it returns is for um_gc_move_end(); 0: not a heap */
++unsigned long long um_gc_move_begin(unsigned long flags, unsigned long old_len,
++				    unsigned long new_len)
++{
++	struct um_gc_task *g = &current->thread.gc;
++
++	if (likely((flags & (MREMAP_DONTUNMAP | MREMAP_FIXED)) != (MREMAP_DONTUNMAP | MREMAP_FIXED)) ||
++	    old_len != new_len || new_len < SZ_1M || !current->mm || !current->mm->context.cohost)
++		return 0;
++	if (!g->on)
++		gc_pause_start(g);
++	g->moving = 1;
++	return os_prof_clock() | 1;
++}
++
++void um_gc_move_end(unsigned long long t0, unsigned long len)
++{
++	struct um_gc_task *g = &current->thread.gc;
++	unsigned long long t;
++
++	if (likely(!t0))
++		return;
++	t = os_prof_clock() - t0;
++	atomic_long_inc(&um_gc_stats.moves);
++	atomic_long_add(len >> PAGE_SHIFT, &um_gc_stats.pages);
++	atomic_long_add(t, &um_gc_stats.ticks);
++	if (t > READ_ONCE(um_gc_stats.max))
++		WRITE_ONCE(um_gc_stats.max, t);
++	g->until = jiffies + msecs_to_jiffies(GC_PAUSE_MS);
++	g->moving = 0;
++}
+diff --git a/arch/um/kernel/time.c b/arch/um/kernel/time.c
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -893,6 +893,7 @@ static irqreturn_t um_timer(int irq, void *dev)
+ 
+ 	evt->event_handler(evt);
+ 
++	um_gc_pause_tick();
+ 	if (unlikely(READ_ONCE(cohost_stall_new)))
+ 		cohost_stall_say();
+ 
+diff --git a/kernel/futex/syscalls.c b/kernel/futex/syscalls.c
+--- a/kernel/futex/syscalls.c
++++ b/kernel/futex/syscalls.c
+@@ -207,7 +207,13 @@ SYSCALL_DEFINE6(futex, u32 __user *, uaddr, int, op, u32, val,
+ 		tp = &t;
+ 	}
+ 
+-	return do_futex(uaddr, op, val, tp, uaddr2, (unsigned long)utime, val3);
++	ret = do_futex(uaddr, op, val, tp, uaddr2, (unsigned long)utime, val3);
++#ifdef CONFIG_UML
++	if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET || cmd == FUTEX_REQUEUE ||
++	    cmd == FUTEX_CMP_REQUEUE)
++		um_gc_pause_end();
++#endif
++	return ret;
+ }
+ 
+ /**
+diff --git a/mm/mremap.c b/mm/mremap.c
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -2069,5 +2069,15 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
+ 		.remap_type = MREMAP_INVALID, /* We set later. */
+ 	};
+ 
++#ifdef CONFIG_UML
++	{
++		unsigned long long t0 = um_gc_move_begin(flags, old_len, new_len);
++		unsigned long ret = do_mremap(&vrm);
++
++		um_gc_move_end(t0, new_len);
++		return ret;
++	}
++#else
+ 	return do_mremap(&vrm);
++#endif
+ }

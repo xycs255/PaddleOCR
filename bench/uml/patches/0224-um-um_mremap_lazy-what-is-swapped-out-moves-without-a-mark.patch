@@ -1,0 +1,33 @@
+Subject: [PATCH] um: um_mremap_lazy: what is swapped out moves without a mark, too
+
+With um_mremap_lazy an mremap() leaves no mark at the target, which the host has just
+unmapped as a whole. Only present pages did that: an entry of a page that is swapped out
+took its mark along, so each run of them was one munmap() of nothing at the next sync.
+Inside a garbage collector's pause, and with swap much of a heap is like that. In
+tests/gcpause, every other page swapped out: 1038 munmap()s for 8 MiB, and now 14 at most.
+
+An entry without a mark says that the host has nothing there, and that is the case for
+both kinds.
+
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -461,11 +461,16 @@ static inline void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned
+ extern int um_move_begin(struct vm_area_struct *vma, unsigned long new, unsigned long len);
+ extern void um_move_pmd_done(struct mm_struct *mm, unsigned long addr, pmd_t *pmdp);
+ 
+-/* the PTEs of a move whose target the host does not map, see um_move_begin() */
++/*
++ * the PTEs of a move whose target the host does not map, see um_move_begin(). Those
++ * that are not present as well (swapped out): a mark would only be for the sync to
++ * unmap what is not mapped, with a munmap() for each run of them, in the collector's
++ * pause, and there are many if memory is short.
++ */
+ static inline void um_move_set_ptes(int how, struct mm_struct *mm, unsigned long addr,
+ 				    pte_t *ptep, pte_t pte, int nr)
+ {
+-	if (!how || !pte_present(pte)) {
++	if (!how) {
+ 		set_ptes(mm, addr, ptep, pte, nr);
+ 		return;
+ 	}

@@ -141,7 +141,7 @@ struct mm_struct{pgd_t*pgd;atomic_t mm_users,tlb_flush_pending;spinlock_t page_t
  struct{struct mm_id id;spinlock_t sync_tlb_lock;struct um_sync_ranges sync_ranges;int sync_fine;struct um_sync_range sync_cleared;unsigned long drop_at;int cohost,cohost_home;unsigned int table_moves,fork_early;}context;};
 static struct mm_struct init_mm, themm; struct os_cohost_home{int wake;};
 /* one of the kernel's tasks, where a test has them (entry_test.c); else a thread is one */
-struct task_struct{struct mm_struct*mm;int __state,cpu,on_cpu,on_rq;struct{struct{unsigned long mmaps,pages,pop_from,pop_to;int in;}flt;struct task_struct*prev_sched;long switch_buf;struct os_cohost_home*cohost_home;}thread;struct os_cohost_home home;int nr;};
+struct task_struct{struct mm_struct*mm;int __state,cpu,on_cpu,on_rq;struct{struct um_fault_task{unsigned long mmaps,pages,pop_from,pop_to;int in;struct page*uf_page;unsigned long uf_lo,uf_last;unsigned int uf_nr,uf_fail,uf_down;}flt;struct task_struct*prev_sched;long switch_buf;struct os_cohost_home*cohost_home;}thread;struct os_cohost_home home;int nr;};
 #define um_block_sync(f,t) do{}while(0)
 #define um_populate_run(a,b,c,d) do{}while(0)
  static __thread struct task_struct me_; 

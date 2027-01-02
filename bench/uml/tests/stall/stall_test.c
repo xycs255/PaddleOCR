@@ -100,6 +100,7 @@ static long queued; static bool hold;
 #define queue_work(q, w) do { __atomic_fetch_add(&queued, 1, __ATOMIC_RELAXED); if (!hold) (w)->fn(w); } while (0)
 #include "code.inc"
 struct evt { void (*event_handler)(struct evt *); }; static void none(struct evt *e) { }
+#define um_gc_pause_tick() do { } while (0)	/* ../gcpause */
 static void timer_irq(void) { struct evt e = { none }, *evt = &e;
 #include "timer.inc"
 }

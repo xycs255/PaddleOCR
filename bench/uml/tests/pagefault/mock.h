@@ -25,6 +25,7 @@
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 #define UM_KERN_PAGE_SIZE 4096
 #define PMD_SIZE (1UL << 21)
+#define PMD_SHIFT 21
 #define PMD_MASK (~(PMD_SIZE - 1))
 #define SZ_2M (1UL << 21)
 #define READ_ONCE(x) (*(volatile __typeof__(x) *) &(x))
@@ -41,6 +42,7 @@
 #define ALIGN(a, n) ALIGN_DOWN((a) + (n) - 1, n)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define rounddown_pow_of_two(n) (1 << (31 - __builtin_clz(n)))
+#define ilog2(n) (63 - __builtin_clzl(n))
 #define order_base_2(n) ((n) < 2 ? 0 : 32 - __builtin_clz((n) - 1))
 #define cmpxchg(p, o, n) __sync_val_compare_and_swap(p, o, n)
 #define atomic_long_add(n, a) ((void) ((a)->c += (n)))
@@ -54,6 +56,10 @@
 #define rcu_read_lock() (rcu++)
 #define rcu_read_unlock() (rcu--)
 #define in_task() 1
+/* um_uffd_contig, um_gc_pause: ../gcpause */
+#define NR_PAGE_ORDERS 11
+#define MAX_PAGE_ORDER 10
+#define um_gc_pause_end() do { } while (0)
 #define WARN_ON_ONCE(x) ({ if (x) die("WARN_ON_ONCE(" #x ")"); 0; })
 #define BUG() die("BUG")
 #define CXT(...) do { } while (0)

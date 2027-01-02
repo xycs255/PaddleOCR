@@ -10,7 +10,7 @@ MUT = {
  'room_two_slots': ('prof', 'old = cmpxchg(&r->tgid, 0, tgid);', 'old = r->tgid; sched_yield(); r->tgid = old ?: tgid;', 'rooms'),
  'room_off':       ('prof', '	if (!READ_ONCE(cohost_prof_on) || !tgid)\n', '	if (!tgid)\n', 'rooms'),
  'cols':           ('prof', '		if (n < PROF_COLS - t->len) {\n', '		if (1) {\n', 'lines'),
- 'lines':          ('prof', 'PROF_LINES	19', 'PROF_LINES	18', 'lines'),
+ 'lines':          ('prof', 'PROF_LINES	20', 'PROF_LINES	19', 'lines'),
  'kvm_side':       ('prof', 'const long *k = &v[PROF_KVM + i * KVS_CNTS];', 'const long *k = &v[PROF_KVM];', 'lines'),
  'direct_off':     ('prof', '	if (um_direct_mode) {', '	if (1) {', 'lines'),
  'direct_order':   ('prof', 'd[UMD_NO + UMD_SVC], d[UMD_NO + UMD_WEAK]', 'd[UMD_NO + UMD_WEAK], d[UMD_NO + UMD_SVC]', 'lines'),
@@ -19,6 +19,9 @@ MUT = {
  'gfas_always':    ('prof', '	if (v[PROF_GFAS + GF_MAPS])\n', '	if (1)\n', 'lines'),
  'early_silent':   ('prof', '	v[PROF_EARLY_RUNS] = atomic_long_read(&um_fork_early_runs);\n', '', 'lines'),
  'early_always':   ('prof', '	if (v[PROF_EARLY_PAGES])\n', '	if (1)\n', 'lines'),
+ 'gc_silent':      ('prof', '	v[PROF_GC_LATE] = atomic_long_read(&um_gc_stats.late);\n', '', 'lines'),
+ 'gc_always':      ('prof', '	if (v[PROF_GC_MOVES] || v[PROF_UFFD_PAGES] || v[PROF_UFFD_SINGLES]) {\n', '	if (1) {\n', 'lines'),
+ 'gc_order':       ('prof', 'v[PROF_UFFD_PAGES], v[PROF_UFFD_BLOCKS], v[PROF_UFFD_LARGE]', 'v[PROF_UFFD_BLOCKS], v[PROF_UFFD_PAGES], v[PROF_UFFD_LARGE]', 'lines'),
  'delta':          ('prof', 'i < PROF_CNTS; i++)\n		v[i] -=', 'i < UM_PROF_CNTS; i++)\n		v[i] -=', 'lines'),
  'pool_silent':    ('prof', '	v[PROF_POOL_SHORT] = atomic_long_read(&cohost_pool_short);\n', '	v[PROF_POOL_SHORT] = 0;\n', 'lines'),
  'pool_order':     ('prof', 'entries, tlses, want,', 'tlses, entries, want,', 'lines'),
@@ -61,7 +64,7 @@ F['us'] = open(K + '/include/linux/um_stalls.h').read()
 F['gf'] = open(K + '/arch/um/include/asm/um_gfas.h').read()
 W('direct.inc', '#define HAS_DIRECT %d' % bool(F['dh']), *(['#define CONFIG_UML_DIRECT 1', cut('dh', 'enum um_direct_why {', '#ifdef CONFIG_UML_DIRECT')] if F['dh'] else ['enum { UMD_CNTS = 1 };']))
 W('hdr.inc', cut('h', 'enum um_prof_counter {', 'struct um_prof_cnt {'), cut('tl', 'struct um_lazy_stats {', 'extern struct um_lazy_stats'),
-  cut('tl', 'struct um_sync_stats {', 'extern struct um_sync_stats'), cut('tl', 'struct um_flush_stats {', 'extern struct um_flush_stats'),
+  cut('tl', 'struct um_sync_stats {', 'extern struct um_sync_stats'), cut('tl', 'struct um_flush_stats {', 'extern struct um_flush_stats'), cut('tl', 'struct um_gc_stats {', 'extern struct um_gc_stats'), cut('tl', 'struct um_uffd_stats {', 'extern struct um_uffd_stats'),
   cut('flt', 'enum um_fault_kind {', '/* in thread_struct'), cut('kv', 'enum {\n	KVS_REPLAYS', 'extern struct cohost_kvm_stat'), cut('gf', 'enum um_gfas_cnt', '\n'), cut('us', 'enum um_stall {', 'extern atomic_long_t'))
 W('prof.inc', cut('prof', '#define PROF_ROOMS', '/*\n * ---- the report'), cut('prof', '#define PROF_LINES', '/* one of the samples'),
   cut('prof', 'static void prof_begin(', 'static int prof_rank_key('), cut('prof', 'enum {\n	PROF_FLT', 'static void prof_cnt_read(long *v)'),

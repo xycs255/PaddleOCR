@@ -3,7 +3,7 @@
 #   what runs and what must hold. Modes 0 (as before), 1 (no marks), 2 (tables whole) and -1 (switched all the time), with
 #   threads that go on meanwhile, with a process of one thread, and with a host that refuses the munmap() of the target. Then
 #   ways to break it (move_* in ../tlbsync/cut.py), each of which must be noticed. Never boots anything.
-# Not covered: rmap (reclaim that looks for the page meanwhile), userfaultfd, arm64's memory order, how long the pause is there.
+# Not covered: rmap (reclaim that looks for the page meanwhile), userfaultfd and swapped-out pages (../gcpause), arm64's memory order, how long the pause is there.
 # usage: KSRC=<kernel tree> bash check-mremap.sh [outdir]; about a minute. MS=<per run>, default 2500
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; T="$HERE/../tlbsync"; S="${KSRC:-$HERE/../../.work/src}"; OUT="${1:-$(mktemp -d)}"; MS="${MS:-2500}"; bad=0

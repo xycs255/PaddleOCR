@@ -8,7 +8,7 @@ M = sys.argv[3] if len(sys.argv) > 3 else ''
 rd = lambda p: open(K + '/' + p).read()
 F = {n: rd(p) for n, p in dict(block='kernel/fault_block.c', stat='kernel/fault_stat.c', trap='kernel/trap.c',
      tlb='kernel/tlb.c', cohost='kernel/cohost.c', huge='kernel/host_huge.c', pop='os-Linux/populate.c',
-     mem='os-Linux/mem.c', pgt='include/asm/pgtable.h', hdr='include/asm/um_fault.h', os='include/shared/os.h', ranges='include/asm/sync_ranges.h').items()}
+     mem='os-Linux/mem.c', pgt='include/asm/pgtable.h', hdr='include/asm/um_fault.h', tlh='include/asm/tlbflush.h', os='include/shared/os.h', ranges='include/asm/sync_ranges.h').items()}
 MUT = {
  # 地址范围
  'no_vma_end': ('block', '	hi = min(hi, vma->vm_end);\n', ''),
@@ -26,7 +26,7 @@ MUT = {
  'wrong_page': ('block', 'return t->blk_page + i;', 'return t->blk_page + (i ^ 1);'),
  'leak_unused': ('block', '			__free_page(page + i);\n', ''),
  'leak_tail': ('block', '	for (i = n; i < 1U << order; i++)\n		__free_page(page + i);\n', ''),
- 'reclaim': ('block', '(GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM)', 'GFP_HIGHUSER_MOVABLE'),
+ 'reclaim': ('block', 'order = order_base_2(n);\n	page = alloc_pages((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM)', 'order = order_base_2(n);\n	page = alloc_pages(GFP_HIGHUSER_MOVABLE'),
  # 锁、重试
  'keep_over_retry': ('trap', '	um_block_end();		/* it was for a VMA that may be another now */\n', ''),
  'no_end': ('trap', '	um_block_end();\n	return err;\n', '	return err;\n'),
@@ -89,7 +89,7 @@ def fn(n, first):              # 一个函数，到行首的 }
     return s[m.start():s.index('\n}\n', m.start()) + 3]
 bare = lambda s: re.sub(r'^#include.*\n', '', s, flags=re.M)
 W = lambda f, *p: open(O + '/' + f, 'w').write('\n'.join(p))
-W('hdr.inc', bare(F['hdr']))
+W('hdr.inc', bare(F['hdr']), cut('tlh', 'struct um_uffd_stats {', 'extern struct um_uffd_stats'))  # um_uffd_contig 自己的测试是 ../gcpause
 W('pgt.inc', cut('pgt', '#define _PAGE_PRESENT', '#if CONFIG_PGTABLE_LEVELS'), cut('pgt', '#define pte_present', '#define PFN_PTE_SHIFT'))
 W('os.inc', cut('os', 'struct os_fork_steps {', '};') + '};', cut('os', 'struct os_populate_stats {', '};') + '};')
 W('ranges.inc', F['ranges'])
