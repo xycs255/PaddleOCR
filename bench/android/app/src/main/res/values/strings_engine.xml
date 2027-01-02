@@ -1299,6 +1299,7 @@
   <string name="engine_closed_using_too_much_background">Closed for using too much in background</string>
   <string name="engine_cleaned_up_background">Cleaned up in background</string>
   <string name="engine_closed_by_phones_cleaner_o_kill">Closed by this phone’s cleaner (o-kill %1$s)</string>
+  <string name="engine_closed_by_phones_cleaner_memory">Closed by this phone’s cleaner for using too much memory (o-kill %1$s)</string>
   <string name="engine_frozen_background_then_closed">Frozen in background, then closed</string>
   <string name="engine_closed_by_system_background">Closed by the system in background</string>
   <string name="engine_closed_update">Closed for an update</string>

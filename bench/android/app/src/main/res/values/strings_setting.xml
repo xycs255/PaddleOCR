@@ -241,6 +241,7 @@
   <string name="setting_dev_flow_cache">Drop file cache when memory is low</string>
   <string name="setting_dev_flow_trim">Close VM background apps when memory is low</string>
   <string name="setting_dev_flow_note">More options appear with “%1$s” at level 4 or higher</string>
+  <string name="setting_dev_mem_cap">Adjust VM memory to available memory</string>
   <string name="setting_dev_mem_auto">Raise automatic memory to 6 GB</string>
 
   <!-- 画面 -->

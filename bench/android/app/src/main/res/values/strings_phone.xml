@@ -310,6 +310,7 @@
   <string name="phone_mem_hint">Numen was closed because memory ran low</string>
   <string name="phone_mem_hint_clean">Numen was closed by this phone’s cleanup</string>
   <string name="phone_mem_hint_sub">%1$s · VM memory %2$s of %3$s</string>
+  <string name="phone_mem_hint_less">%1$s · Uses less memory at next start</string>
   <string name="phone_mem_to">Change to %1$s</string>
   <string name="phone_mem_to_auto">Change to automatic (%1$s)</string>
   <string name="phone_mem_done">Memory will be %1$s at next start</string>

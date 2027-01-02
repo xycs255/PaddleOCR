@@ -1,0 +1,808 @@
+Subject: [PATCH] um: um_mem_hold= -- the guest is as large as the phone can spare, from the first second
+
+A maker's Android fills whatever it is given within a minute of its start: on a phone with 16 GB and
+mem=6144M the VM took 80 MB a second, and after 68 s the phone's own cleaner closed the App for having
+too much. Until then um_mem_flow= had nothing to give back: it takes free memory, and there was none.
+And anonymous memory was hardly ever compressed (17 MB), for the page cache alone kept kswapd content.
+
+um_mem_hold=<MB>, with um_mem_flow=:
+
+- So many MB are taken off the guest before init starts, in blocks of 4 MB that nobody has written to:
+  the phone has never given any memory for them, and there are no holes to punch. The App says with its
+  lines ("v2 ... hold= squeeze= want=") how much is to be held from then on. Less: freed, 64 MB a step.
+  More: what is free beyond want= is taken and punched. MemTotal stays.
+- A thread, um_squeeze, moves the coldest anonymous pages to the compressed swap before they are
+  needed, so that want= MB stay free; at most squeeze= MB a second, 75 of 250 ms. um_squeeze_anon() is
+  um_drop_file_cache() for the other kind. Meanwhile kswapd takes from both kinds (um_fair_scan).
+- Both wait for 1.5 s after a touch (um_hand.h, set by the pipe of the input events), and the requests
+  for memory for up to 10 s. Squeezing stops when a quarter of it comes back, or at 6/10 of the swap.
+- With less than 70 MB free, held blocks are freed without asking, up to 512 MB below what the App said,
+  and before the OOM killer runs. So an App that has gone silent does not starve the guest.
+
+MemFree and "backed, but free" do not count what is held. The answer has hold=, aim=, htaken= (taken
+back while shrinking), squeezed=, sqms=, swapped=, swapin=, yields=, hot=, valve= then. Lines of v1 are
+still read and leave the size alone.
+
+Not given (or -1): nothing of this, no thread, no field; 0: nothing held at first. With the multi-gen
+LRU nothing is squeezed.
+
+bench/uml/tests/memflow has the size, the thread and both kinds of line, tests/giveback the holes. Only
+built, no phone has run it yet.
+
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+index 24ebb04c5..b14c491f4 100644
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -45,6 +45,7 @@
+ #include <irq_kern.h>
+ #include <os.h>
+ #include <asm/gfvsync.h>
++#include <asm/um_hand.h>
+ #include <asm/um_gfas.h>
+ #include "goldfish_pipe.h"
+ #include "goldfish_media.h"
+@@ -552,6 +553,7 @@ static int gf_rx_thread(void *unused)
+ 			struct gfinput_event ev[64];
+ 			u32 left = h.len;
+ 
++			um_hand_now();
+ 			while (left) {
+ 				u32 n = min_t(u32, left, sizeof(ev)), i;
+ 
+diff --git a/arch/um/include/asm/um_hand.h b/arch/um/include/asm/um_hand.h
+new file mode 100644
+index 000000000..42e5103ac
+--- /dev/null
++++ b/arch/um/include/asm/um_hand.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_HAND_H
++#define __ASM_UM_HAND_H
++
++#include <linux/compiler.h>
++#include <linux/jiffies.h>
++
++/* When a finger was last on the screen, jiffies, 0: never. Background work on memory waits a moment (mm/um_mem_hold.c). */
++extern unsigned long um_hand_at;
++
++static inline void um_hand_now(void)
++{
++	WRITE_ONCE(um_hand_at, jiffies ? : 1);
++}
++
++#endif
+diff --git a/mm/Makefile b/mm/Makefile
+index 2431e17f3..76e1d3f4b 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -142,7 +142,7 @@ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+-obj-$(CONFIG_UML) += um_give_back.o um_mem_flow.o
++obj-$(CONFIG_UML) += um_give_back.o um_mem_flow.o um_mem_hold.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+diff --git a/mm/um_give_back.c b/mm/um_give_back.c
+index dde59b135..cefdc7742 100644
+--- a/mm/um_give_back.c
++++ b/mm/um_give_back.c
+@@ -109,10 +109,13 @@ static long gb_backed(int fd)
+ 	return err < 0 ? err : (long)(st.ust_blocks >> (PAGE_SHIFT - 9));
+ }
+ 
+-/* and of them, those that are free here; too low rather than too high */
++/*
++ * and of them, those that are free here; too low rather than too high. What is
++ * held (um_mem_hold.c) is not in use and not there either.
++ */
+ static long gb_backed_free(int fd)
+ {
+-	unsigned long all = physmem_size >> PAGE_SHIFT;
++	unsigned long all = (physmem_size >> PAGE_SHIFT) - READ_ONCE(um_hold_pages);
+ 	long n = gb_backed(fd);
+ 
+ 	if (n < 0)
+@@ -413,6 +416,37 @@ int um_gb_step(struct um_gb_step *s)
+ 	return err;
+ }
+ 
++/*
++ * For um_mem_hold.c, which has taken [pfn, pfn + nr) off the lists: nothing of
++ * it stays with the host. *given: how much there was. 0, an error of the host,
++ * or -EBUSY while a request is carried out.
++ */
++int um_gb_hole(unsigned long pfn, unsigned long nr, unsigned long *given)
++{
++	unsigned long long off;
++	int fd = phys_mapping(0, &off), err;
++	unsigned long was, empty;
++	unsigned int holes;
++
++	*given = 0;
++	if (fd < 0 || page_poisoning_enabled_static() || debug_pagealloc_enabled_static())
++		return -EOPNOTSUPP;
++	if (!mutex_trylock(&gb_lock))
++		return -EBUSY;
++	/* what reading the file says is about the last request, not about this */
++	was = gb.given;
++	empty = gb.empty;
++	holes = gb.holes;
++	err = gb_punch(fd, pfn, pfn + nr, nr);
++	*given = gb.given - was;
++	gb.given = was;
++	gb.empty = empty;
++	gb.holes = holes;
++	gb.total += *given;
++	mutex_unlock(&gb_lock);
++	return err;
++}
++
+ static ssize_t gb_write(struct file *file, const char __user *ubuf, size_t len, loff_t *pos)
+ {
+ 	unsigned int cache = 0, free = 0, keep = GB_KEEP_MB, max = physmem_size >> 20;
+diff --git a/mm/um_mem.h b/mm/um_mem.h
+index a3abf0d43..9da7d3d11 100644
+--- a/mm/um_mem.h
++++ b/mm/um_mem.h
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+-/* Between um_give_back.c and um_mem_flow.c */
++/* Between um_give_back.c, um_mem_flow.c, um_mem_hold.c and vmscan.c */
+ #ifndef _MM_UM_MEM_H
+ #define _MM_UM_MEM_H
+ 
+@@ -12,6 +12,27 @@ struct um_gb_step {
+ };
+ 
+ int um_gb_step(struct um_gb_step *s);
++int um_gb_hole(unsigned long pfn, unsigned long nr, unsigned long *given);
+ void um_gb_now(unsigned long *backed, unsigned long *backed_free, unsigned long *cache);
+ 
++/* um_mem_hold.c: what the App wants of the guest's size, and of cold memory in the compressed swap */
++struct um_hold_ask {
++	unsigned int hold, squeeze, want;	/* MB, MB/s, MB */
++	unsigned int order, floor, duty;	/* as in a request for memory */
++};
++
++/* pages that are held: taken off the guest, and not there in the host */
++extern unsigned long um_hold_pages;
++/* cold anonymous memory is being compressed ahead of time: kswapd is not to live off the page cache alone */
++extern bool um_fair_scan;
++
++int um_hold_start(void);			/* 1: on, 0: not asked for, or an error */
++void um_hold_set(const struct um_hold_ask *ask);
++unsigned int um_hold_step(unsigned int tick_ms);	/* ms it took */
++bool um_hold_hand(void);			/* somebody is touching the screen */
++int um_hold_say(char *buf, int size);
++
++/* vmscan.c; pages that became free */
++unsigned long um_squeeze_anon(unsigned long nr_pages, unsigned int max_ms);
++
+ #endif
+diff --git a/mm/um_mem_flow.c b/mm/um_mem_flow.c
+index 686b8edb7..340be653c 100644
+--- a/mm/um_mem_flow.c
++++ b/mm/um_mem_flow.c
+@@ -25,6 +25,17 @@
+  * LRU is on, only free memory was given back. The App decides; if
+  * it is stopped or gone, no new request comes, and nothing happens here.
+  *
++ * With um_mem_hold= as well (um_mem_hold.c) the App also says how large the
++ * guest is to be, in a longer line, with each request or with give=0:
++ *
++ *   v2 seq=8 give=0 keep=256 floor=1048576 order=4 duty=15 hold=1792 squeeze=64 want=384 end=8
++ *
++ *   hold	MB that the guest is not to have for now
++ *   squeeze	MB a second, at most, of cold anonymous memory to the swap
++ *   want	MB that are to be free for the next allocations
++ *
++ * and the answer has hold= and more in it. A line "v1" leaves that as it was.
++ *
+  * Without um_mem_flow= there is no thread.
+  */
+ #include <linux/kthread.h>
+@@ -47,16 +58,20 @@
+ #define FLOW_STEPS	240		/* that is two minutes: whoever asked is not there any more */
+ /* writeback is asked for when the cache cannot give what is wanted and so much is dirty */
+ #define FLOW_DIRTY	MB_TO_PAGES(64UL)
++/* a request waits for a finger to leave the screen, but no longer than that */
++#define FLOW_WAIT_MS	10000
+ 
+ struct flow_ask {
+ 	unsigned int seq, give, keep, floor, order, duty;
++	unsigned int hold, squeeze, want;
++	bool sized;				/* the last three were in it */
+ };
+ 
+ /* a request on its way */
+ struct flow_job {
+ 	struct flow_ask ask;
+ 	unsigned long given, dropped;		/* pages */
+-	unsigned int work_ms, steps;
++	unsigned int work_ms, steps, waited;
+ 	const char *end;
+ 	bool busy;
+ };
+@@ -72,8 +87,12 @@ static int flow_parse(const char *buf, struct flow_ask *a)
+ {
+ 	unsigned int end;
+ 
+-	if (sscanf(buf, "v1 seq=%u give=%u keep=%u floor=%u order=%u duty=%u end=%u",
+-		   &a->seq, &a->give, &a->keep, &a->floor, &a->order, &a->duty, &end) != 7 ||
++	a->sized = sscanf(buf, "v2 seq=%u give=%u keep=%u floor=%u order=%u duty=%u hold=%u squeeze=%u want=%u end=%u",
++			  &a->seq, &a->give, &a->keep, &a->floor, &a->order, &a->duty,
++			  &a->hold, &a->squeeze, &a->want, &end) == 10;
++	if ((!a->sized &&
++	     sscanf(buf, "v1 seq=%u give=%u keep=%u floor=%u order=%u duty=%u end=%u",
++		    &a->seq, &a->give, &a->keep, &a->floor, &a->order, &a->duty, &end) != 7) ||
+ 	    end != a->seq || !a->seq)
+ 		return -EINVAL;
+ 	a->give = min(a->give, (unsigned int)(physmem_size >> 20));
+@@ -131,6 +150,7 @@ static int flow_answer(char *buf, int size, const struct flow_job *j)
+ {
+ 	unsigned long zs = 0;		/* what is in a compressed swap takes that much */
+ 	unsigned long backed, bfree, cache;
++	char hold[200] = "";
+ 	unsigned long file = global_node_page_state(NR_ACTIVE_FILE) +
+ 			     global_node_page_state(NR_INACTIVE_FILE);
+ 
+@@ -138,8 +158,9 @@ static int flow_answer(char *buf, int size, const struct flow_job *j)
+ 	zs = global_zone_page_state(NR_ZSPAGES);
+ #endif
+ 	um_gb_now(&backed, &bfree, &cache);
++	um_hold_say(hold, sizeof(hold));
+ 	return scnprintf(buf, size,
+-		"v1 seq=%u up=%lld busy=%d ram=%lu free=%lu file=%lu mapped=%lu cache=%lu dirty=%lu zcache=%lu anon=%lu shmem=%lu lock=%lu slab=%lu kern=%lu zs=%lu backed=%lu bfree=%lu refault=%lu given=%lu dropped=%lu ms=%u steps=%u allgiven=%lu alldropped=%lu allms=%lu why=%s end=%u\n",
++		"v1 seq=%u up=%lld busy=%d ram=%lu free=%lu file=%lu mapped=%lu cache=%lu dirty=%lu zcache=%lu anon=%lu shmem=%lu lock=%lu slab=%lu kern=%lu zs=%lu backed=%lu bfree=%lu refault=%lu given=%lu dropped=%lu ms=%u steps=%u allgiven=%lu alldropped=%lu allms=%lu %swhy=%s end=%u\n",
+ 		j->ask.seq, ktime_get_boottime_seconds(), j->busy, PAGES_TO_MB(totalram_pages()),
+ 		PAGES_TO_MB(nr_free_pages()), PAGES_TO_MB(file),
+ 		PAGES_TO_MB(global_node_page_state(NR_FILE_MAPPED)), PAGES_TO_MB(cache),
+@@ -157,7 +178,7 @@ static int flow_answer(char *buf, int size, const struct flow_job *j)
+ 		PAGES_TO_MB(backed), PAGES_TO_MB(bfree),
+ 		PAGES_TO_MB(global_node_page_state(WORKINGSET_REFAULT_FILE)),
+ 		PAGES_TO_MB(j->given), PAGES_TO_MB(j->dropped), j->work_ms, j->steps,
+-		PAGES_TO_MB(all_given), PAGES_TO_MB(all_dropped), all_ms, j->end,
++		PAGES_TO_MB(all_given), PAGES_TO_MB(all_dropped), all_ms, hold, j->end,
+ 		j->ask.seq);
+ }
+ 
+@@ -172,6 +193,14 @@ static bool flow_new(struct flow_job *j, const char *line)
+ 	j->ask = a;
+ 	j->busy = a.give > 0;
+ 	j->end = "asked";
++	if (a.sized) {
++		struct um_hold_ask h = {
++			.hold = a.hold, .squeeze = a.squeeze, .want = a.want,
++			.order = a.order, .floor = a.floor, .duty = a.duty,
++		};
++
++		um_hold_set(&h);
++	}
+ 	return true;
+ }
+ 
+@@ -196,17 +225,23 @@ static int flow_thread(void *unused)
+ 		pr_warn("um_mem_flow: no %s: %d\n", in < 0 ? "file" : "answer", in < 0 ? in : ans);
+ 		return 0;
+ 	}
++	if (um_hold_start() < 0)
++		pr_warn("um_mem_hold: no thread\n");
+ 	pr_info("um_mem_flow: ready\n");
+ 	set_user_nice(current, 10);
+ 	for (;;) {
+-		unsigned int ms = 0;
++		unsigned int ms, duty;
+ 		bool tell;
+ 		int n = os_pread_file(in, line, FLOW_LINE, 0);
+ 
+ 		line[max(n, 0)] = 0;
+ 		tell = flow_new(&j, line);
+-		if (j.busy) {
+-			ms = flow_step(&j);
++		/* first the size: what is free now may be held rather than given back for a while */
++		ms = um_hold_step(FLOW_TICK_MS);
++		if (j.busy && um_hold_hand() && j.waited < FLOW_WAIT_MS) {
++			j.waited += FLOW_TICK_MS;
++		} else if (j.busy) {
++			ms += flow_step(&j);
+ 			tell |= !j.busy;
+ 		}
+ 		if (tell) {
+@@ -217,7 +252,8 @@ static int flow_thread(void *unused)
+ 			out[sizeof(out) - 1] = '\n';
+ 			os_pwrite_file(ans, out, sizeof(out), 0);
+ 		}
+-		schedule_timeout_idle(msecs_to_jiffies(flow_pause(ms, j.busy ? j.ask.duty : 90)));
++		duty = j.busy ? j.ask.duty : ms ? max(j.ask.duty, 10U) : 90;
++		schedule_timeout_idle(msecs_to_jiffies(flow_pause(ms, duty)));
+ 	}
+ 	return 0;
+ }
+diff --git a/mm/um_mem_hold.c b/mm/um_mem_hold.c
+new file mode 100644
+index 000000000..465e6e5c1
+--- /dev/null
++++ b/mm/um_mem_hold.c
+@@ -0,0 +1,398 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_mem_hold=<MB>, with um_mem_flow=: the guest starts smaller than mem= says,
++ * and grows and shrinks as the phone can spare it.
++ *
++ * mem= is the most it may have. In the first minute a maker's Android takes all
++ * of it, 80 MB a second, for page cache and for anonymous memory that is not
++ * looked at again; a phone that cannot spare so much closes the App before the
++ * minute is over. To ask for it back then is late and slow: what is given back
++ * is in pieces, and each hole costs the host a walk through every process that
++ * maps it. So it is never taken:
++ *
++ * Hold. Free blocks are taken off the guest before init starts, and nobody
++ * writes to them, so the host has never given us any memory for them. The App
++ * says how much is to be held, with each line it writes (um_mem_flow.c). Less:
++ * they are freed. More: free blocks are taken and punched out of the memfd.
++ * MemTotal stays what it was. Unlike memory that was only given back, what is
++ * held is not there for the next allocation: the size is a size.
++ *
++ * Squeeze. A smaller guest must not live off its page cache, which would be
++ * read again and again. So a thread keeps some memory free by moving the
++ * coldest anonymous pages to the compressed swap, a few MB at a time, before
++ * anybody has to wait. That costs 6 us a page and takes a quarter of it; to
++ * drop a page of a file and read it again is 77 us. While it is at work, kswapd
++ * is fair to both kinds as well (um_fair_scan in vmscan.c): by itself it would
++ * take the page cache first and leave anonymous memory alone.
++ *
++ * It gives way: no squeezing and no holes within HAND_MS of a touch, unless
++ * kswapd would have to start; not when what was compressed is soon wanted back;
++ * not beyond HOT_PART of the swap. And it never lets the guest starve: when
++ * nearly nothing is free, held blocks are freed at once, without asking.
++ *
++ * um_mem_hold is not given: none of this, as before. 0: nothing held at the
++ * start. Needs um_mem_flow=, for nobody would ever give back what is held.
++ */
++#include <linux/cpumask.h>
++#include <linux/jiffies.h>
++#include <linux/kthread.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/mm.h>
++#include <linux/mmzone.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/oom.h>
++#include <linux/sched.h>
++#include <linux/swap.h>
++#include <linux/vmstat.h>
++#include <asm/um_hand.h>
++#include <mem.h>
++#include "internal.h"
++#include "um_mem.h"
++
++#define HOLD_ORDER	MAX_PAGE_ORDER
++/* freed at a time, when more is held than asked for */
++#define HOLD_FREE	MB_TO_PAGES(64UL)
++#define HOLD_DRY	4
++/* squeezed beyond what is to stay free, to have something to hold */
++#define HOLD_AHEAD	MB_TO_PAGES(128UL)
++/* a step of dropping page cache for it, if the App allows that at all */
++#define HOLD_DROP	MB_TO_PAGES(16UL)
++/* how little may be free before held blocks are freed unasked; how much, and how far below what was asked */
++#define VALVE_LOW	MB_TO_PAGES(70UL)
++#define VALVE_FREE	MB_TO_PAGES(32UL)
++#define VALVE_MOST	MB_TO_PAGES(512UL)
++/* a finger was on the screen: lists still scroll for about so long */
++#define HAND_MS		1500
++
++#define SQ_TICK_MS	250
++#define SQ_IDLE_MS	500
++#define SQ_WORK_MS	75		/* of a tick */
++#define SQ_STEP		MB_TO_PAGES(1UL)
++#define SQ_STEP_MS	8
++/* look so often at how much came back, and rest so long if it was over a quarter */
++#define HOT_LOOK_MS	10000
++#define HOT_REST_MS	15000
++#define HOT_LEAST	MB_TO_PAGES(16UL)
++/* not more than 6/10 of the swap */
++#define HOT_PART	6
++
++static int um_mem_hold = -1;
++core_param(um_mem_hold, um_mem_hold, int, 0400);
++
++unsigned long um_hold_pages;
++bool um_fair_scan;
++/* when a finger was last on the screen, jiffies; 0: never (goldfish_pipe_kern.c) */
++unsigned long um_hand_at;
++
++static bool hold_on;
++static LIST_HEAD(hold_list);			/* their order is in page_private() */
++static DEFINE_MUTEX(hold_lock);			/* both, and who changes um_hold_pages */
++/* what the App asked for last; pages, but rate: pages per tick */
++static unsigned long hold_aim, hold_floor = ULONG_MAX, sq_want, sq_rate;
++static unsigned int hold_order = 4, hold_duty = 10;
++/* steps to sit out, after one that found nothing to take */
++static unsigned int hold_dry;
++
++/* since the boot */
++static struct {
++	unsigned long squeezed, taken;		/* pages; taken: of what was held, the host got back */
++	unsigned int ms, yields, hot, valve;
++} sum;
++
++/* looked at every HOT_LOOK_MS: what was squeezed, what came back */
++static struct {
++	unsigned long at, out, in, rest;
++	unsigned int slow;
++} hot;
++
++static bool hand(void)
++{
++	unsigned long at = READ_ONCE(um_hand_at);
++
++	return at && time_before(jiffies, at + msecs_to_jiffies(HAND_MS));
++}
++
++/* for the requests to give memory back; without um_mem_hold= they do not wait, as before */
++bool um_hold_hand(void)
++{
++	return hold_on && hand();
++}
++
++static unsigned long low_pages(void)
++{
++	unsigned long n = 0;
++	struct zone *zone;
++
++	for_each_populated_zone(zone)
++		n += low_wmark_pages(zone);
++	return n;
++}
++
++/* Free @want pages of what is held, or a block more; under hold_lock. */
++static unsigned long hold_less(unsigned long want)
++{
++	unsigned long n = 0;
++
++	while (n < want && !list_empty(&hold_list)) {
++		struct page *page = list_first_entry(&hold_list, struct page, lru);
++		unsigned int order = page_private(page);
++
++		list_del(&page->lru);
++		set_page_private(page, 0);
++		WRITE_ONCE(um_hold_pages, um_hold_pages - (1UL << order));
++		__free_pages(page, order);
++		n += 1UL << order;
++	}
++	return n;
++}
++
++/*
++ * Hold up to @want pages more, in blocks of 2^@least or larger, as long as
++ * @keep stay free; for no longer than @ms. Takes only what is there: nothing is
++ * reclaimed for it, and nobody is woken to do so. Under hold_lock.
++ */
++static unsigned long hold_more(unsigned long want, unsigned long keep,
++			       unsigned int least, unsigned int ms)
++{
++	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) |
++			  __GFP_NORETRY | __GFP_NOWARN | __GFP_NOMEMALLOC;
++	unsigned long stop = jiffies + msecs_to_jiffies(ms), n = 0;
++	unsigned int order = HOLD_ORDER;
++
++	for (;;) {
++		unsigned long given;
++		struct page *page = NULL;
++
++		if (1UL << order <= want - n && nr_free_pages() >= keep + (1UL << order))
++			page = alloc_pages(gfp, order);
++		if (!page) {
++			if (order == least)
++				break;
++			order--;
++			continue;
++		}
++		if (um_gb_hole(page_to_pfn(page), 1UL << order, &given)) {
++			__free_pages(page, order);
++			break;
++		}
++		sum.taken += given;
++		set_page_private(page, order);
++		list_add(&page->lru, &hold_list);
++		WRITE_ONCE(um_hold_pages, um_hold_pages + (1UL << order));
++		n += 1UL << order;
++		if (n >= want || time_after(jiffies, stop))
++			break;
++		cond_resched();
++	}
++	return n;
++}
++
++/* MB: three quarters, whatever is asked for */
++static unsigned int hold_most(void)
++{
++	return (physmem_size >> 20) / 4 * 3;
++}
++
++/* A new line from the App. */
++void um_hold_set(const struct um_hold_ask *ask)
++{
++	unsigned int most = hold_most();
++
++	if (!hold_on)
++		return;
++	WRITE_ONCE(hold_aim, MB_TO_PAGES((unsigned long)min(ask->hold, most)));
++	WRITE_ONCE(hold_floor, MB_TO_PAGES((unsigned long)ask->floor));
++	WRITE_ONCE(hold_order, min(ask->order, 4U));
++	WRITE_ONCE(hold_duty, clamp(ask->duty, 1U, 90U));
++	WRITE_ONCE(sq_want, MB_TO_PAGES((unsigned long)min(ask->want, most)));
++	WRITE_ONCE(sq_rate, MB_TO_PAGES((unsigned long)min(ask->squeeze, 256U)) * SQ_TICK_MS / 1000);
++	hold_dry = 0;
++}
++
++/* One step towards what is to be held, by the thread of um_mem_flow.c; how many ms it took. */
++unsigned int um_hold_step(unsigned int tick_ms)
++{
++	unsigned long aim = READ_ONCE(hold_aim), have = READ_ONCE(um_hold_pages);
++	unsigned int least = READ_ONCE(hold_order), ms = max(tick_ms * READ_ONCE(hold_duty) / 100, 10U);
++	unsigned long want, got, n, backed, bfree, cache;
++	ktime_t t0;
++
++	if (!hold_on || (have <= aim && aim - have < (1UL << least)))
++		return 0;
++	t0 = ktime_get();
++	if (have > aim) {
++		/* a block of 4 MB more than asked for is not worth the coming and going */
++		if (have - aim < (1UL << HOLD_ORDER))
++			return 0;
++		mutex_lock(&hold_lock);
++		hold_less(min(have - aim, HOLD_FREE));
++		mutex_unlock(&hold_lock);
++		return ktime_ms_delta(ktime_get(), t0);
++	}
++	if (hand() || (hold_dry && hold_dry--))
++		return 0;
++	want = aim - have;
++	drain_all_pages(NULL);		/* else the lists of the CPUs keep blocks from merging */
++	mutex_lock(&hold_lock);
++	got = hold_more(want, READ_ONCE(sq_want), least, ms);
++	mutex_unlock(&hold_lock);
++	if (!got)
++		hold_dry = HOLD_DRY;
++	/* the thread below makes room for it; page cache goes only if the App says how much may */
++	if (got < min(want, HOLD_DROP) && nr_free_pages() < READ_ONCE(sq_want) + HOLD_DROP) {
++		um_gb_now(&backed, &bfree, &cache);
++		n = READ_ONCE(hold_floor);
++		if (cache > n && cache - n >= SWAP_CLUSTER_MAX)
++			um_drop_file_cache(min3(cache - n, want - got, HOLD_DROP), ms, true);
++	}
++	return ktime_ms_delta(ktime_get(), t0);
++}
++
++/* Nearly nothing is free: before anybody has to reclaim for himself. */
++static bool valve(unsigned long free)
++{
++	unsigned long aim = READ_ONCE(hold_aim), n = 0;
++
++	if (free >= VALVE_LOW || !READ_ONCE(um_hold_pages))
++		return false;
++	mutex_lock(&hold_lock);
++	if (um_hold_pages + VALVE_MOST > aim)
++		n = hold_less(VALVE_FREE);
++	mutex_unlock(&hold_lock);
++	if (n)
++		sum.valve++;
++	return n;
++}
++
++/* Whether what was squeezed comes back: then the cold ones are gone for now. */
++static bool too_hot(void)
++{
++	unsigned long in = global_node_page_state(WORKINGSET_REFAULT_ANON);
++
++	if (time_after_eq(jiffies, hot.at + msecs_to_jiffies(HOT_LOOK_MS))) {
++		unsigned long back = in - hot.in, out = sum.squeezed - hot.out;
++
++		if (out && back > HOT_LEAST && back > out / 4) {
++			hot.rest = jiffies + msecs_to_jiffies(HOT_REST_MS);
++			hot.slow = min(hot.slow + 1, 2U);
++			sum.hot++;
++		} else if (out) {
++			hot.slow = 0;
++		}
++		hot.at = jiffies;
++		hot.in = in;
++		hot.out = sum.squeezed;
++	}
++	return hot.slow && time_before(jiffies, hot.rest);
++}
++
++/* One look; how many ms until the next. */
++static unsigned int squeeze_tick(void)
++{
++	unsigned long free = nr_free_pages(), rate = READ_ONCE(sq_rate);
++	unsigned long aim = READ_ONCE(hold_aim), have = READ_ONCE(um_hold_pages);
++	unsigned long goal = READ_ONCE(sq_want), want, n = 0;
++	long swap = get_nr_swap_pages();
++	ktime_t t0;
++
++	/* not before there is a swap: without one the page cache is all there is */
++	WRITE_ONCE(um_fair_scan, rate && total_swap_pages > 0);
++	if (valve(free))
++		return 20;
++	if (!rate)
++		return SQ_IDLE_MS;
++	if (aim > have)
++		goal += min(aim - have, HOLD_AHEAD);
++	if (too_hot() || free >= goal)
++		return free < goal ? SQ_TICK_MS : SQ_IDLE_MS;
++	if (swap * 10 <= total_swap_pages * (10 - HOT_PART))
++		return SQ_IDLE_MS;
++	/* kswapd is about to start, and would do more of the same */
++	if (hand() && free > low_pages() + MB_TO_PAGES(16UL)) {
++		sum.yields++;
++		return SQ_TICK_MS;
++	}
++	/* the full rate when half of it is gone, a quarter when it is nearly all there */
++	want = free <= goal / 2 ? rate : max(rate / 4, rate * (goal - free) / (goal / 2));
++	want = max(want >> hot.slow, SWAP_CLUSTER_MAX);
++	t0 = ktime_get();
++	while (n < want && ktime_ms_delta(ktime_get(), t0) < SQ_WORK_MS) {
++		unsigned long got = um_squeeze_anon(min(want - n, SQ_STEP), SQ_STEP_MS);
++
++		n += got;
++		cond_resched();
++		if (!got)
++			break;
++	}
++	sum.squeezed += n;
++	sum.ms += ktime_ms_delta(ktime_get(), t0);
++	return SQ_TICK_MS;
++}
++
++static int squeeze_thread(void *unused)
++{
++	set_user_nice(current, 5);
++	for (;;)
++		schedule_timeout_idle(msecs_to_jiffies(squeeze_tick()));
++	return 0;
++}
++
++/* Before a process is killed for want of memory. */
++static int hold_oom(struct notifier_block *nb, unsigned long unused, void *freed)
++{
++	if (!mutex_trylock(&hold_lock))
++		return NOTIFY_OK;
++	*(unsigned long *)freed += hold_less(HOLD_FREE);
++	mutex_unlock(&hold_lock);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block hold_oom_nb = { .notifier_call = hold_oom };
++
++/* For the answer to the App, MB but for the counts and sqms; empty without um_mem_hold=. */
++int um_hold_say(char *buf, int size)
++{
++	if (!hold_on)
++		return 0;
++	return scnprintf(buf, size,
++		"hold=%lu aim=%lu htaken=%lu squeezed=%lu sqms=%u swapped=%lu swapin=%lu yields=%u hot=%u valve=%u ",
++		PAGES_TO_MB(um_hold_pages), PAGES_TO_MB(hold_aim), PAGES_TO_MB(sum.taken),
++		PAGES_TO_MB(sum.squeezed), sum.ms,
++		PAGES_TO_MB((unsigned long)(total_swap_pages - get_nr_swap_pages())),
++		PAGES_TO_MB(global_node_page_state(WORKINGSET_REFAULT_ANON)),
++		sum.yields, sum.hot, sum.valve);
++}
++
++/* The thread of um_mem_flow.c is there: take what is to be held before init runs. */
++int um_hold_start(void)
++{
++	struct task_struct *t;
++	struct cpumask half;
++	unsigned long n;
++	int cpu, left = (num_online_cpus() + 1) / 2;
++
++	if (um_mem_hold < 0)
++		return 0;
++	t = kthread_create(squeeze_thread, NULL, "um_squeeze");
++	if (IS_ERR(t))
++		return PTR_ERR(t);
++	hold_aim = MB_TO_PAGES((unsigned long)min_t(unsigned int, um_mem_hold, hold_most()));
++	mutex_lock(&hold_lock);
++	n = hold_more(hold_aim, MB_TO_PAGES(1024UL), HOLD_ORDER, 1000);
++	mutex_unlock(&hold_lock);
++	hot.at = jiffies;
++	hold_on = true;
++	register_oom_notifier(&hold_oom_nb);
++	/* as kswapd, which vinit keeps to the first half: whoever draws is on the others */
++	cpumask_clear(&half);
++	for_each_online_cpu(cpu)
++		if (left-- > 0)
++			cpumask_set_cpu(cpu, &half);
++	set_cpus_allowed_ptr(t, &half);
++	wake_up_process(t);
++	pr_info("um_mem_hold: %lu of %d MB held, the guest starts with %llu of %llu\n",
++		PAGES_TO_MB(n), um_mem_hold, (physmem_size >> 20) - PAGES_TO_MB(n), physmem_size >> 20);
++	return 1;
++}
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index a1e7f4d35..2ba37b8b9 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -71,6 +71,11 @@
+ 
+ #include "internal.h"
+ #include "swap.h"
++#ifdef CONFIG_UML
++#include "um_mem.h"
++#else
++#define um_fair_scan false
++#endif
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/vmscan.h>
+@@ -2359,7 +2364,7 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
+ 	 */
+ 	file = lruvec_page_state(target_lruvec, NR_INACTIVE_FILE);
+ 	if (file >> sc->priority && !(sc->may_deactivate & DEACTIVATE_FILE) &&
+-	    !sc->no_cache_trim_mode)
++	    !sc->no_cache_trim_mode && !um_fair_scan)
+ 		sc->cache_trim_mode = 1;
+ 	else
+ 		sc->cache_trim_mode = 0;
+@@ -7669,6 +7674,56 @@ unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms, bo
+ 	clear_bit_unlock(PGDAT_RECLAIM_LOCKED, &pgdat->flags);
+ 	return sc.nr_reclaimed;
+ }
++
++/*
++ * For um_mem_hold.c: about @nr_pages of anonymous memory that nobody has used
++ * for longest go to the swap, which is compressed memory here, and nothing of
++ * the page cache goes. The first time a page is looked at only its mark of use
++ * is taken away, as ever. Starts no further round after @max_ms, and looks at
++ * no more than an eighth of the lists.
++ *
++ * Like um_drop_file_cache() it is nobody's wait for memory (no PSI, no
++ * vmpressure), takes turns with it, and leaves the slab alone. Nothing is
++ * drained: that would wake every CPU, several times a second.
++ */
++unsigned long um_squeeze_anon(unsigned long nr_pages, unsigned int max_ms)
++{
++	int swappiness = SWAPPINESS_ANON_ONLY;
++	struct scan_control sc = {
++		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
++		.gfp_mask = GFP_KERNEL,
++		.reclaim_idx = MAX_NR_ZONES - 1,
++		.priority = DEF_PRIORITY - 2,
++		.may_writepage = 1,
++		.may_unmap = 1,
++		.may_swap = 1,
++		.proactive = 1,
++		.proactive_swappiness = &swappiness,
++		.no_slab = 1,
++	};
++	pg_data_t *pgdat = NODE_DATA(first_online_node);
++	unsigned int noreclaim_flag;
++	unsigned long stop;
++
++	if (!nr_pages || lru_gen_enabled() ||
++	    test_and_set_bit_lock(PGDAT_RECLAIM_LOCKED, &pgdat->flags))
++		return 0;
++	stop = jiffies + msecs_to_jiffies(max_ms);
++	fs_reclaim_acquire(sc.gfp_mask);
++	noreclaim_flag = memalloc_noreclaim_save();
++	set_task_reclaim_state(current, &sc.reclaim_state);
++
++	do {
++		shrink_node(pgdat, &sc);
++	} while (sc.nr_reclaimed < nr_pages && --sc.priority >= 3 &&
++		 time_before(jiffies, stop));
++
++	set_task_reclaim_state(current, NULL);
++	memalloc_noreclaim_restore(noreclaim_flag);
++	fs_reclaim_release(sc.gfp_mask);
++	clear_bit_unlock(PGDAT_RECLAIM_LOCKED, &pgdat->flags);
++	return sc.nr_reclaimed;
++}
+ #endif /* CONFIG_UML */
+ 
+ /*

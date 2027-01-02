@@ -386,6 +386,11 @@ public class AppExitTest {
     AppExit a = new AppExit(AppExit.kind(o), "", run(1), o, new ArrayList<>(), false);
     assertTrue(MemHint.of(a, 9728, 15234).text("主力机", 15234).contains("没写原因，可能是内存：它设了 9.5 GB"));
     assertNull("内存给得不大：不往内存上猜", MemHint.of(a, 4608, 15234));
+    for (String n : new String[] {"109", "70"}) {
+      AppExit.Raw big = raw(13, 2040, 0, "[UNKNOWN] o-kill(" + n + ")");
+      assertNotNull("写明是占得太多的都说", MemHint.of(new AppExit(AppExit.kind(big), "", run(1), big, new ArrayList<>(), false), 2048, 15234));
+      assertEquals("手机自带的清理嫌 App 占的内存太多，把它关了（o-kill " + n + "）", AppExit.words(AppExit.Kind.CLEANER, big, true));
+    }
     assertNull(MemHint.of(new AppExit(AppExit.kind(swipe), "", run(1), swipe, new ArrayList<>(), false), 9728, 15234));
     assertNull(MemHint.of(new AppExit(AppExit.Kind.UNKNOWN, "", run(1), null, new ArrayList<>(), false), 9728, 15234));
     // 建议多少：比自动大的改自动，已经是自动的小一档，最小的没得改
@@ -490,7 +495,7 @@ public class AppExitTest {
   /** 本机驱动的开机途中被手机的清理、内存不够关掉：换 Turnip 省不下多少内存，头一次什么都不怪，只提一句；连着第二次才算没成 */
   @Test public void killedWhileBootingWithThePhonesDriver() throws Exception {
     long t = System.currentTimeMillis() - 300_000;
-    Object[][] all = {{13, 2109, "[UNKNOWN] o-kill(109)"}, {3, 0, "low memory"}};
+    Object[][] all = {{13, 2002, "[UNKNOWN] o-kill(2)"}, {3, 0, "low memory"}};
     String ver = "ab|" + app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionCode;
     for (Object[] a : all) {
       org.robolectric.shadows.ShadowActivityManager.reset();
@@ -510,6 +515,50 @@ public class AppExitTest {
       }
       e.gpuTryAgain(c);
     }
+    // 写明是占得太多的（109）：换驱动没有用，自己少给内存，几次都不怪它
+    org.robolectric.shadows.ShadowActivityManager.reset();
+    died(t + 60_000, 13, 2109, 0, "[UNKNOWN] o-kill(109)");
+    for (int i = 0; i < 3; i++) {
+      left(t);
+      store.prefs().edit().putString("gpuBooting", c.id).putBoolean("gpuBootingAdreno", true).putString("gpuFailAdrenoBuild." + c.id, ver).commit();
+      open();
+      assertNull("" + i, e.gpuAdrenoFailure(c));
+      assertNull(e.gpuFailure(c));
+      assertTrue(e.takeGpuHold(c));
+    }
+  }
+
+  /** 写明是占得太多的（o-kill 109）：不换开法，下次开机自己少给内存；从 v181 换过来的第一次不算在它头上 */
+  @Test public void tooMuchMemoryOnlyMeansLessMemory() throws Exception {
+    long t = System.currentTimeMillis();
+    died(t + 5_000, 13, 2040, 0, "[UNKNOWN] o-kill(109)");
+    left(t);
+    store.prefs().edit().putString("accelBooting", "x").putBoolean("accelLazy", true).commit();
+    open();
+    assertTrue(store.prefs().getBoolean("accelLazy", false));
+    assertNull(e.guardNote());
+    assertNotNull(e.memHint(c));
+    assertEquals(0, MemCap.strict(store.prefs()));
+    left(t);
+    store.prefs().edit().putBoolean(MemCap.RUN_PREF, true).putInt("memCapBooting", 1).putInt("memCapBad", 1).commit();
+    open();
+    assertEquals(1, MemCap.strict(store.prefs()));
+    assertTrue("不是它没开好", store.prefs().getBoolean(MemCap.PREF, true));
+  }
+
+  /** 带着它连着两次没开到桌面整个 App 就没了，又不是因为内存：自动关掉，用户再打开就从头数 */
+  @Test public void sizingIsTurnedOffWhenItKeepsFailing() throws Exception {
+    long t = System.currentTimeMillis() - 300_000;
+    died(t + 40_000, 5, 0, 11, "crash");
+    for (int i = 0; i < 2; i++) {
+      assertTrue(store.prefs().getBoolean(MemCap.PREF, true));
+      left(t);
+      store.prefs().edit().putInt("memCapBooting", 1).commit();
+      open();
+    }
+    assertFalse(store.prefs().getBoolean(MemCap.PREF, true));
+    e.setMemCap(true);
+    assertFalse(store.prefs().contains("memCapOff") || store.prefs().contains("memCapBad"));
   }
 
   /** 崩溃、内存不够、没有记录：和以前一样记着，话里带上原因 */

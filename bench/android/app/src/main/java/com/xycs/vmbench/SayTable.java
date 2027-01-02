@@ -1465,6 +1465,7 @@ final class SayTable {
     add("App 被用户或手机的清理功能关掉了（记录里分不出是哪个）", R.string.engine_closed_by_or_cleanup_feature);
     add("系统嫌 App 在后台用得太多，把它关了", R.string.engine_closed_using_too_much_background);
     add("App 在后台被清理掉了（手机的清理功能，或者别的 App 要求的）", R.string.engine_cleaned_up_background);
+    add("手机自带的清理嫌 App 占的内存太多，把它关了（o-kill {}）", R.string.engine_closed_by_phones_cleaner_memory);
     add("手机自带的清理把 App 关了（记的是 o-kill {}，这个数是什么意思没有公开的说明）", R.string.engine_closed_by_phones_cleaner_o_kill);
     add("App 在后台被冻结，后来被系统关掉了", R.string.engine_frozen_background_then_closed);
     add("App 在后台被系统清理掉了", R.string.engine_closed_by_system_background);

@@ -54,6 +54,25 @@ public class MemPlanTest {
     assertTrue(MemPlan.Ask.line(Integer.MAX_VALUE, new MemPlan.Ask(99999, 99999, MemPlan.Ask.NO_CACHE, 4, 90, "")).length() < 192);
   }
 
+  @Test public void theLongerLine() {
+    MemCap.Size z = new MemCap.Size(1792, 64, 768, MemPlan.Ask.NO_CACHE, 2, 30);
+    assertEquals("v2 seq=7 give=0 keep=832 floor=1048576 order=2 duty=30 hold=1792 squeeze=64 want=768 end=7\n", MemPlan.Ask.line(7, null, z));
+    assertEquals("要内存的那一份说了算，空闲的至少留够", "v2 seq=8 give=300 keep=832 floor=256 order=4 duty=50 hold=1792 squeeze=64 want=768 end=8\n",
+        MemPlan.Ask.line(8, new MemPlan.Ask(300, 128, 256, 4, 50, ""), z));
+    assertEquals(MemPlan.Ask.line(9, null), MemPlan.Ask.line(9, null, null));
+    assertTrue(MemPlan.Ask.line(Integer.MAX_VALUE, new MemPlan.Ask(99999, 99999, MemPlan.Ask.NO_CACHE, 4, 90, ""), new MemCap.Size(99999, 999, 9999, 1, 4, 90)).length() < 192);
+    assertEquals(-1, MemPlan.Guest.parse(ANSWER).hold);
+    MemPlan.Guest g = MemPlan.Guest.parse(ANSWER.replace(" why=", " " + SIZED + " why="));
+    assertEquals(1792, g.hold);
+    assertEquals(900, g.htaken);
+    assertEquals(812, g.squeezed);
+    assertEquals(40, g.swapin);
+    for (String k : MemPlan.Guest.SIZE_KEYS.split(" ")) assertTrue(k, (" " + SIZED).contains(" " + k + "="));
+  }
+
+  /** 带 um_mem_hold= 的内核在 why= 前面多写的（memflow_test.c 里也是这一段） */
+  static final String SIZED = "hold=1792 aim=1800 htaken=900 squeezed=812 sqms=4100 swapped=700 swapin=40 yields=3 hot=1 valve=2";
+
   /** 开着丢缓存，而且已经看过两眼、没有在读回（隔 8 秒，和 MemFlow 问的间隔一样）。之后从 now = 0 开始 */
   private static MemPlan quiet(MemPlan.Guest g) {
     MemPlan p = new MemPlan();

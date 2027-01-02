@@ -1,6 +1,7 @@
 // Just enough of the kernel around mm/um_give_back.c to run it in user space: a buddy allocator over a real memfd. Its
 // state is in memory shared with the children, so forked processes allocate and free like co-hosted borrowers do.
 #pragma once
+#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

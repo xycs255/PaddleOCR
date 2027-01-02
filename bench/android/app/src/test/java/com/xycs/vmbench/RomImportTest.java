@@ -434,6 +434,7 @@ public class RomImportTest {
     stock();
     VmConfig c = vm(install());
     e.boost.set(MakerBoost.FLOW);
+    e.setMemCap(false);
     File ctl = MemFlow.file(c.dir), old = new File(ctl.getPath() + ".out");
     Files.write(old.toPath(), MemPlanTest.ANSWER.getBytes(StandardCharsets.UTF_8));
     List<String> cmd = bootsInSameAddressMode(c);
@@ -446,11 +447,31 @@ public class RomImportTest {
     assertFalse("内核没答过话：还是老办法管", e.memFlow.live());
   }
 
+  /** 按手机的余量给内存：默认就带，压缩内存一起；手写的听手写的，安全模式没有 */
+  @Test public void theSizeIsThePhonesByDefault() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    List<String> cmd = bootsInSameAddressMode(c);
+    assertTrue(cmd.toString(), cmd.containsAll(MemFlow.args(MemFlow.file(c.dir))) && cmd.contains("um_mem_hold=0") && RunMode.hasKey(cmd, RunMode.ZRAM_ARG));
+    assertFalse("别的还在试的没有一起带上", cmd.toString().contains("cohost_pin"));
+    assertTrue(e.exportLog(), e.exportLog().contains(MemCap.TITLE + "：给 2048 MB，先用 2048"));
+    for (String x : new String[] {"um_mem_hold=-1", "um_mem_hold=x", "cohost=off"}) {
+      e.store.prefs().edit().putString("extraArgs", x).commit();
+      e.forceStop();
+      until(() -> !e.isRunning(c));
+      new File(lib, "in").delete();
+      new File(lib, "boots").delete();
+      cmd = bootsInSameAddressMode(c);
+      assertFalse(x + " " + cmd, cmd.toString().contains("um_mem_flow") || cmd.toString().contains("zram"));
+    }
+  }
+
   /** 什么都没打开：v162 新加的参数一个也没有，只有交接不原地空转；「少睡多等」开着也是，另外两样照带 */
   @Test public void nothingNewByDefault() throws Exception {
     stock();
     VmConfig c = vm(install());
     e.setAccel(true, Arrays.asList("accelWait"));
+    e.setMemCap(false);
     List<String> cmd = bootsInSameAddressMode(c);
     for (String a : Arrays.asList("um_mem_flow", "um_erofs_cache", "zram", "cohost_pin", "wake_here", "um_mremap_lazy", "um_file_order", "um_compact", "erofs.bounce", "ubd=merge")) assertFalse(cmd.toString(), cmd.toString().contains(a));
     assertTrue(cmd.toString(), cmd.containsAll(Arrays.asList("cohost_park_us=0", "um_idle_poll_us=150", "cohost_prewake=1")) && !cmd.contains("cohost_park_us=150"));

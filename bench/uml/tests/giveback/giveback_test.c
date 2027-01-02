@@ -16,6 +16,9 @@ static int memfd;
 static char *ram;
 
 int phys_mapping(unsigned long phys, unsigned long long *off) { *off = phys; return memfd; }
+#ifdef HAVE_HOLD
+unsigned long um_hold_pages;
+#endif
 #ifdef HAVE_STEP
 static bool little_;
 unsigned long um_drop_file_cache(unsigned long nr, unsigned int max_ms, bool little)
@@ -567,6 +570,39 @@ static void flow(void)
 	EQ(cache.calls, 0);
 	OK(!strcmp(gb.end, "lru_gen"));
 	mglru = false;
+#ifdef HAVE_HOLD
+	/* a block that is held (um_mem_hold.c): a hole, and neither in use nor there; the last request's numbers stay */
+	unsigned long gave, sum = gb.total;
+	before = gb_backed_free(memfd);
+	pfn = alloc_block(MAX_PAGE_ORDER);
+	OK(pfn >= 0);
+	fill(pfn, 1ul << MAX_PAGE_ORDER, 5);
+	n = gb_backed(memfd);
+	before = gb_backed_free(memfd);
+	gb.given = 77;
+	EQ(um_gb_hole(pfn, 1ul << MAX_PAGE_ORDER, &gave), 0);
+	EQ(gave, 1ul << MAX_PAGE_ORDER);
+	EQ(gb_backed(memfd), n - gave);
+	EQ(gb.given, 77);
+	EQ(gb.total, sum + gave);
+	OK(zero(pfn));
+	n = gb_backed(memfd);			/* zero() looked, so there is one page again */
+	um_hold_pages = 1ul << MAX_PAGE_ORDER;
+	EQ(gb_backed_free(memfd), max(n - (long)(NPAGES - um_hold_pages - nr_free_pages()), 0l));
+	EQ(um_gb_hole(pfn, 1ul << MAX_PAGE_ORDER, &gave), 0);
+	EQ(gave, 1);
+	EQ(um_gb_hole(pfn, 1ul << MAX_PAGE_ORDER, &gave), 0);
+	EQ(gave, 0);				/* not there already: that is as good */
+	um_hold_pages = 0;
+	mutex_lock(&gb_lock);
+	EQ(um_gb_hole(pfn, 1, &gave), -EBUSY);
+	mutex_unlock(&gb_lock);
+	fail_punch = 1;
+	fill(pfn, 1, 5);
+	EQ(um_gb_hole(pfn, 1, &gave), -EPERM);
+	fail_punch = 0;
+	free_block(pfn, MAX_PAGE_ORDER);
+#endif
 	mutex_lock(&gb_lock);
 	EQ(um_gb_step(&s), -EBUSY);
 	mutex_unlock(&gb_lock);
