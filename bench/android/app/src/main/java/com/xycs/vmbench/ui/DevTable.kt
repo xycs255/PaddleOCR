@@ -206,6 +206,7 @@ internal val DEV: List<DevSection> = listOf(
       RunMode.DIRECT_PREF, R.string.setting_dev_direct, "省内存 um_direct 映射 存储 storage", names(R.string.setting_dev_off, R.string.setting_dev_direct_data, R.string.setting_dev_direct_all),
       { engine.direct.mode() }, { engine.direct.setMode(it) }, { directSub() },
     ),
+    toggle(MemCap.PREF, R.string.setting_dev_mem_cap, true, "按手机的余量给虚拟机内存 手机紧张时少用 放开 压缩 被清理 关掉 杀 o-kill um_mem_hold", now = RESTART, put = { engine.setMemCap(it) }),
     DevGo("direct-del", R.string.setting_dev_direct_del, "", value = { VmStore.sizeText(directKept()) }, gone = { directKept() == 0L }) { Thread({ engine.direct.deleteAll() }, "direct-delete").start() },
     toggle(MemFlow.CACHE_PREF, R.string.setting_dev_flow_cache, false, "手机内存不够时 也按余量丢文件缓存 归还内存 文件缓存", now = NOW, shown = { pref(MemFlow.PREF) }),
     toggle(MemFlow.TRIM_PREF, R.string.setting_dev_flow_trim, false, "手机很紧张时先关虚拟机里的后台应用 归还内存 后台应用", now = NOW, shown = { pref(MemFlow.PREF) }),

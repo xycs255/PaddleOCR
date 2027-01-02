@@ -41,6 +41,13 @@ int um_gb_step(struct um_gb_step *s)
 	return 0;
 }
 void um_gb_now(unsigned long *b, unsigned long *f, unsigned long *c) { *b = 6133ul << 8; *f = 70ul << 8; *c = 1200ul << 8; }
+/* um_mem_hold.c, which hold_test.c is about: what it was told, how long it took */
+static struct { int starts, sets, calls; unsigned ms; bool hand; struct um_hold_ask last; } hold;
+int um_hold_start(void) { hold.starts++; return 0; }
+void um_hold_set(const struct um_hold_ask *a) { hold.sets++; hold.last = *a; }
+unsigned int um_hold_step(unsigned int tick) { hold.calls++; now += hold.ms * 1000000ll; worked_ms += hold.ms; return hold.ms; }
+bool um_hold_hand(void) { return hold.hand; }
+int um_hold_say(char *b, int n) { return snprintf(b, n, "hold=1792 aim=1800 htaken=900 squeezed=812 sqms=4100 swapped=700 swapin=40 yields=3 hot=1 valve=2 "); }
 void schedule_timeout_idle(long ms)
 {
 	now += ms * 1000000ll;
@@ -181,6 +188,31 @@ int main(void)
 	put("v1 seq=12 give=100 keep=0 floor=512 order=4 duty=50 end=12\n");
 	run(20);
 	OK(strstr(answer(), "why=all"));
+
+	/* the longer line: the size, with or without a request; a short one leaves the size alone */
+	EQ(hold.sets, 0); OK(hold.starts > 0);
+	EQ(flow_parse("v2 seq=7 give=0 keep=384 floor=1048576 order=2 duty=15 hold=1792 squeeze=64 want=384 end=7\n", &a), 0);
+	EQ(a.sized, 1); EQ(a.hold, 1792); EQ(a.squeeze, 64); EQ(a.want, 384); EQ(a.floor, 6144);
+	EQ(flow_parse("v2 seq=7 give=0 keep=384 floor=1048576 order=2 duty=15 hold=1792 squeeze=64 want=384 end=6\n", &a), -EINVAL);
+	EQ(flow_parse("v2 seq=7 give=0 keep=384 floor=1048576 order=2 duty=15 end=7\n", &a), -EINVAL);
+	fake.each = 10 << 8; fake.left = 1000000; fake.ms = 10;
+	put("v2 seq=20 give=0 keep=384 floor=900 order=2 duty=15 hold=1792 squeeze=64 want=384 end=20\n");
+	run(4);
+	EQ(steps, 0); EQ(hold.sets, 1); EQ(hold.last.hold, 1792); EQ(hold.last.squeeze, 64); EQ(hold.last.want, 384); EQ(hold.last.order, 2); EQ(hold.last.floor, 900); EQ(hold.last.duty, 15);
+	EQ(num(" hold="), 1792); EQ(num("squeezed="), 812); EQ(num("end="), 20); OK(strlen(answer()) == 4 * FLOW_LINE);
+	put("v1 seq=21 give=20 keep=0 floor=512 order=4 duty=50 end=21\n");
+	run(5);
+	EQ(steps, 2); EQ(hold.sets, 1);
+	/* the steps of the size keep to their share, too */
+	hold.ms = 400; run(20);
+	OK(worked_ms * 100 <= 51 * (worked_ms + slept_ms)); hold.ms = 0;
+	/* a finger on the screen: a request waits, but not for ever */
+	hold.hand = true;
+	put("v1 seq=22 give=20 keep=0 floor=512 order=4 duty=50 end=22\n");
+	run(FLOW_WAIT_MS / 500);
+	EQ(steps, 0);
+	run(5);
+	EQ(steps, 2); EQ(num("busy="), 0);
 
 	unlink(path); unlink(opath);
 	printf("%s\n", bad ? "FAIL" : "ok");

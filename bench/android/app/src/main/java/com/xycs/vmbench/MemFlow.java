@@ -34,6 +34,11 @@ class MemFlow {
     /** 在虚拟机里跑一段脚本 */
     GuestShell.Res run(String script) throws IOException;
 
+    /** App 自己占多少 MB（{@link MemCap#app}）；不知道是 -1 */
+    default long app() {
+      return -1;
+    }
+
     /** 写一行进日志（这里不带时间） */
     void log(String msg);
   }
@@ -48,6 +53,8 @@ class MemFlow {
   static final long STEP_MS = 2_000;
   /** 多久记一行：头十分钟 20 秒一行，后面没还过就一分钟一行 */
   static final long SAY_MS = 20_000, SAY_LATER_MS = 60_000, LATER_MS = 600_000;
+  /** 「内存收放」头两分钟 10 秒一行：App 多半就在这时候被关，来不及再写 */
+  static final long CAP_SAY_MS = 10_000, CAP_EARLY_MS = 120_000;
   /** 手机不宽松时，虚拟机里的数最多这么旧 */
   static final long FRESH_MS = 6_000;
   /** 问了这么久没答：停下，重新问；连着 MAX_LOST 次就交回老办法 */
@@ -64,7 +71,7 @@ class MemFlow {
   /** 还过以后这么快就出错停了：不排除是它弄坏的 */
   static final long SUSPECT_MS = 60_000;
   /** 控制台里这样的行才说明可能和它有关：内核自己停了、内存页记错了、它的代码报警。手机在紧张时它几秒就还一次，光看「刚还过」会把别的毛病都算给它 */
-  private static final Pattern CLUE = Pattern.compile("Kernel panic - not syncing: (?!Attempted to kill init)|BUG: (?:Bad |unable to handle|kernel NULL)|kernel BUG at |WARNING: .*\\bum_(?:give_back|mem_flow)\\b");
+  private static final Pattern CLUE = Pattern.compile("Kernel panic - not syncing: (?!Attempted to kill init)|BUG: (?:Bad |unable to handle|kernel NULL)|kernel BUG at |WARNING: .*\\bum_(?:give_back|mem_flow|mem_hold|squeeze)");
 
   /** 开机时带的参数：听哪个文件。um_erofs_cache=0（解压过的数据不再另留一份压缩的）不一起带：一次只变一样，想试写在附加内核参数里 */
   static List<String> args(File ctl) {
@@ -115,10 +122,11 @@ class MemFlow {
     if (s != null) s.hush();
   }
 
-  /** 虚拟机起来了 */
-  synchronized void start(File ctl) {
+  /** 虚拟机起来了。cap = 虚拟机该多大也归这里管（{@link MemCap}），没有是 null */
+  synchronized void start(File ctl, MemCap.Plan cap) {
     end();
-    cur = new Session(ctl);
+    cur = new Session(ctl, cap);
+    if (cap != null) MemCap.began(prefs);
     Thread t = new Thread(cur, "mem-flow");
     t.setDaemon(true);
     t.start();
@@ -146,14 +154,18 @@ class MemFlow {
     cur = null;
     if (s == null) return;
     s.running = false;
+    MemCap.ended(prefs);
     if (!crashed) {
       if (prefs.contains(BAD_PREF)) prefs.edit().remove(BAD_PREF).apply();
       return;
     }
-    if (other || s.clue == null || s.gaveAt < 0 || now() - s.gaveAt > SUSPECT_MS) return;
+    boolean sized = s.size != null && (s.size.hold > 0 || s.size.squeeze > 0);
+    if (other || s.clue == null || !sized && (s.gaveAt < 0 || now() - s.gaveAt > SUSPECT_MS)) return;
     int n = prefs.getInt(BAD_PREF, 0) + 1;
-    prefs.edit().putInt(BAD_PREF, n).putBoolean(PREF, n < MAX_BAD && prefs.getBoolean(PREF, false)).apply();
-    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发与测试「" + MakerBoost.TITLE + "」里重新选一次就打开）"));
+    android.content.SharedPreferences.Editor ed = prefs.edit().putInt(BAD_PREF, n).putBoolean(PREF, n < MAX_BAD && prefs.getBoolean(PREF, false));
+    if (sized && n >= MAX_BAD) ed.putBoolean(MemCap.PREF, false);
+    ed.apply();
+    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」" + (sized ? "和「" + MemCap.TITLE + "」" : "") + "关掉（开发与测试「" + MakerBoost.TITLE + "」里重新选一次就打开）"));
   }
 
   /** 是自动关掉的：每次开机说一声，不然摘要里看不出为什么没有它 */
@@ -198,11 +210,22 @@ class MemFlow {
     /** 上一行日志时的数：一共还了、丢了、用了多少毫秒、读回来多少 */
     private long[] was = {0, 0, 0, -1};
     private String held;
+    /** 虚拟机该多大；null = 不管。size = 上一次告诉内核的 */
+    private final MemCap.Plan cap;
+    private MemCap.Size size;
+    private long capSaidAt;
+    private boolean capGood;
     /** 什么时候切到后台的、那时一共丢了多少；什么时候回来的、那时一共读回来多少、走了多少秒、其间丢了多少 */
     private long leftAt = -1, leftDropped, backAt = -1, backRead, away, awayDropped;
 
     Session(File ctl) {
+      this(ctl, null);
+    }
+
+    Session(File ctl, MemCap.Plan cap) {
       this.ctl = ctl;
+      this.cap = cap;
+      capSaidAt = began;
       out = out(ctl);
     }
 
@@ -223,7 +246,7 @@ class MemFlow {
     }
 
     private void send(MemPlan.Ask a) {
-      String l = MemPlan.Ask.line(++seq, a);
+      String l = MemPlan.Ask.line(++seq, a, size);
       byte[] b = Arrays.copyOf(l.getBytes(StandardCharsets.US_ASCII), 192);
       Arrays.fill(b, l.length(), b.length, (byte) ' ');  // 一次写完、一样长：不会留下上一行的尾巴
       try (RandomAccessFile f = new RandomAccessFile(ctl, "rw")) {
@@ -293,13 +316,18 @@ class MemFlow {
       MemPlan.Host h = new MemPlan.Host(io.phone(), swapFree(proc));
       boolean desktop = io.desktop();
       plan.cache = prefs.getBoolean(CACHE_PREF, false);
-      String no = !prefs.getBoolean(PREF, false) ? "开关关着" : now < quiet ? "老办法正在还" : io.busy();
+      boolean off = !prefs.getBoolean(PREF, false);
+      String busy = now < quiet ? "老办法正在还" : io.busy(), no = off ? "开关关着" : busy;
       if (pending && asking && (no != null || dropping && !plan.cache)) cancel();  // 关了开关、开始测试或者拍快照：正做着的也停下
       if (pending && now - sentAt >= LOST_MS) {
         if (heardAt >= 0 && ++lost == MAX_LOST) io.log(MemGive.LOG + "内核连着 " + MAX_LOST + " 次没答（" + (now - heardAt) / 1000 + " 秒），交回老办法");
         cancel();
       }
-      if (no == null && lost < MAX_LOST) {
+      boolean sized = cap != null && guest != null && guest.hold >= 0 && lost < MAX_LOST;
+      if (sized && now >= quiet) size(h.p, now);  // 测试、拍快照时也照看：不丢缓存就不打扰它们
+      plan.reserve = size == null || size.hold == 0 && size.squeeze == 0 ? 0 : size.want + 64;
+      // 虚拟机正在往小里收：空出来的先归那边，不然还了马上又用掉
+      if (no == null && lost < MAX_LOST && !(size != null && size.hold > guest.hold + 32)) {
         MemPlan.Ask a = plan.next(h, guest, now);
         if (a != null) send(a);
         else if (prefs.getBoolean(TRIM_PREF, false) && plan.trim(h, desktop, now)) trim();
@@ -309,14 +337,38 @@ class MemFlow {
       if (now - saidAt >= (now - began < LATER_MS || is[0] > was[0] ? SAY_MS : SAY_LATER_MS)) {
         io.log(LogDigest.FLOW + MemPlan.say(h, guest, guest == null ? io.held() : -1, (now - guestAt) / 1000, (now - saidAt) / 1000, is[0] - was[0], is[1] - was[1], is[2] - was[2],
             was[3] < 0 ? 0 : is[3] - was[3], plan.extra)
-            + (no == null || no.equals(held) ? "" : "；先不还：" + no));
+            + (no == null || no.equals(held) || off && cap != null ? "" : "；先不还：" + no));
         held = no;
         saidAt = now;
         was = is;
       }
       // 只问一声：下一行、下一次决定要新的数。正做着的不打断
-      if (!pending && (guest == null || now - guestAt >= (MemGive.Gate.near(h.p) ? FRESH_MS : SAY_MS - STEP_MS))) send(null);
+      if (!pending && (guest == null || now - guestAt >= (sized && (size == null || size.squeeze > 0 || size.hold > 0) ? now - began < CAP_EARLY_MS ? STEP_MS : FRESH_MS
+          : MemGive.Gate.near(h.p) ? FRESH_MS : SAY_MS - STEP_MS))) send(null);
       return true;
+    }
+
+    /** 虚拟机该多大：变了就告诉内核，正在还的那次做完再说 */
+    private void size(MemGive.Phone p, long now) {
+      boolean on = prefs.getBoolean(MemCap.PREF, true);
+      long held = io.held(), app = io.app();
+      MemCap.Size z = on ? cap.next(p, guest, app, held, now - began) : MemCap.Size.NONE;
+      if (!z.same(size) && !(pending && asking)) {
+        size = z;
+        send(null);
+      }
+      if (!capGood && booted(now)) {
+        capGood = true;
+        MemCap.good(prefs);
+      }
+      long t = now - began;
+      if (now - capSaidAt < (t < CAP_EARLY_MS + CAP_SAY_MS ? CAP_SAY_MS : t < LATER_MS ? SAY_MS : SAY_LATER_MS)) return;
+      capSaidAt = now;
+      io.log(LogDigest.CAP + (on ? "" : "开关关着，都放开了；") + cap.say(guest, p, held, app));
+    }
+
+    private boolean booted(long now) {
+      return now - began >= MemCap.GOOD_MS && io.desktop();
     }
 
     /** 从后台回来以后半分钟里读回来多少，记一行：后台能丢多少缓存照这个定 */

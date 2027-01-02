@@ -244,19 +244,20 @@ internal fun DetailErrNote(c: VmConfig) {
   )
 }
 
-/** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存。不点就什么也不改 */
+/** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存，不点就什么也不改；下次开机自己会少用的（[MemCap]）只说一句 */
 @Composable
 internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
   // 自动内存要问系统（binder），放后台
   val (m, total, auto) = rememberOff<Triple<MemHint?, Long, Long>>(Triple(null, 0L, 0L), c.id, AppState.tick) { Triple(engine.memHint(c), store.totalRamMb(), store.autoMb(c.system)) }
   if (m == null) return
   val to = MemHint.advice(m.mem, auto, c.after().memMb == 0)
+  val less = engine.memCapNext(c)
   val ok = stringResource(R.string.base_got_it) to { engine.memHintClear(c) }
   Notice(
     stringResource(if (m.kind == AppExit.Kind.MEMORY) R.string.phone_mem_hint else R.string.phone_mem_hint_clean),
-    stringResource(R.string.phone_mem_hint_sub, c.name, VmStore.memText(m.mem), VmStore.memText(total / 512 * 512)), Ic.MemoryBars, modifier,
+    if (less) stringResource(R.string.phone_mem_hint_less, c.name) else stringResource(R.string.phone_mem_hint_sub, c.name, VmStore.memText(m.mem), VmStore.memText(total / 512 * 512)), Ic.MemoryBars, modifier,
     actions = listOfNotNull(
-      if (to < 0) null else stringResource(if (to == 0) R.string.phone_mem_to_auto else R.string.phone_mem_to, VmStore.memText(if (to == 0) auto else to.toLong())) to {
+      if (less || to < 0) null else stringResource(if (to == 0) R.string.phone_mem_to_auto else R.string.phone_mem_to, VmStore.memText(if (to == 0) auto else to.toLong())) to {
         setNext(c, VmPending.MEM, to)
         engine.memHintClear(c)
         AppState.host.toast(Words.get(R.string.phone_mem_done, VmStore.memText(if (to == 0) auto else to.toLong())))

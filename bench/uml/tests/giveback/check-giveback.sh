@@ -23,6 +23,7 @@ sed -n 's/^#include [<"]\(.*\)[>"]$/\1/p' "$OUT/inc/um_give_back.c" | while read
 done
 # the small steps for um_mem_flow.c, on trees that have them
 STEP=(); if [ -s "$S/mm/um_mem.h" ]; then cp "$S/mm/um_mem.h" "$OUT/inc/"; STEP=(-DHAVE_STEP); fi
+if grep -q um_hold_pages "$S/mm/um_give_back.c"; then STEP+=(-DHAVE_HOLD); fi
 { sed -n '/^long long os_seek_data(/,/^}/p' "$S/arch/um/os-Linux/file.c"
   sed -n '/^int os_falloc_punch(/,/^}/p' "$S/arch/um/os-Linux/file.c"; } > "$OUT/inc/oscalls.inc"
 [ "$(grep -c '^}' "$OUT/inc/oscalls.inc")" = 2 ] || { echo "FAIL: file.c has no os_seek_data() or os_falloc_punch()" >&2; exit 1; }
@@ -49,9 +50,10 @@ if [ ${#STEP[@]} -gt 0 ]; then
 	gcc "${CF[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -o "$OUT/giveback_large" "$HERE/giveback_test.c" "$OUT/oscalls.c"
 	ASAN_OPTIONS=detect_leaks=0 "$OUT/giveback_large" 0
 	n=0
+	HOLD=(); case " ${STEP[*]} " in *HAVE_HOLD*) HOLD=('s/ - READ_ONCE(um_hold_pages)//' 's/^\tgb.given = was;$//' 's/gb_punch(fd, pfn, pfn + nr, nr)/0/');; esac
 	for m in 's/cache > s->floor ? cache - s->floor : 0/cache/' 's/^\tgb_order = GB_ORDER;$//' \
 		's/file = min(file, gb_loose());/(void)gb_loose();/' 's/file && (um_file_order || um_file_order_rw)/file/' 's/!folio_mapped(folio) \&\&//' 's/!folio_test_unevictable(folio) \&\& //' \
-		's/s->dry = !gb.dropped;//' 's/cache >= SWAP_CLUSTER_MAX && lru_gen_enabled()/0/' 's/cache && lru_gen_enabled()/0/' 's/s->ms, true)/s->ms, false)/'; do
+		${HOLD[@]+"${HOLD[@]}"} 's/s->dry = !gb.dropped;//' 's/cache >= SWAP_CLUSTER_MAX && lru_gen_enabled()/0/' 's/cache && lru_gen_enabled()/0/' 's/s->ms, true)/s->ms, false)/'; do
 		n=$((n + 1))
 		sed "$m" "$S/mm/um_give_back.c" > "$OUT/inc/um_give_back.c"
 		cmp -s "$S/mm/um_give_back.c" "$OUT/inc/um_give_back.c" && { echo "FAIL: nothing to break: $m"; exit 1; }

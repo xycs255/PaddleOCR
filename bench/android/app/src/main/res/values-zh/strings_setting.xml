@@ -238,6 +238,7 @@
   <string name="setting_dev_flow_cache">内存紧张时清理文件缓存</string>
   <string name="setting_dev_flow_trim">内存紧张时关闭虚拟机后台应用</string>
   <string name="setting_dev_flow_note">“%1$s”选择第 4 档或以上时显示更多选项</string>
+  <string name="setting_dev_mem_cap">按本机可用内存调整虚拟机</string>
   <string name="setting_dev_mem_auto">自动内存上限提高到 6 GB</string>
 
   <!-- 画面 -->

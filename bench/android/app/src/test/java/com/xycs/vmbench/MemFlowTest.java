@@ -124,6 +124,58 @@ public class MemFlowTest {
     assertTrue(s.gaveAt > 0);
   }
 
+  /** 会听 um_mem_hold= 的假内核：要多少就扣多少 */
+  private long hold;
+
+  private boolean sized(int sec) throws Exception {
+    boolean more = true;
+    for (int i = 0; i < sec && more; i += 2) {
+      now += 2000;
+      more = s.step();
+      String l = wrote();
+      if (l.isEmpty()) continue;
+      if (l.startsWith("v2")) hold = Long.parseLong(l.replaceAll(".* hold=(\\d+) .*", "$1"));
+      String q = l.replaceAll(".* seq=(\\d+) .*", "$1");
+      String o = MemPlanTest.ANSWER.replace("seq=1 ", "seq=" + q + " ").replace(" end=1", " end=" + q).replace(" why=", " " + MemPlanTest.SIZED.replace("hold=1792", "hold=" + hold) + " why=");
+      try (FileOutputStream f = new FileOutputStream(new File(ctl.getPath() + ".out"))) {
+        f.write((o + "\n").getBytes(StandardCharsets.US_ASCII));
+      }
+    }
+    return more;
+  }
+
+  @Test public void sizesTheMachineFromTheFirstSecondsOn() throws Exception {
+    prefs.edit().putBoolean(MemFlow.PREF, false).commit();  // 空闲的随时还关着，它照样管
+    avail = 1700;
+    MemCap.Plan p = new MemCap.Plan(6144, 15107, 8295, true, true, true, 0, -1);
+    hold = p.hold();
+    s = m.new Session(ctl, p);
+    assertTrue(sized(2));
+    assertTrue("还不知道内核认不认，先用老写法：" + wrote(), wrote().startsWith("v1 "));
+    sized(2);
+    assertTrue(wrote(), wrote().startsWith("v2 ") && wrote().contains(" give=0 "));
+    sized(16);
+    assertTrue("手机紧，越要越少：" + hold, hold > 6144 - p.first);
+    String l = log(LogDigest.CAP);
+    assertTrue(l + logs, l.contains("给 6144，先用 ") && l.contains("压了 812") && l.contains("手机可用最低 1700"));
+    sized(100);
+    assertTrue("头两分钟 10 秒一行：" + logs, logs.stream().filter(x -> x.startsWith(LogDigest.CAP)).count() >= 10);
+    busy = "正在测试";
+    sized(4);
+    prefs.edit().putBoolean(MemCap.PREF, false).commit();
+    sized(4);
+    assertEquals("关了开关，测试时也马上全放开", 0, hold);
+  }
+
+  @Test public void anOlderKernelIsNotAskedToSize() throws Exception {
+    avail = 2000;
+    s = m.new Session(ctl, new MemCap.Plan(6144, 15107, 8295, true, true, true, 0, -1));
+    pass(60);
+    assertTrue(wrote(), wrote().startsWith("v1 "));
+    assertEquals("", log(LogDigest.CAP));
+    assertFalse(asks.isEmpty());
+  }
+
   @Test public void aBusyMachineIsLeftAlone() throws Exception {
     avail = 2000;
     busy = "正在测试";
@@ -310,7 +362,7 @@ public class MemFlowTest {
   }
 
   private void ends(boolean soon, boolean crashed, boolean other, String line) throws Exception {
-    m.start(ctl);  // 起一个真的线程也没关系：文件是空的
+    m.start(ctl, null);  // 起一个真的线程也没关系：文件是空的
     java.lang.reflect.Field f = MemFlow.class.getDeclaredField("cur");
     f.setAccessible(true);
     ((MemFlow.Session) f.get(m)).gaveAt = now;
@@ -329,7 +381,7 @@ public class MemFlowTest {
     ends(true, false, false, "x");
     ends(true, true, false, PANIC);
     assertTrue("中间好好停过一次，从头数", prefs.getBoolean(MemFlow.PREF, false));
-    m.start(ctl);
+    m.start(ctl, null);
     m.end();
     m.judge(false, false);
     assertEquals("好好停的，没还过也清零", 0, prefs.getInt(MemFlow.BAD_PREF, 0));

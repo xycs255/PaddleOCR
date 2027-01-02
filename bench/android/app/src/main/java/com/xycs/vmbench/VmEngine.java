@@ -426,6 +426,7 @@ public final class VmEngine {
       HwVideo.look();
       changed();
     }, "codecs").start();
+    capBad = new BadBoots(store.prefs(), MemCap.PREF);
     direct = new DirectMap(this);
     memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
       private PhoneMem mem;
@@ -454,6 +455,11 @@ public final class VmEngine {
       }
 
       @Override
+      public long app() {
+        return MemCap.app(new File("/proc"));
+      }
+
+      @Override
       public GuestShell.Res run(String script) throws IOException {
         return guest.run(script, 30_000);
       }
@@ -461,7 +467,7 @@ public final class VmEngine {
       @Override
       public void log(String msg) {
         writeLog(String.format(Locale.ROOT, "[%6.1f] %s", (System.nanoTime() - memFlowT0) / 1e9, msg));
-        if (!msg.startsWith(LogDigest.FLOW)) HostWatch.event(msg);
+        if (!msg.startsWith(LogDigest.FLOW) && !msg.startsWith(LogDigest.CAP)) HostWatch.event(msg);
         flushLogFile();  // App 随时可能被杀，这几行正是要留下的
       }
     }, new File("/proc"));
@@ -612,6 +618,9 @@ public final class VmEngine {
       setRunMode(left.restore);
     }
     AppExit gone = appGone();
+    boolean capped = capBad.left() != 0;
+    MemCap.killed(store.prefs(), gone);  // 因为内存被关的，下次多让一点
+    capOff(capBad.killed(gone != null && (gone.kind == AppExit.Kind.MEMORY || gone.innocentBoot())));
     boolean byGpu = gpuKilled(gone);
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
     boolean innocent = byGpu || gone != null && gone.innocentBoot();
@@ -621,7 +630,7 @@ public final class VmEngine {
     direct.killed(innocent);
     if (byDirect) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 也是一次只怪一样，它最新，先怪它
     boolean others = boost.left() || store.prefs().contains(ACCEL_BOOT);
-    boost.killed(innocent || byDirect);
+    boost.killed(innocent || byDirect || capped);
     tune.killed(innocent || byDirect || others);  // 通用加速最后才怪：厂商系统里跑稳了的
     gpuLeft(gone);
     accelKilled(gone);
@@ -900,6 +909,49 @@ public final class VmEngine {
   /** 给 {@link MemFlow} 用的：它开机时就在干活，「等安卓启动完成」不算，正在测试、对比、实验室开的机从第一秒起就算 */
   String flowBusy() {
     return booted() ? memBusy() : memTesting();
+  }
+
+  /** 按手机的余量给内存（{@link MemCap}）连着没开好就自动关 */
+  private final BadBoots capBad;
+  /** 自动关掉时说的话，下次开机写进日志 */
+  private String capSay;
+
+  private void capOff(String t) {
+    if (t == null) return;
+    capBad.off(t);
+    store.prefs().edit().putBoolean(MemCap.PREF, false).apply();
+    capSay = t;
+  }
+
+  /** 用户自己选的：以前自动关掉的事也不提了 */
+  void setMemCap(boolean on) {
+    store.prefs().edit().putBoolean(MemCap.PREF, on).apply();
+    capBad.forget();
+  }
+
+  /** 这台下次开机会少用内存（{@link MemHint} 那一句用）：开关开着，而且它带得上 */
+  boolean memCapNext(VmConfig c) {
+    return store.prefs().getBoolean(MemCap.PREF, true) && (store.isMaker(c) || boost.stock());
+  }
+
+  /**
+   * 这次开机虚拟机先用多少内存，不管是 null。只在平常开机、同址模式里；附加内核参数里写 um_mem_hold=-1 就是不要，写别的数就是一开始扣多少 MB。
+   * 压缩内存一起带上：少给的那一截靠它补，写了 vm.zram=0 的听用户的
+   */
+  private MemCap.Plan memCap(VmConfig c, boolean on, boolean gpu, List<String> cmd, List<String> ex) {
+    String own = RunMode.knobValue(ex, MemCap.ARG);
+    long want = -1;
+    if (own != null) {
+      try {
+        want = Long.parseLong(own);
+      } catch (NumberFormatException e) {
+        return null;
+      }
+    }
+    if (!on || own != null && want < 0 || !store.prefs().getBoolean(MemCap.PREF, true) || !"all".equals(RunMode.finalPolicy(cmd, ex)) || RunMode.hasKey(ex, MemFlow.ARG)) return null;
+    String z = RunMode.knobValue(ex, RunMode.ZRAM_ARG);
+    return new MemCap.Plan(store.memMb(c), store.totalRamMb(), PhoneMem.availMb(new File("/proc")), MemCap.limits(Build.MANUFACTURER) || MemCap.limits(Build.BRAND),
+        gpu, z == null || !z.matches("0*") && !RunMode.zramOdd(ex), MemCap.strict(store.prefs()), want);
   }
 
   /** {@link #memBusy} 里和开没开完机没关系的那几条 */
@@ -2979,6 +3031,8 @@ public final class VmEngine {
     else l.add(CommonTune.TITLE, tune.active(), Carried.first(accel, tune.on() ? "启动参数太长" : tune.autoOff() ? "以前出过错，自动关掉了" : "开关关着"));
     l.add("同址加速" + (accels > 0 ? " " + accels + " 项" : ""), accels > 0, Carried.first(accel, "开关没开"));
     if (direct.mode() != 0) l.add(RunMode.DIRECT_TITLE, RunMode.hasKey(cmd, RunMode.DIRECT_ARG), Carried.first(accel, "没准备好，原因见摘要里它自己那一节"));
+    l.add(MemCap.TITLE, RunMode.hasKey(cmd, MemCap.ARG), !p.getBoolean(MemCap.PREF, true) ? capBad.off() != null ? "以前没开好，自动关掉了" : "开关关着"
+        : Carried.first(accel, test, maker || boost.stock() ? "附加内核参数里关了" : "原版没打开新加速"));
     l.add("新加速" + (boost.now() > 0 ? "第 " + boost.now() + " 档" : ""), boost.now() > 0, Carried.first(accel, boost.level() == 0 ? "开关没开" : maker ? null : "原版没打开"));
     // 跟着手机走的几样：厂商系统另外要过 MakerExtras 那一关
     String sw = Carried.first(test, maker ? Carried.first(mode, extras.allowed() ? null : "上次带着没开好，厂商系统先不带") : null);
@@ -3088,7 +3142,8 @@ public final class VmEngine {
     // 新加速、压缩内存、随时归还：选了档就管厂商系统，原版的要另外打开
     final boolean boosted = !noAccel && (rom != null || boost.stock());
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
-    if (RunMode.injectZram(boosted && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
+    final MemCap.Plan cap = memCap(c, boosted && everyday, gpu, cmd, ex);
+    if (RunMode.injectZram(cap != null || boosted && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
       note(RunMode.ZRAM_TITLE + "：开着。建成了没有，看内核日志里「vinit: 压缩内存」那行；用了多少，看 cohost: profile mem2 的 swap");
     else if (RunMode.zramOdd(ex)) note("附加内核参数里的 " + RunMode.ZRAM_ARG + " 要写 1–16384 的整数（MB），或者 0 不用：这次没建");
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
@@ -3098,10 +3153,17 @@ public final class VmEngine {
     if (bn != null) note(bn);
     File memCtl = MemFlow.file(dir);
     // 和上一行一样只在同址模式：安全模式要的就是什么都不多做
-    if (boosted && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, false)) {
+    if (boosted && "all".equals(RunMode.finalPolicy(cmd, ex)) && (cap != null || store.prefs().getBoolean(MemFlow.PREF, false))) {
       MemFlow.prepare(memCtl);
       RunMode.injectKnobs(true, MemFlow.args(memCtl), cmd, ex);
+      if (cap != null) RunMode.injectKnobs(true, Arrays.asList(MemCap.ARG + "=" + cap.hold()), cmd, ex);
     }
+    if (capSay != null) note(MemCap.TITLE + "：" + capSay);
+    capSay = null;
+    // 手机宽裕、一点也没扣的那次不算它的：没开好多半是别的
+    if (cap != null && cap.hold() > 0) capBad.begin(1);
+    else capBad.without();
+    if (cap != null) note(MemCap.TITLE + "：给 " + cap.mem + " MB，先用 " + cap.use + "，以后手机有余量再放开" + (cap.strict > 0 ? "；以前因为内存被关过，多让 " + cap.strict * MemCap.STRICT_MB : ""));
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -3314,7 +3376,7 @@ public final class VmEngine {
         }
       });
       memFlowT0 = t0;
-      if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl);
+      if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl, cap);
       else if (rom != null || boost.stock()) memFlow.sayOff();
       if (r != null) unlock(r.lock);
       post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
@@ -3420,7 +3482,11 @@ public final class VmEngine {
   private void boostEnded(boolean asked, boolean host) {
     boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed, mapped = direct.used(), boosted = boost.active();
     directOff(direct.ended(stage >= DONE, asked, crash, innocent));
-    String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped), u = tune.ended(stage >= DONE, asked, crash && lastExit != 0, innocent || mapped || boosted || accelerated);
+    boolean capped = capBad.now() != 0;
+    String w = capBad.ended(stage >= DONE, asked, crash, innocent || mapped);
+    if (w != null) note(MemCap.TITLE + "：" + w);
+    capOff(w);
+    String t = boost.ended(stage >= DONE, asked, crash, innocent || mapped || capped), u = tune.ended(stage >= DONE, asked, crash && lastExit != 0, innocent || mapped || boosted || accelerated || capped);
     if (t != null) note(MakerBoost.TAG + t);
     if (u != null) note(CommonTune.TAG + u);
     if (t == null && u == null) return;
@@ -5782,6 +5848,7 @@ public final class VmEngine {
         }, GuestShell.Bill.SECS * 1000L);
         direct.reached();
         boost.reached();
+        capBad.reached();
         tune.reached();
         extras.reached();
         videoTell(video.reached(), true);

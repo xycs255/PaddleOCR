@@ -465,7 +465,7 @@ public class RomTrialEngineTest {
     List<String> w = java.util.Arrays.asList(b.split(" "));
     assertEquals(b, 3, with(b));
     assertTrue(b, w.containsAll(RunMode.TUNE_ARGS) && w.contains(RunMode.TUNE_PARK) && w.contains("androidboot.dalvik.vm.heapsize=512m"));
-    assertFalse(b, b.contains("vm.prop.dalvik") || b.contains("sysctl.vm") || b.contains(" vm.bg="));
+    assertFalse(b, b.contains("vm.prop.dalvik") || b.contains(CommonTune.WATERMARK) || b.contains(" vm.bg="));
     assertFalse(b, b.contains("vm.sensors") || b.contains("vm.camera"));
     assertFalse("重启了也不会有，不说要重启", e.sensorsStale(c) || e.cameraStale(c));
     String say = carried();

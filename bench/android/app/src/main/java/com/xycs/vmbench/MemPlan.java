@@ -37,6 +37,9 @@ final class MemPlan {
   static final class Guest {
     static final String KEYS = "seq up busy ram free file mapped cache dirty zcache anon shmem slab kern backed bfree refault given dropped ms steps allgiven alldropped allms end";
     long seq, up, ram, free, file, mapped, cache, dirty, zcache, anon, shmem, slab, kern, backed, bfree, refault, given, dropped, ms, allGiven, allDropped, allMs;
+    /** um_mem_hold= 才有（{@link #SIZE_KEYS}），没有是 -1：扣着多少、收的时候手机拿回多少、压了多少、读回多少；让触摸、读回多停下、快没空闲了先放，各几次 */
+    static final String SIZE_KEYS = "hold htaken squeezed swapin yields hot valve";
+    long hold = -1, htaken = -1, squeezed = -1, swapin = -1, yields = -1, hot = -1, valve = -1;
     boolean busy;
     String why = "";
 
@@ -68,6 +71,13 @@ final class MemPlan {
       g.allGiven = num(line, "allgiven");
       g.allDropped = num(line, "alldropped");
       g.allMs = num(line, "allms");
+      g.hold = num(line, "hold");
+      g.htaken = num(line, "htaken");
+      g.squeezed = num(line, "squeezed");
+      g.swapin = num(line, "swapin");
+      g.yields = num(line, "yields");
+      g.hot = num(line, "hot");
+      g.valve = num(line, "valve");
       Matcher m = Pattern.compile(" why=(\\w+)").matcher(line);
       if (m.find()) g.why = m.group(1);
       return g;
@@ -98,6 +108,13 @@ final class MemPlan {
     static String line(long seq, Ask a) {
       return String.format(Locale.ROOT, "v1 seq=%d give=%d keep=%d floor=%d order=%d duty=%d end=%d\n", seq, a == null ? 0 : a.give, a == null ? 256 : a.keep,
           a == null ? NO_CACHE : a.floor, a == null ? 4 : a.order, a == null ? 10 : a.duty, seq);
+    }
+
+    /** 连虚拟机该多大一起说（{@link MemCap}，内核要有 um_mem_hold=）。两样都要时丢缓存的底线、洞的大小听要内存的那一份 */
+    static String line(long seq, Ask a, MemCap.Size z) {
+      if (z == null) return line(seq, a);
+      return String.format(Locale.ROOT, "v2 seq=%d give=%d keep=%d floor=%d order=%d duty=%d hold=%d squeeze=%d want=%d end=%d\n", seq, a == null ? 0 : a.give,
+          Math.max(a == null ? 0 : a.keep, z.want + 64), a == null ? z.floor : a.floor, a == null ? z.order : a.order, a == null ? z.duty : a.duty, z.hold, z.squeeze, z.want, seq);
     }
   }
 
@@ -300,6 +317,9 @@ final class MemPlan {
     return (lack <= 0 ? 0 : urgent(p) ? 3 : p.avail < MemGive.Gate.tight(p) ? 2 : 1) + (p.back ? 4 : 0);
   }
 
+  /** 虚拟机自己要留着用的空闲（{@link MemCap}），比 {@link #keep} 多才算；0 = 没有 */
+  int reserve;
+
   /** 这次要不要向虚拟机要；null = 不要。g 是最近的一次回答，null = 还没有 */
   Ask next(Host h, Guest g, long now) {
     MemGive.Phone p = h.p;
@@ -317,7 +337,7 @@ final class MemPlan {
       level = l;
     }
     if (last != null && !worse || g == null || stale) return null;  // 上一次的还没做完；还没有新的数
-    int keep = keep(p);
+    int keep = Math.max(keep(p), reserve);
     long spare = Math.max(0, g.bfree - keep);
     boolean waiting = now < dryUntil;
     if (lack <= 0) {  // 不缺：离得不远时顺手把空闲的还了，缓存不动；宽松就什么也不做

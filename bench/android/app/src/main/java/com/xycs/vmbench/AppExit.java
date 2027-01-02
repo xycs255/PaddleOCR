@@ -247,6 +247,7 @@ final class AppExit {
       case CLEANER:
         if (r.reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE || r.sub == EXCESSIVE_CPU) return "系统嫌 App 在后台用得太多，把它关了";
         if (r.sub == KILL_BACKGROUND) return "App 在后台被清理掉了（手机的清理功能，或者别的 App 要求的）";
+        if (MemCap.tooBig(r)) return "手机自带的清理嫌 App 占的内存太多，把它关了（o-kill " + okill(r) + "）";
         if (okill(r) != null) return "手机自带的清理把 App 关了（记的是 o-kill " + okill(r) + "，这个数是什么意思没有公开的说明）";
         if (r.reason == 14) return "App 在后台被冻结，后来被系统关掉了";
         return "App 在后台被系统清理掉了";
@@ -295,9 +296,12 @@ final class AppExit {
     return new AppExit(kind, words, run, raw, trace, old);
   }
 
-  /** 还没开到桌面就没了，能不能说和怎么开的没有关系。o-kill 没写原因，可能就是这样开吃光了内存：不能，下次照样换稳妥的开法 */
+  /**
+   * 还没开到桌面就没了，能不能说和怎么开的没有关系。o-kill 没写原因，可能就是这样开吃光了内存：不能，下次照样换稳妥的开法。
+   * 写明是占得太多的（{@link MemCap#tooBig}）不用换：下次自己少给内存，换掉加速反而更占
+   */
   boolean innocentBoot() {
-    return kind.innocent() && (raw == null || okill(raw) == null);
+    return kind.innocent() && (raw == null || okill(raw) == null || MemCap.tooBig(raw));
   }
 
   /** 虚拟机起来以后多久没的，毫秒；不知道是 -1 */

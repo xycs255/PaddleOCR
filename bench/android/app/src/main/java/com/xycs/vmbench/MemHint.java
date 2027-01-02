@@ -19,10 +19,10 @@ final class MemHint {
     this.mem = mem;
   }
 
-  /** 这次值不值得说；不说是 null。手机自带的清理（o-kill）没写是不是内存，给得超过提醒线才说 */
+  /** 这次值不值得说；不说是 null。手机自带的清理（o-kill）没写是不是内存，给得超过提醒线才说；写明占得太多的（{@link MemCap#tooBig}）都说 */
   static MemHint of(AppExit x, long mem, long total) {
     if (x.raw == null) return null;
-    boolean oem = AppExit.okill(x.raw) != null && mem > total * 0.45;
+    boolean oem = AppExit.okill(x.raw) != null && (MemCap.tooBig(x.raw) || mem > total * 0.45);
     return x.kind == AppExit.Kind.MEMORY || oem ? new MemHint(x.raw.at, x.kind, mem) : null;
   }
 
