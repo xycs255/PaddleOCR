@@ -240,6 +240,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 	X(EnumerateDeviceExtensionProperties) X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceImageFormatProperties2) \
 	X(CreateImage) X(AllocateMemory) X(BindImageMemory) X(BindImageMemory2) X(GetAndroidHardwareBufferPropertiesANDROID) X(GetMemoryAndroidHardwareBufferANDROID) \
 	X(GetSwapchainGrallocUsageANDROID) X(GetSwapchainGrallocUsage2ANDROID) X(GetSwapchainGrallocUsage3ANDROID) X(GetSwapchainGrallocUsage4ANDROID) \
+	X(EnumeratePhysicalDevices) X(CreateSamplerYcbcrConversion) X(DestroySamplerYcbcrConversion) X(CreateSampler) X(CreateImageView) \
 	X(AcquireImageANDROID) X(QueueSignalReleaseImageANDROID) X(QueueSubmit) X(QueueSubmit2) X(QueueWaitIdle) X(DeviceWaitIdle) X(WaitForFences) X(GetFenceStatus)
 #define X(n) static _Atomic(PFN_vk##n) r_##n;
 HOOKS(X)
@@ -254,6 +255,135 @@ HOOK(PFN_vkVoidFunction, GetDeviceProcAddr)(VkDevice d, const char *name)
 	return hook(name, REAL(GetDeviceProcAddr)(d, name));
 }
 
+/*
+ * 安卓 14 和更早的系统画应用里的视频（TextureView）。这些缓冲在宿主上已经是 RGBA，驱动照实答「普通 RGBA」；那时候的 Skia 见到不认识的缓冲格式，
+ * 只收「VK_FORMAT_UNDEFINED + 外部格式」的，别的一律不画（安卓 14 的 libhwui.so 反汇编查实），结果有声音没画面。安卓 15 起的 Skia 没有这一条。
+ * 所以只对老系统里界面自己的那个设备（实例的引擎名是 android framework；ANGLE、图形服务、应用自己的都不是）答一个我们编的外部格式，
+ * 等它拿着这个号来建转换、图、视图、采样器，再换回不用转换的 RGBA。号里带着驱动原来答的格式。
+ */
+#define OLD_YUV 0x5955560000000000ull
+#define IS_OLD_YUV(v) ((uint64_t)(v) >> 32 == OLD_YUV >> 32)
+int android_get_device_api_level(void);
+static _Atomic(VkInstance) old_in;
+static _Atomic(VkPhysicalDevice) old_pd;
+static _Atomic(VkDevice) old_dev;
+
+static void old_ui(const VkInstanceCreateInfo *ci, VkInstance in)
+{
+	const VkApplicationInfo *a = ci->pApplicationInfo;
+
+	if (!is_sf && a && a->pEngineName && !strcmp(a->pEngineName, "android framework") && android_get_device_api_level() <= 34)
+		atomic_store(&old_in, in);
+}
+
+/* 设备是拿这里答的去建的。别的实例要是拿到同一个，就不算界面的了 */
+HOOK(VkResult, EnumeratePhysicalDevices)(VkInstance in, uint32_t *n, VkPhysicalDevice *o)
+{
+	VkResult r = REAL(EnumeratePhysicalDevices)(in, n, o);
+
+	if (r >= 0 && o && *n && in == atomic_load(&old_in))
+		atomic_store(&old_pd, o[0]);
+	else if (r >= 0 && o && *n && o[0] == atomic_load(&old_pd))
+		atomic_store(&old_pd, VK_NULL_HANDLE);
+	return r;
+}
+
+static void old_answer(VkDevice d, uint32_t hal, VkAndroidHardwareBufferPropertiesANDROID *o)
+{
+	if (d != atomic_load(&old_dev) || (hal != 0x13 && hal != 0x23 && hal != 0x36 && hal != 0x32315659)) /* mapper.c 当成 RGBA 的那几种 */
+		return;
+	for (VkBaseOutStructure *s = o->pNext; s; s = s->pNext) {
+		VkAndroidHardwareBufferFormatPropertiesANDROID *f = (VkAndroidHardwareBufferFormatPropertiesANDROID *)s;
+
+		if (s->sType != VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID || !f->format)
+			continue;
+		f->externalFormat = OLD_YUV | (uint32_t)f->format;
+		f->format = VK_FORMAT_UNDEFINED;
+		/* 没有这一位它就不做平滑 */
+		if (f->formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+			f->formatFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+		f->formatFeatures |= VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT;
+		f->samplerYcbcrConversionComponents = (VkComponentMapping){ 0 };
+		f->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601; /* 答「不用转换」的话它也不收 */
+		f->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+		f->suggestedXChromaOffset = f->suggestedYChromaOffset = VK_CHROMA_LOCATION_MIDPOINT;
+	}
+}
+
+/* 链上我们编的外部格式，没有是 NULL */
+static VkExternalFormatANDROID *old_format(const void *next)
+{
+	for (VkBaseOutStructure *s = (VkBaseOutStructure *)(uintptr_t)next; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID && IS_OLD_YUV(((VkExternalFormatANDROID *)s)->externalFormat))
+			return (VkExternalFormatANDROID *)s;
+	return NULL;
+}
+
+HOOK(VkResult, CreateSamplerYcbcrConversion)(VkDevice d, const VkSamplerYcbcrConversionCreateInfo *ci, const VkAllocationCallbacks *al, VkSamplerYcbcrConversion *o)
+{
+	const VkExternalFormatANDROID *e = old_format(ci->pNext);
+
+	if (!e)
+		return REAL(CreateSamplerYcbcrConversion)(d, ci, al, o);
+	*o = (VkSamplerYcbcrConversion)(uintptr_t)e->externalFormat;
+	return VK_SUCCESS;
+}
+
+HOOK(void, DestroySamplerYcbcrConversion)(VkDevice d, VkSamplerYcbcrConversion c, const VkAllocationCallbacks *al)
+{
+	if (!IS_OLD_YUV((uintptr_t)c))
+		REAL(DestroySamplerYcbcrConversion)(d, c, al);
+}
+
+/* 假的转换从链上摘掉：*next 改成摘掉以后的头。在中间就改前一个，cut 是改过的地方，用完照 old_back 还回去。返回原来的格式，没有是 0 */
+struct cut { VkBaseOutStructure *at, *was; };
+static VkFormat old_strip(const void **next, struct cut *c)
+{
+	VkBaseOutStructure *before = NULL;
+
+	*c = (struct cut){ NULL, NULL };
+	for (VkBaseOutStructure *s = (VkBaseOutStructure *)(uintptr_t)*next; s; before = s, s = s->pNext) {
+		const uint64_t v = s->sType == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO ? (uintptr_t)((VkSamplerYcbcrConversionInfo *)s)->conversion : 0;
+
+		if (!IS_OLD_YUV(v))
+			continue;
+		if (before)
+			*c = (struct cut){ before, s }, before->pNext = s->pNext;
+		else
+			*next = s->pNext;
+		return (VkFormat)(uint32_t)v;
+	}
+	return VK_FORMAT_UNDEFINED;
+}
+static VkResult old_back(const struct cut *c, VkResult r)
+{
+	if (c->at)
+		c->at->pNext = c->was;
+	return r;
+}
+
+HOOK(VkResult, CreateSampler)(VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *al, VkSampler *o)
+{
+	VkSamplerCreateInfo i = *ci;
+	struct cut c;
+
+	old_strip(&i.pNext, &c);
+	return old_back(&c, REAL(CreateSampler)(d, &i, al, o));
+}
+
+HOOK(VkResult, CreateImageView)(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *al, VkImageView *o)
+{
+	VkImageViewCreateInfo i = *ci;
+	struct cut c;
+	const VkFormat f = old_strip(&i.pNext, &c);
+
+	if (f) {
+		i.format = f;
+		i.components.a = VK_COMPONENT_SWIZZLE_ONE; /* 视频没有透明度 */
+	}
+	return old_back(&c, REAL(CreateImageView)(d, &i, al, o));
+}
+
 HOOK(VkResult, CreateDevice)(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *al, VkDevice *out)
 {
 	static atomic_flag said = ATOMIC_FLAG_INIT;
@@ -261,6 +391,8 @@ HOOK(VkResult, CreateDevice)(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, c
 
 	if (r && !atomic_flag_test_and_set(&said))
 		say("device r=%d", r);
+	if (!r && p == atomic_load(&old_pd))
+		atomic_store(&old_dev, *out);
 	return r;
 }
 
@@ -530,7 +662,15 @@ HOOK(VkResult, CreateImage)(VkDevice d, const VkImageCreateInfo *ci, const VkAll
 		if (s->sType == ST_NATIVE_BUFFER)
 			b = (struct native_buffer *)(uintptr_t)s;
 	if (!b || !b->handle) { /* handle 是空的：只是先问问，真的那块绑定时才来 */
-		r = back(REAL(CreateImage)(d, ci, al, out));
+		VkExternalFormatANDROID *x = old_format(ci->pNext);
+		VkImageCreateInfo i = *ci;
+		const uint64_t xf = x ? x->externalFormat : 0;
+
+		if (x)
+			i.format = (VkFormat)(uint32_t)xf, x->externalFormat = 0; /* 0 = 没有外部格式 */
+		r = back(REAL(CreateImage)(d, &i, al, out));
+		if (x)
+			x->externalFormat = xf;
 		if (!r)
 			take(*out); /* 没绑就扔掉的图，编号可能又给了这张新的 */
 		return r;
@@ -592,7 +732,9 @@ HOOK(VkResult, GetAndroidHardwareBufferPropertiesANDROID)(VkDevice d, const stru
 	if (ahb_desc(b).format == 0x21) /* BLOB */
 		return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 	r = back(REAL(GetAndroidHardwareBufferPropertiesANDROID)(d, b, o));
-	if (r)
+	if (!r)
+		old_answer(d, ahb_desc(b).format, o);
+	else
 		ahb_said(b, VK_NULL_HANDLE, r);
 	return r;
 }
@@ -956,6 +1098,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
 	if (!s) {
 		if (try_adreno(ci, al, out)) {
 			side = ADRENO;
+			old_ui(ci, *out);
 			atomic_store(&side_now, side);
 			pthread_mutex_unlock(&mu);
 			return VK_SUCCESS;
@@ -965,8 +1108,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
 		say("ok=%s fail=%s r=%d why=%.160s%s", done, bad, bad_r, why, via());
 	}
 	pthread_mutex_unlock(&mu);
-	if (s == ADRENO)
-		return ad->create(ci, al, out);
+	if (s == ADRENO) {
+		r = ad->create(ci, al, out);
+		if (!r)
+			old_ui(ci, *out);
+		return r;
+	}
 	r = tu ? tu->create(ci, al, out) : VK_ERROR_INITIALIZATION_FAILED;
 	return r;
 }

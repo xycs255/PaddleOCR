@@ -75,7 +75,7 @@ hal() { # <源码目录>：全部场景
     local dd f
     SEQ=$((SEQ + 1)); dd="$OUT/run$SEQ"; mkdir "$dd"
     for f in "$D"/*; do [ "${f##*/}" = "$3" ] || ln -s "$f" "$dd/"; done
-    (export AD_FAKE="$2"; [ -n "$2" ] || unset AD_FAKE; export ASAN_OPTIONS=detect_leaks=0; exec -a "$1" "$OUT/hal-test" "$dd" "$4" "$5" "${6:-}") >>"$OUT/hal.txt" 2>&1 ||
+    (export AD_FAKE="$2"; [ -n "$2" ] || unset AD_FAKE; [ -z "${SDK:-}" ] || export AD_SDK="$SDK" AD_ENGINE="$ENGINE"; export ASAN_OPTIONS=detect_leaks=0; exec -a "$1" "$OUT/hal-test" "$dd" "$4" "$5" "${6:-}") >>"$OUT/hal.txt" 2>&1 ||
       { echo "场景：$1 注入=$2 缺=$3" >>"$OUT/hal.txt"; bad=1; }
   }
   local all="cxx,gsl,utils,glnext,qgl,stub,mapper,mapper4,adreno,hmi"
@@ -117,11 +117,17 @@ hal() { # <源码目录>：全部场景
   one $SF badbind "" adreno "vmadreno: $SF badshape 1440x3168 fmt=1 stride=1472 pitch=5760/5888 off=0" "fail="
   one com.app badbind "" adreno "vmadreno: com.app badshape 1440x3168 fmt=1 stride=1472 pitch=5760/5888" "fail="
   one com.app badshape "" adreno "com.app badshape 1440x3168 fmt=1 stride=1472 pitch=0/5888" "fail="
+  # 老系统里应用放的视频：只有安卓 14 和更早、界面自己的设备才换成编的外部格式
+  ENGINE="android framework"
+  SDK=34 one com.app "" "" adreno "" "fail=|lost"
+  SDK=35 one com.app "" "" adreno "" "fail=|lost"
+  SDK=34 one $SF "" "" adreno "" "fail=|lost"
+  ENGINE=ANGLE SDK=34 one other.app "" "" adreno "" "fail=|lost"
   return $bad
 }
 mapper "$HERE" && ok "mapper-test" || { fail mapper-test; cat "$OUT/mapper.txt" >&2; }
 hidl "$HERE" && ok "hidl-test" || { fail hidl-test; cat "$OUT/hidl.txt" >&2; }
-hal "$HERE" && ok "hal-test：34 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
+hal "$HERE" && ok "hal-test：38 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
 
 # ---------- 故意改坏 ----------
 broken() { # <mapper|hidl|hal> <说明> <sed 脚本>
@@ -164,6 +170,16 @@ broken hal "提交不成报个没完" 's/atomic_fetch_add(&n, 1) < 4/atomic_fetc
 broken hal "受保护的内存没藏" 's/->protectedMemory = VK_FALSE/->protectedMemory |= 0/'
 broken hal "受保护的队列没藏" 's/^		o\[i\]\.queueFlags &= .*/		;/'
 
+broken hal "新系统也换成编的外部格式" 's/android_get_device_api_level() <= 34/android_get_device_api_level() <= 99/'
+broken hal "图形服务也换" 's/if (!is_sf \&\& a \&\& /if (a \&\& /'
+broken hal "不看引擎名" 's/!strcmp(a->pEngineName, "android framework")/a->pEngineName[0]/'
+broken hal "别的实例拿到同一个设备也换" 's/^		atomic_store(&old_pd, VK_NULL_HANDLE);/		;/'
+broken hal "编的外部格式漏给驱动" 's/, x->externalFormat = 0; .*/;/'
+broken hal "外部格式用完不还" 's/^			x->externalFormat = xf;/			;/'
+broken hal "假的转换漏给驱动" 's/^			\*next = s->pNext;/			;/'
+broken hal "链上摘掉的不接回去" 's/^		c->at->pNext = c->was;/		;/'
+broken hal "视频的透明度没换成 1" 's/^		i.components.a = .*/		;/'
+broken hal "视频不做平滑" 's/f->formatFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR.*/;/'
 broken hal "试画前不看会不会画到外面" 's/if (odd \&\& l.offset + .*{/if (0) {/'
 broken hal "画得对也不信" 's/^		get_layout = NULL;/		good = fail("pitch", 0, text);/'
 broken hal "试画画错了照用" 's/if (bad_px > DRAW_W \* DRAW_H \/ 16) {/if (0) {/'

@@ -21,7 +21,7 @@ __attribute__((constructor)) static void shell(void)
 	vmshim_hidl = e && !strcmp(e, "hidl") ? 4 : 0;
 }
 #elif defined(WINDOW) /* libnativewindow.so：说缓冲是什么格式 */
-API void AHardwareBuffer_describe(const void *b, uint32_t *o) { const uint32_t f = *(const uint32_t *)b; o[0] = f & 0x100 ? 384 : 1440, o[1] = f & 0x100 ? 384 : 3168, o[3] = f & 0xff; }
+API void AHardwareBuffer_describe(const void *b, uint32_t *o) { const uint32_t f = *(const uint32_t *)b; o[0] = f & 0x100 ? 384 : 1440, o[1] = f & 0x100 ? 384 : 3168, o[3] = f > 0xfff ? f : f & 0xff; }
 API const void *AHardwareBuffer_getNativeHandle(const void *b) { return b; }
 #else
 static int is(const char *n) { const char *e = getenv("AD_FAKE"); return e && !strcmp(e, n); }
@@ -33,7 +33,16 @@ struct native_buffer { VkStructureType sType; const void *pNext; const void *han
 
 /* 测试程序看这些 */
 API int drv_instances, drv_devices, drv_stride, drv_busy;
-static uintptr_t obj[8];
+/* 最近一次建的图、视图是什么格式（图带着外部格式的加 1000），视图的 a 取什么；转换到没到过驱动手里 */
+API int drv_image, drv_view, drv_alpha, drv_conv;
+static const void *chain(const void *p, VkStructureType t)
+{
+	for (const VkBaseInStructure *s = p; s; s = s->pNext)
+		if (s->sType == t)
+			return s;
+	return NULL;
+}
+static uintptr_t obj[8], inst[8];
 /* 一张图：行距，和要画的话往哪个 fd 里画（试画的那块，句柄第一个数就是 fd） */
 static struct img { uint32_t pitch, w, h; int fd; } img[64];
 static int nimg;
@@ -60,7 +69,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create(const VkInstanceCreateInfo *c, cons
 		return VK_ERROR_INITIALIZATION_FAILED;
 #endif
 	drv_instances++;
-	*o = (VkInstance)&obj[0];
+	*o = (VkInstance)&inst[drv_instances % 8];
 	return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL destroy(VkInstance i, const VkAllocationCallbacks *a) { (void)i, (void)a; drv_instances--; }
@@ -143,6 +152,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL image(VkDevice d, const VkImageCreateInfo 
 	struct img *m = &img[nimg++ % 64];
 
 	(void)d, (void)a;
+	const VkExternalFormatANDROID *x = chain(b, VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID);
+
+	if (b && b->sType != (VkStructureType)1000010000)
+		b = NULL;
+	drv_image = (int)c->format + (x && x->externalFormat ? 1000 : 0);
 	drv_stride = b ? b->stride : 0;
 	*m = (struct img){ .w = c->extent.width, .h = c->extent.height, .fd = -1 };
 	if (b)
@@ -200,7 +214,7 @@ static void draw(void)
 }
 static VKAPI_ATTR VkResult VKAPI_CALL any_make(VkDevice d, const void *c, const void *a, uint64_t *o) { (void)d, (void)c, (void)a; *o = 7; return VK_SUCCESS; }
 static VKAPI_ATTR void VKAPI_CALL any_free(VkDevice d, uint64_t h, const void *a) { (void)d, (void)h, (void)a; }
-static VKAPI_ATTR VkResult VKAPI_CALL view(VkDevice d, const VkImageViewCreateInfo *c, const void *a, VkImageView *o) { on = (struct img *)(uintptr_t)c->image; (void)d, (void)a; *o = (VkImageView)7; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL view(VkDevice d, const VkImageViewCreateInfo *c, const void *a, VkImageView *o) { drv_view = c->format, drv_alpha = c->components.a, drv_conv += !!chain(c->pNext, VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO); on = (struct img *)(uintptr_t)c->image; (void)d, (void)a; *o = (VkImageView)7; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL cmds(VkDevice d, const VkCommandBufferAllocateInfo *c, VkCommandBuffer *o) { (void)d, (void)c; *o = (VkCommandBuffer)&obj[3]; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL begin(VkCommandBuffer c, const VkCommandBufferBeginInfo *i) { (void)c, (void)i; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL end(VkCommandBuffer c) { (void)c; return VK_SUCCESS; }
@@ -213,7 +227,18 @@ static VKAPI_ATTR void VKAPI_CALL barrier(VkCommandBuffer c, VkPipelineStageFlag
 }
 static VKAPI_ATTR VkResult VKAPI_CALL wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 a, uint64_t t) { (void)d, (void)n, (void)f, (void)a, (void)t; return is("hang") ? VK_TIMEOUT : VK_SUCCESS; }
 static VKAPI_ATTR void VKAPI_CALL queue(VkDevice d, uint32_t f, uint32_t i, VkQueue *q) { (void)d, (void)f, (void)i; *q = (VkQueue)&obj[4]; }
-static VKAPI_ATTR VkResult VKAPI_CALL ahb(VkDevice d, const void *b, void *o) { (void)d, (void)b, (void)o; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL ahb(VkDevice d, const void *b, VkAndroidHardwareBufferPropertiesANDROID *o)
+{
+	VkAndroidHardwareBufferFormatPropertiesANDROID *f = (void *)(uintptr_t)chain(o ? o->pNext : NULL, VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID);
+
+	(void)d, (void)b;
+	if (f)
+		f->format = VK_FORMAT_R8G8B8A8_UNORM, f->externalFormat = 37, f->formatFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+	return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL conv(VkDevice d, const void *c, const void *a, uint64_t *o) { drv_conv++; return any_make(d, c, a, o); }
+static VKAPI_ATTR void VKAPI_CALL unconv(VkDevice d, uint64_t h, const void *a) { drv_conv++; any_free(d, h, a); }
+static VKAPI_ATTR VkResult VKAPI_CALL sampler(VkDevice d, const VkSamplerCreateInfo *c, const void *a, uint64_t *o) { drv_conv += !!chain(c->pNext, VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO); return any_make(d, c, a, o); }
 static VKAPI_ATTR VkResult VKAPI_CALL alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *o) { (void)d, (void)i, (void)a; *o = (VkDeviceMemory)1; return is("import") ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL usage(VkDevice d, VkFormat f, VkImageUsageFlags u, int *o) { (void)d, (void)f, (void)u; *o = 0x10000b00; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL usage4(VkDevice d, const void *i, uint64_t *o) { (void)d, (void)i; *o = 0x0001000010000b00ull; return VK_SUCCESS; }
@@ -238,6 +263,7 @@ static const struct { const char *n; PFN_vkVoidFunction f; } fn[] = {
 	F(CreateImageView, view), F(DestroyImageView, any_free), F(CreateRenderPass, any_make), F(DestroyRenderPass, any_free), F(CreateFramebuffer, any_make),
 	F(DestroyFramebuffer, any_free), F(CreateCommandPool, any_make), F(DestroyCommandPool, any_free), F(AllocateCommandBuffers, cmds), F(BeginCommandBuffer, begin),
 	F(EndCommandBuffer, end), F(CmdBeginRenderPass, pass), F(CmdClearAttachments, clear), F(CmdEndRenderPass, pass_end), F(CmdPipelineBarrier, barrier),
+	F(CreateSamplerYcbcrConversionKHR, conv), F(DestroySamplerYcbcrConversionKHR, unconv), F(CreateSampler, sampler),
 	F(CreateFence, any_make), F(DestroyFence, any_free), F(WaitForFences, wait),
 };
 static PFN_vkVoidFunction find(const char *n)
