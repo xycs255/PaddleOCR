@@ -103,8 +103,12 @@ public final class RomCheck {
       RomReport.Result r = RomRules.result(items, RomRules.TABLE);
       guard.tick();
       st.step("完成", 100);
-      RomReport rep = report(f, items, r, (System.nanoTime() - t) / 1000000);
-      rep.slot = RomSlot.of(f, rep);
+      long ms = (System.nanoTime() - t) / 1000000;
+      RomReport rep = report(f, items, r, ms);
+      RomSlot slot = RomSlot.of(f, rep);
+      slot.spare(pkg, from);
+      if (!slot.spare().isEmpty()) rep = report(f, items, r, ms, slot.spare());  // 固件之类，检查时没看
+      rep.slot = slot;
       return rep;
     } catch (RomException e) {
       throw e;
@@ -116,8 +120,15 @@ public final class RomCheck {
   }
 
   static RomReport report(RomFacts f, List<RomReport.Item> items, RomReport.Result r, long ms) {
+    return report(f, items, r, ms, java.util.Collections.emptyMap());
+  }
+
+  private static RomReport report(RomFacts f, List<RomReport.Item> items, RomReport.Result r, long ms, java.util.Map<String, Long> more) {
     List<RomReport.Part> parts = new ArrayList<>();
+    java.util.Set<String> has = new java.util.HashSet<>();
+    for (String n : f.pkg.parts.keySet()) has.add(RomName.tidy(n));
     for (RomPackage.Part p : f.pkg.parts.values()) parts.add(new RomReport.Part(p.name, p.size, p.kind, f.used(p), !f.unknown.contains(p.name)));
+    for (java.util.Map.Entry<String, Long> e : more.entrySet()) if (!has.contains(e.getKey())) parts.add(new RomReport.Part(e.getKey(), e.getValue(), "", false, true));
     String rel = f.prop("ro.build.version.release");
     if (rel.isEmpty()) rel = f.prop("ro.system.build.version.release");
     String android = f.sdk == 0 ? "不确定" : "安卓 " + (rel.isEmpty() ? "?" : clean(rel)) + "（API " + f.sdk + "）";

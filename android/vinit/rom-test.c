@@ -26,6 +26,8 @@
 #define ROM_DISK R "/disk"
 #define ROM_DIR R "/dir"
 #define BPF_DIR R "/bpf"
+#define ROM_GIVE R "/give"
+#define ROM_GIVEN R "/given"
 #define ROM_NCPU t_ncpu()
 #define QPERF_SHIM R "/vmqperf.so"
 #define VIB_PROG R "/vmvib"
@@ -358,6 +360,17 @@ static int t_exec(const char *path, char *const argv[]) {
         } else {
             CHECK(!at(mounts, "/system_ext/bin", m) && !at(mounts, HW, m) && !at(mounts, "/system/etc/selinux", m), "不该动：%s", m);
         }
+    } else if (!strncmp(which, "give", 4)) {   // 取出来的相机配置：内容、权限、只读，原来的都还在
+        const char *CAM = "/odm/etc/camera";
+        int on = !strcmp(which, "give") || !strcmp(which, "give-etc");
+        if (on) {
+            CHECK(same("/odm/etc/camera/config/oplus_camera_config", "a=1\n") && !strcmp(ls("/vendor/odm/etc/camera/config"), "camera_unit_config oplus_camera_config"), "%s", ls("/odm/etc/camera/config"));
+            CHECK(!stat(CAM, &st) && (st.st_mode & 07777) == 0755 && !stat("/odm/etc/camera/config", &st) && (st.st_mode & 07777) == 0755, "%o", st.st_mode);
+            CHECK(!stat("/odm/etc/camera/config/camera_unit_config", &st) && (st.st_mode & 07777) == 0644 && !st.st_uid && !st.st_gid && ro(CAM) && ro("/odm/etc/camera/config") && ro("/vendor/odm"), "%o", st.st_mode);
+            CHECK(!at(outer, ROM_GIVEN, m) && same("/vendor/odm/lib64/x", "X\n") && same("/odm/lib64/x", "X\n"), "%s", m);
+        } else if (!strcmp(which, "give-there")) CHECK(!strcmp(ls(CAM), "own") && !at(mounts, "/vendor/odm/etc", m), "%s", ls(CAM));
+        else CHECK(access(CAM, F_OK) && !at(mounts, "/vendor/odm", m) && !at(mounts, "/vendor/odm/etc", m), "不该动：%s", m);
+        if (!strcmp(which, "give-etc")) CHECK(!strcmp(ls("/vendor/odm/etc"), "camera y") && same("/vendor/odm/etc/y", "Y\n"), "%s", ls("/vendor/odm/etc"));
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
         CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);
@@ -532,6 +545,7 @@ static int bad_plans(void) {
         { "disable /system/etc/init/a.xml a", OUT }, { "disable /vendor/etc/init/a.rc a", OUT }, { "disable /system/etc/a.rc a", OUT }, { "disable /system/x/etc/init/a.rc a", OUT },
         { "disable /product/etc/init a", OUT }, { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", NULL },
+        { "give /odm/etc/camera", NULL }, { "give /odm/etc/camera/", OUT }, { "give /vendor/etc/camera", OUT }, { "give /odm/etc", OUT }, { "give", WORDS },
         { "app-back com.a.b", NULL }, { "app-back com.a_b.C1", NULL }, { "app-back", WORDS }, { "app-back com.a.b x", WORDS }, { "app-back abc", OUT }, { "app-back com.a.b;reboot", OUT }, { "app-back com.a.$b", OUT }, { "app-back com.a/b", OUT }, { "app-back ", OUT },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml", WORDS }, { "haptics /etc/a.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", OUT },
         { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_richctap oplus.hardware.vibrator_xlinear_type", OUT },

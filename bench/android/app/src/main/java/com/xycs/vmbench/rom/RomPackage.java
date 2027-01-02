@@ -23,6 +23,8 @@ final class RomPackage {
     RomFs fs;
     /** 整个分区的内容；没去看的是 null */
     Src src;
+    /** 包里原来的样子，没去看里面的也有。导入时把开机用不到的分区留下来用它，见 {@link RomUnpack} */
+    Src raw;
     /** 包里写的整个分区的 SHA-256；没写是 null */
     byte[] sha;
     /** 是装文件的分区却读不了：原因 */
@@ -47,6 +49,9 @@ final class RomPackage {
   final Map<String, Part> parts = new TreeMap<>();
   /** OTA 包自己写的说明（META-INF/com/android/metadata）：机型、版本 */
   final Map<String, String> meta = new LinkedHashMap<>();
+
+  /** 没算进分区里的镜像：固件、*_dlkm、整块盘和 super 里的别的。名字是能当文件名的。检查不看，导入时照样留下 */
+  final Map<String, List<Bag.Item>> loose = new TreeMap<>();
 
   /** zip 里直接存着的镜像：只读了要看的几处，坏没坏要从头读一遍才知道。导入时核对，见 {@link RomUnpack} */
   final List<Bag.Item> proof = new java.util.ArrayList<>();
@@ -198,6 +203,7 @@ final class RomPackage {
       Src s = g.get("super");
       if (s == null) throw notRom();
       format = "整块磁盘镜像";
+      for (Map.Entry<String, Src> e : g.entrySet()) if (!e.getKey().equals("super")) loose(e.getKey(), e.getValue());
       addAll(SuperImg.parts(s, guard));
     } else if (SuperImg.is(f)) {
       format = "super 镜像";
@@ -220,6 +226,24 @@ final class RomPackage {
 
   private void addAll(Map<String, Src> m) throws IOException {
     for (Map.Entry<String, Src> e : active(m).entrySet()) add(e.getKey(), e.getValue(), true);
+    for (Map.Entry<String, Src> e : other(m).entrySet()) loose(e.getKey(), e.getValue());
+  }
+
+  private void loose(String name, Src s) {
+    if (s.size() > 0 && loose.size() < 256) loose.putIfAbsent(RomName.tidy(name), java.util.Collections.singletonList(new Bag.Item(name + ".img", s.size(), s.size(), s)));
+  }
+
+  /** A/B 的另一半里有东西的（工厂包的 system_b）。空的不算 */
+  static Map<String, Src> other(Map<String, Src> m) throws IOException {
+    Map<String, Src> r = new LinkedHashMap<>();
+    for (Map.Entry<String, Src> e : m.entrySet()) {
+      String n = e.getKey();
+      if (!n.endsWith("_b") || !m.containsKey(n.substring(0, n.length() - 2) + "_a")) continue;
+      boolean[] any = {!(e.getValue() instanceof Src.Pieces)};
+      if (!any[0]) ((Src.Pieces) e.getValue()).each((to, from, len) -> any[0] |= len > 0);
+      if (any[0]) r.put(n, e.getValue());
+    }
+    return r;
   }
 
   /** A/B：先要 _a；只有 _b 有内容时才要 _b。名字都去掉 _a、_b */
@@ -250,6 +274,7 @@ final class RomPackage {
     if (parts.size() >= 256) throw RomException.broken("分区太多");
     Part p = new Part(key(name), s.size());
     parts.put(p.name, p);
+    p.raw = s;
     if (!look || s.size() == 0) return;
     try {
       if (SparseSrc.is(s)) p.size = (s = sparse(s)).size();
@@ -276,6 +301,13 @@ final class RomPackage {
       }
     }
     for (Bag.Item i : use) if (i.src == null) throw RomException.unpack();
+    List<Bag.Item> used = new java.util.ArrayList<>();
+    choose(b, p, use, used, depth);
+    for (Map.Entry<String, List<Bag.Item>> e : p.rest(parts.keySet(), used).entrySet()) if (loose.size() < 1024) loose.putIfAbsent(e.getKey(), e.getValue());
+  }
+
+  /** used 里放进名字和分区对不上的那些 */
+  private void choose(Bag b, RomPick p, List<Bag.Item> use, List<Bag.Item> used, int depth) throws IOException {
     if (p.nested) {
       if (p.every || use.size() > 1) throw RomException.unpack();  // 要几个一起看的，都交给那边
       any(use.get(0).src, use.get(0).name, depth + 1);
@@ -293,12 +325,13 @@ final class RomPackage {
     }
     List<Bag.Item> only = p.supers.isEmpty() && p.images.size() == 1 ? p.images.values().iterator().next() : null;
     if (only != null && only.size() == 1) {  // 模拟器镜像、GSI：只有一个大镜像，里面可能是整块磁盘
+      used.add(only.get(0));
       any(only.get(0).src, only.get(0).name, depth + 1);
       if (!parts.containsKey("system")) return;
     }
     for (Map.Entry<String, List<Bag.Item>> e : p.images.entrySet())  // 放在 super 旁边的，也是包里有的
       if (!parts.containsKey(e.getKey())) add(e.getKey(), joined(e.getKey(), e.getValue()), true);
-    strangers(p);
+    strangers(p, used);
     for (Bag.Item i : use) if (i.checked) proof.add(i);
     format = p.supers.isEmpty() && parts.size() == 1 ? "单个分区镜像" : p.label(b);
   }
@@ -323,7 +356,7 @@ final class RomPackage {
   }
 
   /** 名字不认识、却装着文件的也要列出来，见 RomFacts.unknown */
-  private void strangers(RomPick p) throws IOException {
+  private void strangers(RomPick p, List<Bag.Item> used) throws IOException {
     int all = parts.size() + p.odd.size();
     for (Map.Entry<String, List<Bag.Item>> e : p.odd.entrySet()) {
       guard.tick();
@@ -338,6 +371,7 @@ final class RomPackage {
         if (x.stops() || x.kind == RomException.Kind.UNPACK || all == 1) throw x;
         continue;
       }
+      used.addAll(e.getValue());
       if (all == 1 && !RomKnow.isFilePart(n)) n = guess(RomFs.open(s, cache, guard), n);  // 只有它一个：可能是改了名字的系统
       add(n, s, true);
     }

@@ -29,12 +29,14 @@ final class RomPick {
   final Map<String, String> meta = new LinkedHashMap<>();
   private final List<Bag.Item> programs = new ArrayList<>();
   private Bag.Item map;
+  private final List<Bag.Item> all;
 
   /** 名字认不出、又小于这么多的压缩包不往里看：多半是 Magisk、谷歌套件之类 */
   static final long INNER_MIN = 32L << 20;
   private static final int MAX_TEXT = 8 << 20;
 
   RomPick(Bag b, Guard g) throws IOException {
+    all = b.items;
     Map<String, Boolean> fromB = new java.util.HashMap<>();
     List<Bag.Item> home = new ArrayList<>(), maybe = new ArrayList<>();
     Map<Bag.Item, Integer> at = new java.util.IdentityHashMap<>();
@@ -205,12 +207,44 @@ final class RomPick {
       every = true;
       r.add(ap.get(0));
       if (!csc.isEmpty()) r.add(csc.get(0));
+      for (Bag.Item i : sam) if (aside(i)) r.add(i);
       return r;
     }
     if (!sam.isEmpty()) throw RomException.unsupported("是三星线刷包的一部分，要选 AP 开头的那个");
     if (!inner.isEmpty()) return inner;
     if (locked) throw RomPackage.locked();
     throw RomPackage.notRom();
+  }
+
+  /** 三星的 BL、CP：引导和基带，坏了也不耽误系统 */
+  boolean aside(Bag.Item i) {
+    return sam.contains(i) && !csc.contains(i);
+  }
+
+  /**
+   * 剩下的镜像：固件、*_dlkm、不认识也不装文件的。一个都不丢，开机不用它们。名字 → 每一份。
+   *
+   * @param names 已经用上的分区；同名的是重复的
+   */
+  Map<String, List<Bag.Item>> rest(java.util.Set<String> names, List<Bag.Item> used) {
+    Map<String, List<Bag.Item>> r = new TreeMap<>();
+    Map<String, Boolean> numbered = new java.util.HashMap<>();
+    Map<Bag.Item, Integer> at = new java.util.IdentityHashMap<>();
+    for (Bag.Item i : all) {
+      RomName x = RomName.of(i.name);
+      if (x.kind != RomName.Kind.IMAGE && x.kind != RomName.Kind.FIRM || i.size == 0 || i.locked || names.contains(x.part)) continue;
+      boolean mine = false;
+      for (Bag.Item u : used) mine |= u == i;
+      if (mine) continue;
+      String n = RomName.spare(x), k = n;
+      boolean more = x.no >= 0 && Boolean.TRUE.equals(numbered.get(n));
+      for (int c = 2; !more && r.containsKey(k); c++) k = n + "_" + c;
+      if (k.equals(n)) numbered.put(n, x.no >= 0);
+      at.put(i, x.no);
+      r.computeIfAbsent(k, z -> new ArrayList<>()).add(i);
+    }
+    for (List<Bag.Item> l : r.values()) java.util.Collections.sort(l, (p, q) -> Integer.compare(at.get(p), at.get(q)));
+    return r;
   }
 
   /** 名字不认识的大镜像：可能就是系统，打开看 */

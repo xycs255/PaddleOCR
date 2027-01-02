@@ -32,9 +32,25 @@ public final class RomImport {
   public volatile String error;
 
   private volatile CancellationSignal signal;
+  /** 用户选了只留开机要用的分区，说的是哪个检查结果。换一个包就回到全部留下 */
+  private volatile RomReport leanFor;
 
   RomImport(VmEngine e) {
     engine = e;
+  }
+
+  public boolean lean(RomReport r) {
+    return leanFor == r;
+  }
+
+  public void lean(RomReport r, boolean on) {
+    leanFor = on ? r : null;
+    engine.changed();
+  }
+
+  /** 检查时手机放不下、没能留的分区，现在还要腾出多少才够。要问手机的空间，别在重组里直接调 */
+  public long toFree(RomReport r) {
+    return Math.max(0, r.slot().missed() + VmStore.RESERVE - VmStore.disk.free(engine.store.ctx.getFilesDir()));
   }
 
   /** 这个包现在不能导入的原因；null = 可以。要问手机的空间，别在重组里直接调 */
@@ -49,7 +65,7 @@ public final class RomImport {
     if (engine.measuring()) return "正在测试，等它做完";
     if (engine.importingSys) return "正在导入系统，等它做完";
     if (engine.job != null) return engine.job + "，等它做完";
-    return VmStore.noSpace(engine.store.ctx.getFilesDir(), engine.rom.room(r.slot()));
+    return VmStore.noSpace(engine.store.ctx.getFilesDir(), engine.rom.room(r.slot(), lean(r)));
   }
 
   /** 开始导入。界面线程调；开始不了返回原因 */
@@ -103,6 +119,9 @@ public final class RomImport {
       int n = threads();
       long t = System.nanoTime();
       RomUnpack un = new RomUnpack(n, () -> android.os.Process.setThreadPriority(5));  // 和检查时一样，让着界面一点
+      un.lean = lean(r);
+      java.io.File to = s.dir;
+      un.room = x -> VmStore.requireSpace(to, x);
       try {
         List<RomInput> in = engine.rom.open(() -> stopping, c, open);
         if (in == null) throw new IOException("打不开这个文件，请重新选一次");

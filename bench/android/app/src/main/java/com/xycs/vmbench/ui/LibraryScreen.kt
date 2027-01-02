@@ -13,6 +13,8 @@ import androidx.compose.ui.unit.dp
 /** 装好的一个系统。version = 安卓版本，说不准是 null；users = 在用它的几台（编号 to 名字）；entry = 清单里是哪一份 */
 internal class GsiEntry(
   val id: String, val title: String, val bytes: Long, val snaps: Int, val version: String? = null, val maker: Boolean = false, val users: List<Pair<String, String>> = emptyList(), val entry: String? = null,
+  /** 厂商的：一共留下几个分区、哪些没留成、是不是全留了（v188 以前导入的没有） */
+  val parts: Int = 0, val lost: List<String> = emptyList(), val whole: Boolean = true,
 )
 
 /** 「可下载」里的一行 */
@@ -54,8 +56,10 @@ internal fun loadLib(): LibData {
   val vms = store.list()
   val list = store.gsis().map { g ->
     val info = g.info()
+    val rom = g.rom()
     val x = (c.entries + c.images).firstOrNull { it.`is`(info) }
-    GsiEntry(g.id(), g.title(), VmStore.usedBytes(g.dir), store.snapshotsOf(g), versionOf(x, g.title(), g.api()), g.maker(), vms.filter { it.system == VmConfig.gsi(g.id()) }.map { it.id to it.name }, x?.id)
+    GsiEntry(g.id(), g.title(), VmStore.usedBytes(g.dir), store.snapshotsOf(g), versionOf(x, g.title(), g.api()), g.maker(), vms.filter { it.system == VmConfig.gsi(g.id()) }.map { it.id to it.name }, x?.id,
+      rom?.let { it.names().size + it.keptNames().size } ?: 0, rom?.lostParts()?.keys?.toList().orEmpty(), rom == null || rom.keeps() == "all")
   }
   val skip = list.mapNotNull { it.entry }.toMutableSet()
   engine.gsi.entry?.let { skip += it.id }

@@ -33,6 +33,8 @@ final class RomExtract {
   private final int threads;
   private final Runnable onThread;
   private int used;
+  /** 上一次 write 写出来的里面有不是零的 */
+  volatile boolean any;
 
   /** @param onThread 每个干活的线程开头先跑它（调优先级） */
   RomExtract(Guard guard, int threads, Runnable onThread) {
@@ -49,7 +51,10 @@ final class RomExtract {
     try (RandomAccessFile f = new RandomAccessFile(out, "rw"); FileChannel ch = f.getChannel()) {
       f.setLength(0);
       f.setLength(s.size());
-      Out to = (pos, b, off, len) -> put(ch, pos, b, off, len);
+      any = false;
+      Out to = (pos, b, off, len) -> {
+        if (put(ch, pos, b, off, len) > 0) any = true;
+      };
       byte[] whole = null;
       if (s instanceof PayloadBin.Part) {
         whole = ((PayloadBin.Part) s).whole;
@@ -193,9 +198,10 @@ final class RomExtract {
     return d.digest();
   }
 
-  /** 相邻的非零块一起写 */
-  static void put(FileChannel ch, long pos, byte[] b, int off, int len) throws IOException {
+  /** 相邻的非零块一起写。返回真写了多少字节，全是零是 0 */
+  static int put(FileChannel ch, long pos, byte[] b, int off, int len) throws IOException {
     int end = off + len;
+    int wrote = 0;
     for (int i = off; i < end; ) {
       int j = i;
       while (j < end && !zero(b, j, Math.min(BLOCK, end - j))) j += Math.min(BLOCK, end - j);
@@ -205,8 +211,10 @@ final class RomExtract {
       }
       ByteBuffer x = ByteBuffer.wrap(b, i, j - i);
       for (long at = pos + i - off; x.hasRemaining(); ) at += ch.write(x, at);
+      wrote += j - i;
       i = j;
     }
+    return wrote;
   }
 
   private static boolean zero(byte[] b, int off, int len) {

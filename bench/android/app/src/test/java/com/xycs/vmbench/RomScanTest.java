@@ -279,7 +279,8 @@ public class RomScanTest {
     assertEquals(e.romImport.doneId, g.id());
     String[] names = g.dir.list((d, n) -> !n.equals(com.xycs.vmbench.rom.HapFiles.FILE));
     java.util.Arrays.sort(names);
-    assertEquals("[INFO, ROM, product.img, system.img, system_ext.img]", java.util.Arrays.toString(names));
+    assertEquals("[INFO, ROM, more, product.img, system.img, system_ext.img]", java.util.Arrays.toString(names));
+    assertTrue("开机不用的放在一边", new File(g.dir, "more/vendor.img").isFile() && g.rom().keeps().equals("all"));
     for (String n : new String[] {"product", "system", "system_ext"})
       org.junit.Assert.assertArrayEquals(n, RomSamples.part(n), Files.readAllBytes(new File(g.dir, n + ".img").toPath()));
     assertFalse(g.info(), g.info().contains("zhangsan"));
@@ -299,7 +300,7 @@ public class RomScanTest {
     assertTrue(s.report.toText(), s.report.canImport());
     assertEquals("刷机包（super.img）", s.report.format);
     assertTrue(s.kept());
-    assertEquals("解好的不用再占地方", 0, s.room(s.report.slot()));
+    assertEquals("解好的不用再占地方", 0, s.room(s.report.slot(), false));
     assertEquals("没导入以前看不到", 0, e.store.gsis().size());
     assertTrue(ota.delete());  // 原来的文件用不着了
     imported();
@@ -330,7 +331,7 @@ public class RomScanTest {
     assertNull(s.error, s.error);
     assertTrue(s.kept());
     assertEquals("[system]", s.report.slot().names().toString());
-    assertEquals(s.report.slot().bytes(), s.room(s.report.slot()));
+    assertEquals(s.report.slot().bytes(), s.room(s.report.slot(), false));
   }
 
   /** 解压过的文件夹、一起选的几个文件 */

@@ -328,6 +328,13 @@
   <string name="system_shut">关闭“%1$s”</string>
   <string name="system_retry">重试</string>
   <string name="system_import_size">导入（占用 %1$s）</string>
+  <string name="system_parts_all">保留全部分区</string>
+  <string name="system_parts_all_sub">vendor、odm、固件等占用 %1$s</string>
+  <string name="system_parts_boot">仅保留开机所需分区</string>
+  <string name="system_parts_short">空间不足，其余分区未保留，还需 %1$s</string>
+  <string name="system_parts_again">重新导入可保留全部分区</string>
+  <string name="system_parts_lost">未保留</string>
+  <string name="system_parts_lost_x">未保留的分区：%1$s</string>
   <string name="system_done">导入完成</string>
   <string name="system_use_new">使用此系统新建</string>
   <string name="system_use_switch">更换为此系统</string>
