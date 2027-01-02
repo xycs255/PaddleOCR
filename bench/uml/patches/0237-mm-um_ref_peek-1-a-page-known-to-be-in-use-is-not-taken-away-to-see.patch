@@ -1,0 +1,313 @@
+Subject: [PATCH] mm: um_ref_peek=1 -- a page known to be in use is not taken away to see whether it is
+
+Reclaim asks of each folio at the end of the inactive list whether it was used,
+and clears the young bits as it asks. On UML a cleared young bit is an munmap() of
+the page in the guest's process, and the next use of it a signal, a fault and an
+mmap(). In the log of v185, from 60 to 90 s, 3.58 million young bits were cleared,
+and 19% to 30% of the 2.93 million mmap()s of these 30 s put such pages back.
+
+If the folio has PG_referenced, the answer does not need that: one mapping that has
+used it since activates it, and if there is none it is reclaimed, as many as there
+are. So then only look, and stop at the first. On the active list it is asked
+again, by shrink_active_list(), which clears all of the bits as ever, and nothing
+leaves that list in another way: no page stays young for good.
+
+Of a large folio that is mapped by PTEs the young bits of a batch are merged
+(FPB_MERGE_YOUNG_DIRTY): the first PTE may be old, and the third one in use.
+PG_referenced is read once, before the walk, and that decides.
+
+What is different: an executable folio of a file, which the active list keeps for
+one more round when it was used, may get that round for a use from before; and the
+walk may end before a VM_LOCKED mapping that has missed its mlock, which is then
+found by the next one. Anonymous memory and other files go and stay as they did.
+
+Only while pages are scanned does it do anything: a simulation of both lists has a
+third of these mmap()s less, which would be some 1.5% to 2.3% of the busy time then.
+No phone has run it yet. "young kept" in "cohost: profile flushes" is how often a
+mapping was left alone: compare it with "ref" in "cohost: profile faults".
+
+On by default. um_ref_peek=0 is the way it was, at run time as well. No structure
+that modules know changes. tests/refpeek.
+
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index bcbe79096..b4e50f777 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -1382,7 +1382,7 @@ enum {
+ 	PROF_UFFD_PAGES, PROF_UFFD_BLOCKS, PROF_UFFD_LARGE, PROF_UFFD_SINGLES, PROF_UFFD_UNUSED,
+ 	PROF_SHOOTDOWNS, PROF_PAUSES, PROF_CAPPED,
+ 	PROF_YOUNG, PROF_YOUNG_SENT, PROF_SPURIOUS, PROF_SPURIOUS_SENT,
+-	PROF_FOREIGN, PROF_FOREIGN_IDLE,
++	PROF_FOREIGN, PROF_FOREIGN_IDLE, PROF_REF_KEPT,
+ 	PROF_ROUNDS, PROF_TABLES, PROF_MM_DROPS,
+ 	PROF_KERN_RETRIES, PROF_KERN_DROPS, PROF_KERN_FAILS, PROF_KFAULT_DROPS,
+ 	PROF_KVM,			/* + KVS_*, the kernel process, and once more, the borrowers */
+@@ -1450,6 +1450,7 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_SPURIOUS_SENT] = atomic_long_read(&f->spurious_sent);
+ 	v[PROF_FOREIGN] = atomic_long_read(&f->unmap);
+ 	v[PROF_FOREIGN_IDLE] = atomic_long_read(&f->unmap_idle);
++	v[PROF_REF_KEPT] = atomic_long_read(&um_ref_kept);
+ 	v[PROF_ROUNDS] = atomic_long_read(&s->rooms);
+ 	v[PROF_TABLES] = atomic_long_read(&s->room_tables);
+ 	v[PROF_MM_DROPS] = atomic_long_read(&um_tlb_mm_drops);
+@@ -1761,6 +1762,8 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 	prof_item(t, "; room rounds %ld tables %ld all %ld; kernel retries %ld all %ld given_up %ld kfault_all %ld",
+ 		  v[PROF_ROUNDS], v[PROF_TABLES], v[PROF_MM_DROPS], v[PROF_KERN_RETRIES],
+ 		  v[PROF_KERN_DROPS], v[PROF_KERN_FAILS], v[PROF_KFAULT_DROPS]);
++	/* um_ref_peek: in use, and known to be, so not made old, which "young" would count */
++	prof_item(t, "; young kept %ld", v[PROF_REF_KEPT]);
+ 	prof_put_rooms(t, buf);
+ 
+ 	/*
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+index 8dc0871e5..b67f49c75 100644
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -844,6 +844,8 @@ static inline int folio_try_share_anon_rmap_pmd(struct folio *folio,
+  */
+ int folio_referenced(struct folio *, int is_locked,
+ 			struct mem_cgroup *memcg, vm_flags_t *vm_flags);
++int folio_referenced_peek(struct folio *folio, struct mem_cgroup *memcg,
++			  vm_flags_t *vm_flags);
+ 
+ void try_to_migrate(struct folio *folio, enum ttu_flags flags);
+ void try_to_unmap(struct folio *, enum ttu_flags flags);
+@@ -982,6 +984,13 @@ static inline int folio_referenced(struct folio *folio, int is_locked,
+ 	return 0;
+ }
+ 
++static inline int folio_referenced_peek(struct folio *folio, struct mem_cgroup *memcg,
++					vm_flags_t *vm_flags)
++{
++	*vm_flags = 0;
++	return 0;
++}
++
+ static inline void try_to_unmap(struct folio *folio, enum ttu_flags flags)
+ {
+ }
+diff --git a/include/linux/um_stalls.h b/include/linux/um_stalls.h
+index ce956f323..62668b3fd 100644
+--- a/include/linux/um_stalls.h
++++ b/include/linux/um_stalls.h
+@@ -23,6 +23,8 @@ enum um_stall {
+ extern atomic_long_t um_stalls[UM_STALLS];
+ extern struct task_struct *um_stall_pool;	/* who refills right now (kernel/cohost.c), or NULL */
+ 
++extern atomic_long_t um_ref_kept;	/* um_ref_peek: mappings in use that were left alone */
++
+ /* current reclaims, for a block of that order */
+ static inline void um_stall_note(int order)
+ {
+diff --git a/mm/rmap.c b/mm/rmap.c
+index 1c77d5dc0..08e18cf22 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -909,6 +909,7 @@ struct folio_referenced_arg {
+ 	int referenced;
+ 	vm_flags_t vm_flags;
+ 	struct mem_cgroup *memcg;
++	bool peek;		/* folio_referenced_peek() */
+ };
+ 
+ /*
+@@ -921,6 +922,7 @@ static bool folio_referenced_one(struct folio *folio,
+ 	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
+ 	int ptes = 0, referenced = 0;
+ 	unsigned int nr;
++	pte_t pteval;
+ 
+ 	while (page_vma_mapped_walk(&pvmw)) {
+ 		address = pvmw.address;
+@@ -968,9 +970,26 @@ static bool folio_referenced_one(struct folio *folio,
+ 		if (pvmw.pte && folio_test_large(folio)) {
+ 			const unsigned long end_addr = pmd_addr_end(address, vma->vm_end);
+ 			const unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
+-			pte_t pteval = ptep_get(pvmw.pte);
+ 
+-			nr = folio_pte_batch(folio, pvmw.pte, pteval, max_nr);
++			pteval = ptep_get(pvmw.pte);
++			/* peek: pteval is young then if any of the nr is */
++			if (pra->peek)
++				nr = folio_pte_batch_flags(folio, NULL, pvmw.pte, &pteval,
++							   max_nr, FPB_MERGE_YOUNG_DIRTY);
++			else
++				nr = folio_pte_batch(folio, pvmw.pte, pteval, max_nr);
++		} else if (pvmw.pte && pra->peek) {
++			pteval = ptep_get(pvmw.pte);
++		}
++
++		/* One that is in use is enough, and it stays as it is. */
++		if (pra->peek) {
++			if (pvmw.pte ? pte_young(pteval) : pmd_young(pmdp_get(pvmw.pmd))) {
++				referenced++;
++				page_vma_mapped_walk_done(&pvmw);
++				break;
++			}
++			goto next;
+ 		}
+ 
+ 		/*
+@@ -992,7 +1011,7 @@ static bool folio_referenced_one(struct folio *folio,
+ 			/* unexpected pmd-mapped folio? */
+ 			WARN_ON_ONCE(1);
+ 		}
+-
++next:
+ 		ptes += nr;
+ 		pra->mapcount -= nr;
+ 		/*
+@@ -1011,7 +1030,7 @@ static bool folio_referenced_one(struct folio *folio,
+ 
+ 	if (referenced)
+ 		folio_clear_idle(folio);
+-	if (folio_test_clear_young(folio))
++	if (pra->peek ? folio_test_young(folio) : folio_test_clear_young(folio))
+ 		referenced++;
+ 
+ 	if (referenced) {
+@@ -1019,7 +1038,7 @@ static bool folio_referenced_one(struct folio *folio,
+ 		pra->vm_flags |= vma->vm_flags & ~VM_LOCKED;
+ 	}
+ 
+-	if (!pra->mapcount)
++	if (!pra->mapcount || (pra->peek && referenced))
+ 		return false; /* To break the loop */
+ 
+ 	return true;
+@@ -1049,25 +1068,14 @@ static bool invalid_folio_referenced_vma(struct vm_area_struct *vma, void *arg)
+ 	return false;
+ }
+ 
+-/**
+- * folio_referenced() - Test if the folio was referenced.
+- * @folio: The folio to test.
+- * @is_locked: Caller holds lock on the folio.
+- * @memcg: target memory cgroup
+- * @vm_flags: A combination of all the vma->vm_flags which referenced the folio.
+- *
+- * Quick test_and_clear_referenced for all mappings of a folio,
+- *
+- * Return: The number of mappings which referenced the folio. Return -1 if
+- * the function bailed out due to rmap lock contention.
+- */
+-int folio_referenced(struct folio *folio, int is_locked,
+-		     struct mem_cgroup *memcg, vm_flags_t *vm_flags)
++static int __folio_referenced(struct folio *folio, int is_locked,
++			      struct mem_cgroup *memcg, vm_flags_t *vm_flags, bool peek)
+ {
+ 	bool we_locked = false;
+ 	struct folio_referenced_arg pra = {
+ 		.mapcount = folio_mapcount(folio),
+ 		.memcg = memcg,
++		.peek = peek,
+ 	};
+ 	struct rmap_walk_control rwc = {
+ 		.rmap_one = folio_referenced_one,
+@@ -1100,6 +1108,41 @@ int folio_referenced(struct folio *folio, int is_locked,
+ 	return rwc.contended ? -1 : pra.referenced;
+ }
+ 
++/**
++ * folio_referenced() - Test if the folio was referenced.
++ * @folio: The folio to test.
++ * @is_locked: Caller holds lock on the folio.
++ * @memcg: target memory cgroup
++ * @vm_flags: A combination of all the vma->vm_flags which referenced the folio.
++ *
++ * Quick test_and_clear_referenced for all mappings of a folio,
++ *
++ * Return: The number of mappings which referenced the folio. Return -1 if
++ * the function bailed out due to rmap lock contention.
++ */
++int folio_referenced(struct folio *folio, int is_locked,
++		     struct mem_cgroup *memcg, vm_flags_t *vm_flags)
++{
++	return __folio_referenced(folio, is_locked, memcg, vm_flags, false);
++}
++
++/**
++ * folio_referenced_peek() - Is the folio in use? Nothing is cleared.
++ * @folio: The folio to test, locked by the caller.
++ * @memcg: target memory cgroup
++ * @vm_flags: The vma->vm_flags of the mapping where it was seen.
++ *
++ * The walk ends with the first mapping that has referenced the folio. So a
++ * VM_LOCKED one behind that may be missed; the next folio_referenced() finds it.
++ *
++ * Return: as folio_referenced(), but not more than 1.
++ */
++int folio_referenced_peek(struct folio *folio, struct mem_cgroup *memcg,
++			  vm_flags_t *vm_flags)
++{
++	return __folio_referenced(folio, 1, memcg, vm_flags, true);
++}
++
+ static int page_vma_mkclean_one(struct page_vma_mapped_walk *pvmw)
+ {
+ 	int cleaned = 0;
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 20839b289..1fae733b0 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -870,14 +870,43 @@ static bool lru_gen_set_refs(struct folio *folio)
+ }
+ #endif /* CONFIG_LRU_GEN */
+ 
++/*
++ * um_ref_peek=1 (the default; kernel command line, or /sys/module/kernel/parameters
++ * at run time; 0: as it was): a folio with PG_referenced is only looked at, for
++ * the first mapping that has used it, and no young bit is cleared.
++ *
++ * With PG_referenced one such mapping activates the folio and none reclaims it,
++ * however many there are, so that is all there is to know. To clear the bits
++ * does nothing for the answer, but on UML each takes the page out of the host's
++ * mappings (ptep_clear_flush_young()), and its next use is a fault and an mmap().
++ *
++ * The bits do not stay for good: the folio goes to the active list, and nothing
++ * leaves that but through folio_referenced() in shrink_active_list(), which clears
++ * them all. What is different: an executable folio of a file may go round
++ * there once more for a use from before, and a folio in a VM_LOCKED mapping that
++ * nobody has marked mlocked yet may be found out one look later.
++ */
++#ifdef CONFIG_UML
++static int um_ref_peek __read_mostly = 1;
++core_param(um_ref_peek, um_ref_peek, int, 0644);
++atomic_long_t um_ref_kept;		/* linux/um_stalls.h */
++#else
++#define um_ref_peek	0
++#endif
++
+ static enum folio_references folio_check_references(struct folio *folio,
+ 						  struct scan_control *sc)
+ {
++	/* asked once: the same answer decides below, whoever clears the flag meanwhile */
++	bool peek = um_ref_peek && !lru_gen_enabled() && folio_test_referenced(folio);
+ 	int referenced_ptes, referenced_folio;
+ 	vm_flags_t vm_flags;
+ 
+-	referenced_ptes = folio_referenced(folio, 1, sc->target_mem_cgroup,
+-					   &vm_flags);
++	if (peek)
++		referenced_ptes = folio_referenced_peek(folio, sc->target_mem_cgroup, &vm_flags);
++	else
++		referenced_ptes = folio_referenced(folio, 1, sc->target_mem_cgroup,
++						   &vm_flags);
+ 
+ 	/*
+ 	 * The supposedly reclaimable folio was found to be in a VM_LOCKED vma.
+@@ -902,9 +931,13 @@ static enum folio_references folio_check_references(struct folio *folio,
+ 		return lru_gen_set_refs(folio) ? FOLIOREF_ACTIVATE : FOLIOREF_KEEP;
+ 	}
+ 
+-	referenced_folio = folio_test_clear_referenced(folio);
++	referenced_folio = folio_test_clear_referenced(folio) || peek;
+ 
+ 	if (referenced_ptes) {
++#ifdef CONFIG_UML
++		if (peek)
++			atomic_long_inc(&um_ref_kept);
++#endif
+ 		/*
+ 		 * All mapped folios start out with page table
+ 		 * references from the instantiating fault, so we need
