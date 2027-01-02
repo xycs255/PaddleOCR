@@ -166,7 +166,8 @@ final class MakerExtras {
   private String off(int with, String how) {
     if (how == null) return null;
     int drop = blamed(with), shared = drop & SHARED;
-    String t = "厂商系统带着" + names(drop) + how.replace("自动关掉了", "以后厂商系统先不带") + "；原版系统照旧。想再试，把其中一项关掉再打开";
+    String t = "厂商系统带着" + names(drop) + (shared == 0 ? how.replace("自动关掉了", "以后这台先不带") + "。想再试，在「隐私权限」里再选一次"
+        : how.replace("自动关掉了", "以后厂商系统先不带") + "；原版系统照旧。想再试，把其中一项关掉再打开");
     if (shared != 0) {
       prefs.edit().putInt(BITS, shared | (allowed() ? 0 : prefs.getInt(BITS, SHARED))).apply();
       bad.off(t);
