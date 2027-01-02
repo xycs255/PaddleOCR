@@ -6,6 +6,7 @@
 // ubdq_test <dir> off      with ubd.flush=0: nothing is done for a FLUSH, as ever
 #include "kshim.h"
 #include "ubd_kern.c"
+#include <sys/syscall.h>
 #include <dirent.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -88,8 +89,9 @@ int __wrap_fdatasync(int fd)
 	if (sync_err) { errno = sync_err; return -1; }
 	return 0;
 }
-int __wrap_sync_file_range(int fd, off_t o, off_t n, unsigned f)
+long __wrap_syscall(long nr, int fd, off_t o, off_t n, unsigned f)	/* the only one that these files make */
 {
+	OK(nr == __NR_sync_file_range, "another system call");
 	range_ino = ino(fd); range_flags = f; OK(!o && !n, "only a part of the file");
 	__atomic_add_fetch(&n_range, 1, __ATOMIC_SEQ_CST);
 	errno = range_err;

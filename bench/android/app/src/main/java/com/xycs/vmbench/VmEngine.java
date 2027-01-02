@@ -418,6 +418,7 @@ public final class VmEngine {
         note(msg);
       }
     });
+    Undo184.run(store.prefs());
     boost = new MakerBoost(store.prefs());
     tune = new CommonTune(store.prefs());
     extras = new MakerExtras(store.prefs());

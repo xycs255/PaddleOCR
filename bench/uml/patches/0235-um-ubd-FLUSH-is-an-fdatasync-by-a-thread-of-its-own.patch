@@ -21,7 +21,8 @@ A 4 KB write with fdatasync() takes 0.03 ms on the phone, 0.05 ms at P99 [log]; 
 27 ms at 600 MB/s [estimate]. ubd.flush=0 on the command line is the old way, without the thread.
 
 bench/uml/tests/ubdqueue runs the whole of ubd_kern.c with both threads and an fdatasync() that
-takes two seconds. Only built, no phone has run it yet.
+takes two seconds. v184 had it on a phone and died with the first 16 MB: sync_file_range() was the
+kernel's own, by name. So it is syscall() now, and android/tools/check-host-names.sh looks for others.
 
 diff --git a/arch/um/drivers/ubd.h b/arch/um/drivers/ubd.h
 index 4c62d4b..2e9373f 100644
@@ -292,15 +293,16 @@ diff --git a/arch/um/drivers/ubd_user.c b/arch/um/drivers/ubd_user.c
 index acb196f..8b6cf65 100644
 --- a/arch/um/drivers/ubd_user.c
 +++ b/arch/um/drivers/ubd_user.c
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,8 @@
   */
  
  #include <stddef.h>
 +#include <fcntl.h>
++#include <sys/syscall.h>
  #include <unistd.h>
  #include <errno.h>
  #include <sched.h>
-@@ -26,35 +27,33 @@
+@@ -26,35 +28,33 @@
  #include <poll.h>
  
  static struct pollfd kernel_pollfd;
@@ -347,7 +349,7 @@ index acb196f..8b6cf65 100644
  	if (err < 0) {
  		printk("%s - failed to run helper thread, err = %d\n",
  		       __func__, -err);
-@@ -66,12 +65,39 @@ int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
+@@ -66,12 +66,42 @@ int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
   out_close:
  	os_close_file(fds[0]);
  	os_close_file(fds[1]);
@@ -381,8 +383,11 @@ index acb196f..8b6cf65 100644
 +
 +void ubd_start_writeback(int fd)
 +{
-+	/* only a hint: where the host cannot do it, the fdatasync() has more to do */
-+	sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
++	/*
++	 * Only a hint: where the host cannot do it, the fdatasync() has more to do. Not by its name:
++	 * the kernel has a sync_file_range() of its own, and the linker took that one (v184 died of it).
++	 */
++	syscall(__NR_sync_file_range, fd, 0L, 0L, SYNC_FILE_RANGE_WRITE);
 +}
 +
  int ubd_read_poll(int timeout)
