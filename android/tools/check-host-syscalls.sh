@@ -108,27 +108,52 @@ def writes(op, ops, r):
         return False
     first = ops.split(',')[0].strip()
     return first in ('w' + r, 'x' + r)
-def resolve(ins, i, r, depth=0):
-    """the value of register r right before ins[i]: int, ('arg', n) or ('ind', why)"""
-    for j in range(i - 1, -1, -1):
-        a, op, ops = ins[j]
-        if op == 'bl' or op == 'blr':		# a call clobbers x0-x18
-            if int(r) <= 18:
-                return ('ind', 'clobbered by a call at %#x' % a)
+flow = {}
+def preds(ins):
+    """index -> the instructions that go there: the one before it, if that goes on, and the branches"""
+    if id(ins) not in flow:
+        at, p = {a: k for k, (a, _, _) in enumerate(ins)}, collections.defaultdict(list)
+        for k, (a, op, ops) in enumerate(ins):
+            if k + 1 < len(ins) and op not in ('b', 'br', 'ret', 'udf', 'brk'):
+                p[k + 1].append(k)
+            if op in ('b', 'cbz', 'cbnz', 'tbz', 'tbnz') or op.startswith('b.'):
+                m = re.search(r'0x([0-9a-f]+)(?: <|$)', ops)
+                if m and int(m.group(1), 16) in at:
+                    p[at[int(m.group(1), 16)]].append(k)
+        flow[id(ins)] = p
+    return flow[id(ins)]
+def resolve(ins, i, r):
+    """what register r can be right before ins[i], on every way there: a set of int, ('arg', n) and ('ind', why).
+    Blocks are not in the order they run in (-O2 puts the end of a loop before its beginning)."""
+    out, seen, work, p = set(), set(), [(i, r)], preds(ins)
+    while work:
+        k, r = work.pop()
+        if (k, r) in seen:
             continue
-        if not writes(op, ops, r):
-            continue
-        parts = [p.strip() for p in ops.split(',')]
-        if op in ('mov', 'movz', 'orr') and len(parts) >= 2:
+        seen.add((k, r))
+        if k == 0:
+            out.add(('arg', int(r)) if int(r) <= 7 else ('ind', 'x%s at entry' % r))
+        elif not p[k]:
+            out.add(('ind', 'no branch goes to %#x' % ins[k][0]))
+        for j in p[k]:
+            a, op, ops = ins[j]
+            if op in ('bl', 'blr') and int(r) <= 18:	# a call clobbers x0-x18
+                out.add(('ind', 'clobbered by a call at %#x' % a))
+                continue
+            if op in ('bl', 'blr') or not writes(op, ops, r):
+                work.append((j, r))
+                continue
+            parts = [x.strip() for x in ops.split(',')]
             src = parts[-1]
-            if src.startswith('#'):
-                return int(src[1:], 0)
-            if src in ('wzr', 'xzr'):
-                return 0
-            if op == 'mov' and re.match(r'^[wx]\d+$', src) and depth < 4:
-                return resolve(ins, j, src[1:], depth + 1)
-        return ('ind', '%s %s at %#x' % (op, ops, a))
-    return ('arg', int(r)) if int(r) <= 7 else ('ind', 'x%s at entry' % r)
+            if op in ('mov', 'movz', 'orr') and len(parts) >= 2 and src.startswith('#'):
+                out.add(int(src[1:], 0))
+            elif op in ('mov', 'movz', 'orr') and src in ('wzr', 'xzr'):
+                out.add(0)
+            elif op == 'mov' and re.match(r'^[wx]\d+$', src):
+                work.append((j, src[1:]))
+            else:
+                out.add(('ind', '%s %s at %#x' % (op, ops, a)))
+    return out
 
 def callee(op, ops):
     if op not in ('bl', 'b'):
@@ -144,13 +169,13 @@ def analyse(funcs, is_lib):
         for i, (a, op, ops) in enumerate(ins):
             if op != 'svc':
                 continue
-            v = resolve(ins, i, '8')
-            if isinstance(v, int):
-                sites[f].add(v)
-            elif v[0] == 'arg':
-                wrappers[f] = v[1]
-            else:
-                unresolved.append((f, 'svc at %#x: x8 from %s' % (a, v[1])))
+            for v in resolve(ins, i, '8'):
+                if isinstance(v, int):
+                    sites[f].add(v)
+                elif v[0] == 'arg':
+                    wrappers[f] = v[1]
+                else:
+                    unresolved.append((f, 'svc at %#x: x8 from %s' % (a, v[1])))
     # number passed in through one or more wrappers
     work = list(wrappers.items())
     seen = set(wrappers)
@@ -160,15 +185,15 @@ def analyse(funcs, is_lib):
             for i, (a, op, ops) in enumerate(ins):
                 if callee(op, ops) != w or f == w:
                     continue
-                v = resolve(ins, i, str(reg))
-                if isinstance(v, int):
-                    sites[f].add(v)
-                elif v[0] == 'arg' and f not in seen:
-                    wrappers[f] = v[1]
-                    seen.add(f)
-                    work.append((f, v[1]))
-                elif v[0] != 'arg':
-                    unresolved.append((f, 'call of %s at %#x: number from %s' % (w, a, v[1])))
+                for v in resolve(ins, i, str(reg)):
+                    if isinstance(v, int):
+                        sites[f].add(v)
+                    elif v[0] == 'arg' and f not in seen:
+                        wrappers[f] = v[1]
+                        seen.add(f)
+                        work.append((f, v[1]))
+                    elif v[0] != 'arg':
+                        unresolved.append((f, 'call of %s at %#x: number from %s' % (w, a, v[1])))
     return sites, wrappers, unresolved
 
 funcs = load(T + '/linux.dis')
