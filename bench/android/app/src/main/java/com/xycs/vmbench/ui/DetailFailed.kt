@@ -35,7 +35,7 @@ private data class FailedCause(val tile: Tile, val title: String, val body: Stri
 /** 要读文件、问系统才知道的，后台一次读好。tried = 这次没成是自动尝试的最后结果；不是是 null */
 private data class FailFacts(
   val hist: List<FailInfo>, val stage: Int?, val reason: String?, val tried: VmEngine.TrialView?, val way: String?, val change: Boolean, val first: String?,
-  val causes: List<FailedCause>, val snaps: Int,
+  val causes: List<FailedCause>, val snaps: Int, val lost: Boolean,
 )
 
 private fun loadFail(c: VmConfig): FailFacts {
@@ -64,7 +64,7 @@ private fun loadFail(c: VmConfig): FailFacts {
   if (e.runMode() == 1 && phantomLimitOff() == false) add(Ic.ShieldCheck, TileColor.Teal, R.string.phone_fail_limit, Words.get(R.string.phone_fail_limit_sub))
   return FailFacts(
     // 只有下次真的和刚才那次不一样才写「更换方式」：上次停掉后定了换一样，或者直通、本机驱动刚刚没成
-    hist, stage, reason, e.trialView(c)?.takeIf { it.state == RomAdapt.Run.FAILED && it.result == reason }, way, way != null && (m?.state == BootDoctor.Memory.NEXT || gpu != null || own != null), m?.log, causes, SnapshotStore.list(c).size,
+    hist, stage, reason, e.trialView(c)?.takeIf { it.state == RomAdapt.Run.FAILED && it.result == reason }, way, way != null && (m?.state == BootDoctor.Memory.NEXT || gpu != null || own != null), m?.log, causes, SnapshotStore.list(c).size, TeeKeys.lost(c.dir),
   )
 }
 
@@ -157,10 +157,16 @@ private fun FailedRows(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
       stringResource(R.string.system_adapt), value = if (f.tried.rows.any { it.on || it.state == RomAdapt.State.HINT }) adaptValue(f.tried) else null, tile = Tile(Ic.Flask, TileColor.Teal),
       onClick = { AppState.go(Route.Adapt(c.id)) },
     )
+    if (f.lost) GlassRow(stringResource(R.string.phone_fail_keys), tile = Tile(Ic.Key, TileColor.Blue), enabled = why == null, onClick = { askKeys(c) })
     if (rooted) GlassRow(stringResource(R.string.phone_fail_mods), tile = Tile(Ic.Puzzle, TileColor.Green), enabled = why == null, onClick = { safeBootVm(c) })
     if (f.snaps > 0) GlassRow(stringResource(R.string.phone_fail_restore), value = snapCountText(f.snaps), tile = Tile(Ic.History, TileColor.Indigo), onClick = { AppState.go(Route.Snapshots(c.id)) })
     GlassRow(stringResource(R.string.phone_settings), tile = Tile(Ic.Gear, TileColor.Grey), onClick = { AppState.go(Route.VmSettings(c.id)) })
   }
+}
+
+/** 手机的密钥库换过，这台的密钥打不开了 */
+private fun askKeys(c: VmConfig) = AppState.confirm(Words.get(R.string.phone_fail_keys_ask), Words.get(R.string.phone_fail_keys_sub), Words.get(R.string.phone_fail_keys_go), danger = true) {
+  if (!refuseModify(c)) engine.runJob("清除锁屏密码", true, { engine.teeRescue(c, { done, all -> engine.jobStep(done, all) }, Words.get(R.string.phone_fail_keys_snap)) }, { startVm(c) }, jobFailed(Words.get(R.string.phone_fail_keys)))
 }
 
 @Composable

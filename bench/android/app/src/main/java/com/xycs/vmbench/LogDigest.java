@@ -400,9 +400,9 @@ public final class LogDigest {
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
     Carried.TAG, "同址加速：", BOOST, CommonTune.TAG, MakerExtras.TAG, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, UM_WIFI, "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
-    "vinit: swcodec libui patch ", "vinit: bg ", "vinit: compose patch ", HwVideo.TAG,
+    "vinit: swcodec libui patch ", "vinit: bg ", "vinit: compose patch ", TeeKeys.TAG, HwVideo.TAG,
   };
-  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, Carried.MAX, 300, 300, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160, 160, 160, 160, 420};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, Carried.MAX, 300, 300, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160, 160, 160, 160, 160, 420};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
   private static final int INFO_OPTIONAL = 9;
   private static final int INFO_START = 2;

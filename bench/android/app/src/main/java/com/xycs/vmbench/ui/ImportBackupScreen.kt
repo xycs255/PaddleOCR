@@ -1,5 +1,6 @@
 package com.xycs.vmbench
 
+import android.net.Uri
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -28,23 +29,40 @@ internal object BackupUi {
 }
 
 private fun pickBackup() {
-  AppState.host.pick(arrayOf("application/zip", "application/octet-stream", "*/*")) { uri ->
-    BackupUi.clear()
-    var made: VmConfig? = null
-    engine.runJob(BackupUi.JOB, true, {
-      val ins = try {
-        store.ctx.contentResolver.openInputStream(uri)
-      } catch (e: Exception) {  // 原话里有文件名，会进日志，不带出去
-        null
-      } ?: throw IOException("打不开选的文件")
-      try {
-        ins.use { i -> made = store.importBackup(i) { done, all -> engine.jobStep(done, all) } }
-      } catch (e: VmBackup.NeedSystem) {
-        BackupUi.need = e.title
-        throw e
-      }
-    }, { BackupUi.doneId = made?.id }, { why -> if (why != "已取消") BackupUi.error = why })
-  }
+  AppState.host.pick(arrayOf("application/zip", "application/octet-stream", "*/*")) { uri -> readBackup(uri, null) }
+}
+
+/** pass：备份的密码，先不给；要密码的在写数据之前就说，问到了从头再读 */
+private fun readBackup(uri: Uri, pass: String?) {
+  BackupUi.clear()
+  var made: VmConfig? = null
+  var ask: VmBackup.NeedPass? = null
+  engine.runJob(BackupUi.JOB, true, {
+    val ins = try {
+      store.ctx.contentResolver.openInputStream(uri)
+    } catch (e: Exception) {  // 原话里有文件名，会进日志，不带出去
+      null
+    } ?: throw IOException("打不开选的文件")
+    try {
+      ins.use { i -> made = store.importBackup(i, pass) { done, all -> engine.jobStep(done, all) } }
+    } catch (e: VmBackup.NeedSystem) {
+      BackupUi.need = e.title
+      throw e
+    } catch (e: VmBackup.NeedPass) {
+      ask = e
+    }
+  }, {
+    BackupUi.doneId = made?.id
+    ask?.let { askBackupPass(uri, it.wrong) }
+  }, { why -> if (why != "已取消") BackupUi.error = why })
+}
+
+private fun askBackupPass(uri: Uri, wrong: Boolean) {
+  AppState.dialog = DialogSpec(
+    Words.get(R.string.system_backup_pass), Words.get(if (wrong) R.string.system_backup_pass_bad else R.string.system_backup_pass_sub), Words.get(R.string.system_backup_pass_go), input = "", secret = true,
+    onConfirm = { s -> if (s.isEmpty()) askBackupPass(uri, wrong) else readBackup(uri, s) }, extra = Words.get(R.string.system_backup_forgot),
+    onExtra = { AppState.confirm(Words.get(R.string.system_backup_forgot_ask), Words.get(R.string.system_backup_forgot_sub), Words.get(R.string.system_backup_pass_go), danger = true) { readBackup(uri, VmBackup.FORGOT) } },
+  )
 }
 
 @Composable

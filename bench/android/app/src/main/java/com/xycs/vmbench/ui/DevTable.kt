@@ -157,6 +157,10 @@ internal val DEV: List<DevSection> = listOf(
   DevSection(DevPart.Boot, "maker", R.string.setting_dev_maker, listOf(
     toggle(VmEngine.NO_STOPS_PREF, R.string.setting_dev_nostops, false, "不带写死的停用名单 厂商系统 自己试 停用名单 组件 oplus vendor", R.string.setting_dev_nostops_sub),
   )),
+  DevSection(DevPart.Boot, "keys", R.string.engine_keys, listOf(
+    toggle(VmEngine.TEE_PREF, R.string.setting_dev_keys, true, "安全密钥 密钥 tee keymint keystore gatekeeper 锁屏密码 keys", R.string.setting_dev_keys_sub),
+    toggle(VmEngine.RKP_PREF, R.string.setting_dev_rkp, true, "远程证书 远程认证 rkp rkpd keymint 证书 vm.rkp attestation", now = RESTART),
+  )),
   // ---------------- 加速 ----------------
   DevSection(DevPart.Accel, "accel", R.string.setting_dev_accel, RunMode.ACCEL.map { a ->
     toggle(

@@ -89,6 +89,11 @@
   <string name="engine_closed_by_phone_probably_due_child">被本机系统关闭，可能是子进程过多或内存不足</string>
   <string name="engine_couldnt_run">无法运行</string>
   <string name="engine_kernel_exit_code">内核退出码 %1$s</string>
+  <string name="engine_keys_lost">设备密钥无法读取</string>
+  <string name="engine_keys_busy">本机密钥库无响应，请稍后重试</string>
+  <string name="engine_keys_base">当前系统无法使用设备密钥，请换回原系统</string>
+  <string name="engine_keys_failed">未收到设备密钥，请重新开机</string>
+  <string name="engine_keys_odd">设备密钥服务未启动，请分享日志</string>
 
   <!-- 现在不能做：正忙 -->
   <string name="engine_shut_down_first">请先关机</string>
@@ -1576,6 +1581,9 @@
   <string name="engine_skipped_2">跳过 %1$s 项</string>
   <string name="engine_command_channel">命令通道</string>
   <string name="engine_system_services_time">系统服务和时间</string>
+  <string name="engine_keys">设备密钥</string>
+  <string name="engine_keys_own">运行中，使用独立密钥，软件实现</string>
+  <string name="engine_keys_base_used">运行中，使用通用密钥，软件实现</string>
   <string name="engine_memory_storage">内存和存储</string>
   <string name="engine_keys_display_updates">按键和画面刷新</string>
   <string name="engine_display_content">画面内容</string>

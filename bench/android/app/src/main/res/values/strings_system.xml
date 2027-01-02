@@ -377,6 +377,13 @@
   <string name="system_backup_other">Not a Numen backup file</string>
   <string name="system_backup_newer">The backup is from a newer version. Update Numen first</string>
   <string name="system_backup_renum">IDs matched an existing VM and were replaced. Some apps may need you to sign in again</string>
+  <string name="system_backup_pass">Enter backup password</string>
+  <string name="system_backup_pass_sub">The password set when exporting</string>
+  <string name="system_backup_pass_bad">Wrong password</string>
+  <string name="system_backup_pass_go">Import</string>
+  <string name="system_backup_forgot">Forgot password</string>
+  <string name="system_backup_forgot_ask">Import without password?</string>
+  <string name="system_backup_forgot_sub">Apps and photos are kept. The screen lock and keys saved by apps are removed, so some apps may need you to sign in again</string>
 
   <!-- 自动尝试 -->
   <string name="system_try_once">You can try again in Compatibility fixes until the VM has been started normally</string>
@@ -714,6 +721,11 @@
   <string name="system_renew">Replace</string>
   <string name="system_renew_all">Replace all identifiers</string>
   <string name="system_renew_note">Some apps may need you to sign in again</string>
+  <string name="system_gsf">Google device ID</string>
+  <string name="system_gsf_sub">For registering an uncertified device</string>
+  <string name="system_gsf_none">No ID yet. Open Google Play Store once first</string>
+  <string name="system_gsf_bad">Can’t read the ID</string>
+  <string name="system_gsf_site">Register</string>
   <string name="system_renew_ask">Replace all identifiers?</string>
   <string name="system_renew_sub">The serial number, MAC address, and Wi-Fi name are replaced. Some apps may need you to sign in again</string>
   <string name="system_random_ask">Use a random model?</string>

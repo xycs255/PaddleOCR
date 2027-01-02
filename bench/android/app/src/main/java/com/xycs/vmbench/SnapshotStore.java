@@ -13,7 +13,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 一台虚拟手机的快照：vms/vmN/snaps/&lt;编号&gt;/{userdata.img, init_boot.img, meta.json}。只在关机时能拍、能恢复。
+ * 一台虚拟手机的快照：vms/vmN/snaps/&lt;编号&gt;/{userdata.img, init_boot.img, keys.bin, meta.json}。只在关机时能拍、能恢复。
  *
  * <p>拍：先写进 snaps/.tmp-编号/，都落盘了再改名。被杀了只留下 .tmp-，下次打开 App 清掉。
  *
@@ -25,7 +25,8 @@ import org.json.JSONObject;
  */
 final class SnapshotStore {
   private static final String DATA = "userdata.img", BOOT = "init_boot.img", META = "meta.json", TMP = "restore.tmp";
-  private static final String[] FILES = {DATA, BOOT};
+  /** 一起拍、一起换的。没有 keys.bin（{@link TeeKeys}）的快照恢复以后，这台也就没有它 */
+  private static final String[] FILES = {DATA, BOOT, TeeKeys.FILE, TeeKeys.RESCUE};
 
   static final class Snap {
     File dir;
@@ -34,6 +35,8 @@ final class SnapshotStore {
     long created, len;
     /** 内容校验值，-1 = 没算过（恢复前保留下来的那种：只改名，没读过一遍） */
     long crcData = -1, crcBoot = -1;
+    /** 是哪一把根密钥（{@link TeeKeys#id}）；没有是空的 */
+    String keys = "";
     /** SparseFiles.ext4State */
     int fs;
     /** 用不了的原因；null = 看着没问题 */
@@ -43,7 +46,7 @@ final class SnapshotStore {
       try {
         return new JSONObject().put("v", 1).put("name", name).put("created", created).put("system", system)
             .put("systemTitle", systemTitle).put("info", info).put("root", root).put("len", len)
-            .put("crcData", crcData).put("crcBoot", crcBoot).put("fs", fs);
+            .put("crcData", crcData).put("crcBoot", crcBoot).put("fs", fs).put("keys", keys.isEmpty() ? null : keys);
       } catch (JSONException e) {
         throw new IOException(e);
       }
@@ -63,6 +66,7 @@ final class SnapshotStore {
       s.crcData = o.optLong("crcData", -1);
       s.crcBoot = o.optLong("crcBoot", -1);
       s.fs = o.optInt("fs", -1);
+      s.keys = o.optString("keys");
       return s;
     }
 
@@ -92,7 +96,7 @@ final class SnapshotStore {
         Snap s;
         try {
           s = Snap.of(d, read(new File(d, META)));
-          if (!s.data().exists() || (s.len >= 0 && s.data().length() != s.len)) s.broken = "文件不完整";
+          if (!s.data().exists() || (s.len >= 0 && s.data().length() != s.len) || !s.keys.equals(TeeKeys.id(d))) s.broken = "文件不完整";
         } catch (IOException e) {
           s = Snap.of(d, new JSONObject());
           s.created = d.lastModified();
@@ -137,6 +141,7 @@ final class SnapshotStore {
       File ib = BootLoader.initBoot(c.dir);
       if (ib.exists()) s.crcBoot = SparseFiles.copy(ib, new File(tmp, BOOT), null);
       s.crcData = SparseFiles.copy(c.userdata(), new File(tmp, DATA), pr);
+      TeeKeys.copy(c.dir, tmp);
       SparseFiles.writeAtomic(new File(tmp, META), bytes(s.json()));
       File d = new File(dir(c), id);
       SparseFiles.move(tmp, d);
@@ -159,6 +164,7 @@ final class SnapshotStore {
     s.root = c.root;
     s.len = c.userdata().length();
     s.fs = fs;
+    s.keys = TeeKeys.id(c.dir);
     return s;
   }
 
@@ -185,9 +191,10 @@ final class SnapshotStore {
     try {
       File boot = new File(s.dir, BOOT);
       long cb = !boot.exists() ? s.crcBoot : consume ? SparseFiles.crc(boot, null) : SparseFiles.copy(boot, new File(tmp, BOOT), null);
+      if (!consume) TeeKeys.copy(s.dir, tmp);
       long cd = consume ? SparseFiles.crc(s.data(), pr) : SparseFiles.copy(s.data(), new File(tmp, DATA), pr);
       if ((s.crcData != -1 && cd != s.crcData) || (s.crcBoot != -1 && cb != s.crcBoot) || (s.crcBoot != -1 && !boot.exists())
-          || SparseFiles.ext4State(new File(src, DATA)) < 0)
+          || SparseFiles.ext4State(new File(src, DATA)) < 0 || !s.keys.equals(TeeKeys.id(src)))
         throw new IOException("这份快照的文件坏了（校验不对），没有恢复；现在的数据没动");
       JSONArray files = new JSONArray();
       for (String f : FILES) if (new File(src, f).exists()) files.put(f);
@@ -268,6 +275,7 @@ final class SnapshotStore {
     if (!from.isEmpty()) VmStore.deleteTree(src);  // 只剩 meta.json 了
     BootDoctor.Memory.forget(c.dir);
     new File(c.dir, GpuGuard.REACHED).delete();
+    TeeKeys.dataChanged(c.dir);
     VmStore.adaptData(c.dir, c.dir);
     if (!jf.delete()) throw new IOException("删不掉 restore.json");
     SparseFiles.syncDir(c.dir);

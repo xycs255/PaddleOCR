@@ -215,6 +215,9 @@
   <string name="setting_dev_each_sub">VM data isn’t affected</string>
   <string name="setting_dev_queues">Halve broadcast queues</string>
   <string name="setting_dev_queues_sub">Notifications may arrive late</string>
+  <string name="setting_dev_keys">Separate device keys</string>
+  <string name="setting_dev_keys_sub">Only for new VMs or after a factory reset</string>
+  <string name="setting_dev_rkp">Skip remote key provisioning</string>
   <string name="setting_dev_ex">Experiments and comparison</string>
   <string name="setting_dev_sync">Sync changed pages only</string>
   <string name="setting_dev_sync_sub">Turn off for comparison only</string>

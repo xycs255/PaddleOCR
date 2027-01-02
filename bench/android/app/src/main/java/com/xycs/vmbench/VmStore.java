@@ -473,6 +473,7 @@ public final class VmStore {
   public void factoryReset(VmConfig c) throws IOException {
     c.applyNext();
     if (c.userdata().exists() && !c.userdata().delete()) throw new IOException("删不掉 /data");
+    TeeKeys.forget(c.dir);
     BootDoctor.Memory.forget(c.dir);
     new File(c.dir, GpuGuard.REACHED).delete();
     adaptData(c.dir, c.dir);
@@ -557,6 +558,7 @@ public final class VmStore {
       if (ib.exists()) SparseFiles.copy(ib, BootLoader.initBoot(t.dir), null);
       else prepareInitBoot(t);
       if (src.userdata().exists()) SparseFiles.copy(src.userdata(), t.userdata(), pr);
+      TeeKeys.copy(src.dir, t.dir);
       adaptData(src.dir, t.dir);
       return adopt(t);
     } catch (IOException | RuntimeException | Error e) {
@@ -571,6 +573,11 @@ public final class VmStore {
    * 备份用的系统这台手机上没有就抛 {@link VmBackup.NeedSystem}（在写 /data 之前）。
    */
   VmConfig importBackup(java.io.InputStream in, SparseFiles.Progress pr) throws IOException {
+    return importBackup(in, null, pr);
+  }
+
+  /** pass：备份里带着密钥的要；没给、不对就抛 {@link VmBackup.NeedPass}，也在写 /data 之前 */
+  VmConfig importBackup(java.io.InputStream in, String pass, SparseFiles.Progress pr) throws IOException {
     root.mkdirs();
     VmConfig t = newDraft("");
     try {
@@ -578,6 +585,7 @@ public final class VmStore {
         String s = findSystem(x.gsi ? "gsi" : VmConfig.STOCK, x.systemInfo);
         if (s == null) throw new VmBackup.NeedSystem(x.systemTitle());
         requireSpace(root, x.used);
+        x.keys(t.dir, pass);
         t.system = s;
       }, (done, all) -> {
         // used 是备份里自己写的，不能全信：真快写满时停下来，别把手机塞满

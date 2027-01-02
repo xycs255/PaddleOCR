@@ -102,6 +102,7 @@
   - `PhoneCamera.fits()` 和 `vmgfx_jni.cpp` 的 `nativeCamFrame` 是同一套检查，要一起改。
   - 测试：`bench/uml/tests/asblock`、`android/gfx/test/{cam,fetch}_gl_test.cpp`。
 - **磁盘加密**（v152 只有底层和测速，还不能设密码；没在手机上跑过）：方案和顺序见 `android/docs/disk-crypt.md`。
+- **每台自己的安全密钥**（v183，没在手机上跑过；设计、文件、控制台的话都在 `android/docs/tee.md`）：新建的虚拟机（空白 /data、快速模式）在 `keys.bin` 里有一把根密钥，开机时从控制台给 vinit（`android/vinit/tee.h`），keymint 和锁屏密码的核对都用它。**已有的绝不补、不换**；有了以后每次开机都要带，安全模式也一样。动 /data 的新功能（拷贝、搬走、清掉、换一份）都要把 `keys.bin` 一起带上或清掉，照 `SnapshotStore.FILES` 和 `TeeKeys.copy` / `forget` 那样。`tee_derive` 的三个名字永远不许改。根密钥不许进命令行、日志、ramdisk、parts.img。不伪造认证证书，级别报软件。改 `vinit: TEE` 那几行，`TeeKeys.Boot.line` 要一起改；改 `tee.h`、`vmkeys.c`、`vmgk.c` 后跑 `android/vinit/tee-test.sh`（带上真的 vendor.img）和 `sel-test.sh`，改 App 那半跑 `TeeKeysTest`、`TeeEngineTest`。
   - 内核 `ubd` 的新标志：`d` 真的不认 COW 文件头（补丁 0141，所有虚拟机的盘都带了）；`m` 一次请求一次系统调用；`e` 加密（补丁 0142），钥匙从 stdin 送 96 字节，每次起内核都要送，不对就退出码 98。一把钥匙只能给一个盘。
   - 现有虚拟机的盘没有带 `m`，等手机上「磁盘加密测速」说数据对、没变慢再改成默认。
   - 过了测速（每项不慢于 10 %）才做设密码的界面。

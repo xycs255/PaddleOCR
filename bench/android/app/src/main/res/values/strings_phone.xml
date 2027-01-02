@@ -184,6 +184,7 @@
   <string name="phone_job_create">Creating “%1$s”</string>
   <string name="phone_job_clone">Copying “%1$s”</string>
   <string name="phone_job_check">Running self-check</string>
+  <string name="phone_job_keys">Resetting device keys</string>
   <string name="phone_job_test">Test in progress</string>
   <string name="phone_job_other">Working</string>
   <string name="phone_job_note">Can’t start until finished</string>
@@ -204,6 +205,10 @@
   <string name="phone_why_asked">Stopped by a program in the VM</string>
   <string name="phone_why_slow">Took too long to start</string>
   <string name="phone_why_crashed">Something crashed before it stopped</string>
+  <string name="phone_why_keys">The device keys can’t be read</string>
+  <string name="phone_why_keys_wait">This phone’s keystore isn’t responding. Try again later</string>
+  <string name="phone_why_keys_system">This system can’t use the device keys. Switch back to the original system</string>
+  <string name="phone_why_keys_off">The device key service didn’t start</string>
   <string name="phone_why_killed">Closed by this phone’s system</string>
   <string name="phone_why_tries">No attempts left</string>
   <string name="phone_why_left">Some changes weren’t tried</string>
@@ -380,6 +385,11 @@
   <string name="phone_fail_limit">Child process restrictions are on</string>
   <string name="phone_fail_limit_sub">Turn off in this phone’s Developer options</string>
   <string name="phone_fail_mods">Start with root modules off</string>
+  <string name="phone_fail_keys">Start without screen lock</string>
+  <string name="phone_fail_keys_ask">Start without screen lock?</string>
+  <string name="phone_fail_keys_sub">Apps and photos are kept. The screen lock and keys saved by apps are removed, so some apps may need you to sign in again</string>
+  <string name="phone_fail_keys_go">Clear and start</string>
+  <string name="phone_fail_keys_snap">Before removing screen lock</string>
   <string name="phone_fail_restore">Restore snapshot</string>
   <string name="phone_fail_share">Share log</string>
   <string name="phone_fail_sharing">Preparing</string>
@@ -471,6 +481,9 @@
   <string name="phone_bak_sub">Saves everything to one file, including accounts and serial numbers. The file isn’t encrypted</string>
   <string name="phone_bak_empty">Start it once before exporting</string>
   <string name="phone_bak_pick">Choose location</string>
+  <string name="phone_bak_pass">You’ll need this password to import. Without it, the screen lock and keys saved by apps can’t be restored</string>
+  <string name="phone_bak_pass_hint">Password, 6 characters or more</string>
+  <string name="phone_bak_pass_short">Use at least 6 characters</string>
   <string name="phone_bak_done">Backup exported and verified</string>
   <string name="phone_bak_unchecked">Backup exported</string>
   <string name="phone_bak_unchecked_sub">The file couldn’t be verified at this location. Export to another folder to verify it</string>

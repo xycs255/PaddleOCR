@@ -267,6 +267,18 @@ class PhonePagesTest {
     File(c.dir, "logs").mkdirs()
     go(Route.Home, Route.Detail(c.id))
     shot("$t-fail", 1200)
+    // 手机的密钥库清过：这台的密钥打不开
+    File(c.dir, TeeKeys.FILE).writeText("{}")
+    engine.status = "开机失败：" + TeeKeys.LOST
+    try {
+      go(Route.Home, Route.Detail(c.id))
+      shot("$t-fail-keys", 1200)
+      tap(Words.get(R.string.phone_fail_keys))
+      assertTrue("先说清楚会清掉什么", AppState.dialog!!.danger && AppState.dialog!!.message == Words.get(R.string.phone_fail_keys_sub))
+      AppState.dialog = null
+    } finally {
+      TeeKeys.forget(c.dir)
+    }
     // 新建
     engine.level = 0
     engine.current = null

@@ -43,7 +43,7 @@ internal fun said(t: String, other: Int = R.string.phone_said_other): String {
 private val JOBS = listOf(
   Rule("^拍快照", R.string.phone_job_snap), Rule("^恢复快照", R.string.phone_job_restore), Rule("^改快照的名字", R.string.phone_job_rename), Rule("^删快照", R.string.phone_job_snap_del),
   Rule("^导出备份", R.string.phone_job_export), Rule("^导入备份", R.string.phone_job_import), Rule("^装 APK", R.string.phone_job_install), Rule("^发文件", R.string.phone_job_send), Rule("^取回文件", R.string.phone_job_fetch),
-  Rule("^恢复出厂", R.string.phone_job_reset), Rule("^换系统", R.string.phone_job_system), Rule("^导入系统", R.string.phone_said_importing), Rule("^导入 init_boot", R.string.phone_job_boot_import),
+  Rule("^清除锁屏密码", R.string.phone_job_keys), Rule("^恢复出厂", R.string.phone_job_reset), Rule("^换系统", R.string.phone_job_system), Rule("^导入系统", R.string.phone_said_importing), Rule("^导入 init_boot", R.string.phone_job_boot_import),
   Rule("^导出 init_boot", R.string.phone_job_boot_export), Rule("^修补 init_boot", R.string.phone_job_boot_patch), Rule("^还原 init_boot", R.string.phone_job_boot_undo),
   Rule("^创建「(.*)」$", R.string.phone_job_create, 1), Rule("^复制「(.*)」$", R.string.phone_job_clone, 1), Rule("自检$", R.string.phone_job_check), Rule("测试|测速|探针|能力|检查|对比|三分钟", R.string.phone_job_test),
   Rule("^正在开机|^正在启动", R.string.phone_said_starting),
@@ -53,6 +53,7 @@ private val JOBS = listOf(
 internal fun jobText(job: String): String = if (!HAN.containsMatchIn(job)) job else JOBS.say(job) ?: if (Words.zh()) Words.get(R.string.phone_said_job, job) else Words.get(R.string.phone_job_other)
 
 private val WHY = listOf(
+  Rule("^这台的密钥打不开", R.string.phone_why_keys), Rule("^手机的密钥库没有回应", R.string.phone_why_keys_wait), Rule("^这个系统读不了这台的密钥", R.string.phone_why_keys_system), Rule("^虚拟机没收到密钥|^安全密钥没有装好", R.string.phone_why_keys_off),
   Rule("次数用完了", R.string.phone_why_tries), Rule("处没试", R.string.phone_why_left), Rule("能自己改的都试过了", R.string.phone_why_all), Rule("没收到系统日志", R.string.phone_why_no_log),
   Rule("没有看到 App 能自己改的", R.string.phone_why_none), Rule("被手机系统关掉", R.string.phone_why_killed), Rule("反复退出", R.string.phone_why_loop), Rule("反复崩溃", R.string.phone_why_crash),
   Rule("init 自己停了", R.string.phone_why_init), Rule("数据分区读写有问题", R.string.phone_why_data), Rule("系统要求进恢复模式", R.string.phone_why_wipe), Rule("内核停了", R.string.phone_why_kernel),

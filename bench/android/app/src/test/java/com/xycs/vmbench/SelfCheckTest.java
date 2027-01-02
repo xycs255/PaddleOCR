@@ -114,7 +114,10 @@ public class SelfCheckTest {
     disk.mkdirs();
     k.fake("sleep", "exec " + (new File("/bin/sleep").exists() ? "/bin/sleep" : "/usr/bin/sleep") + " 0.05");  // 脚本里等动画的时间在这里不用真等
     k.fake("id", "echo 0");
-    k.fake("getprop", "case $1 in '') cat " + k.base + "/props 2>/dev/null;; *release) echo 14;; *boot_completed) echo 1;; *sdk) echo 34;; *abilist) echo arm64-v8a;; esac");
+    k.fake("getprop", "case $1 in '') cat " + k.base + "/props 2>/dev/null;; *release) echo 14;; *boot_completed) echo 1;; *sdk) echo 34;; *abilist) echo arm64-v8a;; init.svc.*) cat " + k.base + "/$1 2>/dev/null;; esac");
+    k.put("init.svc.keystore2", "running\n");
+    k.put("init.svc.vendor.keymint-default", "running\n");
+    k.put("init.svc.vendor.gatekeeper-1-0", "running\n");
     k.fake("pidof", "[ \"$1\" = \"$(cat " + k.base + "/gone 2>/dev/null)\" ] && exit 1; echo 1");
     k.fake("df", "echo 'Filesystem 1K-blocks Used Available Use% Mounted'; echo '/dev/block/dm-3 9000000 1000000 8000000 12% /data'");
     // 真的 getevent 等到有按键才退出；这里等 pressBack 写下 key 文件（等到有内容：文件刚建好、字还没写进去时就读，会读成空的）
@@ -149,6 +152,19 @@ public class SelfCheckTest {
   @After public void tearDown() {
     Tombstones.dir = "/data/tombstones";
     k.close();
+  }
+
+  @Test public void theKeyServicesMustBeRunning() throws Exception {
+    assertEquals("在跑，用底座的密钥，软件实现", item(sc.run("1"), "tee").detail);
+    k.put("init.svc.vendor.gatekeeper-1-0", "restarting\n");
+    SelfCheck.Item i = item(sc.run("1"), "tee");
+    assertEquals(SelfCheck.FAIL, i.state);
+    assertEquals("没在跑：锁屏密码的核对", i.detail);
+    // 安卓 10、11：没有 keymint，钥匙串叫 keystore
+    for (String f : new String[] {"keystore2", "vendor.keymint-default", "vendor.gatekeeper-1-0"}) assertTrue(new File(k.base, "init.svc." + f).delete());
+    assertEquals("没在跑：钥匙串", item(sc.run("1"), "tee").detail);
+    k.put("init.svc.keystore", "running\n");
+    assertEquals(SelfCheck.OK, item(sc.run("1"), "tee").state);
   }
 
   /** 虚拟机的截图：16 字节头 + 每像素 4 字节 */
@@ -225,8 +241,8 @@ public class SelfCheckTest {
     k.guest("mkdir -p '" + dl + "'; cd '" + dl + "'; echo x >'自检 ~vmcheck.bin'; echo x >'自检 ~vmcheck (2).bin'");  // 上次测到一半断了留下的
     SelfCheck.Report r = sc.run("127");
     for (SelfCheck.Item i : r.items) assertEquals(i.id + "：" + i.detail, best(i), i.state);
-    assertEquals(16, r.items.size());
-    assertEquals("通过 15 项，留意 1 项", r.summary());
+    assertEquals(17, r.items.size());
+    assertEquals("通过 16 项，留意 1 项", r.summary());
     assertTrue(item(r, "keys").detail, item(r, "keys").detail.contains("42 帧"));
     assertTrue(item(r, "install").detail, item(r, "install").detail.contains("2 个应用"));
     assertTrue(k.calls(), k.calls().contains("pm install-abandon 12345"));
@@ -264,7 +280,7 @@ public class SelfCheckTest {
   }
 
   @Test public void colorCountReadsRight() throws Exception {
-    assertTrue(sc.run("127").items.get(4).detail.contains("（抽样有 "));
+    assertTrue(sc.run("127").items.get(5).detail.contains("（抽样有 "));
     image(40, 60, true);
     byte[] b = Files.readAllBytes(new File(k.base, "shot").toPath());
     new java.util.Random(1).nextBytes(b);
@@ -421,7 +437,7 @@ public class SelfCheckTest {
     assertTrue(h.did.isEmpty());
     assertTrue(r.partial);
     assertEquals("测出来的留着", 3, r.count(SelfCheck.OK));
-    assertEquals(13, r.count(SelfCheck.SKIP));
+    assertEquals(14, r.count(SelfCheck.SKIP));
     assertTrue(r.summary(), r.summary().contains("没做完"));
     File f = new File(k.base, "r.txt");
     r.save(f);

@@ -256,18 +256,80 @@ class SnapshotUiTest {
     val cr = RuntimeEnvironment.getApplication().contentResolver
     val uri = Uri.fromFile(f)
     val seen = ArrayList<Int?>()
-    assertTrue(exportTo(cr, uri, c, null) { _, _ -> if (seen.lastOrNull() != jobNote) seen.add(jobNote) })
+    assertTrue(exportTo(cr, uri, c, null, null) { _, _ -> if (seen.lastOrNull() != jobNote) seen.add(jobNote) })
     assertEquals("先写、再读回来检查", 2, seen.size)
     assertNull(jobNote)
     assertEquals(1, StoreFixture.mark(st.importBackup(f.inputStream(), null).userdata()))
-    val bad = StoreFixture.why { exportTo(cr, Uri.parse("content://nobody/私密文件名"), c, null) { _, _ -> } }
+    val bad = StoreFixture.why { exportTo(cr, Uri.parse("content://nobody/私密文件名"), c, null, null) { _, _ -> } }
     assertFalse("原因会进日志，不能带文件名", bad.contains("私密"))
     try {
-      exportTo(cr, uri, c, null) { _, _ -> throw GuestShell.Cancelled() }
+      exportTo(cr, uri, c, null, null) { _, _ -> throw GuestShell.Cancelled() }
       org.junit.Assert.fail()
     } catch (e: GuestShell.Cancelled) {
     }
     assertNull(jobNote)
+  }
+
+  /** 有自己密钥的：导出要密码，太短再问；导入时问，错了再问，忘了也进得来 */
+  @Test fun aBackupWithKeysAsksForAPassword() {
+    val st = open()
+    val real = TeeKeys.box
+    val box = SoftBox.use()
+    val h = AppState.host
+    val f = File(RuntimeEnvironment.getApplication().cacheDir, "k.vmbak.zip")
+    try {
+      val c = st.create("主力机")
+      java.io.RandomAccessFile(c.userdata(), "rw").use { it.setLength(1 shl 20) }
+      assertNotNull(TeeKeys.boot(c, true) {})
+      StoreFixture.img(c.userdata(), 1, false)
+      StoreFixture.put(BootLoader.initBoot(c.dir), 1)
+      TeeKeys.reached(c.dir)
+      val root = TeeKeys.load(c.dir).root
+      AppState.host = object : Host by h {
+        override fun createDoc(name: String, cb: (Uri) -> Unit) = cb(Uri.fromFile(f))
+        override fun pick(mimes: Array<String>, cb: (Uri) -> Unit) = cb(Uri.fromFile(f))
+      }
+      fun take(): DialogSpec = AppState.dialog!!.also { AppState.dialog = null }
+      exportBackup(c)
+      var d = take()
+      assertTrue(d.secret && d.input == "")
+      d.onConfirm("12345")
+      assertFalse("太短：还没开始写", f.exists())
+      d = take()
+      assertEquals("写过的字还在", "12345", d.input)
+      assertTrue(d.message!!.contains(Words.get(R.string.phone_bak_pass_short)))
+      d.onConfirm("123456")
+      waitJob()
+      assertTrue(f.length() > 0)
+      box.key = TeeKeys.random(32)
+      val go = Class.forName("com.xycs.vmbench.ImportBackupScreenKt").getDeclaredMethod("pickBackup").apply { isAccessible = true }
+      go.invoke(null)
+      waitJob()
+      d = take()
+      assertTrue(d.secret)
+      assertNull("只是要密码，不是失败", BackupUi.error)
+      d.onConfirm("654321")
+      waitJob()
+      d = take()
+      assertEquals(Words.get(R.string.system_backup_pass_bad), d.message)
+      d.onConfirm("123456")
+      waitJob()
+      assertNull(AppState.dialog)
+      org.junit.Assert.assertArrayEquals(root, TeeKeys.load(st.find(BackupUi.doneId!!)!!.dir).root)
+      go.invoke(null)
+      waitJob()
+      take().onExtra()
+      val sure = take()
+      assertTrue("先说清楚会清掉什么", sure.danger)
+      sure.onConfirm("")
+      waitJob()
+      assertTrue(TeeKeys.rescuing(st.find(BackupUi.doneId!!)!!.dir))
+    } finally {
+      TeeKeys.box = real
+      AppState.host = h
+      AppState.dialog = null
+      f.delete()
+    }
   }
 
   @Test fun storageSplit() {

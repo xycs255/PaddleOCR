@@ -276,6 +276,7 @@ final class SelfCheck {
     return new Check[] {
       new Check("shell", "命令通道", false, this::shell),
       new Check("system", "系统服务和时间", false, this::system),
+      new Check("tee", "安全密钥", false, this::tee),
       new Check("space", "内存和空间", false, this::space),
       new Check("keys", "按键和画面刷新", false, this::keys),
       new Check("screen", "画面内容", false, this::screen),
@@ -756,6 +757,18 @@ final class SelfCheck {
   private Item ident() throws IOException {
     Object[] r = h.identity(tick);
     return item((Integer) r[0], (String) r[1]);
+  }
+
+  /** 密钥服务、门卫、钥匙串都在跑；这台用的是不是自己的密钥（TeeKeys），安全级别照实说 */
+  private Item tee() throws IOException {
+    String o = sh("s() { getprop init.svc.$1; }\necho ks=$(s keystore2)$(s keystore)\necho km=$(s vendor.keymint-default)\necho gk=$(s vendor.gatekeeper-1-0)\n"
+        + "echo own=$([ -e /dev/vmkeys/km ] && echo 1)\nexit 0", 30_000, "查不了安全密钥");
+    List<String> bad = new ArrayList<>();
+    if (!"running".equals(val(o, "ks"))) bad.add("钥匙串");
+    if (!val(o, "km").isEmpty() && !"running".equals(val(o, "km"))) bad.add("密钥服务");
+    if (!val(o, "gk").isEmpty() && !"running".equals(val(o, "gk"))) bad.add("锁屏密码的核对");
+    if (!bad.isEmpty()) return item(FAIL, "没在跑：" + String.join("、", bad));
+    return item(OK, val(o, "own").equals("1") ? "在跑，用这台自己的密钥，软件实现" : "在跑，用底座的密钥，软件实现");
   }
 
   private Item wifi() throws IOException {

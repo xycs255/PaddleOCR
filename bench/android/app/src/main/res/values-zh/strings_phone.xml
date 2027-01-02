@@ -184,6 +184,7 @@
   <string name="phone_job_create">正在创建“%1$s”</string>
   <string name="phone_job_clone">正在复制“%1$s”</string>
   <string name="phone_job_check">正在自检</string>
+  <string name="phone_job_keys">正在重置设备密钥</string>
   <string name="phone_job_test">正在测试</string>
   <string name="phone_job_other">正在处理</string>
   <string name="phone_job_note">完成前无法开机</string>
@@ -204,6 +205,10 @@
   <string name="phone_why_asked">虚拟机内的程序要求关机</string>
   <string name="phone_why_slow">长时间未进入桌面</string>
   <string name="phone_why_crashed">停止前发生过崩溃</string>
+  <string name="phone_why_keys">设备密钥无法读取</string>
+  <string name="phone_why_keys_wait">本机密钥库无响应，请稍后重试</string>
+  <string name="phone_why_keys_system">当前系统无法使用设备密钥，请换回原系统</string>
+  <string name="phone_why_keys_off">设备密钥服务未启动</string>
   <string name="phone_why_killed">被本机系统关闭</string>
   <string name="phone_why_tries">已达到尝试次数上限</string>
   <string name="phone_why_left">仍有调整未尝试</string>
@@ -380,6 +385,11 @@
   <string name="phone_fail_limit">子进程限制未停用</string>
   <string name="phone_fail_limit_sub">请在本机的“开发者选项”中停用</string>
   <string name="phone_fail_mods">停用 Root 模块后开机</string>
+  <string name="phone_fail_keys">清除锁屏密码后开机</string>
+  <string name="phone_fail_keys_ask">清除锁屏密码后开机？</string>
+  <string name="phone_fail_keys_sub">应用和照片会保留，锁屏密码和应用保存的密钥将被清除，部分应用需要重新登录</string>
+  <string name="phone_fail_keys_go">清除并开机</string>
+  <string name="phone_fail_keys_snap">清除锁屏密码前</string>
   <string name="phone_fail_restore">恢复快照</string>
   <string name="phone_fail_share">分享日志</string>
   <string name="phone_fail_sharing">正在整理</string>
@@ -470,6 +480,9 @@
   <string name="phone_bak_sub">将全部内容保存为一个文件，包含账号和序列号，文件未加密</string>
   <string name="phone_bak_empty">尚未开过机，没有可导出的内容</string>
   <string name="phone_bak_pick">选择位置</string>
+  <string name="phone_bak_pass">导入时需要密码，忘记后无法恢复锁屏密码和应用保存的密钥</string>
+  <string name="phone_bak_pass_hint">密码，至少 6 位</string>
+  <string name="phone_bak_pass_short">密码至少 6 位</string>
   <string name="phone_bak_done">备份已导出并校验</string>
   <string name="phone_bak_unchecked">备份已导出</string>
   <string name="phone_bak_unchecked_sub">此位置无法校验文件，如需校验请导出到其他位置</string>
