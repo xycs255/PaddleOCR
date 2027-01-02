@@ -1,0 +1,162 @@
+Subject: [PATCH] um: vector: a tx timeout counts again what is queued, and completions
+ have one lock
+
+When the program behind the device does not read for more than half a second the packets stay in
+the tx queue, the byte queue limits stop it, and the watchdog comes: vector_reset_tx() set what is
+in flight to zero. Once the other end reads again those packets complete, more bytes than were ever
+sent as far as the limits know, and dql_completed() has a BUG_ON() for that. In UML that is a panic
+of the whole guest.
+
+- vector_reset_tx() counts what is still queued and reports it as sent again. The tx lock keeps
+  those out who put packets in, the head_lock those who take them out, so the sum is right. With
+  nothing queued it is zero, as before: a count that did go wrong is still put right. Then it wakes
+  the queue and lets NAPI try. The wake-up is netif_schedule_queue(), too: netif_wake_queue() does
+  nothing when it was the byte queue limits alone that had stopped the queue, and what waited above
+  sat there until somebody sent another packet.
+- A packet that vector_enqueue() drops was completed under the tail_lock, all others under the
+  head_lock. The limits have no lock of their own: one of two at the same time was lost, and the
+  queue stayed stopped with nothing in it until the watchdog came. Now under the head_lock, and with
+  the tail_lock let go first.
+- ethtool -S took both head locks with softirqs on, and NAPI on the same CPU takes them, too: it
+  waited for itself. It needs no lock for some aligned words. The reset of the same numbers when the
+  device is opened, with NAPI on already, does without softirqs now.
+
+Nothing changes on the way of a packet that is sent. No switch.
+
+bench/uml/tests/wifi/check-txq.sh runs these functions against the limits' own code; the old ones
+hit that BUG_ON() there. No log of a phone had a "NETDEV WATCHDOG" so far. Only built, no phone has
+run it yet.
+
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+index c59b9b3..48c68c2 100644
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -109,25 +109,27 @@ static const struct {
+ 
+ static void vector_reset_stats(struct vector_private *vp)
+ {
+-	/* We reuse the existing queue locks for stats */
++	/* We reuse the existing queue locks for stats, which NAPI takes, too,
++	 * and it is on already when the device is opened
++	 */
+ 
+ 	/* RX stats are modified with RX head_lock held
+ 	 * in vector_poll.
+ 	 */
+ 
+-	spin_lock(&vp->rx_queue->head_lock);
++	spin_lock_bh(&vp->rx_queue->head_lock);
+ 	vp->estats.rx_queue_max = 0;
+ 	vp->estats.rx_queue_running_average = 0;
+ 	vp->estats.rx_encaps_errors = 0;
+ 	vp->estats.sg_ok = 0;
+ 	vp->estats.sg_linearized = 0;
+-	spin_unlock(&vp->rx_queue->head_lock);
++	spin_unlock_bh(&vp->rx_queue->head_lock);
+ 
+ 	/* TX stats are modified with TX head_lock held
+ 	 * in vector_send.
+ 	 */
+ 
+-	spin_lock(&vp->tx_queue->head_lock);
++	spin_lock_bh(&vp->tx_queue->head_lock);
+ 	vp->estats.tx_timeout_count = 0;
+ 	vp->estats.tx_restart_queue = 0;
+ 	vp->estats.tx_kicks = 0;
+@@ -135,7 +137,7 @@ static void vector_reset_stats(struct vector_private *vp)
+ 	vp->estats.tx_flow_control_xoff = 0;
+ 	vp->estats.tx_queue_max = 0;
+ 	vp->estats.tx_queue_running_average = 0;
+-	spin_unlock(&vp->tx_queue->head_lock);
++	spin_unlock_bh(&vp->tx_queue->head_lock);
+ }
+ 
+ static int get_mtu(struct arglist *def)
+@@ -370,12 +372,19 @@ static int vector_enqueue(struct vector_queue *qi, struct sk_buff *skb)
+ 	return queue_depth;
+ drop:
+ 	qi->dev->stats.tx_dropped++;
++	spin_unlock(&qi->tail_lock);
+ 	if (skb != NULL) {
+ 		packet_len = skb->len;
+ 		dev_consume_skb_any(skb);
++		/*
++		 * BQL has no lock of its own: whoever completes holds the
++		 * head_lock, see consume_vector_skbs(). Two at once, and one of
++		 * them is lost: the queue would stay stopped with nothing in it.
++		 */
++		spin_lock(&qi->head_lock);
+ 		netdev_completed_queue(qi->dev, 1, packet_len);
++		spin_unlock(&qi->head_lock);
+ 	}
+-	spin_unlock(&qi->tail_lock);
+ 	return queue_depth;
+ }
+ 
+@@ -1257,13 +1266,41 @@ static int vector_poll(struct napi_struct *napi, int budget)
+ 	return work_done;
+ }
+ 
++/*
++ * The queue was stopped for too long. What BQL has counted starts over, with what is still in
++ * our queue: it will be completed once the other end reads again, and dql_completed() has a
++ * BUG_ON() for more than was sent. Nobody puts anything in meanwhile, for that takes the tx
++ * lock, and nobody takes anything out, for that takes the head_lock.
++ */
+ static void vector_reset_tx(struct work_struct *work)
+ {
+ 	struct vector_private *vp =
+ 		container_of(work, struct vector_private, reset_tx);
+-	netdev_reset_queue(vp->dev);
+-	netif_start_queue(vp->dev);
++	struct vector_queue *qi = vp->tx_queue;
++	unsigned int bytes = 0;
++	struct sk_buff *skb;
++	int i, depth;
++
++	netif_tx_lock_bh(vp->dev);
++	if (qi != NULL) {
++		spin_lock(&qi->head_lock);
++		depth = atomic_read(&qi->queue_depth);
++		for (i = 0; i < depth; i++) {
++			skb = qi->skbuff_vector[(qi->head + i) % qi->max_depth];
++			bytes += skb->len;
++		}
++		netdev_reset_queue(vp->dev);
++		if (bytes)
++			netdev_sent_queue(vp->dev, bytes);
++		spin_unlock(&qi->head_lock);
++	} else {
++		netdev_reset_queue(vp->dev);
++	}
+ 	netif_wake_queue(vp->dev);
++	/* that wakes nobody if it was BQL alone that had stopped it */
++	netif_schedule_queue(netdev_get_tx_queue(vp->dev, 0));
++	napi_schedule(&vp->napi);	/* try to send it, too: runs when the lock is gone */
++	netif_tx_unlock_bh(vp->dev);
+ }
+ 
+ static int vector_net_open(struct net_device *dev)
+@@ -1539,19 +1576,14 @@ static void vector_get_ethtool_stats(struct net_device *dev,
+ {
+ 	struct vector_private *vp = netdev_priv(dev);
+ 
+-	/* Stats are modified in the dequeue portions of
+-	 * rx/tx which are protected by the head locks
+-	 * grabbing these locks here ensures they are up
+-	 * to date.
++	/* No lock: each of them is one aligned word, and they need not be
++	 * of the same moment. Taken here, with softirqs on, the head locks
++	 * could wait for NAPI on this CPU, which waits for them.
+ 	 */
+ 
+ 	if (!vp->rx_queue || !vp->tx_queue)
+ 		return;
+-	spin_lock(&vp->tx_queue->head_lock);
+-	spin_lock(&vp->rx_queue->head_lock);
+ 	memcpy(tmp_stats, &vp->estats, sizeof(struct vector_estats));
+-	spin_unlock(&vp->rx_queue->head_lock);
+-	spin_unlock(&vp->tx_queue->head_lock);
+ }
+ 
+ static int vector_get_coalesce(struct net_device *netdev,

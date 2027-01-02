@@ -58,3 +58,4 @@ gcc -std=gnu11 -D_GNU_SOURCE -DCONFIG_CFG80211 -g -O1 -Wall -Wextra -Werror -Wno
 	-Wno-unused-variable -Wno-unused-but-set-variable \
 	-I"$OUT/inc" -I"$HERE" -fsanitize=address,undefined -fno-sanitize-recover=all -o "$OUT/wifi_test" "$HERE/wifi_test.c"
 "$OUT/wifi_test"
+KSRC="$S" bash "$HERE/check-txq.sh" "$OUT/txq"	# the tx queue and the byte queue limits, patch 0231

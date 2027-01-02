@@ -102,6 +102,8 @@ typedef int spinlock_t;
 #define spin_lock(l) do { if ((*(l))++) { puts("FAIL lock taken twice"); exit(1); } } while (0)
 #define spin_unlock(l) do { if (--*(l)) { puts("FAIL lock not held"); exit(1); } } while (0)
 #define spin_trylock(l) (*(l) ? 0 : (++*(l)))
+#define spin_lock_bh spin_lock
+#define spin_unlock_bh spin_unlock
 #define rtnl_lock() spin_lock(&rtnl)
 #define rtnl_unlock() spin_unlock(&rtnl)
 typedef struct { int counter; } atomic_t;
@@ -314,6 +316,10 @@ static inline void free_netdev(struct net_device *d)	// with what is in it: none
 #define netif_stop_queue(d) ((d)->stopped = true)
 #define netif_start_queue(d) ((d)->stopped = false)
 #define netif_wake_queue netif_start_queue
+#define netif_schedule_queue(q) ((void)(q))
+#define netdev_get_tx_queue(d, n) (d)
+#define netif_tx_lock_bh(d) do { } while (0)	// with other CPUs: txq_test.c
+#define netif_tx_unlock_bh(d) do { } while (0)
 #define netif_trans_update(d) do { } while (0)
 #define netif_set_tso_max_size(d, n) ((d)->tso_max = (n))
 #define netdev_xmit_more() 0
