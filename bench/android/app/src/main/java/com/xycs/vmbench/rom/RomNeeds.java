@@ -8,7 +8,7 @@ package com.xycs.vmbench.rom;
  */
 public final class RomNeeds {
   public enum Tier {
-    /** 没有这个硬件，而且已经想办法让它不等了（随「厂商系统减负」） */
+    /** 没有这个硬件，而且已经想办法让它不等了 */
     HANDLED,
     /** 没有这个硬件，查不到就继续走，每次约 1 毫秒：不用管 */
     IGNORE,
@@ -36,13 +36,13 @@ public final class RomNeeds {
   }
 
   static final Need[] ALL = {
-      new Need("ICryptoeng", Tier.HANDLED, "没有加密引擎。锁屏验证后有别的线程等它，不拖验证；系统服务重来时主线程等它，减负已处理",
+      new Need("ICryptoeng", Tier.HANDLED, "没有加密引擎。锁屏验证后有别的线程等它，不拖验证；系统服务重来时主线程等它，已经断掉",
           "libandroid_servers.so 在 start_count 不小于 2 时加载 lib_oplus_security.so；三份日志 5 次，每次 5.0 秒，都在主线程；v160 日志：gatekeeperd 验完才另起线程上报，验证几十毫秒就回"),
-      new Need("IOplusProject", Tier.HANDLED, "没有机型信息服务。会干等的是 minidumpreader（随减负断掉）和按电源键（已关掉）；别处查不到就走",
+      new Need("IOplusProject", Tier.HANDLED, "没有机型信息服务。会干等的是 minidumpreader（已断掉）和按电源键（已关掉）；别处查不到就走",
           "l159：pid 647 等 5 秒后空指针；v166：按电源键输入线程等满 6 回、每回 5.0 秒；lib_inputflingerEx.so 先看 persist.sys.saupwk_test；ProjectManager 接住异常继续"),
-      new Need("IRadioConfig", Tier.HANDLED, "没有基带。电话进程每秒来找一次，减负设了 ro.radio.noril", "RadioConfig 没有次数上限；l159 24 次"),
-      new Need("ocenter", Tier.HANDLED, "诊断数据中心在 com.oplus.obrain 里，那个包停了。只有 oplus_gaia 等，减负让它不去连",
-          "oplus_gaia 只看 persist.sys.ocenter.enable；它自己的线程等，不碰界面；v160 26 次，v159 没停包时没有"),
+      new Need("IRadioConfig", Tier.HANDLED, "没有基带。电话进程每秒来找一次，设了 ro.radio.noril 就不找了", "RadioConfig 没有次数上限；l159 24 次"),
+      new Need("ocenter", Tier.HANDLED, "诊断数据中心在 com.oplus.obrain 里。减负停了它，也不让别的去连；没停时起得晚，等得到",
+          "oplus_gaia 只看 persist.sys.ocenter.enable；它自己的线程等，不碰界面；v160 26 次，v159 没停包时没有；v182 减负关着：等了 4 回、每回 5 秒，然后 ocenter service found"),
       new Need("IDmtpService", Tier.HANDLED, "没有虚拟基带。有个后台每 3 秒找一次，关了那个功能就不找了", "com.oplus.subsys 的 DmtpClient 只看 virtualmodem_support；v159–v161 找了 16、18、34 次"),
       new Need("IDisplayColorFeature", Tier.HANDLED, "没有屏幕颜色服务，画面合成会一直等它。已知会去等它的几个功能关掉了，还看到在等，就是有漏的",
           "关了三个色彩功能（照代码看的）和清晰度（v168 日志：18:22:24.860 离开 YouTube 的播放画面，后台线程 784 开始等，到日志完一共 50 回；主线程和滑动没有变差）；"

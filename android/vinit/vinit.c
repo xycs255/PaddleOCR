@@ -1339,7 +1339,10 @@ static void gpu_adreno_dir(void) {
 // 连着 3 次（隔 5 秒）除了最上面几行以外全是纯黑，就在 /dev/kgsl-3d0 上说一声，App 换回 Turnip 重启；看到别的颜色就说「不黑」，不再看。
 // 截图是图形服务用同一个驱动画的，所以它画不出来时截到的也是黑的。屏幕没点亮、锁屏上要输密码（那个界面不许截）的时候不算，等一会儿再看，最多看 24 次。
 // 截图每像素 4 字节，不透明的纯黑只有 A 不是 0，所以去掉 0 以后剩四分之一。最上面 200000 字节（约 35 行）不看：行距是 0 时整屏都画在那里。
-// 整段放在双引号里：init 在引号里不动反斜杠，$ 要写成 $$（tokenizer.cpp、util.cpp 的 ExpandProps）
+// 整段放在双引号里：init 在引号里不动反斜杠，$ 要写成 $$（tokenizer.cpp、util.cpp 的 ExpandProps）。
+// 要写成 service，不能用 exec_background：那个的参数 init 展开两遍（执行这条命令时一遍，起进程时又一遍），$$ 到第二遍只剩 $，子进程当场
+// abort（v185、v184、v187 的真机日志各一回：cannot expand arguments，堆栈是 do_exec_background → Service::Start → RunService），这一眼就从来没看成过。
+// service 那几行读进来时不展开，只在起进程时展开一遍。
 #define GPU_LOOK "sleep 8; n=0; b=0; while [ $$n -lt 24 ]; do n=$$((n+1));" \
     " if ! dumpsys power | grep -q mWakefulness=Awake; then b=0; sleep 5; continue; fi;" \
     " k=$$(dumpsys window policy | grep -E -c '^ *(showing|secure)=true');" \
@@ -1350,9 +1353,12 @@ static void gpu_adreno_dir(void) {
     " b=$$((b+1)); if [ $$b -ge 3 ]; then echo -n 'vmadreno: screen black' >/dev/kgsl-3d0; exit 0; fi; sleep 5; done"
 static void gpu_look_rc(void) {
     const char *dom = "bpfloader";
-    char rc[1600];
+    char rc[1700], v[8];
+    if (cmdline_get("vm.base", v, sizeof v) && !strcmp(v, "0")) return;   // v188 的退路：和 v187 一样没有这一眼，也不会替用户重启
     if (sel_on()) dom = "vm_ctl";   // 自成一行：rom-test.sh 拼对照版时按行去掉 sel_
-    int n = snprintf(rc, sizeof rc, "\non property:sys.boot_completed=1\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"%s\"\n", dom, GPU_LOOK);
+    int n = snprintf(rc, sizeof rc, "\nservice vm-gpulook /system/bin/sh -c \"%s\"\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+        "\non property:sys.boot_completed=1\n    start vm-gpulook\n", GPU_LOOK, dom);
+    if (n < 0 || (size_t)n >= sizeof rc) die("gpu look rc 太长");
     append_file(init_rc(), "init-look.rc", rc, n);
 }
 

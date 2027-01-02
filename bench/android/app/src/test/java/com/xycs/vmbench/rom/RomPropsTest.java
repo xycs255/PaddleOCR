@@ -61,8 +61,9 @@ public class RomPropsTest {
         "fd563aadc4d1822d774710956c477d5e6bbbf88e0dfcabbd234dd4f3a747369b", "e5ae785ca56d2987cca6edc9580968a859ff07c0526c2fad78acd4f55a5c84fa"};
     for (int k = 0; k < 4; k++) {
       boolean lean = (k & 1) != 0, few = k > 1;
-      String old = slot().plan(lean, few), now = slot(CPH2649).plan(lean, few);
-      assertEquals(old, now);
+      assertEquals(slot().plan(lean, few), slot(CPH2649).plan(lean, few));
+      // v188 起减负关着也照实说没有的那几样：拿退路（vm.base=0）的清单比，顺便查退路真的退得回去
+      String now = slot(CPH2649).plan(lean, few, Collections.singleton(RomSlot.NO_TRUTH));
       for (String f : V166) {
         String x = "<unavailable-oplus-feature name=\"oplus.software." + f + "\"/>";
         assertTrue(f, now.contains(x));

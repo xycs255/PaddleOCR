@@ -42,7 +42,7 @@ final class RomFixes {
       {"persist.sys.activity_manager_native_boot.", "少几个应用同时收开机广播，把名额让给急的"},
   };
 
-  /** 按 {@link RomSlot#FEATURES_OFF}、DISPLAY_OFF、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
+  /** 按 {@link RomSlot#FEATURES_OFF}、DISPLAY_OFF、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、WAIT_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
   private static final String[][] NAMES = {
       // 先碰到的算，所以具体的要放在同开头的前面
       {"oplus.software.radio.virtualmodem_support", "没有虚拟基带。不关的话有个后台每 3 秒找它一次，一直找（真机日志）"},
@@ -94,6 +94,13 @@ final class RomFixes {
     l.add(new RomFix(k, f, key, value, what, why == null ? "没有写来由" : why));
   }
 
+  /** 减负那几张表里的：说「没有这个硬件」的（{@link RomSlot#TRUTH}）减负关着也有；别的算减负的 */
+  private static String[] pick(String[] all, boolean truth) {
+    List<String> l = new ArrayList<>();
+    for (String x : all) if (RomSlot.TRUTH.contains(x) == truth) l.add(x);
+    return l.toArray(new String[0]);
+  }
+
   private static void props(List<RomFix> l, From f, String[] from) {
     for (String p : from) {
       int at = p.indexOf('=');
@@ -102,8 +109,8 @@ final class RomFixes {
     }
   }
 
-  /** 先后：从包里看出来的在最前面，然后是挂载，然后是写死的 */
-  static List<RomFix> of(RomSlot s, List<RomFix> found, boolean lean, boolean few) {
+  /** 先后：从包里看出来的在最前面，然后是挂载，然后是写死的。truth = 减负关着也照实说没有的那几样（{@link RomSlot#NO_TRUTH} 关掉） */
+  static List<RomFix> of(RomSlot s, List<RomFix> found, boolean lean, boolean few, boolean truth) {
     List<RomFix> l = new ArrayList<>(found);
     for (String n : s.names()) if (n.startsWith("my_")) add(l, Kind.MOUNT, From.ROM, n, "", "挂上 " + n, "包里有这个分区，系统要用");
     for (String x : s.places()) add(l, Kind.MOUNT, From.ROM, x.split(" ")[0], "", "挂上 " + x.split(" ")[0], "包里有这个分区，系统要用");
@@ -117,7 +124,8 @@ final class RomFixes {
     if (!s.oplus()) {
       props(l, From.BASE, RomSlot.standardProps().toArray(new String[0]));
       if (!s.sysconfig().isEmpty()) components(l, From.BASE, RomSlot.STANDARD_OFF);
-      if (lean) props(l, From.LEAN, RomSlot.STANDARD_LEAN);
+      if (truth || lean) props(l, truth ? From.BASE : From.LEAN, pick(RomSlot.STANDARD_LEAN, true));
+      if (lean) props(l, From.LEAN, pick(RomSlot.STANDARD_LEAN, false));
       if (lean && !s.sysconfig().isEmpty()) components(l, From.LEAN, RomCalm.standard());
       if (few) props(l, From.FEW, RomCalm.FEW);
       return l;
@@ -130,10 +138,13 @@ final class RomFixes {
     add(l, Kind.APP, From.MAKER, RomSlot.PORTAL_OVERLAY, "", "停用厂商写死的联网检测地址", why(NAMES, RomSlot.PORTAL_OVERLAY));
     add(l, Kind.FILE, From.MAKER, "decouping_wallpaper/default/vm", "1", "壁纸用静态的", "默认壁纸是视频，这里只能用处理器解，进桌面就占几个核");
     for (String x : RomSlot.BLANK_FILES) add(l, Kind.FILE, From.MAKER, x, "", "把 " + x + " 换成空的", why(NAMES, x));
+    if (truth || lean) {
+      props(l, truth ? From.MAKER : From.LEAN, pick(RomSlot.LEAN_PROPS, true));
+      for (String x : RomSlot.WAIT_BLANK) add(l, Kind.FILE, truth ? From.MAKER : From.LEAN, x, "", "把 " + x + " 换成空的", why(NAMES, x));
+    }
     if (lean) {
-      props(l, From.LEAN, RomSlot.LEAN_PROPS);
+      props(l, From.LEAN, pick(RomSlot.LEAN_PROPS, false));
       for (String x : RomSlot.APPS_OFF) add(l, Kind.APP, From.LEAN, x, "", "停用 " + x, why(NAMES, x));
-      for (String x : RomSlot.LEAN_BLANK) add(l, Kind.FILE, From.LEAN, x, "", "把 " + x + " 换成空的", why(NAMES, x));
       components(l, From.LEAN, RomCalm.BOOT_OFF);
     }
     if (few) props(l, From.FEW, RomCalm.FEW);

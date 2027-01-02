@@ -395,7 +395,12 @@ public final class RomSlot {
 
   /** 开机时会改的每一处，带来由。和 {@link #plan(boolean, boolean)} 一一对得上 */
   public List<RomFix> fixes(boolean lean, boolean few) {
-    return RomFixes.of(this, found(), lean, few);
+    return fixes(lean, few, Collections.emptySet());
+  }
+
+  /** skip 这里只认 {@link #NO_TRUTH}：那几条又算减负的 */
+  public List<RomFix> fixes(boolean lean, boolean few, java.util.Set<String> skip) {
+    return RomFixes.of(this, found(), lean, few, !skip.contains(NO_TRUTH));
   }
 
   /** 属性指到了没有的文件、又拿不准能不能改的：「名字=包里的值」。试开机看到有程序因为打不开这个文件崩了，可以试着清空，先问 {@link RomProps#mayTouch} */
@@ -415,7 +420,8 @@ public final class RomSlot {
    *
    * <p>挂载表里的叠加只写它自己的 init 不会做的（{@link RomMounts#todo}），排在 my_* 挂好以后、改别的东西以前，先后照表里的。
    *
-   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
+   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}。关掉就没有这些，只留 {@link #TRUTH}：那几样说的是
+   * 「没有这个硬件」，不是少干点活，减负开着关着都一样。
    */
   public String plan(boolean lean) {
     return plan(lean, false);
@@ -429,7 +435,12 @@ public final class RomSlot {
   /** 放进 skip 里：不带 {@link #COMPONENTS_OFF}、{@link #STANDARD_OFF}。只给开发者选项用，看「自己试」能不能自己找回来 */
   public static final String NO_STOPS = "component:*";
 
-  /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用；另外只认 {@link #NO_STOPS} */
+  /** 附加内核参数里写它：{@link #TRUTH} 又跟着减负走（v187 的样子），vinit 也不看是不是全黑（gpu_look_rc）。v188 的退路，只有这一个 */
+  public static final String BASE_OFF_ARG = "vm.base=0";
+  /** 放进 skip 里：{@link #BASE_OFF_ARG} 的前一半 */
+  public static final String NO_TRUTH = "truth:*";
+
+  /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用；另外只认 {@link #NO_STOPS}、{@link #NO_TRUTH} */
   public String plan(boolean lean, boolean few, java.util.Set<String> skip) {
     if (!oplus()) return standard(lean, few, skip);
     StringBuilder b = new StringBuilder("vmrom 1\n");
@@ -446,7 +457,7 @@ public final class RomSlot {
     for (String n : my) b.append("bind /mnt/vendor/").append(n).append(" /").append(n).append('\n');
     common(b);
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
-    if (lean) for (String p : LEAN_PROPS) b.append("prop ").append(p).append('\n');
+    for (String p : LEAN_PROPS) if (takes(p, lean, skip)) b.append("prop ").append(p).append('\n');
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     for (String f : DISPLAY_OFF) b.append("feature-off ").append(DISPLAY_TABLE).append(' ').append(f).append('\n');
@@ -457,7 +468,7 @@ public final class RomSlot {
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
     for (String f : BLANK_FILES) b.append("blank ").append(f).append('\n');
-    if (lean) for (String f : LEAN_BLANK) b.append("blank ").append(f).append('\n');
+    for (String f : WAIT_BLANK) if (takes(f, lean, skip)) b.append("blank ").append(f).append('\n');
     List<String> group = new ArrayList<>(facts.getOrDefault("group", Collections.emptyList())),
         user = new ArrayList<>(facts.getOrDefault("passwd", Collections.emptyList()));
     for (String[] d : GROUPS) {
@@ -469,6 +480,11 @@ public final class RomSlot {
     for (String l : user) b.append("passwd ").append(l).append('\n');
     RomCalm.plan(b, lean, few);
     return b.append("end\n").toString();
+  }
+
+  /** 减负那几张表里的一条这次写不写。先后不动：减负开着时，清单和 v187 一字不差 */
+  private static boolean takes(String x, boolean lean, java.util.Set<String> skip) {
+    return lean || TRUTH.contains(x) && !skip.contains(NO_TRUTH);
   }
 
   /** 两种布局都一样的：另外要挂的分区、叠加、停掉 32 位的服务、补 VNDK */
@@ -495,7 +511,7 @@ public final class RomSlot {
     StringBuilder b = new StringBuilder("vmrom 1\nlayout standard\n");
     common(b);
     for (String p : standardProps()) b.append("prop ").append(p).append('\n');
-    if (lean) for (String p : STANDARD_LEAN) b.append("prop ").append(p).append('\n');
+    for (String p : STANDARD_LEAN) if (takes(p, lean, skip)) b.append("prop ").append(p).append('\n');
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     for (String l : all("group")) b.append("group ").append(l).append('\n');
     for (String l : all("passwd")) b.append("passwd ").append(l).append('\n');
@@ -614,7 +630,17 @@ public final class RomSlot {
    */
   static final String ANIM_LOW = "persist.sys.oplus.anim_level=4";
 
-  /** 只在减负时写的属性 */
+  /**
+   * 照实说「没有这个硬件」的：不说的话，有东西一直找、干等或者崩。和减负没有关系，关着也写（v187 以前跟着减负，两份关了减负的真机日志里
+   * 都看到了后果：电话进程 147 秒里找了 146 次 IRadioConfig，没有次数上限；minidumpreader 每次开机等 5 秒后空指针崩溃）。
+   *
+   * <p>只收「没有就是没有」的。persist.sys.ocenter.enable 不在这里：减负关着时 com.oplus.obrain 在跑，ocenter 是真的，只是起得晚
+   * （同一份日志：等了 4 回以后 ocenter service found），说没有反而关掉了好的。com.heytap.accessory 也不在：它报空的蓝牙适配器时
+   * 异常自己接住了，两份日志里从头到尾是同一个进程，没有退出过。
+   */
+  static final List<String> TRUTH = java.util.Arrays.asList("ro.radio.noril=true", "/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader");
+
+  /** 减负时写的属性；在 {@link #TRUTH} 里的减负关着也写 */
   static final String[] LEAN_PROPS = {ANIM_LOW,
       // 我们没有基带（虚拟基带也不给厂商系统用）。不说的话电话进程每秒去找一次 IRadioConfig，没有次数上限；说了 RadioConfig、RIL 直接返回。
       // 别的地方也看它（扫过 16.0.10 的 system、system_ext）：SystemConfig 多读一个我们没有的 noRil 目录，厂商的 RILExt 和 SecureElement 少做几步；
@@ -673,11 +699,11 @@ public final class RomSlot {
   static final String[] BLANK_FILES = {"/system_ext/etc/criticallog_config.xml"};
 
   /**
-   * 减负时也换成空的。rom.h 的 rom_blankable() 逐个认，加一个两边都要改。
+   * 也换成空的，跟减负没有关系（{@link #TRUTH}）。rom.h 的 rom_blankable() 逐个认，加一个两边都要改。
    * 前一个是系统服务第二次起来（start_count ≥ 2）才加载的，加载后主线程等加密引擎 5 秒；加载不了只打一行日志，别处没有人用它。
    * 后一个每次开机等一个没有的服务 5 秒，然后空指针崩溃；它读的分区我们也没有。只断掉等待，不补任何加密或认证的内容。
    */
-  static final String[] LEAN_BLANK = {"/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader"};
+  static final String[] WAIT_BLANK = {"/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader"};
 
   private static String features() {
     StringBuilder b = new StringBuilder("<oplus-config>");
@@ -730,7 +756,7 @@ public final class RomSlot {
       "ro.oplus.", "ro.logd.flowctrl.", "persist.logd.", "ro.logd.log."};
 
   /**
-   * 标准布局的减负，两条都是安卓自己认的，来由见 {@link #LEAN_PROPS}。CompositionEngine 那句在 Flyme 上滑动时差不多每合成一帧写一行
+   * 标准布局的减负，两条都是安卓自己认的，来由见 {@link #LEAN_PROPS}；没有基带那条减负关着也写，见 {@link #TRUTH}。CompositionEngine 那句在 Flyme 上滑动时差不多每合成一帧写一行
    * （v174 真机日志：三分多钟一万一千多行），以前就是靠它数合成了几帧，现在看滑动记录里的 skip。「Enabling backpressure」是别的标签，照样有。
    */
   static final String[] STANDARD_LEAN = {"ro.radio.noril=true", "log.tag.CompositionEngine=W"};

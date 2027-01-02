@@ -20,6 +20,7 @@ import org.junit.Test;
  *
  * <p>resources/rom/v170 里的东西是拿 v170 的代码（9f44a65）写出来的，不是现在的代码写的：facts 是当时写的 ROM 文件（内容是编的，样子照
  * CPH2649 和 PLR110），plan 是当时拼的清单（两个开关都开），sums 是每一种开关组合的 SHA-256。以后故意改了一加的做法，这几份要跟着重新写，说明里写清楚改了什么。
+ * v188 重写过两份 sums：减负关着的清单多了三行「没有这个硬件」（标准布局一行，{@link RomSlot#TRUTH}），来由里那几条不再算减负的。plan 一个字没动。
  */
 public class RomPlanOldTest {
   private static final List<String> OFF = Arrays.asList("com.a.b com.a.b.C$D", "bad name here", "com.oplus.x com.oplus.x.Y"), PROPS = Arrays.asList("ro.a.b=1 2", "media.x=", "bad name=1");

@@ -14,6 +14,7 @@ import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import org.junit.Before;
 import org.junit.Rule;
@@ -640,7 +641,7 @@ public class RomSlotTest {
       assertEquals(bad, s.plan(true), RomSlot.parse(s.text().replace("end\n", "stop32 " + bad + "\nend\n")).plan(true));
   }
 
-  /** 开发者选项「厂商系统减负」：动画最低一档、说没有基带、停一批用不上的应用、少等两处。关着就都没有，别的一字不差 */
+  /** 开发者选项「厂商系统减负」：动画最低一档、停一批用不上的应用、少写两种日志。关着就都没有，别的一字不差 */
   @Test
   public void leanStopsAppsAndAnimations() throws Exception {
     RomSlot s = slot();
@@ -665,12 +666,35 @@ public class RomSlotTest {
       assertTrue(p, p.matches("[a-z.]+"));
       for (String no : "subsys athena exsystemservice romupdate android.phone systemui launcher statistics blur google inputmethod settings packageinstaller".split(" ")) assertFalse(p, p.contains(no));
     }
-    assertTrue(on.remove(head + xml) && on.remove("prop persist.sys.oplus.anim_level=4") && on.remove("prop ro.radio.noril=true"));
+    assertTrue(on.remove(head + xml) && on.remove("prop persist.sys.oplus.anim_level=4"));
     // 停了 obrain，等 ocenter 的那个就要一起关掉
     assertTrue(pkg.contains("com.oplus.obrain") && on.remove("prop persist.sys.ocenter.enable=false"));
     assertTrue(on.remove("prop log.tag.CompositionEngine=W") && on.remove("prop log.tag.PerformanceManager=S"));
-    assertTrue(on.remove("blank /system/lib64/lib_oplus_security.so") && on.remove("blank /system_ext/bin/minidumpreader"));
     assertEquals(off, on);
+  }
+
+  /**
+   * 「没有这个硬件」不随减负：关着也说没有基带、也断掉那两处等待。ocenter 那条还是减负的：减负关着时它要连的东西是真的在跑。
+   * vm.base=0（NO_TRUTH）退回 v187：减负关着就一样都没有；开着的一字不差
+   */
+  @Test
+  public void whatIsNotThereIsSaidEitherWay() throws Exception {
+    RomSlot s = slot();
+    java.util.Set<String> old = Collections.singleton(RomSlot.NO_TRUTH);
+    List<String> truth = Arrays.asList("prop ro.radio.noril=true", "blank /system/lib64/lib_oplus_security.so", "blank /system_ext/bin/minidumpreader");
+    assertEquals(s.plan(true), s.plan(true, false, old));
+    List<String> off = new ArrayList<>(Arrays.asList(s.plan(false).split("\n"))), was = Arrays.asList(s.plan(false, false, old).split("\n"));
+    for (String t : truth) assertTrue(t, !was.contains(t) && off.remove(t));
+    assertEquals(was, off);
+    assertFalse(was.toString(), was.toString().contains("ocenter") || was.toString().contains("com.vm.apps.xml"));
+    for (boolean lean : new boolean[] {false, true}) for (boolean skip : new boolean[] {false, true}) {
+      int n = 0;
+      for (RomFix x : s.fixes(lean, false, skip ? old : Collections.emptySet())) for (String t : truth) if (t.contains(x.key)) {
+        n++;
+        assertEquals(skip ? RomFix.From.LEAN : RomFix.From.MAKER, x.from);
+      }
+      assertEquals(lean || !skip ? 3 : 0, n);
+    }
   }
 
   /** 厂商写死的联网检测地址盖过设置：减负开着关着都要停，只停这一份，说明里不能说成应用或者假装有网 */

@@ -143,8 +143,8 @@ int main(int argc, char **argv) {
     slurp(NEWROOT "/system/etc/init/hw/init.rc", props, sizeof props);
     CHECK(!!strstr(props, want_ui) == (!old && sdk > 35 && old_gralloc_only()) && !!strstr(props, "swcodecui") == !!strstr(props, want_ui), "sdk %d：swcodecui 接得不对", sdk);
     // 手机自带的驱动：开完机看一眼是不是全黑，严格时也要换成控制台的域（别的域截不了屏）
-    snprintf(want_ui, sizeof want_ui, "\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"sleep 8;", strict ? "vm_ctl" : "bpfloader");
-    CHECK(!!strstr(props, want_ui) == adreno, "看全黑的那段接得不对");
+    snprintf(want_ui, sizeof want_ui, "\n    oneshot\n    seclabel u:r:%s:s0\n\non property:sys.boot_completed=1\n    start vm-gpulook\n", strict ? "vm_ctl" : "bpfloader");
+    CHECK(!!strstr(props, want_ui) == adreno && !!strstr(props, "\nservice vm-gpulook /system/bin/sh -c \"sleep 8;") == adreno, "看全黑的那段接得不对");
     char *names[] = { "system", "vendor", "userdata", "init_boot" };
     fflush(stdout);
     int before = 0, after = 0;
@@ -170,7 +170,7 @@ int main(int argc, char **argv) {
     if (rkp) CHECK(has("hal_keymint_default_exec", TEE_BIN.path) && has("vendor_configs_file", TEE_KM_RC) && has("vendor_configs_file", TEE_KM_XML), "keymint 的标签：%s", list);
     CHECK(has("vm_keys", "/dev/vmkeys") && has("vm_keys", "/dev/vmkeys/km") && has("vm_keys", "/dev/vmkeys/att") && has("vm_keys", "/dev/vmkeys/gk"), "密钥的标签");
     CHECK(slurp(NEWROOT "/vendor/etc/selinux/vendor_file_contexts", props, sizeof props) > 0 && strstr(props, "\n/dev/block/ubde1 u:object_r:metadata_block_device:s0\n") &&
-          strstr(props, "\n/dev/block/ubde2 u:object_r:misc_block_device:s0\n") && strstr(props, "\n/dev/block/ubde3 u:object_r:frp_block_device:s0\n"), "底层分区的标签");
+          strstr(props, "\n/dev/block/ubde2 u:object_r:misc_block_device:s0\n") && !strstr(props, "/dev/block/ubde3 "), "底层分区的标签（frp 从 v183.1 起不给）");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
     if (std && exists(VIB_RC)) CHECK(has("vendor_configs_file", "/vendor/etc") && has("vendor_configs_file", "/vendor/etc/awa"), "放波形文件的目录：%s", list);

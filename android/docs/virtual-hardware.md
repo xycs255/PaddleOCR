@@ -39,9 +39,12 @@
 | 加密引擎 ICryptoeng | 【代码】`libandroid_servers.so` 读 `sys.system_server.start_count`，不小于 2 才加载 `lib_oplus_security.so`，去通知加密引擎；没有它就等满 5 秒 | 让这个库加载失败。【代码】0xa54cc 处加载失败只打一行日志，继续往下。我扫了 system、system_ext 的全部库、程序和 432 个 jar/apk，只有 `libandroid_servers.so` 提到它 |
 | 崩溃转储 minidumpreader | 【日志】每次开机等 5 秒后空指针崩溃。它读的 rawdump 分区我们没有 | 换成空文件，起不来就不崩 |
 | 基带 IRadio、IRadioConfig | 【日志】电话进程从 33.9 秒起每秒查一次，到系统服务死前共 24 次。【代码】`RadioConfig` 没有次数上限 | 属性 `ro.radio.noril=true`，【代码】`RadioConfig` 和 `RIL` 都会直接返回 |
-| 蓝牙 | 已经声明没有 | 不动 |
+| 诊断数据中心 ocenter | 【日志】它是真的，在 com.oplus.obrain 里；减负停了那个包才没有。减负关着时起得晚，等 4 回后找到 | 只在减负时说没有 |
+| 蓝牙 | 原版、GSI、一加：声明没有。标准布局（Flyme 等）v174 起：有适配器，状态是关 | 不动。一加的 com.heytap.accessory 会报空适配器，但自己接住了，进程没退出过【日志，v182、v185】 |
 | 高通性能接口 IPerf、像素芯片 IIris、屏幕面板、transmessage、memtrack | 【日志】查不到就继续走，每次多为 1 毫秒级 | 不动，诊断里折叠 |
 | 触摸屏、保留分区、bootprof 等节点 | 【日志】读不到就算了 | 不造节点 |
+
+前三行（v188 起）不随「厂商系统减负」：它们说的是没有，不是少干活，减负关着一样写（`RomSlot.TRUTH`；`vm.base=0` 退回跟着减负走）。加新的「没有」先问一句：减负关着时它是不是真的没有。像 ocenter 那样只是被我们停掉的，不能放进去。
 
 ### 乙、给空壳（只在有证据时）
 
@@ -128,7 +131,7 @@
 | 1. 两处换成空文件 | `/home/user/paddleocr/bench/android/app/src/main/java/com/xycs/vmbench/rom/RomSlot.java` 的 `BLANK_FILES` | 加 `/system/lib64/lib_oplus_security.so`、`/system_ext/bin/minidumpreader` |
 | | `/home/user/paddleocr/android/vinit/rom.h` 的 `rom_parse` | `blank` 现在只许 `/system_ext/etc/`；再**逐个写死**这两个路径，不放开整个目录 |
 | | `/home/user/paddleocr/android/vinit/rom-test.c`、`rom-test.sh`、`RomSlotTest.java` | 两个路径通过、相邻路径拒绝 |
-| 2. 基带说没有 | `RomSlot.java` | `ro.radio.noril=true` 放进「厂商系统减负」那一组，关掉减负就回到原样；单独对照用 `vm.prop.ro.radio.noril=false` |
+| 2. 基带说没有 | `RomSlot.java` | `ro.radio.noril=true`（原先跟着「厂商系统减负」，v188 起总是写）；单独对照用 `vm.prop.ro.radio.noril=false` |
 | 3. 诊断单 | `/home/user/paddleocr/bench/android/app/src/main/java/com/xycs/vmbench/RomWhy.java` | 等待配对成毫秒、标主线程、加整机原因闸门 |
 | | 新文件 `rom/RomNeeds.java` | 一张表：接口名、归哪一档、一句人话、依据。第 1 节就是初稿 |
 | | `RomWhyTest.java`、新 `rom/RomNeedsTest.java` | 从三份日志裁小片段：要认出 5 次 ICryptoeng；不许建议停桌面、SystemUI、电话 |
@@ -180,7 +183,7 @@
 |---|---|
 | 用户手上是 16.0.7，我查的是 16.0.10 | `blank` 对不存在的文件本来就跳过；调用关系是否一样要看真机日志 |
 | `product`、`my_*` 里可能还有人用 `lib_oplus_security.so`，没扫到 | 出现 `dlopen failed` 的新崩溃就撤掉 |
-| `noril` 让某个应用拿到空值而崩 | 随减负开关一起关。不关 `android.hardware.telephony` 特性，那会牵连 SystemUI 和电话框架 |
+| `noril` 让某个应用拿到空值而崩 | 用 `vm.prop.ro.radio.noril=false` 单独关（v188 起不随减负开关）。不关 `android.hardware.telephony` 特性，那会牵连 SystemUI 和电话框架 |
 | `noril` 之后读不到 IMEI | 现在没有基带，本来也读不到。以后要做可修改的 IMEI，得在上层另给，那只是虚拟机里显示的编号，不能用来过认证 |
 | 自动修误伤 | 第一步不自动改；第二步要用户点，且有保护名单 |
 | 用户以为这会解决卡顿 | 界面上写「少报错、少白等」，不写「加速」 |

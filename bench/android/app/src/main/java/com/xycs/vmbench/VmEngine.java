@@ -5024,7 +5024,7 @@ public final class VmEngine {
   public List<RomFix> romFixes(VmConfig c) {
     RomSlot rom = romOf(c);
     if (rom == null) return new ArrayList<>();
-    List<RomFix> l = new ArrayList<>(rom.fixes(lean(), store.prefs().getBoolean(QUEUES_PREF, false)));
+    List<RomFix> l = new ArrayList<>(rom.fixes(lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c)));
     if (noStops()) l.removeIf(x -> x.kind == RomFix.Kind.COMPONENT);
     return l;
   }
@@ -5115,6 +5115,7 @@ public final class VmEngine {
   private java.util.Set<String> romSkip(VmConfig c) {
     java.util.Set<String> s = romFixesOff(c);
     if (noStops()) s.add(RomSlot.NO_STOPS);
+    if (Arrays.asList(extraArgs().split("\\s+")).contains(RomSlot.BASE_OFF_ARG)) s.add(RomSlot.NO_TRUTH);
     return s;
   }
 
