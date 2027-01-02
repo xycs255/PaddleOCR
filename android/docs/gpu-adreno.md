@@ -72,7 +72,7 @@
 | `vulkan.ranchu.so`（`hal.c`） | 包装驱动。建第一个实例时按顺序加载、建实例、认设备名（必须有 Adreno、不能是 Turnip：libgsl 找不到显卡时会悄悄用空壳）、建设备；任一步不成，**这个进程当场改用 Turnip** |
 | `mapper.qti.so`（`mapper.c`） | 驱动问「这块画面缓冲多宽、什么格式」时答它；答案向 `/dev/vmbuf` 要，不信分配时的宽度。每一项怎么答见下表 |
 | `libvmqcxx.so`（`cxx.cpp`） | 驱动要的、安卓 14 的 libc++ 里没有的几个符号 |
-| `vendor.qti.hardware.display.mapper@4.0.so`（`hidl.c`） | 上一代的接口（HIDL 4.0），给只认它的驱动用；每一项都转去问 `mapper.qti.so`，见下面「上一代的接口」 |
+| `vendor.qti.hardware.display.mapper@4.0.so`（`hidl.c`） | 上一代的接口（HIDL 4.0），给只认它的驱动用；要数的都转去问 `mapper.qti.so`，见下面「上一代的接口」 |
 | `libmapperutils.so`、`…mapperextensions@1.1.so`、`…mapper@3.0.so`、`…mapper@2.0.so`（`stub.c`） | 空壳。1.1 把 `hidl.c` 给的对象原样交回；3.0、2.0 说「没有」 |
 
 驱动问 `mapper.qti.so` 的全部项目（反汇编查实：从 v232 里逐个找出来的；另两个版本只对了问平面表那一处和个数）：
@@ -91,7 +91,7 @@
 宿主那块真正存的排法（`/dev/vmbuf` 给的 fourcc）和句柄上写的不是一种，就说坏缓冲，和 Turnip 那边同一条规矩：宁可明着出错，不要颜色错位。
 
 **上一代的接口**（v185，没在手机上跑过）。第二代骁龙 8 的驱动（细看的是 0676.76.1，就是备用机日志里那份；另外八个 0676 版也对过，问的项目相同）里没有第 5 版的代码，只按 4.0 → 3.0 → 2.0 → gralloc 模块找 mapper（反汇编查实）。
-以前 4.0 是个一碰就停的空壳，图形服务每次开机都在建实例时停在那里（日志查实）。现在给一个真的：`castFrom` → `IQtiMapper`（只用 `getMapperExtensions`）→ `IQtiMapperExtensions` 1.1。对象照 C++ 的布局手摆，引用计数用客户机的 libutils，永远留一个引用。
+以前 4.0 是个一碰就停的空壳，图形服务起来一次就在建实例时停一次（日志查实）。现在给一个真的：`castFrom` → `IQtiMapper`（只用 `getMapperExtensions`）→ `IQtiMapperExtensions` 1.1。对象照 C++ 的布局手摆，引用计数用客户机的 libutils，永远留一个引用。
 虚表次序来自公开的 `.hal`，驱动跳哪几项、怎么传参数都对过反汇编：
 
 | 虚表 | 驱动问什么 | 怎么答 |

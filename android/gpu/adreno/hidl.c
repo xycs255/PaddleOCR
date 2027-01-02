@@ -1,6 +1,6 @@
 // vendor.qti.hardware.display.mapper@4.0.so：第二代骁龙 8 那一代的高通 Vulkan 驱动不认 AIMapper 第 5 版，只会走上一代的 HIDL 接口。设计见 ../../docs/gpu-adreno.md 第 4 节。
 //
-// 这里只是一层转接：每一项都去问 mapper.qti.so（mapper.c），同一份核对、同一个借出去的 fd。两个对象照 C++ 的样子手摆（要哪些头文件都不在 NDK 里）：
+// 这里只是一层转接：要数的都去问 mapper.qti.so（mapper.c），同一份核对、同一个借出去的 fd。两个对象照 C++ 的样子手摆（要哪些头文件都不在 NDK 里）：
 //   驱动 → IQtiMapper::castFrom → IQtiMapper（只用 getMapperExtensions 一项）→ IQtiMapperExtensions → 宽、高、大小、fd……
 // 虚表的次序来自公开的 .hal 文件，驱动实际跳的是哪几项、参数放哪，反汇编查实（0676.76.1，docs 里有表）。没在手机上跑过。
 #include <pthread.h>

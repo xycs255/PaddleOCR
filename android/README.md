@@ -2,13 +2,13 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
-## v185（第二代骁龙 8 也能用手机自带的驱动）
+## v185（手机自带驱动：补上第二代骁龙 8 要的接口，待真机确认）
 
-**没在手机上跑过**，只在云端用 C++ 照驱动的调法调过一遍。没有改内核，也没有改主力机走的那条路。
+**没在手机上跑过**，只在云端用 C++ 照驱动的调法调过一遍；画面、颜色要真机看了才算。没有改内核。主力机的驱动先找第 5 版，那一条用得上就不来调新的这一层；`mapper.qti.so` 逐字节没变；变的只是加载时它也会带上新的 `mapper@4.0.so`，而且排到 `mapper.qti.so` 之后。
 
 **原因**：备用机（Adreno 740）选「手机自带驱动」进不了系统，是图形服务建实例时停在我们自己的空壳里【日志】。那一代驱动没有第 5 版 mapper 的代码，只会找上一代的 HIDL 4.0【反汇编】，虚拟机里没有。
 
-**改法**：`mapper@4.0.so` 从空壳换成一层转接（`android/gpu/adreno/hidl.c`），每一项都去问现成的 `mapper.qti.so`。更老的接口说「没有」，包装驱动看到就换 Turnip，不再让图形服务反复崩。
+**改法**：`mapper@4.0.so` 从空壳换成一层转接（`android/gpu/adreno/hidl.c`）：行宽、大小、fd 这些都去问现成的 `mapper.qti.so`，固定是 0 的和不支持的当场答。更老的接口说「没有」，包装驱动看到就换 Turnip，不再让图形服务反复崩。
 
 **怎么看**：`vmadreno: surfaceflinger ok=all … draw=ok map=4.0:fd device=Adreno (TM) 740` 就是通了；`fail=` 那行的 `map=4.0:` 说停在哪一步，同时看 `kgslpt: qcom refused`。这种芯片默认仍是 Turnip，要自己选，真机画面正常以后再改默认。见 `android/docs/gpu-adreno.md` 第 4 节。
 
