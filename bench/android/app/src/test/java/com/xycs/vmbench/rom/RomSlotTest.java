@@ -251,7 +251,7 @@ public class RomSlotTest {
     t.ext.rm("bin/hwservicemanager");
     slot();
     said(rep);
-    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && rep.conclusion().contains("还有 1 处补不了。"));
+    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && !rep.conclusion().contains("补不了"));  // 开机时补
     pkg.ota = false;
     again();
     said(rep);
@@ -964,11 +964,28 @@ public class RomSlotTest {
   /** 会处理的只有名单里那几样；多出一样没见过的归「处理不了」 */
   @Test
   public void fixesWeDoNotDoAreSaid() throws Exception {
+    assertEquals(RomReport.Fate.NO, RomSlot.fate(new RomReport.Item("what.ever", RomReport.Group.SCREEN, "x", RomReport.State.FIX, "x", new ArrayList<>())));
+  }
+
+  /** 没有 hwservicemanager：开机时补。计划里不写，只多挂一块盘；自带 VNDK 34 的也要挂 */
+  @Test
+  public void hwservicemanagerIsLent() throws Exception {
+    RomSlot a = slot();
+    assertFalse(a.needsHidl());
+    String plan = a.plan(false);
     t.ext.rm("bin/hwservicemanager");
-    assertNull(slot().why);
-    List<String> no = new ArrayList<>();
+    RomSlot b = slot();
+    assertNull(b.why);
+    assertTrue(b.needsHidl() && b.needsBase());
+    assertEquals(plan, b.plan(false));
+    List<String> self = new ArrayList<>(), no = new ArrayList<>();
+    for (RomReport.Item i : rep.of(RomReport.Fate.SELF)) self.add(i.id);
     for (RomReport.Item i : rep.of(RomReport.Fate.NO)) no.add(i.id);
-    assertEquals(Arrays.asList("hwsm"), no);
+    assertTrue(self.toString(), self.contains("hwsm"));
+    assertEquals(new ArrayList<String>(), no);
+    RomSlot c = RomSlot.parse(b.text().replace("need-vndk 34\n", ""));
+    assertTrue(!c.needsVndk() && c.needsHidl() && c.needsBase());
+    assertFalse(RomSlot.parse(a.text().replace("need-vndk 34\n", "")).needsBase());
   }
 
   // ---- ROM 文件 ----

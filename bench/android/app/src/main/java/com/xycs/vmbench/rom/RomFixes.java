@@ -118,6 +118,7 @@ final class RomFixes {
     for (String o : s.overlays(new ArrayList<>())) add(l, Kind.MOUNT, From.ROM, o.substring(0, o.indexOf(' ')), "", "照挂载表叠 " + o.substring(0, o.indexOf(' ')), "写在原来 vendor 的挂载表里，它自己的 init 不会叠");
     for (String x : s.all("stop32")) if (RomMounts.script(x)) add(l, Kind.SERVICE, From.ROM, x, "", "不启动 " + x.substring(x.indexOf(' ') + 1), "它是 32 位的程序，虚拟机只能跑 64 位的");
     if (s.needsVndk()) add(l, Kind.ADD, From.ROM, "vndk", RomKnow.VNDK, "从安卓 14 原版补上 VNDK " + RomKnow.VNDK, "包里没有这一版，底座的显存和声音程序要它");
+    if (s.needsHidl()) add(l, Kind.ADD, From.ROM, "hwservicemanager", "", "从安卓 14 原版补上硬件服务管理器", "包里没有它，底座的显存和声音靠它登记，没有就到不了桌面");
     if (!s.fact("need-vendor-ndk").isEmpty()) add(l, Kind.ADD, From.ROM, "vendor-ndk", RomKnow.VNDK, "在清单里写上 VNDK " + RomKnow.VNDK, "包里的清单没写这一版");
     if (s.oplus() || !s.all("group").isEmpty() || !s.all("passwd").isEmpty())
       add(l, Kind.ADD, From.ROM, "group", "", "补上厂商自己的用户组", "权限表里用到它们，认不出的组会让应用起不来；只要名字和编号");

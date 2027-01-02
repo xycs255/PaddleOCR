@@ -2116,8 +2116,8 @@ final class SayTable {
     add("清单里没写第 {} 版，要补一行", R.string.engine_version_must_added_manifest);
     add("有，开机脚本也有", R.string.engine_included_with_startup_script);
     add("开机脚本没读出来：{}", R.string.engine_cant_read_startup_scripts);
-    add("没有这个程序，我们的显存、声音和解码都要它。可以从 Android 14 原版里拿", R.string.engine_missing_can_added_from_android_14);
-    add("有程序，没有开机脚本，我们的显存、声音和解码都要它。可以从 Android 14 原版里拿", R.string.engine_startup_script_missing_can_added);
+    add("没有这个程序，我们的显存、声音和解码都要它。开机时会从 Android 14 原版里拿一份补上", R.string.engine_missing_can_added_from_android_14);
+    add("有程序，没有找到开机脚本。我们的显存、声音和解码都要它", R.string.engine_startup_script_missing_can_added);
     add("没找到 libui", R.string.engine_libui_not_found);
     add("它的 libui 不会用 gralloc 3，而我们的 vendor 只有 gralloc 3。现在的底座配不上，要等安卓 16 的底座，那个还没有做", R.string.engine_libui_doesnt_support_gralloc_3);
     add("能用我们 vendor 的 gralloc 3", R.string.engine_supports_gralloc_3);
@@ -2174,6 +2174,7 @@ final class SayTable {
     add("不启动 {}", R.string.engine_dont_start_2);
     add("停用 {}", R.string.engine_stop_2);
     add("从安卓 14 原版补上 VNDK {}", R.string.engine_add_vndk_from_android_14);
+    add("从安卓 14 原版补上硬件服务管理器", R.string.engine_add_hwservicemanager);
     add("在清单里写上 VNDK {}", R.string.engine_add_vndk_manifest);
     add("补上厂商自己的用户组", R.string.engine_add_manufacturer_user_groups);
     add("关掉功能 {}", R.string.engine_turn_off_feature);
@@ -2186,6 +2187,7 @@ final class SayTable {
     add("写在原来 vendor 的挂载表里，它自己的 init 不会叠", R.string.engine_from_original_vendor_mount_table);
     add("它是 32 位的程序，虚拟机只能跑 64 位的", R.string.engine_32_bit_program_not_supported);
     add("包里没有这一版，底座的显存和声音程序要它", R.string.engine_missing_needed_graphics_sound);
+    add("包里没有它，底座的显存和声音靠它登记，没有就到不了桌面", R.string.engine_hwservicemanager_needed);
     add("包里的清单没写这一版", R.string.engine_missing_manifest);
     add("权限表里用到它们，认不出的组会让应用起不来；只要名字和编号", R.string.engine_used_by_permissions_apps_cant_start);
     add("默认壁纸是视频，这里只能用处理器解，进桌面就占几个核", R.string.engine_default_video_wallpaper_uses_lot);

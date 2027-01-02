@@ -168,7 +168,7 @@ public class RomRulesTest {
   @Test
   public void missingHwservicemanagerIsYellow() throws Exception {
     ext.rm("etc/init/hwservicemanager.rc");
-    assertTrue(expect(Result.YELLOW, "hwsm", State.FIX).text.contains("没有开机脚本"));
+    assertTrue(expect(Result.UNKNOWN, "hwsm", State.UNSURE).text.contains("没有找到开机脚本"));
     ext.rm("bin/hwservicemanager");
     assertTrue(expect(Result.YELLOW, "hwsm", State.FIX).text.contains("没有这个程序"));
   }

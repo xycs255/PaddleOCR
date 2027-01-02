@@ -1901,8 +1901,8 @@
   <string name="engine_version_must_added_manifest">Version %1$s must be added to the manifest</string>
   <string name="engine_included_with_startup_script">Included with a startup script</string>
   <string name="engine_cant_read_startup_scripts">Can’t read startup scripts: %1$s</string>
-  <string name="engine_missing_can_added_from_android_14">Missing. Can be added from Android 14</string>
-  <string name="engine_startup_script_missing_can_added">Startup script is missing. Can be added from Android 14</string>
+  <string name="engine_missing_can_added_from_android_14">Missing. Added from Android 14 at startup</string>
+  <string name="engine_startup_script_missing_can_added">Startup script not found</string>
   <string name="engine_libui_not_found">libui not found</string>
   <string name="engine_libui_doesnt_support_gralloc_3">libui doesn’t support gralloc 3. This system isn’t supported yet</string>
   <string name="engine_supports_gralloc_3">Supports gralloc 3</string>
@@ -1956,6 +1956,8 @@
   <string name="engine_dont_start_2">Don’t start %1$s</string>
   <string name="engine_stop_2">Stop %1$s</string>
   <string name="engine_add_vndk_from_android_14">Add VNDK %1$s from Android 14</string>
+  <string name="engine_add_hwservicemanager">Add hwservicemanager from Android 14</string>
+  <string name="engine_hwservicemanager_needed">Missing. Needed for graphics and sound to start</string>
   <string name="engine_add_vndk_manifest">Add VNDK %1$s to the manifest</string>
   <string name="engine_add_manufacturer_user_groups">Add manufacturer user groups</string>
   <string name="engine_turn_off_feature">Turn off feature %1$s</string>

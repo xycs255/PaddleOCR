@@ -53,6 +53,23 @@ public class StackedDigestTest {
     assertTrue(line(), line().startsWith("厂商叠加：没看到它自己的 init 叠；没看到叠 /product/app、"));
   }
 
+  /** 系统里缺的、开机时补上的（硬件服务管理器），和停掉的用不了的服务：说成人话，只说最后一次开机 */
+  @Test
+  public void whatTheSystemLacksIsSaid() {
+    plan();
+    assertFalse(LogDigest.digest(log, "", null).contains("系统缺的"));
+    log.add("[   0.3] vinit: rom warn hidl /system_ext/bin/hwservicemanager vm.disks 里没有这块盘");
+    assertTrue(LogDigest.digest(log, "", null).contains("\n系统缺的：系统里没有硬件服务管理器，也没补上，多半到不了桌面：/system_ext/bin/hwservicemanager vm.disks 里没有这块盘\n"));
+    plan();
+    log.add("[   0.3] vinit: rom ok hidl /system_ext/bin/hwservicemanager 系统里没有，用安卓 14 原版的");
+    log.add("[   9.1] vinit: rom ok svc edgetpu_app_service 一直崩（SIGILL，这颗处理器没有它要的指令），停掉了");
+    log.add("[  19.1] vinit: rom ok svc edgetpu_app_service 一直崩（SIGILL，这颗处理器没有它要的指令），停掉了");
+    String d = LogDigest.digest(log, "", null);
+    assertTrue(d, d.contains("\n系统缺的：系统里没有硬件服务管理器，开机时用安卓 14 原版的补上了；停掉了一起来就崩的厂商服务 edgetpu_app_service，它们要的处理器指令这部手机没有\n"));
+    log.add("[  29.1] init: Service 'hwservicemanager' (pid 301) received SIGABRT");
+    assertTrue(LogDigest.digest(log, "", null).contains("补上了，但它自己退出过 1 次；"));
+  }
+
   /** vinit 说的亮度补丁、媒体模块补丁（安卓 17 放视频）那一行留在摘要里，好认出打上没有；没有那一行就不提 */
   @Test
   public void theBrightnessPatchIsKept() {

@@ -3216,7 +3216,7 @@ public final class VmEngine {
   }
 
   /**
-   * 厂商系统的盘：包里的分区都在，vendor 是原版的；不带 system_dlkm。包里没有 VNDK 34 的，把安卓 14 原版的
+   * 厂商系统的盘：包里的分区都在，vendor 是原版的；不带 system_dlkm。包里没有 VNDK 34 或 hwservicemanager 的，把安卓 14 原版的
    * system.img 也挂上，vinit 从里面拿；它在 vm.disks 里不能也叫 system。my_* 挂在哪由 /rom/plan 说（{@link RomSlot#plan}）。
    */
   private static List<String> romDisks(AndroidImage image, SystemImport gsi, RomSlot rom, File userdata, File initBoot) {
@@ -3228,7 +3228,7 @@ public final class VmEngine {
       names.add("vendor");
       files.add(image.part("vendor").getPath());
     }
-    if (rom.needsVndk()) {
+    if (rom.needsBase()) {
       names.add(RomSlot.VNDK_DISK);
       files.add(image.part("system").getPath());
     }

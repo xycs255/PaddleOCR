@@ -22,10 +22,10 @@ import java.util.TreeMap;
  */
 public final class RomSlot {
   private static final String HEAD = "vmrom-facts 1";
-  /** 原版安卓 14 的 system.img 作为拿 VNDK 的来源时，这块盘的名字。不能叫 system，vinit 会把它挂到 /system 上 */
+  /** 原版安卓 14 的 system.img 作为拿 VNDK、hwservicemanager 的来源时，这块盘的名字。不能叫 system，vinit 会把它挂到 /system 上 */
   public static final String VNDK_DISK = "vndksrc";
   /** 「要处理」里导入和开机时会处理的。改这几张名单，报告的三栏和能不能导入跟着一起变，见 {@link #fate} */
-  private static final List<String> HANDLED = java.util.Arrays.asList("vndk", "vndk.list", "init.abi32", "prop.path");
+  private static final List<String> HANDLED = java.util.Arrays.asList("vndk", "vndk.list", "hwsm", "init.abi32", "prop.path");
   /** 「要处理」里没有动它，先开机看看的。不在这两张名单里的归「处理不了」，多半开不了机，不拦导入 */
   private static final List<String> TRY = java.util.Arrays.asList("pkg.android", "hal.known", "init.critical", "init.reboot");
   /** 「要适配」里开机时会照着做的；别的「要适配」开机才知道 */
@@ -555,9 +555,19 @@ public final class RomSlot {
     return false;
   }
 
-  /** 要不要拿原版安卓 14 的 system.img 当一块盘 */
-  public boolean needsVndk() {
+  /** 要从原版安卓 14 的 system.img 里拿 VNDK */
+  boolean needsVndk() {
     return facts.containsKey("need-vndk");
+  }
+
+  /** 系统里没有 hwservicemanager，开机时 vinit 自己看出来、自己补（rom.h 的 rom_hidl()），计划里不写 */
+  boolean needsHidl() {
+    return java.util.Arrays.asList(fact("fix").split(",")).contains("hwsm");
+  }
+
+  /** 要不要拿原版安卓 14 的 system.img 当一块盘 */
+  public boolean needsBase() {
+    return needsVndk() || needsHidl();
   }
 
   /** 权限表里用到、不能没有的两个组。编号和 OPLUS 的 vendor 一样 */

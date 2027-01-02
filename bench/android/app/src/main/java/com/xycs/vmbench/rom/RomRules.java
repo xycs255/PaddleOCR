@@ -486,8 +486,9 @@ final class RomRules {
   private static Say hwsm(RomFacts f) {
     if (f.hwsm != null && f.hwsmRc) return say(State.HAVE, "有，开机脚本也有").with(f.hwsm).found();
     if (f.trouble.containsKey("rc")) return say(State.UNSURE, "开机脚本没读出来：" + f.trouble.get("rc")).unread();
-    return say(State.FIX, (f.hwsm == null ? "没有这个程序" : "有程序，没有开机脚本") + "，我们的显存、声音和解码都要它。可以从 Android 14 原版里拿")
-        .with("hwservicemanager").absent();
+    // 有程序的开机时不动它（rom.h 的 rom_hidl() 只看文件在不在），脚本也可能写在没看到的地方
+    if (f.hwsm != null) return say(State.UNSURE, "有程序，没有找到开机脚本。我们的显存、声音和解码都要它").with(f.hwsm);
+    return say(State.FIX, "没有这个程序，我们的显存、声音和解码都要它。开机时会从 Android 14 原版里拿一份补上").with("hwservicemanager").absent();
   }
 
   private static Say libui(RomFacts f) {

@@ -530,6 +530,7 @@ public final class LogDigest {
 
     /** 厂商系统把 my_* 叠到 product 上了没有；「启动信息」里的一行 */
     private final Stacked stacked = new Stacked();
+    private final Lacked lacked = new Lacked();
 
     /** init 卸 /data 的结果、谁占着；摘要里的「关机」一节 */
     private final Shut shut = new Shut();
@@ -754,6 +755,7 @@ public final class LogDigest {
       if (!echoed) slow.add(raw, body, ts, at);
       if (!maker && !echoed) maker = raw.startsWith(ROM_PLAN, body);
       if (!echoed) stacked.add(raw, body);
+      if (!echoed) lacked.add(raw, body);
       boolean fault = !echoed && faults.add(raw, body, at);
       boolean dump = !echoed && shut.add(raw, body, at);
 
@@ -991,6 +993,7 @@ public final class LogDigest {
         else if (i < INFO_OPTIONAL) miss.append(miss.length() > 0 ? "、" : "").append(INFO_KEYS[i].replace("：", "").replace(":", ""));
       }
       if (stacked.line() != null) l.add(stacked.line());
+      if (lacked.line() != null) l.add(lacked.line());
       if (miss.length() > 0) l.add("（没出现：" + miss + "）");
       return l;
     }
@@ -2056,6 +2059,35 @@ public final class LogDigest {
       return cut("厂商叠加：" + (init.isEmpty() ? "没看到它自己的 init 叠" : "它自己的 init 叠上 " + init.size() + " 处 " + String.join("、", init))
           + (ours.isEmpty() ? "" : "；vinit 叠上 " + String.join("、", ours)) + (bad.isEmpty() ? "" : "；出错 " + String.join("、", bad))
           + (no.isEmpty() ? "" : "；没看到叠 " + String.join("、", no) + "，init 起来了还这样的话，那里的厂商应用、库或资源会缺"), 600);
+    }
+  }
+
+  /** 厂商系统里没有、开机时补上的硬件服务管理器，和停掉的用不了的服务（android/vinit/rom.h 的 rom_lack()）。只说最后一次开机的，没有这回事不说 */
+  static final class Lacked {
+    private static final String HIDL = "vinit: rom ok hidl ", NO = "vinit: rom warn hidl ", SVC = "vinit: rom ok svc ", DIED = "init: Service 'hwservicemanager' (pid ";
+    private boolean got;
+    private String no;
+    private int died;
+    private final java.util.Set<String> off = new java.util.LinkedHashSet<>();
+
+    void add(String raw, int body) {
+      if (raw.startsWith("vinit: rom plan ", body)) {
+        got = false;
+        no = null;
+        died = 0;
+        off.clear();
+      } else if (raw.startsWith(HIDL, body)) got = true;
+      else if (raw.startsWith(NO, body)) no = raw.substring(body + NO.length()).trim();
+      else if (raw.startsWith(SVC, body) && off.size() < 20) off.add(raw.substring(body + SVC.length()).split(" ")[0]);
+      else if (raw.startsWith(DIED, body)) died++;
+    }
+
+    String line() {
+      List<String> l = new ArrayList<>();
+      if (got) l.add("系统里没有硬件服务管理器，开机时用安卓 14 原版的补上了" + (died > 0 ? "，但它自己退出过 " + died + " 次" : ""));
+      if (no != null) l.add("系统里没有硬件服务管理器，" + (got ? "补上了但不齐" : "也没补上，多半到不了桌面") + "：" + no);
+      if (!off.isEmpty()) l.add("停掉了一起来就崩的厂商服务 " + String.join("、", off) + "，它们要的处理器指令这部手机没有");
+      return l.isEmpty() ? null : cut("系统缺的：" + String.join("；", l), 600);
     }
   }
 

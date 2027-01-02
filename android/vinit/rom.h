@@ -1029,8 +1029,9 @@ static void rom_hidl(char *const names[], int nnames) {
 // 换多少次都一样，所以同一个服务第二次这样死就停掉它。不按名字：看内核日志里 init 自己写的那一行，并且它得是写在 /system_ext、/product 的
 // 开机脚本里的，安卓自己的和底座的一概不碰。别的死法（SIGABRT、空指针）可能再起就好了，不管。
 // 每次开机重新看，不记盘；zygote 起来以后看 5 分钟（开头从已有的日志看起），停了又被别人叫起来的，再死就再停。只有标准布局做：
-// 一加的有自己的办法（App 的 RomSlot）。$$ 是 init 的写法，就是一个 $
-#define ROM_ILL "s=; timeout 300 dmesg -w | while read -r l; do case $$l in *init:\\ Service*received\\ SIGILL*) n=$${l#*Service ?}; n=$${n%%? (pid*}; " \
+// 一加的有自己的办法（App 的 RomSlot）。$$ 是 init 的写法，就是一个 $；
+// 安卓的 sh 不认花括号里带单个圆括号的写法
+#define ROM_ILL "s=; timeout 300 dmesg -w | while read -r l; do case $$l in *init:\\ Service*received\\ SIGILL*) n=$${l#*Service ?}; n=$${n%% *}; n=$${n%?}; " \
     "case $$s in *\\ $$n\\ *) grep -qsF 'service '$$n' ' /system_ext/etc/init/*.rc /product/etc/init/*.rc && setprop ctl.stop $$n && " \
     "echo 'vinit: rom ok svc '$$n' 一直崩（SIGILL，这颗处理器没有它要的指令），停掉了' > /dev/kmsg;; *) s=$$s\\ $$n\\ ;; esac;; esac; done"
 static void rom_ill(void) {
