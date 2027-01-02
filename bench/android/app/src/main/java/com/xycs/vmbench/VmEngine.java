@@ -3432,6 +3432,7 @@ public final class VmEngine {
     // 图层直接在手机上合成：默认开，带不带也是那样的规矩。看进程起来时的开关，渲染器那一半也是那时定的
     if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex))) {
       opt.add(VmGfx.COMPOSE_ARG + "1");
+      opt.add(VmGfx.VIDEO_ARG + "1");
       // 合成不干等显卡：GPU 直通才有这种栅栏；上面那个没带上的话，vinit 也不打它
       if (gpu) opt.add(VmGfx.FENCE_ARG + "1");
     }

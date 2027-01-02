@@ -96,6 +96,7 @@ fi
 # 栅栏那几条还要看它们靠的前提：跳到哪、调的是不是 sync_wait、编码器里那个偏移是不是 rcGetFBParam 而且真的等回话
 if [ -s "$T/out/hwc3.both" ]; then
     echo "== 改 hwc3：反汇编打好的副本"
+    grep -q '^    used = video_prop(extra, sizeof extra, used);' "$HERE/vinit.c" || { echo "失败 视频的属性没有写"; exit 1; }
     grep -q '^    hwc_patch(gpu != GPU_NONE);' "$HERE/vinit.c" || { echo "失败 开机时没有按 GPU 直通打 hwc3 的补丁"; exit 1; }
     # 亮度那组看 rom_on：开机时它是不是先定好的，由 rom-test.sh 查
     NDK="${NDK:-$(ls -d "${ANDROID_HOME:-/opt/android-sdk}"/ndk/* 2>/dev/null | tail -1)}"
@@ -105,7 +106,8 @@ if [ -s "$T/out/hwc3.both" ]; then
     debugfs -R "dump /lib64/lib_renderControl_enc.so $T/real/rcenc.so" "$IMG/vendor.img" 2>/dev/null
     if [ -x "$OBJDUMP" ]; then
         python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.compose"
-        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.every" every pass
+        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.every" every video pass
+        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.video" video
         python3 -I - "$OBJDUMP" "$T" <<'PY'
 import re, subprocess, sys
 T = sys.argv[2]

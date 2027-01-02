@@ -212,7 +212,7 @@
   - 摘要里「滑动、手机内存、桌面性能账、图形上下文」四节由 `LogDigest.front` 挪到最前面；别处加新的节要算在总长里，不要再加长。放不下时谁先缩在 `LogDigest.squeeze`，加了可能变长的节就补进去；「出错行」「最后」任何时候都要在（`CrowdedDigestTest`）。
 - **v180 的三样**（都默认开，安全模式不带，没在手机上跑过；设计见 `android/docs/refresh-rate.md` 第 4、6 节，怎么退回见 `android/README.md` 的 v180）：
   - **图层直接在手机上合成**（`oneGo`，`VmGfx.ONE_GO_TITLE`，只在同址模式带，厂商系统归 `MakerExtras` 看着）：一个开关管三样，别拆开：vinit 给 hwc3 的补丁（`vm.hwc.compose=1`，`HWC_COMPOSE`，按 SHA-256 认）、合成和送显一次做完（`VMGFX_ONE_GO`）、不等显卡读完图层。只打补丁不开后两样会更慢。
-    渲染器那一半每次开机先关着，`VmEngine.composeLine` 看到 `vinit: compose patch ok` 才打开，改那句话两边要一起改。给客户机的栅栏必须建在合成的那个图形上下文里，换地方建就会撕裂。加一种主机画不了的图层，要在补丁的「画不画得了」里明说，不能让渲染器悄悄丢掉。改了跑 `check-gfx.sh present`（里面的 layers）和 `vintf-test.sh`。
+    渲染器那一半每次开机先关着，`VmEngine.composeLine` 看到 `vinit: compose patch ok` 才打开，改那句话两边要一起改。给客户机的栅栏必须建在合成的那个图形上下文里，换地方建就会撕裂。加一种主机画不了的图层，要在补丁的「画不画得了」里明说，不能让渲染器悄悄丢掉。普通视频也由主机画（v186，没在手机上跑过）：`vm.hwc.video=1` 管两样，别拆开：`debug.sf.treat_170m_as_sRGB=1` 和 hwc3 的 `HWC_VIDEO`；只认已经换成 sRGB 的，170M 本身不认，那是属性没生效时的退路；`=0` 退回。改了跑 `check-gfx.sh present`（里面的 layers）和 `vintf-test.sh`。
   - **画面早一点交，到点再换**（`presentAt`，`VMGFX_PRESENT_AT=0` 退回，`frameslot.h`）：每帧填 `setDesiredPresentTime`，余量固定 7 毫秒，图层由渲染器画时 9.5。拿不准就不填；填的时刻最多四拍以内。判断手机照没照着收要先看这一帧到点时画完没有（`took()` 的 `done`），不然自己显卡慢会怪到手机头上。停了歇 10 秒再试，连着三回才真停。
     `vmgfx_vsync` 多了 `lead` 参数，App 和 `libvmgfx.so` 必须一起换。余量写成固定数时它不起作用。2.5 毫秒（`kEarly`）是估的，等手机日志再改。改了跑 `check-gfx.sh present`。
   - **画面线程用实时优先级**（补丁 0210，`um_fifo_ui=1`，归「应用优先用核」`topShare` 管）：vinit 写 `sys.use_fifo_ui=1`，少于 4 个核不写；内核给普通线程的保底是每 30 毫秒 3 毫秒，冷启动变慢就放宽到 5。看 `cohost: profile sched` 行末的 `ui N`，是这些线程拿到核的次数（不是毫秒），0 就是没生效；新字段只能接在行末。

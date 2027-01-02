@@ -28,7 +28,7 @@
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；vm.vsync=1 时再改六条，让它跟着
 // 手机的 vsync；GPU 直通时也要改它（等栅栏）；厂商系统另改两条，调亮度不再回「不支持」（vm.hwc.bright=0 不改）；
-// vm.hwc.compose=1 时图层交给渲染器一次画完。见 hwc_patch()。
+// vm.hwc.compose=1 时图层交给渲染器一次画完，再有 vm.hwc.video=1 时普通视频也算。见 hwc_patch()。
 // 振动：vm.vib=<手机的马达会什么> 时把底座的振动服务换成 vmvib，见 vibrator()。
 // 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
 // 底层分区 metadata、misc、frp：vm.disks 里有 parts 这块盘时挂上，见 parts.h。
@@ -300,6 +300,7 @@ static const char *hapf_lay(void);                      // 见 hapfile.h
 static void id_props(const char *extra, size_t used);    // 见 id.h
 static size_t sf_timing(char *out, size_t sz, size_t used);   // 见 sftiming.h
 static size_t tee_props(char *out, size_t sz, size_t used);   // 见 tee.h
+static size_t video_prop(char *out, size_t sz, size_t used);   // 见 hwc_patch()
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
@@ -335,6 +336,7 @@ static void prop_overrides(void) {
     if (old_api) used = old_props(extra, sizeof extra, used);
     used = sf_timing(extra, sizeof extra, used);
     used = tee_props(extra, sizeof extra, used);
+    used = video_prop(extra, sizeof extra, used);
 
     // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
@@ -1567,7 +1569,7 @@ static void bpf_maps_rc(void) {
 // 主机合成（HWC_COMPOSE）：hwc3 本来会把几个图层交给渲染器一次画完（rcComposeAsync），虚拟机不用自己再画一遍整屏。可是 SurfaceFlinger
 // 开机时一定会发一次颜色变换，hwc3 收到就记下「有颜色变换」，不看是不是单位矩阵，也从来不清，于是每一帧都退回虚拟机自己画。
 // 改成：矩阵不是单位矩阵才算有（夜间模式、色弱矫正照旧由虚拟机画），换回单位矩阵就恢复。图层自己的颜色变换一样。
-// 渲染器画不了的图层：有自己的颜色变换、亮度不是 1（HDR 和 SDR 混着）、不是 sRGB（视频、P3、HDR）。原来整屏都退回，碰不到；
+// 渲染器画不了的图层：有自己的颜色变换、亮度不是 1（HDR 和 SDR 混着）、不是 sRGB（P3、HDR；普通视频见下面的 HWC_VIDEO）。原来整屏都退回，碰不到；
 // 现在要明说画不了。有一层画不了，这一帧就照旧全部由虚拟机画，和原来一模一样。
 // 主机合成的帧也不还送显栅栏（和 HWC_FENCE 一样）：它响的时刻是显卡画完，不是屏幕刷新，SurfaceFlinger 拿去算 vsync 会算歪。
 // 只在 App 传了 vm.hwc.compose=1 时做；安全模式、自动恢复不带。
@@ -1577,13 +1579,19 @@ static void bpf_maps_rc(void) {
 // 让显卡自己等，hwc3 接着送显。Turnip 和手机自带的驱动都走内核的 kgsl 直通，栅栏是同一种，不分。
 // 只在直通、主机合成也打、App 传了 vm.hwc.fence=1、内核答得出来时打。内核或渲染器不收的那一个，照旧当场等它画完。
 //
+// 普通视频也由主机画（HWC_VIDEO）：视频图层是 BT.709 / BT.601、170M 曲线，上面只认 sRGB，所以放视频时每一帧整屏都退回虚拟机画。
+// YUV 的矩阵和限幅在宿主解码、上传时已经转过，差的只有这条曲线。SurfaceFlinger 自带一个开关 debug.sf.treat_170m_as_sRGB（默认关）：
+// 打开后，交给 hwc3 的和它自己画的都把 170M 当 sRGB，只换传输、不换标准和范围，两条路颜色一样，渲染器不用改。
+// 所以两样一起做：video_prop() 写这条属性，hwc3 多认「BT.709 / BT.601 + sRGB」。170M 本身仍然不认：属性没生效时图层还带着它，
+// 照旧整屏退回，不会画错色。HDR、P3、BT.2020、线性、扩展范围也照旧退回。只在主机合成也打、App 传了 vm.hwc.video=1 时做。
+//
 // 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
 // 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
 // 不加 nosuid：init 启动服务时要换 SELinux 域，nosuid 的挂载点上可能不让换。
 // 标签：策略还没加载，这时写进 tmpfs 的标签不算数，加载后它是 tmpfs，init 会以「没有域转换」拒绝启动服务。
 // 所以 rc 里写明 seclabel（原本就是从文件标签推出这个域），再在 early-init 把文件的标签恢复成原来的。
 //
-// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch、compose patch、fence pass patch 也是这两种。
+// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch、compose patch、fence pass patch、video patch 也是这两种。
 //
 // 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器；调亮度照旧回「不支持」；整屏照旧由虚拟机自己画。
 #define HWC_BIN "/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
@@ -1703,6 +1711,41 @@ static const struct hwc_fix HWC_FPS[] = {
     {0x4a3a8, 0x00000000, 0xd65f03c0},  // ret
     {0x40678, 0x9400256e, 0x94002742},  // bl 0x4a380   整屏送显以前等 client target（HWC_FENCE 刚把它改成 bl sync_wait）
     {0x40c20, 0x94002404, 0x940025d8},  // bl 0x4a380   主机合成以前等每个图层
+}, HWC_VIDEO[] = {
+    // 主机画不画得了，代替 HWC_COMPOSE 那个（紧跟在 HWC_PASS 的小函数后面）：x0 是图层，回合成方式，画不了回 1。亮度、自己的颜色变换、
+    // 以前认的数据空间都照旧；另外多认一种：DEVICE 图层，标准 1–5（BT.709、BT.601 各种）、传输正好是 sRGB、范围是全或限、别的位都没有
+    {0x4a3ac, 0x00000000, 0xb940c80a},  // ldr w10, [x0, #0xc8]
+    {0x4a3b0, 0x00000000, 0x3943100b},  // ldrb w11, [x0, #0xc4]
+    {0x4a3b4, 0x00000000, 0x2946a000},  // ldp w0, w8, [x0, #0x34]
+    {0x4a3b8, 0x00000000, 0x52a7f00c},  // mov w12, #0x3f800000
+    {0x4a3bc, 0x00000000, 0x4a0c014a},  // eor w10, w10, w12
+    {0x4a3c0, 0x00000000, 0x2a0b014a},  // orr w10, w10, w11
+    {0x4a3c4, 0x00000000, 0x350002ea},  // cbnz w10, 0x4a420
+    {0x4a3c8, 0x00000000, 0x52a11029},  // mov w9, #0x8810000
+    {0x4a3cc, 0x00000000, 0x0a290109},  // bic w9, w8, w9
+    {0x4a3d0, 0x00000000, 0x34000229},  // cbz w9, 0x4a414
+    {0x4a3d4, 0x00000000, 0x7100081f},  // cmp w0, #0x2
+    {0x4a3d8, 0x00000000, 0x54000241},  // b.ne 0x4a420
+    {0x4a3dc, 0x00000000, 0x7202451f},  // tst w8, #0xc000ffff
+    {0x4a3e0, 0x00000000, 0x54000201},  // b.ne 0x4a420
+    {0x4a3e4, 0x00000000, 0x53105509},  // ubfx w9, w8, #16, #6
+    {0x4a3e8, 0x00000000, 0x51000529},  // sub w9, w9, #0x1
+    {0x4a3ec, 0x00000000, 0x7100113f},  // cmp w9, #0x4
+    {0x4a3f0, 0x00000000, 0x54000188},  // b.hi 0x4a420
+    {0x4a3f4, 0x00000000, 0x531b7509},  // ubfx w9, w8, #27, #3
+    {0x4a3f8, 0x00000000, 0x51000529},  // sub w9, w9, #0x1
+    {0x4a3fc, 0x00000000, 0x7100053f},  // cmp w9, #0x1
+    {0x4a400, 0x00000000, 0x54000108},  // b.hi 0x4a420
+    {0x4a404, 0x00000000, 0x53166909},  // ubfx w9, w8, #22, #5
+    {0x4a408, 0x00000000, 0x7100093f},  // cmp w9, #0x2
+    {0x4a40c, 0x00000000, 0x540000a1},  // b.ne 0x4a420
+    {0x4a410, 0x00000000, 0xd65f03c0},  // ret
+    {0x4a414, 0x00000000, 0x7100101f},  // cmp w0, #0x4
+    {0x4a418, 0x00000000, 0x1a9f9400},  // csinc w0, w0, wzr, ls
+    {0x4a41c, 0x00000000, 0xd65f03c0},  // ret
+    {0x4a420, 0x00000000, 0x52800020},  // mov w0, #0x1
+    {0x4a424, 0x00000000, 0xd65f03c0},  // ret
+    {0x401d8, 0x94000828, 0x94002875},  // bl 0x4a3ac
 };
 
 static void sha256(const unsigned char *p, size_t n, unsigned char out[32]) {
@@ -1752,8 +1795,8 @@ static int write_file(const char *path, const void *data, size_t n) {
     return close(fd) < 0 || at < n ? -1 : 0;
 }
 
-enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8, HWC_WANT_COMPOSE = 16, HWC_WANT_PASS = 32 };
-static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness", "compose", "fence pass"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
+enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8, HWC_WANT_COMPOSE = 16, HWC_WANT_PASS = 32, HWC_WANT_VIDEO = 64 };
+static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness", "compose", "fence pass", "video"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
 enum { HWC_KINDS = sizeof HWC_NAME / sizeof HWC_NAME[0] };
 
 // 说一声没打上；要了哪几样就说哪几样
@@ -1784,6 +1827,23 @@ static int kernel_knows_vsync(void) {
     return next > now && next < now + 1000000000ll;
 }
 
+// 普通视频也由主机画：要主机合成也打
+static int want_video(void) {
+    char v[8] = "";
+    return cmdline_get("vm.hwc.compose", v, sizeof v) && !strcmp(v, "1") && cmdline_get("vm.hwc.video", v, sizeof v) && !strcmp(v, "1");
+}
+
+// prop_overrides() 拼好它那一段以后调，返回新的长度。用户用 vm.prop 给了同名的就不写；hwc3 不是认得的那个（大小不对）也不写，
+// 免得没人接视频、颜色却变了。放不下也不写：那样只是视频照旧退回
+static size_t video_prop(char *out, size_t sz, size_t used) {
+    static const char P[] = "debug.sf.treat_170m_as_sRGB=1\n";
+    struct stat st;
+    if (!want_video() || cmdline_get("vm.prop.debug.sf.treat_170m_as_sRGB", NULL, 0) || sizeof P > sz - used ||
+        stat(NEWROOT HWC_BIN, &st) < 0 || st.st_size != HWC_SIZE) return used;
+    memcpy(out + used, P, sizeof P);
+    return used + sizeof P - 1;
+}
+
 // gpu = 这次是 GPU 直通。1 = 打上了，0 = 没打（原来的文件还在用）
 static int hwc_patch(int gpu) {
     static const char BIN[] = NEWROOT HWC_BIN, RC[] = NEWROOT HWC_RC, DIR[] = NEWROOT "/debug_ramdisk/fps";
@@ -1805,6 +1865,7 @@ static int hwc_patch(int gpu) {
         if (HWC_ASK_FENCE() == 0) want |= HWC_WANT_PASS;
         else hwc_skip(HWC_WANT_PASS, "kernel");
     }
+    if (want_video()) want |= HWC_WANT_VIDEO;
     if (!want) return 0;
 
     const char *why = "write";
@@ -1817,7 +1878,8 @@ static int hwc_patch(int gpu) {
     const struct { const struct hwc_fix *fix; size_t n; } SETS[] = {
         {HWC_FPS, sizeof HWC_FPS / sizeof HWC_FPS[0]}, {HWC_FENCE, sizeof HWC_FENCE / sizeof HWC_FENCE[0]},
         {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}, {HWC_BRIGHT, sizeof HWC_BRIGHT / sizeof HWC_BRIGHT[0]},
-        {HWC_COMPOSE, sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0]}, {HWC_PASS, sizeof HWC_PASS / sizeof HWC_PASS[0]}};
+        {HWC_COMPOSE, sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0]}, {HWC_PASS, sizeof HWC_PASS / sizeof HWC_PASS[0]},
+        {HWC_VIDEO, sizeof HWC_VIDEO / sizeof HWC_VIDEO[0]}};
     _Static_assert(sizeof SETS / sizeof SETS[0] == HWC_KINDS, "HWC_NAME");
     for (size_t k = 0; k < HWC_KINDS; k++)
         for (const struct hwc_fix *f = SETS[k].fix; (want >> k & 1) && f < SETS[k].fix + SETS[k].n; f++) {

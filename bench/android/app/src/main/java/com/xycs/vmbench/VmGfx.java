@@ -145,6 +145,8 @@ final class VmGfx {
   static final String ONE_GO_TITLE = "图层直接在手机上合成", COMPOSE_ARG = "vm.hwc.compose=";
   /** 和 {@link #COMPOSE_ARG} 一起带，只在 GPU 直通时：合成服务把虚拟机显卡的栅栏交给渲染器，自己不等（v185）。附加内核参数写 0 单独关 */
   static final String FENCE_ARG = "vm.hwc.fence=";
+  /** 和 {@link #COMPOSE_ARG} 一起带：普通视频（不是 HDR）的图层也由手机画，不再为它整屏退回虚拟机（v186）。附加内核参数写 0 单独关 */
+  static final String VIDEO_ARG = "vm.hwc.video=";
   /** 直接送手机的合成器（默认开）、图层直接在手机上合成（默认开：hwc3 的 compose 补丁、合成和送显一次做完、不等显卡读完图层就回话，三样一起开一起关；开机时先关着，vinit 说补丁打上了才用 {@link #tune} 的 one_go 打开）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）、直接送时先挑手机真的用完了的缓冲、不够再多建一块（默认开）、告诉虚拟机没有程序二进制格式（默认开，只有转发的应用用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
   static volatile boolean direct = true, oneGo = true, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, presentAt = true, binFmtZero = true;
   /** 兼容图形里视频的缓冲也用手机显卡画得进去的那种。装渲染器库时「视频硬件解码」开着才要，之后整个进程都不变 */
