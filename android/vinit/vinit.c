@@ -671,6 +671,43 @@ static int replace_in_rc(const char *rc, const char *copy, const char *from, con
     return replace_in_rc_x(rc, copy, from, to, 0);
 }
 
+// 安卓看到叫 console 的服务在跑（init.svc.console=running）就一直挂着「已启用序列控制台」的通知。这个控制台是 App 取日志、装应用要用的，
+// 不能停，所以只改名字：声明和每一处 start console 一起改，少一样就都不改（名字对不上控制台就起不来）。vm.console_tip=1 不改。
+#define CONSOLE_SVC "vm-console"
+static int console_rename(const char *in, char *out, size_t size) {
+    static const char SVC[] = "service console ", START[] = "start console";
+    int svc = 0, start = 0;
+    size_t n = 0;
+    for (const char *p = in; *p;) {
+        size_t len = strcspn(p, "\n"), pad = strspn(p, " \t"), end = len + (p[len] == '\n'), cut = 0;
+        const char *word = "";
+        if (!strncmp(p, SVC, sizeof SVC - 1)) svc++, cut = sizeof SVC - 1, word = "service " CONSOLE_SVC " ", pad = 0;
+        else if (!strncmp(p + pad, START, sizeof START - 1) && pad + sizeof START - 1 + strspn(p + pad + sizeof START - 1, " \t\r") == len)
+            start++, cut = pad + sizeof START - 1, word = "start " CONSOLE_SVC;
+        else pad = 0;
+        int w = snprintf(out + n, size - n, "%.*s%s%.*s", (int)pad, p, word, (int)(end - cut), p + cut);
+        if (w < 0 || (size_t)w >= size - n) return 0;
+        n += w;
+        p += end;
+    }
+    return svc == 1 && start > 0;
+}
+
+static void console_quiet(void) {
+    static char in[256 * 1024], out[260 * 1024];
+    char v[8], src[128];
+    static const char COPY[] = NEWROOT "/debug_ramdisk/init-console-name.rc";
+    if (cmdline_get("vm.console_tip", v, sizeof v) && !strcmp(v, "1")) return;
+    snprintf(src, sizeof src, NEWROOT "%s", init_rc());
+    if (slurp(src, in, sizeof in) <= 0 || !console_rename(in, out, sizeof out)) { say("console name skipped（init.rc 里对不上）"); return; }
+    size_t n = strlen(out);
+    int fd = open(COPY, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int bad = fd < 0 || write(fd, out, n) != (ssize_t)n;
+    if (fd >= 0) bad |= close(fd) < 0;
+    if (bad || mount(COPY, src, NULL, MS_BIND, NULL) < 0) say("console name skipped（%s）", strerror(errno));
+    else say("console name ok");
+}
+
 // 用一个新文件盖住镜像里的某个文件（写到 tmpfs 再绑定，镜像不改）
 // 返回 1 = 盖住了，0 = 镜像里没有这个文件（只能盖已有的文件，不能新建），-1 = 写副本或绑定失败（不停机，交给调用方）
 static int cover_file_try(const char *path, const char *copy, const char *content) {
@@ -2220,6 +2257,7 @@ static void setup_root(int gpu) {
             say("系统没有 su：控制台用 root，su 0 … 直接执行");
         }
     }
+    console_quiet();   // 要在上面两处改完之后：它们按原来的名字找
     // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
     // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了 bluetooth，没有 _le，
     // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙。

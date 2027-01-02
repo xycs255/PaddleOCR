@@ -236,7 +236,12 @@ static void sel_rc(void) {
     char src[128];
     snprintf(src, sizeof src, NEWROOT "%s", init_rc());
     ssize_t n = slurp(src, buf, sizeof buf);
-    char *s = n > 0 ? strstr(buf, "\nservice console ") : NULL, *end = s ? strstr(s + 1, "\n\n") : NULL, *at = s ? strstr(s, OLD) : NULL;
+    char *s = n > 0 ? strstr(buf, "\nservice " CONSOLE_SVC " ") : NULL, *end = s ? strstr(s + 1, "\n\n") : NULL, *at = s ? strstr(s, OLD) : NULL;
+    if (n > 0 && !s) {   // 没改成名字
+        s = strstr(buf, "\nservice console ");
+        end = s ? strstr(s + 1, "\n\n") : NULL;
+        at = s ? strstr(s, OLD) : NULL;
+    }
     if (!at || (end && at > end)) { errno = 0; sel_fail("console"); }
     int out = open(COPY, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     const char *rest = at + sizeof OLD - 1;

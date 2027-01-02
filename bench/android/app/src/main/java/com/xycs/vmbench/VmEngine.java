@@ -6203,7 +6203,7 @@ public final class VmEngine {
       if (f.length > 2) kernelVersion = f[2];
     }
     // 控制台一起来就开始收系统日志：厂商系统开不了机，原因多半在那里面
-    if (romLogs && line.contains("starting service 'console'")) send(RomLog.command("log"));
+    if (romLogs && (line.contains("starting service 'vm-console'") || line.contains("starting service 'console'"))) send(RomLog.command("log"));
     if (line.contains("Service 'surfaceflinger'") && LogDigest.Reboots.ENDED.matcher(line).find()) {
       sfDeaths++;
       if (loopShown()) return;

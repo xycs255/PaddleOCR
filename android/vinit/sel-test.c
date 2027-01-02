@@ -219,7 +219,7 @@ int main(int argc, char **argv) {
     slurp(q, rc, sizeof rc);
     const char *first = strstr(rc, "\non early-init"), *run = strstr(rc, post ? "exec u:r:vm_ctl:s0 root root -- /postinstall/vmsel --labels" : "exec u:r:vm_ctl:s0 root root -- /oem/vmsel --labels");
     CHECK(run && first && run > first && run - first < 40, "要排在 early-init 最前面");
-    const char *con = strstr(rc, "service console /system/bin/sh"), *lab = con ? strstr(con, "seclabel ") : NULL;
+    const char *con = strstr(rc, "service vm-console /system/bin/sh"), *lab = con ? strstr(con, "seclabel ") : NULL;
     CHECK(lab && !strncmp(lab, "seclabel u:r:vm_ctl:s0\n", 23), "控制台的域");
     CHECK(strstr(rc, "setprop sys.use_memfd true"), "以前的改动还在");
     const char *off = strstr(rc, "\nservice vm-btset /system/bin/sh -c \""), *off2 = off ? strstr(off, "\nservice vm-btoff /system/bin/sh -c \"") : NULL, *und = strstr(rc, "exec u:r:vm_ctl:s0 root root -- /system/bin/sh -c \"echo '<permissions>");

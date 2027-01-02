@@ -2,6 +2,12 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## v186（不再提示「已启用序列控制台」）
+
+**没在手机上跑过。** 安卓看到叫 `console` 的服务在跑，就一直挂着这条通知【源码】。App 取日志、自动诊断、装应用都靠这个服务，不能停，所以只把它改名叫 `vm-console`，别的都没变。`init.rc` 里对不上就不改，控制台照常起，通知还在。
+
+日志里看 `vinit: console name ok`，后面是 `starting service 'vm-console'`。不改名：`vm.console_tip=1`。
+
 ## v185（手机自带驱动：补上第二代骁龙 8 要的接口）
 
 **真机确认能进系统**（用户，2027-01-02，小米 2211133C、Adreno 740、Flyme）；画面和流畅度还没细看。

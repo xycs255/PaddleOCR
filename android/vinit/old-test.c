@@ -158,7 +158,7 @@ int main(int argc, char **argv) {
     CHECK(!!strstr(props, "\nro.kernel.qemu.opengles.version=196608\n") == (api <= 30) && !strstr(props, "\nro.kernel.qemu=1"), "GLES 版本");
     const char *rc = cat(api == 29 ? "/init.rc" : "/system/etc/init/hw/init.rc");
     CHECK(strstr(rc, "setprop sys.use_memfd true") && !strstr(rc, "setprop sys.use_memfd false"), "memfd");
-    CHECK(strstr(rc, "start console"), "控制台");
+    CHECK(strstr(rc, "\n    start vm-console\n") && strstr(rc, "\nservice vm-console /system/bin/sh\n") && !strstr(rc, "start console") && !strstr(rc, "service console"), "控制台");
     check_dev(api, rc);
     unsetenv("INIT_STARTED_AT");
     old_env();
