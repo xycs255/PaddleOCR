@@ -9,6 +9,7 @@
 //   vmadreno: <进程> buf 1440x3168 fmt=1 stride=1472                        surfaceflinger 的第一块缓冲
 //   vmadreno: <进程> firstframe                                             surfaceflinger 拿到缓冲以后第一次提交成功
 //   vmadreno: <进程> lost at=QueueSubmit                                    device lost，每个进程一次
+//   vmadreno: <进程> submit r=-3                                            提交（或交出画面时的那次）没成，每个进程最多 4 行
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -109,6 +110,15 @@ static void lost(const char *at, VkResult r)
 		say("lost at=%s", at);
 }
 
+/* 提交不成：画面会停住或缺一块，可是应用多半不说。r 就是驱动的回答 */
+static void submitted(VkResult r)
+{
+	static atomic_int n;
+
+	if (r && atomic_fetch_add(&n, 1) < 4)
+		say("submit r=%d", r);
+}
+
 /* ---- 加载 ---- */
 /* 先后有讲究：后面的按 soname 找前面的（它们都不在链接器会去找的目录里），gsl 是其余几个的底 */
 static const struct lib { const char *step, *file; } libs[] = {
@@ -197,6 +207,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 /* ---- 高通驱动的入口里要改一改的 ---- */
 #define HOOKS(X) \
 	X(GetDeviceProcAddr) X(CreateDevice) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) \
+	X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceQueueFamilyProperties2) \
 	X(EnumerateDeviceExtensionProperties) X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceImageFormatProperties2) \
 	X(CreateImage) X(AllocateMemory) X(BindImageMemory) X(BindImageMemory2) X(GetAndroidHardwareBufferPropertiesANDROID) X(GetMemoryAndroidHardwareBufferANDROID) \
 	X(GetSwapchainGrallocUsageANDROID) X(GetSwapchainGrallocUsage2ANDROID) X(GetSwapchainGrallocUsage3ANDROID) X(GetSwapchainGrallocUsage4ANDROID) \
@@ -250,7 +261,26 @@ HOOK(void, GetPhysicalDeviceFeatures2)(VkPhysicalDevice p, VkPhysicalDeviceFeatu
 			((VkPhysicalDeviceTimelineSemaphoreFeatures *)s)->timelineSemaphore = VK_FALSE;
 		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
 			((VkPhysicalDeviceVulkan12Features *)s)->timelineSemaphore = VK_FALSE;
+		/* 受保护的内存 kgslpt 不给。ANGLE 见到有就建受保护的队列，那样设备都建不起来 */
+		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES)
+			((VkPhysicalDeviceProtectedMemoryFeatures *)s)->protectedMemory = VK_FALSE;
+		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+			((VkPhysicalDeviceVulkan11Features *)s)->protectedMemory = VK_FALSE;
 	}
+}
+
+HOOK(void, GetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties *o)
+{
+	REAL(GetPhysicalDeviceQueueFamilyProperties)(p, n, o);
+	for (uint32_t i = 0; o && i < *n; i++)
+		o[i].queueFlags &= ~(VkQueueFlags)VK_QUEUE_PROTECTED_BIT;
+}
+
+HOOK(void, GetPhysicalDeviceQueueFamilyProperties2)(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties2 *o)
+{
+	REAL(GetPhysicalDeviceQueueFamilyProperties2)(p, n, o);
+	for (uint32_t i = 0; o && i < *n; i++)
+		o[i].queueFamilyProperties.queueFlags &= ~(VkQueueFlags)VK_QUEUE_PROTECTED_BIT;
 }
 
 /* 时间线信号量在内核里是另外一套命令，kgslpt 不放行：藏起来，大家就走老办法 */
@@ -464,30 +494,27 @@ static VkResult watch(const char *at, VkResult r)
 	return r;
 }
 
+static VkResult watch_submit(const char *at, VkResult r)
+{
+	lost(at, r);
+	submitted(r);
+	if (!r)
+		frame();
+	return r;
+}
+
 HOOK(VkResult, AcquireImageANDROID)(VkDevice d, VkImage i, int fd, VkSemaphore s, VkFence f) { return watch("AcquireImage", REAL(AcquireImageANDROID)(d, i, fd, s, f)); }
 HOOK(VkResult, QueueSignalReleaseImageANDROID)(VkQueue q, uint32_t n, const VkSemaphore *s, VkImage i, int *fd)
 {
-	VkResult r = watch("SignalRelease", REAL(QueueSignalReleaseImageANDROID)(q, n, s, i, fd));
-
-	if (!r)
-		frame();
-	return r;
+	return watch_submit("SignalRelease", REAL(QueueSignalReleaseImageANDROID)(q, n, s, i, fd));
 }
-HOOK(VkResult, QueueSubmit)(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) 
+HOOK(VkResult, QueueSubmit)(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f)
 {
-	VkResult r = watch("QueueSubmit", REAL(QueueSubmit)(q, n, s, f));
-
-	if (!r)
-		frame();
-	return r;
+	return watch_submit("QueueSubmit", REAL(QueueSubmit)(q, n, s, f));
 }
-HOOK(VkResult, QueueSubmit2)(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) 
+HOOK(VkResult, QueueSubmit2)(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f)
 {
-	VkResult r = watch("QueueSubmit2", REAL(QueueSubmit2)(q, n, s, f));
-
-	if (!r)
-		frame();
-	return r;
+	return watch_submit("QueueSubmit2", REAL(QueueSubmit2)(q, n, s, f));
 }
 HOOK(VkResult, QueueWaitIdle)(VkQueue q) { return watch("QueueWaitIdle", REAL(QueueWaitIdle)(q)); }
 HOOK(VkResult, DeviceWaitIdle)(VkDevice d) { return watch("DeviceWaitIdle", REAL(DeviceWaitIdle)(d)); }

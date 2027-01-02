@@ -75,9 +75,29 @@ static VKAPI_ATTR void VKAPI_CALL props2(VkPhysicalDevice p, VkPhysicalDevicePro
 static VKAPI_ATTR void VKAPI_CALL feats2(VkPhysicalDevice p, VkPhysicalDeviceFeatures2 *o)
 {
 	(void)p;
-	for (VkBaseOutStructure *s = o->pNext; s; s = s->pNext)
+	for (VkBaseOutStructure *s = o->pNext; s; s = s->pNext) {
 		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES)
 			((VkPhysicalDeviceTimelineSemaphoreFeatures *)s)->timelineSemaphore = 1;
+		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES)
+			((VkPhysicalDeviceProtectedMemoryFeatures *)s)->protectedMemory = 1;
+		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+			((VkPhysicalDeviceVulkan11Features *)s)->protectedMemory = 1, ((VkPhysicalDeviceVulkan11Features *)s)->multiview = 1;
+	}
+}
+#define QF (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_PROTECTED_BIT)
+static VKAPI_ATTR void VKAPI_CALL qfam(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties *o)
+{
+	(void)p;
+	*n = 2;
+	if (o)
+		o[0].queueFlags = o[1].queueFlags = QF;
+}
+static VKAPI_ATTR void VKAPI_CALL qfam2(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties2 *o)
+{
+	(void)p;
+	*n = 2;
+	if (o)
+		o[0].queueFamilyProperties.queueFlags = o[1].queueFamilyProperties.queueFlags = QF;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL dexts(VkPhysicalDevice p, const char *l, uint32_t *n, VkExtensionProperties *o)
 {
@@ -115,13 +135,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL alloc(VkDevice d, const VkMemoryAllocateIn
 static VKAPI_ATTR VkResult VKAPI_CALL usage(VkDevice d, VkFormat f, VkImageUsageFlags u, int *o) { (void)d, (void)f, (void)u; *o = 0x10000b00; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL usage4(VkDevice d, const void *i, uint64_t *o) { (void)d, (void)i; *o = 0x0001000010000b00ull; return VK_SUCCESS; }
 static VKAPI_ATTR VkResult VKAPI_CALL release(VkQueue q, uint32_t n, const VkSemaphore *s, VkImage i, int *fd) { (void)q, (void)n, (void)s, (void)i; *fd = -1; return VK_SUCCESS; }
-static VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) { (void)q, (void)n, (void)s, (void)f; return is("lost") ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) { (void)q, (void)n, (void)s, (void)f; return is("lost") ? VK_ERROR_DEVICE_LOST : is("submit") ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS; }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gdpa(VkDevice d, const char *n);
 static const struct { const char *n; PFN_vkVoidFunction f; } fn[] = {
 #define F(n, f) { "vk" #n, (PFN_vkVoidFunction)f }
 	F(CreateInstance, create), F(EnumerateInstanceExtensionProperties, exts), F(DestroyInstance, destroy), F(EnumeratePhysicalDevices, phys),
-	F(GetPhysicalDeviceProperties, props), F(GetPhysicalDeviceProperties2KHR, props2), F(GetPhysicalDeviceFeatures2, feats2), F(EnumerateDeviceExtensionProperties, dexts),
+	F(GetPhysicalDeviceProperties, props), F(GetPhysicalDeviceProperties2KHR, props2), F(GetPhysicalDeviceFeatures2, feats2), F(GetPhysicalDeviceQueueFamilyProperties, qfam), F(GetPhysicalDeviceQueueFamilyProperties2KHR, qfam2), F(EnumerateDeviceExtensionProperties, dexts),
 	F(CreateDevice, mkdev), F(DestroyDevice, rmdev), F(GetDeviceProcAddr, gdpa), F(CreateImage, image), F(GetSwapchainGrallocUsageANDROID, usage),
 	F(GetSwapchainGrallocUsage4ANDROID, usage4), F(QueueSignalReleaseImageANDROID, release), F(QueueSubmit, submit), F(GetAndroidHardwareBufferPropertiesANDROID, ahb), F(AllocateMemory, alloc),
 };

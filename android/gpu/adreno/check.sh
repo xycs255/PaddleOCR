@@ -60,7 +60,8 @@ hal() { # <源码目录>：全部场景
   local all="cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi"
   one $SF "" "" adreno "vmadreno: $SF ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830|buf 1440x3168 fmt=1 stride=1472|firstframe" "fail=|lost"
   one com.app "" "" adreno "" "ok=|buf|firstframe|lost"
-  one $SF lost "" adreno "lost at=QueueSubmit" "fail="
+  one $SF lost "" adreno "lost at=QueueSubmit|vmadreno: $SF submit r=-4" "fail="
+  one com.app submit "" adreno "vmadreno: com.app submit r=-3" "fail=|lost|firstframe"
   one $SF import "" adreno "image 1440x3168 r=-1000072003 mapper=0 fmt=1" "fail="
   one com.app instance "" turnip "vmadreno: com.app ok=$all fail=instance r=-3" "ok=all|firstframe"
   one $SF device "" turnip "ok=$all,instance fail=device r=0 why=none" "ok=all|firstframe"
@@ -77,7 +78,7 @@ hal() { # <源码目录>：全部场景
   return $bad
 }
 mapper "$HERE" && ok "mapper-test" || { fail mapper-test; cat "$OUT/mapper.txt" >&2; }
-hal "$HERE" && ok "hal-test：16 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
+hal "$HERE" && ok "hal-test：17 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
 
 # ---------- 故意改坏 ----------
 broken() { # <mapper|hal> <说明> <sed 脚本>
@@ -106,6 +107,10 @@ broken hal "在 zygote 里就决定" 's/zygote() ? TURNIP : UNKNOWN/UNKNOWN/'
 broken hal "图形服务导入的缓冲没看" 's/IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID \&\&/IMPORT_MEMORY_FD_INFO_KHR \&\&/'
 broken hal "在全局里找系统的函数" 's/dlsym(nw, "AHard/dlsym(RTLD_DEFAULT, "AHard/'
 broken hal "device lost 不报" 's/^	lost(at, r);/	(void)at;/'
+broken hal "提交不成不报" 's/^	submitted(r);/	;/'
+broken hal "提交不成报个没完" 's/atomic_fetch_add(&n, 1) < 4/atomic_fetch_add(\&n, 1) < 99/'
+broken hal "受保护的内存没藏" 's/->protectedMemory = VK_FALSE/->protectedMemory |= 0/'
+broken hal "受保护的队列没藏" 's/^		o\[i\]\.queueFlags &= .*/		;/'
 
 "$HERE/build.sh" "$OUT/arm64" >"$OUT/build.txt" 2>&1 && ok "交叉编译" || { fail "交叉编译"; cat "$OUT/build.txt" >&2; }
 [ "$FAILED" = 0 ] && echo "全部通过" || { echo "有没过的" >&2; exit 1; }

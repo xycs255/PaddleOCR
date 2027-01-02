@@ -769,12 +769,15 @@ static void c_submit_lists(void)
 	BAD(b.objlist = e->base + e->memsz - 16, -EFAULT);
 	BAD(b.synclist = ~0ull - 8, -EFAULT);
 	for (unsigned i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); i++)
-		BAD(b.flags |= bad_flags[i], -EINVAL);
+		if (bad_flags[i] != 0x8 || g_tab == &kp_g2_table)	/* kgslpt_qcom_cases.h */
+			BAD(b.flags |= bad_flags[i], -EINVAL);
 	for (unsigned i = 0; i < sizeof(bad_cmd) / sizeof(bad_cmd[0]); i++) {
 		put_cmds(e, L_CMDS, 1, bad_cmd[i]);
 		BAD((void)0, -EINVAL);
 	}
 	put_cmds(e, L_CMDS, 1, KGSLPT_CMDLIST_IB);
+	clean(e);
+	e->nblk = 0;	/* the harness's own table of blocks: room for the rest */
 	for (unsigned i = 0; i < sizeof(bad_obj) / sizeof(bad_obj[0]); i++) {
 		put_cmds(e, L_OBJS, 1, bad_obj[i]);
 		BAD((void)0, -EINVAL);
@@ -1040,7 +1043,7 @@ static void c_obj_alloc_free(void)
 	struct kgslpt_gpuobj_alloc g = { .size = 5000, .flags = 3u << 26 }, b;
 	struct kgslpt_gpuobj_free f = { .id = 10, .priv = 0x1234, .type = 5, .len = 6 }, seen;
 	static const uint64_t bad_flags[] = { 1ull << 3, 1ull << 5, 1ull << 29, 1ull << 30, 1ull << 32, 1ull << 33, 1ull << 34,
-					      1ull << 35, 1ull << 36, 1ull << 63, 21u << 8 };
+					      1ull << 35, 1ull << 36, 1ull << 63, 255u << 8, 21u << 8 /* kgslpt_qcom_cases.h */ };
 
 	e->q_on = 1;
 	b = g;
@@ -1063,6 +1066,8 @@ static void c_obj_alloc_free(void)
 
 	lists_reset(e);
 	for (unsigned i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); i++) {
+		if (bad_flags[i] == 21u << 8 && g_tab != &kp_g2_table)
+			continue;
 		b = g;
 		b.flags |= bad_flags[i];
 		PUT(e, b);

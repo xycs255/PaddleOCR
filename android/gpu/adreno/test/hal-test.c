@@ -82,9 +82,25 @@ int main(int argc, char **argv)
 	CK(!strstr(p.deviceName, "Turnip") == adreno);
 	CK(p.apiVersion == (adreno ? VK_MAKE_API_VERSION(0, 1, 1, 128) : VK_MAKE_API_VERSION(0, 1, 3, 128)) && p2.properties.apiVersion == p.apiVersion);
 	VkPhysicalDeviceTimelineSemaphoreFeatures tl = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
+	VkPhysicalDeviceVulkan11Features v11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+	VkPhysicalDeviceProtectedMemoryFeatures pm = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES, .pNext = &v11 };
+	tl.pNext = &pm;
 	VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &tl };
 	GetPhysicalDeviceFeatures2(pd, &f2);
 	CK(tl.timelineSemaphore == !adreno);
+	/* 受保护的内存和队列：高通的藏掉，别的位不动 */
+	CK(pm.protectedMemory == !adreno && v11.protectedMemory == !adreno && v11.multiview);
+	I(GetPhysicalDeviceQueueFamilyProperties);
+	I(GetPhysicalDeviceQueueFamilyProperties2KHR);
+	VkQueueFamilyProperties qf[2] = { 0 };
+	VkQueueFamilyProperties2 qf2[2] = { 0 };
+	const VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | (adreno ? 0 : VK_QUEUE_PROTECTED_BIT);
+	GetPhysicalDeviceQueueFamilyProperties(pd, &n, NULL);
+	CK(n == 2);
+	GetPhysicalDeviceQueueFamilyProperties(pd, &n, qf);
+	GetPhysicalDeviceQueueFamilyProperties2KHR(pd, &n, qf2);
+	CK(n == 2 && qf[0].queueFlags == want && qf[1].queueFlags == want);
+	CK(qf2[0].queueFamilyProperties.queueFlags == want && qf2[1].queueFamilyProperties.queueFlags == want);
 	n = 0;
 	CK(EnumerateDeviceExtensionProperties(pd, NULL, &n, NULL) == 0 && n == (adreno ? 2 : 3));
 	CK(EnumerateDeviceExtensionProperties(pd, NULL, &n, e) == 0 && !strcmp(e[n - 1].extensionName, "VK_KHR_last"));
@@ -130,8 +146,10 @@ int main(int argc, char **argv)
 	CK(*var(adreno ? "vulkan.adreno.so" : "libvulkan_vm.so", "drv_stride") == (adreno ? 1472 : 1440));
 	CK(GetSwapchainGrallocUsageANDROID(dev, VK_FORMAT_R8G8B8A8_UNORM, 0, &u) == 0 && u == (adreno ? 0xb00 : 0x10000b00));
 	CK(GetSwapchainGrallocUsage4ANDROID(dev, NULL, &u4) == 0 && u4 == (adreno ? 0xb00u : 0x0001000010000b00ull));
-	CK(QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE) == (adreno && getenv("AD_FAKE") && !strcmp(getenv("AD_FAKE"), "lost") ? VK_ERROR_DEVICE_LOST : 0));
-	QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
+	const char *inj = adreno && getenv("AD_FAKE") ? getenv("AD_FAKE") : "";
+	const VkResult sr = !strcmp(inj, "lost") ? VK_ERROR_DEVICE_LOST : !strcmp(inj, "submit") ? VK_ERROR_INITIALIZATION_FAILED : 0;
+	for (int k = 0; k < 6; k++)
+		CK(QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE) == sr);
 	CK(QueueSignalReleaseImageANDROID(NULL, 0, NULL, im, &fd) == 0);
 
 	/* 没用上的那一份不许留着实例、设备 */
@@ -140,6 +158,10 @@ int main(int argc, char **argv)
 	CK(!k || *k == (adreno ? 1 : 0));
 
 	if (read(log, text + at, sizeof(text) - 1 - at) < 0) { /* 没有新的 */ }
+	n = 0;
+	for (const char *w = text; (w = strstr(w, " submit r=")); w++)
+		n++;
+	CK(n == (sr ? 4 : 0)); /* 每个进程最多 4 行 */
 	for (char *w = strtok(argv[3], "|"); w; w = strtok(NULL, "|"))
 		if (!strstr(text, w))
 			printf("FAIL 日志里没有「%s」：%s\n", w, text), failed = 1;

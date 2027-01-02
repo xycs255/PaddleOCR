@@ -980,8 +980,8 @@ static void c_unknown_cmd(void)
 
 	static const uint32_t none[] = {	/* what Turnip tries only with sparse memory or a tracer, and what it never does */
 		0xc0200956u, 0xc0300957u, 0xc018093bu,	/* GPUMEM_BIND_RANGES, GPU_AUX_COMMAND, PERFCOUNTER_READ */
-		0xc020093au, 0x40180932u, 0xc0100958u,	/* PERFCOUNTER_QUERY, SETPROPERTY, TIMELINE_CREATE */
-		0xc0100940u, 0xc0300915u,		/* SYNCSOURCE_CREATE, MAP_USER_MEM */
+		0xc020093au, 0xc0100958u,	/* PERFCOUNTER_QUERY, TIMELINE_CREATE; SETPROPERTY: kgslpt_qcom_cases.h */
+		0xc0300915u,				/* MAP_USER_MEM; SYNCSOURCE_CREATE: kgslpt_qcom_cases.h */
 	};
 	const unsigned n = sizeof(none) / sizeof(none[0]);
 
@@ -2209,6 +2209,7 @@ static void c_fuzz(void)
 		pre = (struct snap){ e->st->unknown, e->st->mismatch, e->st->e2big, e->st->einval,
 				     e->st->efault_pre, e->st->efault_post, e->st->rollback,
 				     e->st->rollback_fail, e->st->refused };
+		const uint64_t skipped = e->st->skipped;
 		ret = call(e, cmd, uarg);
 		host0 = e->force_first_ret;
 
@@ -2221,7 +2222,7 @@ static void c_fuzz(void)
 			CHECK(e->host_calls == 0);
 		if (e->host_calls == 0) {
 			CHECK(ret == -ENOTTY || ret == -E2BIG || ret == -EINVAL || ret == -EFAULT || ret == -ENOMEM ||
-			      ret == -EACCES);
+			      ret == -EACCES || (ret == 0 && g_tab != &kp_g2_table && e->st->skipped == skipped + 1));	/* .over */
 		} else {
 			/* the host was called: the result is its value, or -EFAULT after a copy-out failure */
 			CHECK(ret == host0 || ret == -EFAULT);
@@ -2514,6 +2515,12 @@ static const struct tcase cases[] = {
 	{ "qcom_getprop", c_qcom_getprop },
 	{ "qcom_sync_submit", c_qcom_sync_submit },
 	{ "qcom_free_later", c_qcom_free_later },
+	{ "qcom_setprop", c_qcom_setprop },
+	{ "qcom_submit_flags", c_qcom_submit_flags },
+	{ "qcom_import", c_qcom_import },
+	{ "qcom_alloc", c_qcom_alloc },
+	{ "qcom_syncsource", c_qcom_syncsource },
+	{ "qcom_never_enotty", c_qcom_never_enotty },
 };
 
 /* they say what the usual table refuses, and the other one does not */
