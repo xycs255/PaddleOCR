@@ -40,7 +40,7 @@
 | 崩溃转储 minidumpreader | 【日志】每次开机等 5 秒后空指针崩溃。它读的 rawdump 分区我们没有 | 换成空文件，起不来就不崩 |
 | 基带 IRadio、IRadioConfig | 【日志】电话进程从 33.9 秒起每秒查一次，到系统服务死前共 24 次。【代码】`RadioConfig` 没有次数上限 | 属性 `ro.radio.noril=true`，【代码】`RadioConfig` 和 `RIL` 都会直接返回 |
 | 诊断数据中心 ocenter | 【日志】它是真的，在 com.oplus.obrain 里；减负停了那个包才没有。减负关着时起得晚，等 4 回后找到 | 只在减负时说没有 |
-| 蓝牙 | 原版、GSI、一加：声明没有。标准布局（Flyme 等）v174 起：有适配器，状态是关 | 不动。一加的 com.heytap.accessory 会报空适配器，但自己接住了，进程没退出过【日志，v182、v185】 |
+| 蓝牙 | 原版、GSI、一加：声明没有。标准布局（Flyme 等）v174 起：有适配器，状态是关 | 不动。一加的 com.heytap.accessory 拿到空适配器会反复崩【日志，v187】，v188 起减负关着也停掉它 |
 | 高通性能接口 IPerf、像素芯片 IIris、屏幕面板、transmessage、memtrack | 【日志】查不到就继续走，每次多为 1 毫秒级 | 不动，诊断里折叠 |
 | 触摸屏、保留分区、bootprof 等节点 | 【日志】读不到就算了 | 不造节点 |
 

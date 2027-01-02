@@ -666,7 +666,9 @@ public class RomSlotTest {
       assertTrue(p, p.matches("[a-z.]+"));
       for (String no : "subsys athena exsystemservice romupdate android.phone systemui launcher statistics blur google inputmethod settings packageinstaller".split(" ")) assertFalse(p, p.contains(no));
     }
-    assertTrue(on.remove(head + xml) && on.remove("prop persist.sys.oplus.anim_level=4"));
+    // 减负关着只剩因为没有蓝牙而停的那一个
+    on.set(on.indexOf(head + xml), head + "<app><disable pkg=\"com.heytap.accessory\" priority=\"1\"/></app>");
+    assertTrue(on.remove("prop persist.sys.oplus.anim_level=4"));
     // 停了 obrain，等 ocenter 的那个就要一起关掉
     assertTrue(pkg.contains("com.oplus.obrain") && on.remove("prop persist.sys.ocenter.enable=false"));
     assertTrue(on.remove("prop log.tag.CompositionEngine=W") && on.remove("prop log.tag.PerformanceManager=S"));
@@ -681,7 +683,8 @@ public class RomSlotTest {
   public void whatIsNotThereIsSaidEitherWay() throws Exception {
     RomSlot s = slot();
     java.util.Set<String> old = Collections.singleton(RomSlot.NO_TRUTH);
-    List<String> truth = Arrays.asList("prop ro.radio.noril=true", "blank /system/lib64/lib_oplus_security.so", "blank /system_ext/bin/minidumpreader");
+    List<String> truth = Arrays.asList("prop ro.radio.noril=true", "blank /system/lib64/lib_oplus_security.so", "blank /system_ext/bin/minidumpreader",
+        "file /mnt/vendor/my_company/etc/config/com.vm.apps.xml <app><disable pkg=\"com.heytap.accessory\" priority=\"1\"/></app>");
     assertEquals(s.plan(true), s.plan(true, false, old));
     List<String> off = new ArrayList<>(Arrays.asList(s.plan(false).split("\n"))), was = Arrays.asList(s.plan(false, false, old).split("\n"));
     for (String t : truth) assertTrue(t, !was.contains(t) && off.remove(t));
@@ -689,11 +692,11 @@ public class RomSlotTest {
     assertFalse(was.toString(), was.toString().contains("ocenter") || was.toString().contains("com.vm.apps.xml"));
     for (boolean lean : new boolean[] {false, true}) for (boolean skip : new boolean[] {false, true}) {
       int n = 0;
-      for (RomFix x : s.fixes(lean, false, skip ? old : Collections.emptySet())) for (String t : truth) if (t.contains(x.key)) {
+      for (RomFix x : s.fixes(lean, false, skip ? old : Collections.emptySet())) for (String t : RomSlot.TRUTH) if (t.equals(x.key) || t.startsWith(x.key + "=")) {
         n++;
         assertEquals(skip ? RomFix.From.LEAN : RomFix.From.MAKER, x.from);
       }
-      assertEquals(lean || !skip ? 3 : 0, n);
+      assertEquals(lean || !skip ? 4 : 0, n);
     }
   }
 

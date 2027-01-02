@@ -420,8 +420,8 @@ public final class RomSlot {
    *
    * <p>挂载表里的叠加只写它自己的 init 不会做的（{@link RomMounts#todo}），排在 my_* 挂好以后、改别的东西以前，先后照表里的。
    *
-   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}。关掉就没有这些，只留 {@link #TRUTH}：那几样说的是
-   * 「没有这个硬件」，不是少干点活，减负开着关着都一样。
+   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}。关掉就没有这些，只留 {@link #TRUTH}：那几样是
+   * 因为没有这个硬件，不是少干点活，减负开着关着都一样。
    */
   public String plan(boolean lean) {
     return plan(lean, false);
@@ -463,7 +463,9 @@ public final class RomSlot {
     for (String f : DISPLAY_OFF) b.append("feature-off ").append(DISPLAY_TABLE).append(' ').append(f).append('\n');
     b.append("haptics ").append(WAVES).append(' ').append(String.join(" ", HAPTICS)).append('\n');
     if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components(COMPONENTS_OFF)).append('\n');
-    if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(off(APPS_OFF)).append('\n');
+    List<String> apps = new ArrayList<>();
+    for (String a : APPS_OFF) if (takes(a, lean, skip)) apps.add(a);
+    if (!apps.isEmpty()) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(off(apps.toArray(new String[0]))).append('\n');
     b.append("file /mnt/vendor/my_company/etc/config/com.vm.net.xml ").append(off(new String[] {PORTAL_OVERLAY})).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
@@ -635,10 +637,13 @@ public final class RomSlot {
    * 都看到了后果：电话进程 147 秒里找了 146 次 IRadioConfig，没有次数上限；minidumpreader 每次开机等 5 秒后空指针崩溃）。
    *
    * <p>只收「没有就是没有」的。persist.sys.ocenter.enable 不在这里：减负关着时 com.oplus.obrain 在跑，ocenter 是真的，只是起得晚
-   * （同一份日志：等了 4 回以后 ocenter service found），说没有反而关掉了好的。com.heytap.accessory 也不在：它报空的蓝牙适配器时
-   * 异常自己接住了，两份日志里从头到尾是同一个进程，没有退出过。
+   * （同一份日志：等了 4 回以后 ocenter service found），说没有反而关掉了好的。
+   *
+   * <p>com.heytap.accessory（手机互联）要停：一拿到空的蓝牙适配器就崩。v185 那份 OxygenOS 日志里它没退出，但 v187 的 PLR110（减负关着）日志里
+   * 到桌面后一直「起来、半秒后崩、又被别人拉起来」，两分钟里换了好几个进程，每次还带起 romupdate、ndsf、account。没有蓝牙它从来没好过，停了不少东西。
    */
-  static final List<String> TRUTH = java.util.Arrays.asList("ro.radio.noril=true", "/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader");
+  static final List<String> TRUTH = java.util.Arrays.asList("ro.radio.noril=true", "/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader",
+      "com.heytap.accessory");
 
   /** 减负时写的属性；在 {@link #TRUTH} 里的减负关着也写 */
   static final String[] LEAN_PROPS = {ANIM_LOW,

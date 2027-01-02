@@ -141,10 +141,11 @@ final class RomFixes {
     if (truth || lean) {
       props(l, truth ? From.MAKER : From.LEAN, pick(RomSlot.LEAN_PROPS, true));
       for (String x : RomSlot.WAIT_BLANK) add(l, Kind.FILE, truth ? From.MAKER : From.LEAN, x, "", "把 " + x + " 换成空的", why(NAMES, x));
+      for (String x : pick(RomSlot.APPS_OFF, true)) add(l, Kind.APP, truth ? From.MAKER : From.LEAN, x, "", "停用 " + x, why(NAMES, x));
     }
     if (lean) {
       props(l, From.LEAN, pick(RomSlot.LEAN_PROPS, false));
-      for (String x : RomSlot.APPS_OFF) add(l, Kind.APP, From.LEAN, x, "", "停用 " + x, why(NAMES, x));
+      for (String x : pick(RomSlot.APPS_OFF, false)) add(l, Kind.APP, From.LEAN, x, "", "停用 " + x, why(NAMES, x));
       components(l, From.LEAN, RomCalm.BOOT_OFF);
     }
     if (few) props(l, From.FEW, RomCalm.FEW);
