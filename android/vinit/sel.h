@@ -8,12 +8,13 @@
 //   1. 给 vendor_sepolicy.cil 换成「原文 + 我们的规则」的副本（镜像不改）；
 //   2. 把 *.sha256 盖成不一样的，让原版 14、10–13 也现编。
 //   规则编不过时 init 会停机，App 下次改用宽容。
+//   厂商系统另外加一段「只记录不拦」的名单，见 sel_soft.h。
 //
 // 标签：vinit 换过的文件是策略加载前建在 tmpfs、initramfs 里的，加载后标签不对。这里先把每个文件「被盖住的原文件」的标签记下来
 // （/postinstall/labels），init 一进 early-init 就在 vm_ctl 域里跑 vmsel（vinit 自己的副本，--labels）照单子改回去。
 // 单子是从挂载表里算的，以后别处多盖一个文件不用改这里。单子里还有「overlay 到哪 来源…」，见 sel_overlays()。放 /postinstall 的道理见 bpf_maps_rc；安卓 10 没有这个目录，放 /oem（一样是空的）。
 //
-// App 要认的行：VMSEL on labels=<数>、VMSEL labels ok=<数> bad=<数>、VMSEL FAIL <原因>（随后关机，App 改用宽容）
+// App 要认的行：VMSEL on labels=<数>、VMSEL soft=<数>、VMSEL labels ok=<数> bad=<数>、VMSEL FAIL <原因>（随后关机，App 改用宽容）
 #ifndef SEL_DIR
 #define SEL_DIR "/sel"
 #endif
@@ -229,6 +230,8 @@ static void sel_overlays(void) {
 
 // ---- 改动 ----
 
+#include "sel_soft.h"
+
 // 控制台换成自己的域，并让 init 最先跑一次 vmsel
 static void sel_rc(void) {
     char head[256];
@@ -337,7 +340,9 @@ static void sel_setup(char *const *names, int n) {
     if (old_api == 29) cil[more++] = SEL_DIR "/vm29.cil";
     if (rom_hidl_on) cil[more++] = SEL_DIR "/hidl.cil";   // 见 rom.h 的 rom_hidl()
     const char *const ctx[] = { SEL_DIR "/vm_contexts", NULL }, *const svc[] = { SEL_DIR "/vm_service_contexts", NULL };
-    sel_extend("/vendor/etc/selinux/vendor_sepolicy.cil", "sel-vendor.cil", cil, NULL);
+    char *soft = rom_on ? sel_soft(cil) : NULL;
+    sel_extend("/vendor/etc/selinux/vendor_sepolicy.cil", "sel-vendor.cil", cil, soft);
+    free(soft);
     sel_extend("/vendor/etc/selinux/vendor_file_contexts", "sel-file_contexts", ctx, disks);
     if (exists("/vendor/etc/selinux/vendor_service_contexts")) sel_extend("/vendor/etc/selinux/vendor_service_contexts", "sel-service_contexts", svc, NULL);
     sel_no_precompiled();

@@ -144,6 +144,22 @@ HIDL = [
 ]
 
 
+# 厂商系统只记录不拦的域（sel_soft.h）：这些一个都不能在里面，那些一定要在。应用和 shell 自己进得去的域也算
+SOFT_NEVER = set(APPS) | {"shell", "runas", "app_zygote", "webview_zygote", "crash_dump", "simpleperf", "simpleperf_app_runner", "perfetto", "virtualizationmanager", "crosvm", "incident"}
+SOFT_ALWAYS = {"init", "zygote", "system_server", "surfaceflinger", "servicemanager", "hwservicemanager", "vold", "apexd", "ueventd", "installd", "audioserver", "cameraserver",
+               "keystore", "lmkd", "netd", "vendor_init", "hal_graphics_composer_default", "hal_keymint_default", "hal_vibrator_default"}
+
+
+def soft_bad(out):
+    """「只记录不拦」的名单里不该有的、该有没有的。没有这一段（不是厂商系统）是空的"""
+    text = open(os.path.join(out, "vendor/etc/selinux/vendor_sepolicy.cil"), errors="replace").read()
+    soft = set(re.findall(r"^\(optional vm_soft_\w+ \(typepermissive ([\w.-]+)\)\)$", text, re.M))
+    plat = open(os.path.join(out, "system/etc/selinux/plat_sepolicy.cil"), errors="replace").read()
+    app = re.search(r"^\(typeattributeset appdomain \(([^()]*)\)", plat, re.M)
+    never = (SOFT_NEVER | set(app[1].split())) if app else SOFT_NEVER
+    return [f"{t} 不能只记录" for t in sorted(soft & never)] + [f"{t} 应该只记录" for t in sorted(SOFT_ALWAYS - soft)] if soft else []
+
+
 def ctx(t):
     level = APP if t.startswith("untrusted") or t == "ephemeral_app" or t.startswith("isolated") else PRIV if t in ("priv_app", "platform_app") else "s0"
     return level
@@ -184,6 +200,7 @@ def main():
                 print(f"  --   没查到：{note}（{tgts}）")
         counts[want] = (n, skipped)
     if out:
+        fails += soft_bad(out)
         # 我们写的标签里用到的类型都要有：没有的话改标签会失败
         types = set()
         for f in ("vendor/etc/selinux/vendor_file_contexts", "vendor/etc/selinux/vendor_service_contexts"):

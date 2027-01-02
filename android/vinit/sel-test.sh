@@ -68,6 +68,11 @@ one() {   # 目录 vendor
             { ok 1 "标准布局的厂商系统"; grep -a 'FAIL\|漏了\|errno\|rror' "$T/std.log" | head -20; }
         grep -q 'vm_hidl' "$T/std/vendor/etc/selinux/vendor_sepolicy.cil" && ! grep -q 'vm_hidl' "$o/vendor/etc/selinux/vendor_sepolicy.cil" &&
             compile "$T/std" "$T/pol2" -N > "$T/c.log" 2>&1 && "$PY" -I "$HERE/sel-check.py" "$T/pol2" "$T/std" hidl; ok $? "补上 hwservicemanager 的：多的那一条有用，没补的没有"
+        # 厂商系统：只记录不拦的域（sel_soft.h）。sel-check.py 上面已经照着 std 那份逐条查过名单和应用的域
+        local sv="$T/std/vendor/etc/selinux/vendor_sepolicy.cil"
+        grep -q 'vm_soft_' "$sv" && ! grep -q 'vm_soft_' "$o/vendor/etc/selinux/vendor_sepolicy.cil"; ok $? "$(grep -a 'VMSEL soft' "$T/std.log" | sed 's/.*VMSEL/VMSEL/')；不是厂商系统的没有这一段"
+        echo '(optional vm_soft_x (typepermissive shell))' >> "$sv"
+        "$PY" -I "$HERE/sel-check.py" "$T/pol2" "$T/std" hidl > "$T/w1" 2>&1 && ok 1 "故意写坏 6：shell 只记录不拦，没抓到" || { grep -q 'FAIL.*shell 不能只记录' "$T/w1"; ok $? "故意写坏 6：shell 只记录不拦，抓到了"; }
         rm -rf "$T/std"
     fi
     local t0=$(date +%s%N)

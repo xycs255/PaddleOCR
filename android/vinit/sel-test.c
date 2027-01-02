@@ -151,6 +151,7 @@ int main(int argc, char **argv) {
     sel_mounts(); before = sel_n;
     parts_ready = 1, parts_disk = 'e';   // 冒充 parts_mount()
     for (int k = 0; k < PARTS_N; k++) parts_no[k] = k + 1;
+    rom_on = std;   // 到这里才当成厂商系统：只看「只记录不拦」的名单（sel_soft.h），别的改动 rom-test 管
     sel_setup(names, 4);
     sel_mounts(); after = sel_n;
     if (!strict) {
