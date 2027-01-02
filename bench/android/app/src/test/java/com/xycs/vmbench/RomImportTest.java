@@ -543,6 +543,10 @@ public class RomImportTest {
     byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, new String(rd, StandardCharsets.ISO_8859_1).indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
     assertEquals(s.rom().plan(false), new String(plan, StandardCharsets.UTF_8));
     assertTrue(e.exportLog().contains("厂商系统减负关着"));
+    java.util.function.Predicate<Object> radio = x -> e.romFixes(c).stream().anyMatch(f -> f.key.equals("ro.radio.noril"));
+    assertTrue(radio.test(0));
+    e.store.prefs().edit().putString("extraArgs", "a=1 " + com.xycs.vmbench.rom.RomSlot.BASE_OFF_ARG).commit();
+    assertFalse("退回 v187：减负关着就不说", radio.test(0));
     assertTrue(e.refresh.view(true).maker && !e.refresh.view(true).pin);
   }
 

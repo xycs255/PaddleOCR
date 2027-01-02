@@ -688,6 +688,7 @@ static int gpu_run(void (*fn)(void), char *out, size_t cap) {
 static void do_check(void) { printf("ret=%d\n", gpu_check()); }
 static void do_install(void) { gpu_install(GPU_TURNIP); }
 static void do_adreno(void) { gpu_install(GPU_ADRENO); }
+static void do_look(void) { gpu_look_rc(); }
 static void do_selftest(void) { gpu_selftest(); printf("继续\n"); }
 static void do_kcheck(void) { kernel_check(); printf("继续\n"); }
 
@@ -736,18 +737,24 @@ static void look(const char *cmd, const char *name, const char *shots, const cha
 }
 
 static void test_look(void) {
-    static const char HEAD[] = "\non property:sys.boot_completed=1\n    exec_background u:r:bpfloader:s0 root root -- /system/bin/sh -c \"";
+    static const char HEAD[] = "\nservice vm-gpulook /system/bin/sh -c \"";
+    static const char TAIL[] = "\"\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:bpfloader:s0\n\non property:sys.boot_completed=1\n    start vm-gpulook\n";
     char *rc = slurp_root("/system/etc/init/hw/init.rc"), *p = strstr(rc, HEAD), cmd[2000];
     size_t n = 0;
     CHECK(p && count(rc, "vmadreno: screen black") == 1, "没接在 init.rc 后面：%s", rc);
     if (!p) return;
+    // 执行命令时展开一遍，exec 一类的起进程时再展开一遍，所以那里面写 $$ 一定起不来（v183 到 v187 就是这样）；service 只展开一遍
+    for (char *l = rc, *e; (e = strchr(l, '\n')); l = e + 1) {
+        char *d = strstr(l, "$$");
+        CHECK(strncmp(l, "    exec", 8) || !d || d > e, "展开两遍就不对了：%.*s", (int)(e - l < 90 ? e - l : 90), l);
+    }
     for (p += sizeof HEAD - 1; *p && *p != '"' && n < sizeof cmd - 1; cmd[n++] = *p++) {  // 引号里的反斜杠不动；$$ 是 $，别的 $ 是错的
         if (*p != '$') continue;
         CHECK(p[1] == '$', "init 不认：%.20s", p);
         p++;
     }
     cmd[n] = 0;
-    CHECK(!strncmp(p, "\"\n", 2), "引号没收好：%.20s", p);
+    CHECK(!strcmp(p, TAIL), "后面几行不对：%s", p);
     free(rc);
     mkdir(FAKE, 0755);
     mknod("/dev/zero", S_IFCHR | 0666, makedev(1, 5));   // 这里的 /dev 是空的
@@ -868,6 +875,13 @@ static void test_gpu(void) {
     CHECK(gpu_run(do_adreno, out, sizeof out) == 0 && strstr(out, "放在 /vendor/lib64/mediadrm（6 个文件）") && strstr(out, "包装驱动盖到 /vendor/lib64/hw/vulkan.ranchu.so"), "%s", out);
     test_look();
     umount2(RCF, MNT_DETACH);
+    for (int on = 0; on < 2; on++) {   // vm.base=0：不看，init.rc 一个字不多
+        put(CMDLINE_PATH, on ? "vm.gpu=adreno vm.base=1" : "vm.gpu=adreno vm.base=0");
+        CHECK(gpu_run(do_look, out, sizeof out) == 0 && (w = slurp_root("/system/etc/init/hw/init.rc")) && !!strstr(w, "vm-gpulook") == on, "vm.base=%d：%s", on, out);
+        free(w);
+    }
+    umount2(RCF, MNT_DETACH);
+    put(CMDLINE_PATH, "vm.gpu=adreno");
     d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
     CHECK(!strcmp(d, "vulkan.ranchu.so"), "%s", d);
     free(d);
