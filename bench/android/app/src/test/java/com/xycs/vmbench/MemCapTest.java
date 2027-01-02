@@ -374,7 +374,7 @@ public class MemCapTest {
   }
 
   private boolean died(AppExit x, MemBox.Last l, boolean limits) {
-    MemCap.began(prefs);
+    MemCap.began(prefs, MemCap.lines(prefs, true, TOTAL));
     return MemCap.killed(prefs, x, l, limits, TOTAL);
   }
 
@@ -401,7 +401,7 @@ public class MemCapTest {
     assertEquals(5000, MemCap.lines(prefs, true, TOTAL).front);
     assertEquals(0, prefs.getAll().size());
     assertNull("别家的手机没有这条线", MemCap.lines(prefs, false, TOTAL));
-    MemCap.began(prefs);
+    MemCap.began(prefs, MemCap.lines(prefs, true, TOTAL));
     assertFalse("不知道为什么关的不算", MemCap.killed(prefs, y, last(false, 4700), true, TOTAL));
   }
 
@@ -425,14 +425,19 @@ public class MemCapTest {
       got[k] = p.use;
       if (k == 0) continue;
       assertTrue("不超过 4096：" + p.use, p.use <= MemCap.GAME_MB);
-      for (; t < 110; t += 2) p.next(phone(2000, true), guest(300, p.hold()), rest(900), p.use, t * 1000);
-      assertTrue("开机头三分钟里切走也收：" + p.use, p.use + 900 <= MemCap.GAME_BACK - MemCap.MARGIN_SURE);
+      assertTrue("前台不按线停编译", p.fits(300, p.use, false));
+      for (; t < 110; t += 2) p.next(phone(2000, true), guest(300, p.hold()), rest(1425), p.use, t * 1000);
+      assertTrue("开机头三分钟里切走也收：" + p.use, p.use + 1425 <= MemCap.GAME_BACK - MemCap.MARGIN_SURE);
+      for (; t < 130; t += 2) p.next(phone(6000, false), guest(200, p.hold()), rest(1425), p.use, t * 1000);
+      assertEquals("回来还给它", MemCap.GAME_MB, p.use);
       p.warn(5600, t * 1000);
       p.next(phone(2000, false), guest(300, p.hold()), rest(1425), p.use, t * 1000);
-      assertTrue("手机说占得太多：照旧马上收", p.use < 3584);
+      for (; t < 260; t += 2) p.next(phone(6000, false), guest(200, p.hold()), rest(1425), p.use, t * 1000);
+      assertTrue("手机在前台说占得太多：马上收，过了一分钟也不再放回去：" + p.use, p.use < 3584);
     }
     assertEquals("4096 比 " + got[0], MemCap.GAME_MB, got[1]);
     assertTrue("" + got[0], got[0] <= 3264);
+    MemCap.began(prefs, l);
     for (int i = 0; i < 4; i++) MemCap.good(prefs, TOTAL);
     assertEquals("当游戏算的时候没试过这条线，不放宽", 4850, prefs.getInt(MemCap.LINE_PREF, 0));
     for (String n : new String[] {"109", "70"}) {
@@ -442,6 +447,11 @@ public class MemCapTest {
       assertEquals(4850, MemCap.lines(prefs, true, TOTAL).front);
       assertFalse(MemCap.lines(prefs, true, TOTAL).backHit);
     }
+    MemCap.began(prefs, MemCap.lines(prefs, true, TOTAL));
+    prefs.edit().putBoolean(MemCap.GAME_PREF, true).commit();
+    assertTrue(MemCap.killed(prefs, killed("[UNKNOWN] o-kill(109)"), last(false, 5000), true, TOTAL));
+    assertTrue("开着的时候才打开，那次还没按它算：不怪它，挪线", prefs.getBoolean(MemCap.GAME_PREF, false));
+    assertEquals(4700, prefs.getInt(MemCap.LINE_PREF, 0));
   }
 
   @Test public void closedBecauseThePhoneRanOutKeepsMoreForIt() {
@@ -454,7 +464,7 @@ public class MemCapTest {
       assertEquals(Math.min(i, MemCap.STRICT_MAX), MemCap.strict(prefs));
     }
     assertEquals("线不动", 4000, MemCap.lines(prefs, true, TOTAL).back);
-    MemCap.began(prefs);
+    MemCap.began(prefs, MemCap.lines(prefs, true, TOTAL));
     MemCap.ended(prefs);
     assertFalse("好好停了", MemCap.killed(prefs, x, null, true, TOTAL));
     MemCap.good(prefs, TOTAL);

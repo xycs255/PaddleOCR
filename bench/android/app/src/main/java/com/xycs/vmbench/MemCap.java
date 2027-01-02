@@ -51,6 +51,8 @@ final class MemCap {
    */
   static final String GAME_PREF = "memCapGame";
   static final int GAME_MB = 4096, GAME_BACK = 4800;
+  /** 这次开机真的当游戏算的。开关随时能拨、下次开机才生效，被关了要怪的是那次实际用的算法 */
+  private static final String GAME_RUN_PREF = "memCapRunGame";
 
   /** 只有 16 GB 的那一档有依据，别的手机上不显示，也不起作用 */
   static boolean gameFits(boolean limits, long total) {
@@ -137,13 +139,13 @@ final class MemCap {
   // ---- 记事 ----
 
   /** 带着它开机了 */
-  static void began(SharedPreferences p) {
-    p.edit().putBoolean(RUN_PREF, true).apply();
+  static void began(SharedPreferences p, Lines l) {
+    p.edit().putBoolean(RUN_PREF, true).putBoolean(GAME_RUN_PREF, l != null && l.game).apply();
   }
 
   /** 虚拟机停了，App 还在 */
   static void ended(SharedPreferences p) {
-    if (p.contains(RUN_PREF)) p.edit().remove(RUN_PREF).apply();
+    if (p.contains(RUN_PREF)) p.edit().remove(RUN_PREF).remove(GAME_RUN_PREF).apply();
   }
 
   /** 手机内存不够关过几次 */
@@ -157,12 +159,12 @@ final class MemCap {
    * last = 黑匣子，没有是 null
    */
   static boolean killed(SharedPreferences p, AppExit x, MemBox.Last last, boolean limits, long total) {
-    boolean run = p.getBoolean(RUN_PREF, false);
+    boolean run = p.getBoolean(RUN_PREF, false), game = p.getBoolean(GAME_RUN_PREF, false);
     ended(p);
     if (!run || x == null) return false;
     SharedPreferences.Editor ed = p.edit().remove(GOOD_PREF);
     if (limits && tooBig(x.raw)) {
-      if (game(p, true, total)) {  // 换了一种算法，以前记的线不该跟着变
+      if (game) {  // 换了一种算法，以前记的线不该跟着变
         ed.putBoolean(GAME_PREF, false).apply();
         return true;
       }
@@ -189,7 +191,7 @@ final class MemCap {
     SharedPreferences.Editor ed = p.edit().remove(GOOD_PREF);
     if (strict(p) > 1) ed.putInt(TIGHT_PREF, strict(p) - 1);
     else ed.remove(TIGHT_PREF);
-    if (!p.getBoolean(GAME_PREF, false)) for (boolean back : new boolean[] {false, true}) {  // 当游戏算的时候没试过这两条线，不拿来放宽
+    if (!p.getBoolean(GAME_RUN_PREF, false)) for (boolean back : new boolean[] {false, true}) {  // 当游戏算的时候没试过这两条线，不拿来放宽
       String k = back ? LINE_BACK_PREF : LINE_PREF;
       if (!p.contains(k)) continue;
       long l = line(p, total, back) + LINE_STEP;
@@ -261,6 +263,8 @@ final class MemCap {
     private int lows, useless;
     private long lowAvail = -1;
     private boolean away, awayLong, returning, warnNow;
+    /** 当游戏算着，手机却在前台说占得太多：多半没真加进去，这次开机前台改回按线守 */
+    private boolean notGame;
     /** 到桌面了（{@link MemFlow.Io#desktop}） */
     boolean desktop;
     private MemPlan.Guest last;
@@ -301,11 +305,17 @@ final class MemCap {
 
     /**
      * 为了那条线最少也留这么多：再少厂商系统就转不动了（v182 真机 2.4–2.7 GB 时一直来回读）。后台先只收到线的四分之三（16 GB 的手机 3000），
-     * 别的约 900，合计就在 4000 上下；待久了、被关过、手机说话了，才往 2304 去
+     * 别的约 900，合计就在 4000 上下；待久了、被关过、手机说话了，才往 2304 去。当游戏算的后台也是 3000：刚切走时别的有 1500，
+     * 跟着 4800 抬到 3600 的话合计 5100，要过着线待满五分钟
      */
     private long lineLeast(boolean back, long now) {
       boolean hard = warned(now) || lines.backHit || awayLong;
-      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, !back ? lines.game && !warned(now) ? GAME_MB : 2816 : hard ? 2304 : Math.max(2304, lines.back * 3 / 4 / 32 * 32)));
+      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, !back ? byGame() ? GAME_MB : 2816 : hard ? 2304 : Math.max(2304, (lines.game ? line(total, true) : lines.back) * 3 / 4 / 32 * 32)));
+    }
+
+    /** 前台现在不按占多少守 */
+    private boolean byGame() {
+      return lines != null && lines.game && !notGame;
     }
 
     /** 手机剩得少时，最少也留这么多。再往下收，换来的都是读回来的 */
@@ -373,6 +383,7 @@ final class MemCap {
       long more = pss > 0 && all > 0 ? pss - all : WARN_BIAS;
       if (more > 0) bias = Math.min(1500, bias + more);
       warnAt = now;
+      if (awayAt < 0) notGame = true;
       warnNow = true;
       return more;
     }
@@ -391,7 +402,7 @@ final class MemCap {
      * 只有它还没要过的、又让它用的那一截（use − held）会让合计变大。already = 已经在用了：宽一点，用掉一半的余量才算，不在线上一停一开
      */
     boolean fits(long need, long held, boolean already) {
-      if (lines == null || all < 0 || held < 0) return true;
+      if (lines == null || all < 0 || held < 0 || !away && byGame()) return true;  // 当游戏算的前台没有线，虚拟机也已经有上限
       long more = Math.min(need, Math.max(0, use - held));
       return all + more <= lines.of(away) - (already ? MARGIN_SURE / 2 : more > 0 ? MARGIN_SURE : MARGIN_SURE - STEP);
     }
@@ -449,7 +460,7 @@ final class MemCap {
       } else if (use > ceil) {
         // 后台：一次多一点、隔一会儿一次，给它时间先压冷的
         if (!away || over && warned || now >= shrinkAt) {
-          to(Math.max(ceil, use - (!away ? LINE_STEP : warned || lines.backHit ? AWAY_FAST : AWAY_STEP)), away ? "后台的线" : "合计的线", now);
+          to(Math.max(ceil, use - (!away ? LINE_STEP : warned || lines.backHit || lines.game ? AWAY_FAST : AWAY_STEP)), away ? "后台的线" : "合计的线", now);
           if (away) shrinkAt = now + AWAY_GAP;
         }
       } else if (returning && !urgent) {  // 回来了：马上还它原来的，用到才算数

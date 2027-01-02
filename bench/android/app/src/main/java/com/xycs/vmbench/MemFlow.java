@@ -146,7 +146,7 @@ class MemFlow {
   synchronized void start(File ctl, MemCap.Plan cap) {
     end();
     cur = new Session(ctl, cap);
-    if (cap != null) MemCap.began(prefs);
+    if (cap != null) MemCap.began(prefs, cap.lines);
     Thread t = new Thread(cur, "mem-flow");
     t.setDaemon(true);
     t.start();
