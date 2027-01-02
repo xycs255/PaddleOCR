@@ -1,0 +1,188 @@
+Subject: [PATCH] sched/rt: um_rt_late=1 -- who draws does not wait for a CPU that does not come
+
+With um_fifo_ui=1 (0210) the threads that draw are real-time, and in the log of v182,
+from 271 to 301 s, 772 of 45804 waits of real-time threads for a CPU were still longer
+than a millisecond, 113 of them longer than five. In 28 intervals of four logs, their
+share goes with the time the phone took from our CPUs: 0.05% where it took 0.3%, 4.3%
+where it took 33%.
+
+A real-time task that wakes up is queued on one CPU, which gets an IPI, and that is
+that: the scheduler counts on that CPU to take it at once. Here a CPU is a thread of
+the host. It may be waiting for a CPU itself, or be in the kernel, which is not
+preemptible. No other CPU would take the task over: pull_rt_task() leaves alone what is
+about to preempt somebody, and a CPU that goes from one normal task to the next does not
+even look.
+
+So the next CPU that picks a task takes it over, at once if it has nothing else to run,
+or else when the task has waited for 100 us; and when no CPU has anything to pick, a
+tick of a busy one sees to it (an idle CPU has no tick, and is not woken for this). Only run
+queues with a real-time task that waits are looked at, there
+is a mask of them already, and their lock is only tried: who has it may be off the
+host's CPU as well.
+
+For that the task has to be in a run queue. On its way to an idle CPU it is on a list
+that only that CPU looks at (TTWU_QUEUE), and an idle CPU is one more thread that the
+host has yet to run. With um_rt_late real-time tasks go straight to the run queue, as
+they do on PREEMPT_RT, but for one that is woken while it is still leaving its CPU: that
+list is left as it is. "the same, real-time" in "cohost: profile sched" did not count
+the time on that list; now it does.
+
+What stays: the host thread of the task itself may have to wait for the phone, and
+nobody helps a task that is stopped while it runs.
+
+On by default, but only with um_fifo_ui=1, which the App sets. um_rt_late=0 is the way
+it was, at run time as well. No structure changes. Only compiled, and um_rt_take() tested
+on its own (tests/rtlate); no phone has run it yet.
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4078,7 +4078,11 @@
+ 	struct rq *rq = cpu_rq(cpu);
+ 	struct rq_flags rf;
+ 
+-	if (ttwu_queue_wakelist(p, cpu, wake_flags))
++	/*
++	 * um_rt_late: on a wake list only that CPU could see it, and an idle one is
++	 * a thread the host has yet to run. In its run queue others find it, um_rt_take().
++	 */
++	if (!(um_rt_takes() && rt_task(p)) && ttwu_queue_wakelist(p, cpu, wake_flags))
+ 		return;
+ 
+ 	rq_lock(rq, &rf);
+@@ -5797,6 +5801,8 @@
+ 		resched_curr(rq);
+ 
+ 	donor->sched_class->task_tick(rq, donor, 0);
++	if (um_rt_takes() && !is_idle_task(rq->curr) && um_rt_take(rq, true))
++		resched_curr(rq);
+ 	if (sched_feat(LATENCY_WARN))
+ 		resched_latency = cpu_resched_latency(rq);
+ 	calc_global_load_tick(rq);
+@@ -6142,6 +6148,10 @@
+ 	if (scx_enabled())
+ 		goto restart;
+ 
++	/* it has the highest priority here, so nothing else need be pulled */
++	if (um_rt_takes() && um_rt_take(rq, false))
++		goto pick;
++
+ 	/*
+ 	 * Optimization: we know that if all tasks are in the fair class we can
+ 	 * call that function directly, but only if the @prev task wasn't of a
+@@ -6165,7 +6175,7 @@
+ 
+ restart:
+ 	prev_balance(rq, rf);
+-
++pick:
+ 	for_each_active_class(class) {
+ 		p = class->pick_task(rq, rf);
+ 		if (unlikely(p == RETRY_TASK))
+diff --git a/kernel/sched/rt.c b/kernel/sched/rt.c
+--- a/kernel/sched/rt.c
++++ b/kernel/sched/rt.c
+@@ -1506,6 +1506,7 @@
+  * app are not what this class is made for; what else has to change for them:
+  *  - here: an idle CPU, if there is one, before somebody else's. Upstream goes to
+  *    the last one and throws out a normal task, whatever the others do;
++ *  - um_rt_take(): if that CPU does not come, the next one that does;
+  *  - sched_init_dl_servers(): who is tied to their CPU (kworkers: the end of a
+  *    read, dm-verity) waits for 27 ms at most and not for 950;
+  *  - binder: who works for them counts for what it did when they had nice -10.
+@@ -2402,6 +2403,77 @@
+ 		resched_curr(this_rq);
+ }
+ 
++/*
++ * um_rt_late=1, with um_fifo_ui=1: a real-time task that woke up is queued on one
++ * CPU, and that one gets an IPI. Upstream counts on it to take the task at once:
++ * nobody else does, pull_rt_task() leaves it alone (its goto skip). Here a CPU is a
++ * thread of the host. It may be waiting for a CPU itself, for milliseconds when the
++ * phone is busy, or be in the kernel, which is not preemptible; the task waits with
++ * it while other CPUs go from one normal task to the next.
++ *
++ * So whoever is about to pick a task (__pick_next_task()) takes it over: at once if
++ * there is nothing else to run here, or else when it has waited for UM_RT_LATE_NS,
++ * which a CPU that is there never needs. And when no CPU has anything to pick, a tick
++ * sees to it (sched_tick(): look, only say whether there is one).
++ *
++ * this_rq is locked and stays so. The other one is only tried: its CPU may be off
++ * the host's just while it has the lock.
++ */
++int um_rt_late __read_mostly = 1;
++core_param(um_rt_late, um_rt_late, int, 0644);
++
++#define UM_RT_LATE_NS	(100 * NSEC_PER_USEC)
++
++bool um_rt_take(struct rq *this_rq, bool look)
++{
++	int cpu, this_cpu = this_rq->cpu;
++	struct task_struct *p;
++	bool idle, found = false;
++	struct rq *src_rq;
++
++	lockdep_assert_rq_held(this_rq);
++	if (likely(!rt_overloaded(this_rq)))
++		return false;
++	smp_rmb();	/* as in pull_rt_task() */
++
++	/* whoever comes here would wait again: for stop, or for the fair server's turn */
++	if (!this_rq->online || !cpu_active(this_cpu) || sched_stop_runnable(this_rq) ||
++	    this_rq->dl.dl_nr_running)
++		return false;
++	idle = !look && !this_rq->cfs.h_nr_runnable && !this_rq->rt.rt_nr_running;
++
++	for_each_cpu_wrap(cpu, this_rq->rd->rto_mask, this_cpu) {
++		src_rq = cpu_rq(cpu);
++		if (src_rq == this_rq ||
++		    READ_ONCE(src_rq->rt.highest_prio.next) >= this_rq->rt.highest_prio.curr)
++			continue;
++		if (!raw_spin_rq_trylock(src_rq))
++			continue;
++
++		plist_for_each_entry(p, &src_rq->rt.pushable_tasks, pushable_tasks) {
++			if (p->prio >= this_rq->rt.highest_prio.curr)
++				break;
++			if (!task_is_pushable(src_rq, p, this_cpu) || is_migration_disabled(p))
++				continue;
++			/* the two clocks are read at different times: signed */
++			if (!idle && (s64)(rq_clock(this_rq) - p->sched_info.last_queued) < (s64)UM_RT_LATE_NS)
++				continue;
++			found = true;
++			break;
++		}
++		if (found && !look) {
++			/* move_queued_task_locked() less its wakeup_preempt(): we are picking already */
++			deactivate_task(src_rq, p, 0);
++			set_task_cpu(p, this_cpu);
++			activate_task(this_rq, p, 0);
++		}
++		raw_spin_rq_unlock(src_rq);
++		if (found)
++			return true;
++	}
++	return false;
++}
++
+ /*
+  * If we are not running and we are not going to reschedule soon, we should
+  * try to push tasks away now
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -4128,6 +4128,14 @@
+ 	wakeup_preempt(dst_rq, task, 0);
+ }
+ 
++/* um_fifo_ui=1: a real-time task that waits for a CPU which does not come, see kernel/sched/rt.c */
++extern int um_rt_late;
++extern bool um_rt_take(struct rq *this_rq, bool look);
++static inline bool um_rt_takes(void)
++{
++	return um_fifo_ui && um_rt_late;
++}
++
+ static inline
+ bool task_is_pushable(struct rq *rq, struct task_struct *p, int cpu)
+ {
