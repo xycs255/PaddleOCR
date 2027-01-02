@@ -1,12 +1,12 @@
 #!/bin/bash
 # android/gfx 的云端测试（不启动虚拟机）：
-#   check-gfx.sh proto   只测缓冲服务的协议、相机画面的转换、虚拟基带的应答和触摸计时（几秒，只要 g++ 和 zlib）
+#   check-gfx.sh proto   只测缓冲服务的协议、相机画面的转换、虚拟基带的应答、触摸计时和视频硬件解码的账（几分钟，只要 g++ 和 zlib）
 #   check-gfx.sh         再编云端版渲染器，用假的 AHardwareBuffer 把 AhbColorBuffer 整条路走一遍
 #                        （要 libegl1 libgles2 libegl-mesa0；第一次编约 20 分钟），再问一遍显示模式表
 #   check-gfx.sh present 跑到送显为止：老路、合成和送显一次做完、直接送手机的合成器，眼前的画面要一样（要 Xvfb、libx11-dev）
 #   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机、虚拟基带的服务，再看相机的画面、客户机的 CPU 画的缓冲能不能显示出来，
 #                        手机建不出图形上下文时客户机看到什么，着色器记的账对不对
-# 证明不了的：真 Adreno 上 AHB 的布局、缓存一致性、dma-buf 能不能被客户机的驱动导入，只有手机能看。
+# 证明不了的：手机的解码器怎么出图、多快，YUV 的颜色（手机驱动做的）；真 Adreno 上 AHB 的布局、缓存一致性、dma-buf 能不能被客户机的驱动导入，只有手机能看。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 W="$HERE/../../.work/gfx"
@@ -132,6 +132,59 @@ sbroken 's/(first \&\& cb - first <= kUsual)/(!first || cb - first <= kUsual)/' 
 sbroken 's/(a.flushes >= 2 || b.arrive - a.arrive < kRest)/b.arrive - a.arrive < kRest/'  # 卡得越久越看不见
 sbroken 's/a.flushes >= 2 ||/a.flushes >= 1 ||/'                            # 只交过一次的也敢说
 echo "  35 种改坏的都看得出来"
+echo "== 视频硬件解码：账、退回、乱写的输入（解码器和画图是假的）"
+mt() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2 -fno-sanitize-recover=all} "$1/test/media_test.cpp" "$1/mediadec.cpp" -lpthread -o "$T/mt"; }
+for san in address,undefined thread; do mt "$HERE/.." $san; "$T/mt" | grep -v '^好' || [ "${PIPESTATUS[0]}" = 0 ]; done
+mkdir -p "$T/media/test" && cp "$HERE/media_test.cpp" "$T/media/test/" && cp "$HERE"/../media{dec.h,dec.cpp,parse.h} "$T/media/"
+MT=0
+mbroken() {  # 文件 看得出来的那一项 sed
+  sed "$3" "$HERE/../$1" > "$T/media/$1"
+  ! cmp -s "$T/media/$1" "$HERE/../$1" || { echo "失败 没改成：$3"; exit 1; }
+  [ $1 = mediadec.cpp ] && [ -f "$T/mt.o" ] || g++ -std=c++20 -w -c "$T/media/test/media_test.cpp" -o "$T/mt.o"  # 只改了实现的不用重编测试
+  g++ -std=c++20 -w "$T/mt.o" "$T/media/mediadec.cpp" -lpthread -o "$T/mt"
+  ! timeout 60 "$T/mt" $2 > "$T/mt.out" 2>&1 || { echo "失败 改坏了没看出来：$3"; exit 1; }
+  cp "$HERE/../$1" "$T/media/$1"
+  MT=$((MT + 1))
+}
+mbroken mediadec.cpp dropped 's/if (o->pts < pts) gone.push_back/if (false) gone.push_back/'            # 手机丢的那张不补
+mbroken mediadec.cpp slow 's/kAhead = 8/kAhead = 20/'                                                  # 欠太多，两头都停住
+mbroken mediadec.cpp seek200 's/if (mVersion == kVersionGpu \&\& id <= 0)/if (false)/'                  # 跳进度当成放完
+mbroken mediadec.cpp seek200 's/const bool same = mEngine/const bool same = false \&\& mEngine/'        # 跳一次进度重开一次解码器
+mbroken mediadec.cpp warm 's/ms(t().warm)/ms(600000)/'                                                 # 不放了还占着解码器
+mbroken mediadec.cpp reorder 's/^            mDrain = true;.*/            mDrain = false;/'             # 片尾剩下的不还
+mbroken mediadec.cpp reorder 's/if (mEngine \&\& !mDead) mEngine->push(Engine::In::kEos, nullptr);//'   # 不告诉手机没有了
+mbroken mediadec.cpp reclaimed 's/for (auto& p : mHist) mEngine->push.*//'                             # 收走以后不重新交
+mbroken mediadec.cpp reclaimed 's/!built || again ||/!built ||/'                                       # 接着坏也不换软件的
+mbroken mediadec.cpp dry 's/mHub->dry\[codec\] >= 2/false/'                                            # 硬件的不行，每段都再试
+mbroken mediadec.cpp vp9Plain 's/^        mNewPacket = false;//'                                       # 一包给两次，客户机停不下来
+mbroken mediadec.cpp vp9Plain 's/if (!mOwnShown) return no;//'                                         # 不显示的帧也给
+mbroken mediadec.cpp vp9Plain 's/r.v\[4\] = mPriv/r.v[4] = mPriv - !pic/'                              # 替身用了别的号
+mbroken mediadec.cpp vp9Lag 's/p->ts < mOwnTs \&\& gpu)/false)/'                                       # 硬件慢一拍就一直重复
+mbroken mediadec.cpp vp9Resize 's/if (mResized) follow();//'                                           # 换大小闪一下
+mbroken mediadec.cpp v100 's/if (i420Size(w, h) > c.room) return false;//'                             # 写到外面去
+mbroken mediadec.cpp cpuPlain 's/if (mLast) toShaderYuv.*//'                                           # 高清偏色
+mbroken mediadec.cpp hostile 's/b.at == a.got \&\&/true \&\&/'                                         # 缺一段也收
+mbroken mediadec.cpp hostile 's/it->second->busy < (int)kPerFile/true/'                                # 排队没有数
+mbroken mediadec.cpp files 's/mFiles.size() < kFiles/true/'                                            # 文件没有数
+mbroken mediadec.cpp files 's/mHub->workers < kMaxWorkers/true/'                                       # 线程没有数
+mbroken mediadec.cpp closing 's/for (auto& \[slot, w\] : f->workers) w->stop();/{}/'                   # 断线不停
+mbroken mediadec.cpp livePath 's/unlink(livePath.c_str());/{}/'                                        # 关了文件还在
+mbroken mediaparse.h colors 's/p.yLen >= y \&\& //'                                                    # 不看平面够不够长
+mbroken mediaparse.h colors 's/isVpx(codec) ? (size_t)j \* hw : (size_t)j \* w \/ 2/(size_t)j * hw/'   # 单数宽色度错行
+mbroken mediaparse.h colors 's/== kBt709 ? 0.2126/== kBt709 ? 0.299/'                                  # 709 当成 601
+mbroken mediaparse.h colors 's/full ? 0.0 : 16.0/16.0/'                                                # 满幅当成限幅
+mbroken mediaparse.h parse 's/if (mNal \&\& mZeros >= 2/if (false/'                                    # 不去防竞争字节
+mbroken mediaparse.h parse 's/(mark \& 0xe0) == 0xc0/false/'                                          # 不拆 VP9 的超帧
+mbroken mediaparse.h hostile 's/r.v\[0\] = size;.*/r.v[0] = 0;/'                                       # 说没吃掉，客户机死循环
+mbroken mediadec.cpp behind 's/if (!mLast || p->ts > mLast->ts) mLast = std::move(p);//'               # 手机一直慢的时候画面定住
+mbroken mediadec.cpp behind 's/mBehind >= 3 \&\&/false \&\&/'                                          # 每张都等满
+mbroken mediadec.cpp reorder16 's/std::min(s.reorder, kAhead - 1)/s.reorder/'                          # 说倒 16 帧就信
+mbroken mediadec.cpp bareParams 's/if (s.picture || j.c.p\[3\]) mOwe/if (s.picture) mOwe/'             # 没有画面的包不还，攒够了定住
+mbroken mediadec.cpp drySmall 's/std::min(mTryW, mTryH) >= 240/true/'                                  # 小视频连累大的
+mbroken mediadec.cpp onlyOne 's/^        mEngine->leave();//'                                          # 上一个没停好就开下一个
+mbroken mediadec.cpp dropWhileFlushing 's/if (at == epoch \&\& !in.empty()) in.pop_front/if (at == epoch) in.pop_front/'  # 正在清空时换大小：空队再取一个，整个 App 崩
+mbroken mediadec.cpp nextBoot 's/if (!mHub->connected) mHub->zero();//'                                # 上一台的账算到这一台
+echo "  $MT 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 
@@ -153,6 +206,23 @@ grep -q '手机的刷新周期换了：8.33 → 16.67 ms，相位 +0.0 → +0.0 
 # 同一个假库顶替四个名字，其余函数落到它依赖的真 Mesa 上
 mkdir "$T/lib"
 for n in libEGL.so libGLESv2.so libnativewindow.so libandroid.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/lib/$n"; done
+echo "== 视频硬件解码：画进客户机的缓冲"
+G="$W/gfxstream"
+mp() {
+  g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -I"$HERE/.." -I"$G/host/gl" -I"$G/host/common/include" -I"$G/host/include" -I"$G/third_party/opengl/include" \
+    "$HERE/mediapaint_test.cpp" "$1" "$G/host/gl/ahb_storage.cpp" -ldl -lpthread -o "$T/mp"
+}
+mpRun() { EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH="$T/lib" timeout 60 env ${1:+FAKE_AHB_FAIL=$1} "$T/mp"; }
+mp "$HERE/../mediapaint.cpp"; for f in "" image client; do mpRun $f; done
+for m in 's/, 1.0); }/, texture2D(tex, v).a); }/' 's/clamp(v \* map.xy + map.zw, box.xy, box.zw)/v * map.xy + map.zw/' \
+         's/p \* 0.5 + 0.5/vec2(p.x, -p.y) * 0.5 + 0.5/' 's/(float)tw \/ w \* src->w/(float)src->w/' 's/(at ? at + 1.f : 0.f)/(float)at/' \
+         's/(at < size ? at - 1.f : (float)at)/(float)at/' 's/dst->markGuestShared();//'; do
+  sed "$m" "$HERE/../mediapaint.cpp" > "$T/mediapaint.cpp"  # 透明、沾到外面、上下颠倒、不管补齐、左上和右下的绿边、老缓存
+  ! cmp -s "$T/mediapaint.cpp" "$HERE/../mediapaint.cpp" || { echo "失败 没改成：$m"; exit 1; }
+  mp "$T/mediapaint.cpp"
+  ! mpRun "" > /dev/null 2>&1 || { echo "失败 改坏了没看出来：$m"; exit 1; }
+done
+echo "  7 种改坏的都看得出来"
 gcc -shared -fPIC -O1 -Wall -Wextra -Werror "$HERE/fake_cores.c" -o "$T/fake_cores.so" -ldl
 present() {  # 名字 模式 [环境变量=值 …]。present_gl_test：画面经过真的 X 窗口、假的手机合成器，看用户眼前是什么
   local n=$1 m=$2 rc=0
@@ -289,6 +359,7 @@ for t in cam_gl_test fetch_gl_test; do
     cam ${t}_tsan old "" $cores
   done
   cam ${t}_asan old "" ""
+  VMGFX_YUV_AHB=1 cam $t old "$T/lib" ""  # 视频硬件解码开着的兼容图形：只有 YUV 缓冲用 AHB 做底
 done
 # 手机建不出图形上下文、切不过去、用完：off = 和原来一样（应用查到 0），on = 不再是 0；v168 = 只重试，手机只给 32 个时会建不出来，on = 请后台的让出来
 mkdir "$T/egl"

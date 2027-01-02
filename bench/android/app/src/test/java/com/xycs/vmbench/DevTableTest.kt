@@ -197,7 +197,7 @@ class DevTableTest {
     part(DevPart.Accel, "cohostTest", RunMode.SYNC_PREF, "forkTune", "forkPin", RunMode.TLB_BATCH_PREF)
     part(DevPart.Memory, RunMode.DIRECT_PREF, "direct-del")
     // → 厂商系统
-    part(null, MemGive.PREF, VmEngine.LEAN_PREF, CrashWatch.PREF)
+    part(null, MemGive.PREF, HwVideo.PREF, VmEngine.LEAN_PREF, CrashWatch.PREF)
     part(DevPart.Accel, CommonTune.PREF, MakerBoost.PREF, MakerBoost.STOCK_PREF, VmEngine.QUEUES_PREF, "topShare")
     part(DevPart.Memory, MemFlow.CACHE_PREF, MemFlow.TRIM_PREF, MemAuto.PREF)
     part(DevPart.Graphics, GuestRefresh.PIN_PREF, GuestRefresh.ADOPT_PREF, GuestRefresh.HOLD_PREF, SlideWatch.WAIT_PREF, VmEngine.LATE_PREF, VmEngine.AUTO_PREF)

@@ -1,0 +1,38 @@
+tu: two lost flushes
+
+Upstream commits a995eaeda and 8a494f248 (Danylo Piliaiev), not in 26.2.8.
+
+- vkCmdClearAttachments writes through the blit engine and did not say so, so a
+  later use of the attachment in the same render pass did not wait for it.
+- Flushes that were still pending when a render pass was suspended stayed in the
+  first command buffer and were never emitted.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4965,6 +4965,8 @@
+    }
+ 
+    tu_emit_resolve_group<A7XX>(cmd, cs, &resolve_group);
++
++   tu_flush_for_access(&cmd->state.renderpass_cache, TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
+ }
+ 
+ template <chip CHIP>
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5681,7 +5681,14 @@
+    if (cmd_buffer->state.pass) {
+       tu_clean_all_pending(&cmd_buffer->state.renderpass_cache);
+       tu_emit_cache_flush_renderpass<CHIP>(cmd_buffer);
+-   } else {
++   }
++
++   /* A suspended chain is rendered after cs, so in order to not lose the
++    * flushes - do them here.
++    */
++   if (!cmd_buffer->state.pass ||
++       cmd_buffer->state.suspend_resume == SR_IN_CHAIN ||
++       cmd_buffer->state.suspend_resume == SR_IN_CHAIN_AFTER_PRE_CHAIN) {
+       tu_clean_all_pending(&cmd_buffer->state.cache);
+       cmd_buffer->state.cache.flush_bits |=
+          TU_CMD_FLAG_CCU_CLEAN_COLOR |

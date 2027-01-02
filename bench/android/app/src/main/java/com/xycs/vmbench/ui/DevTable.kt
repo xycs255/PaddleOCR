@@ -299,6 +299,9 @@ internal val DEV: List<DevSection> = listOf(
     toggle(MemGive.PREF, R.string.setting_memgive, true, "手机内存紧张时归还内存 被杀 后台 被关掉 省内存 ram", put = { store.prefs().edit().putBoolean(MemGive.PREF, it).remove(MemGive.PREF_OFF).apply() }) {
       w(if (pref(MemGive.PREF_OFF)) R.string.setting_memgive_off else R.string.setting_memgive_sub)
     },
+    toggle(HwVideo.PREF, R.string.setting_video, true, "视频 硬解 软解 解码 掉帧 卡顿 省电 1080p 4k 60 youtube h264 hevc h265 vp9 codec decoder video", put = { engine.setHwVideo(it) }) {
+      if (engine.hwVideo()) engine.hwVideoCant()?.let { Say.of(it) } ?: w(R.string.setting_video_sub) else w(R.string.setting_video_sub)
+    },
     toggle(VmEngine.LEAN_PREF, R.string.setting_lean, true, "厂商系统减负 一加 oppo realme 卡顿 动画 毛玻璃 后台应用 lag animation", R.string.setting_lean_sub),
     toggle(CrashWatch.PREF, R.string.setting_crash, true, "反复崩的自动停 一加 oppo realme 崩溃 重启 服务 停用 卡顿 发热 crashstop", R.string.setting_crash_sub),
   )),

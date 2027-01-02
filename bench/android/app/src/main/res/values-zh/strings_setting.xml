@@ -63,6 +63,8 @@
   <string name="setting_memgive">自动释放内存</string>
   <string name="setting_memgive_sub">后台运行且本机内存紧张时</string>
   <string name="setting_memgive_off">虚拟机异常停止后已自动关闭</string>
+  <string name="setting_video">视频硬件解码</string>
+  <string name="setting_video_sub">H.264、HEVC、VP9 · 重启后生效</string>
   <string name="setting_lean">精简厂商系统</string>
   <string name="setting_lean_sub">减少动画和后台应用 · 重启后生效</string>
   <string name="setting_crash">停用反复崩溃的服务</string>

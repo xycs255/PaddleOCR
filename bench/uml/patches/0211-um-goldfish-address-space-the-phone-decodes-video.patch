@@ -1,0 +1,704 @@
+Subject: [PATCH] um/goldfish_address_space: the phone decodes the video of the guest
+
+The decoders of the emulator images, c2.goldfish.h264, hevc, vp8 and vp9, do not decode.
+They put the stream and the parameters into a block of /dev/goldfish_address_space, ping it
+and find the answer in there when the ping returns; the picture is drawn by the host into
+the graphics buffer whose number they gave, or written to the block. We answered success to
+every ping, with nothing done: such a decoder would ask for the same frame forever, so the
+guest never got the properties that turn them on.
+
+Now these pings go to the renderer on the socket of the pipes, with the stream after them,
+and the program sleeps until it answers (GFPIPE_MEDIA, described in goldfish_pipe.h). The
+renderer first says which codecs it decodes. One that does not is asked nothing.
+
+gralloc has the same device. Whose file it is shows in the first ping: a decoder's is a 1 at
+the start of a block of 0x2001000 bytes, the one size they have, gralloc's is a 5. All files
+but a decoder's get the answers they got before, and nothing is sent for them.
+
+What a guest program writes is not believed. Codec, slot, operation, where the stream is and
+how long are looked at in a copy, before anything is sent. At most 64 MiB of stream are on
+their way, and eight files can have decoders.
+
+Nobody waits forever, or cannot be killed while he does:
+- A process that gets killed leaves at once, the renderer hears of it (CANCEL), and that its
+  file is closed with all its decoders (CLOSE).
+- A ping that fails would abort the process. So three seconds without an answer are an
+  answer: no picture. After three in a row that slot asks no more, until a decoder begins
+  there anew. Everybody else goes on.
+- When the connection is gone all that wait get that answer.
+Only a decoder that is there though the renderer has none gets an error.
+
+/proc/gfpipe_stats has two more lines if the renderer decodes anything.
+
+Not tried on a phone. bench/uml/tests/gfmedia has the test, with a renderer that is none.
+
+diff --git a/arch/um/drivers/goldfish_media.h b/arch/um/drivers/goldfish_media.h
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/goldfish_media.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_GOLDFISH_MEDIA_H
++#define __UM_GOLDFISH_MEDIA_H
++
++/*
++ * What the decoders of the emulator images (c2.goldfish.*) put into their block
++ * of /dev/goldfish_address_space, and whether it can be true. No kernel in here:
++ * bench/uml/tests/gfmedia builds it by itself. Needs u32, u64 and goldfish_pipe.h.
++ *
++ * One process has one block for all its decoders, 4 KiB + 16 MiB + 16 MiB. A
++ * decoder has a slot, slot << 20 is where it begins. From there: the parameters,
++ * u64 each; at 256 the 64 bytes of the answer; at 4096 the stream of a Decode, and,
++ * for a program that wants the picture in memory (version 100), the picture. A slot
++ * goes on until the next one that is in use.
++ */
++#define GFMEDIA_BLOCK	0x2001000u
++#define GFMEDIA_SLOTS	32
++#define GFMEDIA_RET	256
++#define GFMEDIA_BYTES	4096
++#define GFMEDIA_MAX	(16u << 20)	/* more than that is no frame */
++
++enum { GFMEDIA_VP8, GFMEDIA_VP9, GFMEDIA_H264, GFMEDIA_HEVC, GFMEDIA_CODECS };
++enum { GFMEDIA_INIT, GFMEDIA_DESTROY, GFMEDIA_DECODE, GFMEDIA_GET, GFMEDIA_FLUSH,
++       GFMEDIA_RESET, GFMEDIA_COLOURS, GFMEDIA_OPS };
++
++/* metadata: codec << 56 | slot << 8 | op, nothing else set */
++static inline bool gfmedia_parse(u64 metadata, struct gfmedia_call *c)
++{
++	c->codec = metadata >> 56;
++	c->slot = metadata >> 8 & 0xff;
++	c->op = metadata & 0xff;
++	return !(metadata & 0x00ffffffffff0000ull) && c->codec < GFMEDIA_CODECS &&
++	       c->slot < GFMEDIA_SLOTS && c->op < GFMEDIA_OPS;
++}
++
++/* From the parameters, which are a copy: how much stream there is. False: that cannot be. */
++static inline bool gfmedia_stream(struct gfmedia_call *c, u64 block)
++{
++	u64 room = block - ((u64)c->slot << 20) - GFMEDIA_BYTES;
++
++	c->size = 0;
++	if (c->op != GFMEDIA_DECODE)
++		return true;
++	if (c->p[1] != GFMEDIA_BYTES || c->p[2] > GFMEDIA_MAX || c->p[2] > room)
++		return false;
++	c->size = c->p[2];
++	return true;
++}
++
++/* How much of a picture the slot has room for. |used|: a bit for each slot in use. */
++static inline u32 gfmedia_room(u32 slot, u32 used, u64 block)
++{
++	u64 end = block;
++	u32 i;
++
++	for (i = slot + 1; i < GFMEDIA_SLOTS; i++)
++		if (used >> i & 1) {
++			end = (u64)i << 20;
++			break;
++		}
++	return end - ((u64)slot << 20) - GFMEDIA_BYTES;
++}
++
++/*
++ * The answer when nobody decoded: no picture, but the stream was taken. A Decode
++ * of H.264 or HEVC that took nothing is asked again forever, and one that fails
++ * ends the process.
++ */
++static inline void gfmedia_none(const struct gfmedia_call *c, u8 ret[64])
++{
++	bool vpx = c->codec <= GFMEDIA_VP9;
++	u64 took = c->size;
++	int no = vpx ? 1 : -1;
++
++	memset(ret, 0, 64);
++	if (c->op == GFMEDIA_DECODE && !vpx)
++		memcpy(ret, &took, sizeof(took));
++	else if (c->op == GFMEDIA_GET)
++		memcpy(ret, &no, sizeof(no));
++}
++
++#endif
+diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
+--- a/arch/um/drivers/goldfish_pipe.h
++++ b/arch/um/drivers/goldfish_pipe.h
+@@ -105,6 +105,61 @@ struct gfpipe_vsync {
+ 	unsigned int pad;
+ };
+ 
++/*
++ * Video decoded by the phone. The decoders of the emulator images (c2.goldfish.*)
++ * have a block of /dev/goldfish_address_space and ping it: parameters in there,
++ * answer expected in there when the ping returns. See goldfish_media.h.
++ *
++ *   GFPIPE_MEDIA  both ways  the payload begins with a u32, its kind:
++ *     HELLO   host -> guest  id 0; once, first of all: which codecs it decodes (bits:
++ *                            1 << VP8 0, VP9 1, H264 2, HEVC 3). None, or no HELLO:
++ *                            the guest asks for nothing.
++ *     CALL    guest -> host  id: a number of the guest's, not 0. One ping.
++ *     DATA    guest -> host  that id; |size| bytes of stream in order, in as many
++ *                            as it takes. Other messages may come in between.
++ *     CANCEL  guest -> host  that id; nobody waits for the answer any more.
++ *     CLOSE   guest -> host  id 0; |file| is closed, with all its decoders.
++ *     REPLY   host -> guest  that id; the 64 bytes for the guest. A picture for
++ *                            |out| goes first, as GFPIPE_BLOCK.
++ */
++#define GFPIPE_MEDIA		11
++
++enum { GFMEDIA_HELLO = 1, GFMEDIA_CALL, GFMEDIA_DATA, GFMEDIA_CANCEL, GFMEDIA_CLOSE, GFMEDIA_REPLY };
++#define GFMEDIA_VERSION		1
++
++struct gfmedia_hello {
++	unsigned int kind, version, codecs, zero;
++};
++
++struct gfmedia_call {
++	unsigned int kind;
++	unsigned int file;		/* which open file; never used twice */
++	unsigned int codec, slot, op;
++	unsigned int size;		/* bytes of stream that follow */
++	unsigned long long out;		/* where a picture goes (GFPIPE_BLOCK), */
++	unsigned int room;		/* and how large it can be */
++	unsigned int zero;
++	unsigned long long p[32];	/* the parameters */
++};
++
++struct gfmedia_data {
++	unsigned int kind, at;
++};
++#define GFMEDIA_CHUNK		(65536 - sizeof(struct gfmedia_data))
++
++struct gfmedia_close {
++	unsigned int kind, file;
++};
++
++struct gfmedia_reply {
++	unsigned int kind, zero;
++	unsigned char ret[64];
++};
++
++_Static_assert(sizeof(struct gfmedia_hello) == 16 && sizeof(struct gfmedia_call) == 296 &&
++	       sizeof(struct gfmedia_data) == 8 && sizeof(struct gfmedia_close) == 8 &&
++	       sizeof(struct gfmedia_reply) == 72, "the renderer has the same");
++
+ /*
+  * In a GFPIPE_INPUT array: the frame that follows happened |value|
+  * microseconds before now. Kernels that do not know it ignore the type.
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -47,6 +47,7 @@
+ #include <asm/gfvsync.h>
+ #include <asm/um_gfas.h>
+ #include "goldfish_pipe.h"
++#include "goldfish_media.h"
+ 
+ #define TX_CHUNK	(256 * 1024)
+ #define FETCH_CHUNK	(64 * 1024)
+@@ -127,6 +128,14 @@ struct gf_as_block;
+ static struct gf_as_block *gf_as_get(u64 offset, u64 len, void **vaddr);
+ static void gf_as_put(struct gf_as_block *b);
+ static void gf_fetch_work(struct work_struct *work);
++struct gf_as_file;
++struct goldfish_address_space_ping;
++static int gf_media_rx(u32 id, u32 len);
++static int gf_media_ping(struct gf_as_file *f, const struct goldfish_address_space_ping *req);
++static void gf_media_close(struct gf_as_file *f);
++static void gf_media_dead(void);
++static void gf_media_stats(struct seq_file *m);
++static void gf_media_stats_zero(void);
+ static void gfsync_host_inc(u64 timeline, u32 count);
+ static void gfsync_signal_all(void);
+ #ifdef GF_VSOCK
+@@ -300,6 +309,7 @@ static int gf_stats_show(struct seq_file *m, void *v)
+ 		   atomic64_read(&gf_maps[GF_MAPS]) - READ_ONCE(gf_maps_from[GF_MAPS]),
+ 		   atomic64_read(&gf_maps[GF_MAP_PAGES]) - READ_ONCE(gf_maps_from[GF_MAP_PAGES]),
+ 		   atomic64_read(&gf_maps[GF_MAP_DIRTY]) - READ_ONCE(gf_maps_from[GF_MAP_DIRTY]));
++	gf_media_stats(m);
+ 	return 0;
+ }
+ 
+@@ -308,9 +318,20 @@ static int gf_stats_open(struct inode *inode, struct file *file)
+ 	return single_open(file, gf_stats_show, NULL);
+ }
+ 
++static void gf_hist_zero(struct gf_hist *h)
++{
++	int j;
++
++	atomic64_set(&h->n, 0);
++	atomic64_set(&h->sum, 0);
++	atomic64_set(&h->max, 0);
++	for (j = 0; j < 6; j++)
++		atomic64_set(&h->b[j], 0);
++}
++
+ static ssize_t gf_stats_write(struct file *file, const char __user *buf, size_t len, loff_t *pos)
+ {
+-	int i, j;
++	int i;
+ 
+ 	atomic64_set(&gf_eagain, 0);
+ 	atomic64_set(&gf_fetches, 0);
+@@ -318,13 +339,9 @@ static ssize_t gf_stats_write(struct file *file, const char __user *buf, size_t
+ 	atomic64_set(&gf_fetch_bad, 0);
+ 	for (i = 0; i < GF_MAP_CNTS; i++)
+ 		WRITE_ONCE(gf_maps_from[i], atomic64_read(&gf_maps[i]));
+-	for (i = 0; i < 4; i++) {
+-		atomic64_set(&gf_hists[i]->n, 0);
+-		atomic64_set(&gf_hists[i]->sum, 0);
+-		atomic64_set(&gf_hists[i]->max, 0);
+-		for (j = 0; j < 6; j++)
+-			atomic64_set(&gf_hists[i]->b[j], 0);
+-	}
++	for (i = 0; i < 4; i++)
++		gf_hist_zero(gf_hists[i]);
++	gf_media_stats_zero();
+ 	return len;
+ }
+ 
+@@ -362,6 +379,7 @@ static void gf_mark_dead(void)
+ 		wake_up_interruptible(&p->wq);
+ 	spin_unlock(&pipes_lock);
+ 	wake_up(&tx_wq);
++	gf_media_dead();
+ 	/* nobody will signal the pending GPU fences any more */
+ 	gfsync_signal_all();
+ }
+@@ -524,6 +542,10 @@ static int gf_rx_thread(void *unused)
+ 				break;
+ 			gf_vsync_host(&v);
+ 			continue;
++		} else if (h.type == GFPIPE_MEDIA) {
++			if (gf_media_rx(h.id, h.len))
++				break;
++			continue;
+ #ifdef GF_INPUT
+ 		} else if (h.type == GFPIPE_INPUT && h.len &&
+ 			   h.len % sizeof(struct gfinput_event) == 0) {
+@@ -1275,6 +1297,8 @@ static LIST_HEAD(gf_as_all);
+ struct gf_as_file {
+ 	struct mutex lock;
+ 	struct list_head blocks;
++	struct gf_media *media;	/* of a video decoder; once set it stays */
++	bool other;		/* the first ping was somebody else's: gralloc, mostly */
+ };
+ 
+ static atomic64_t gf_as_next = ATOMIC64_INIT(0);
+@@ -1338,6 +1362,7 @@ static int gfas_release(struct inode *inode, struct file *file)
+ 	struct gf_as_file *f = file->private_data;
+ 	struct gf_as_block *b, *n;
+ 
++	gf_media_close(f);
+ 	/* pages still mapped somewhere stay alive until unmapped */
+ 	list_for_each_entry_safe(b, n, &f->blocks, link)
+ 		gf_as_drop(b);
+@@ -1402,12 +1427,16 @@ static long gfas_deallocate(struct gf_as_file *f, void __user *arg)
+ 	return -ENXIO;
+ }
+ 
+-static long gfas_ping(void __user *arg)
++static long gfas_ping(struct gf_as_file *f, void __user *arg)
+ {
+ 	struct goldfish_address_space_ping req;
++	int err;
+ 
+ 	if (copy_from_user(&req, arg, sizeof(req)))
+ 		return -EFAULT;
++	err = gf_media_ping(f, &req);
++	if (err)
++		return err;
+ 	/*
+ 	 * Selecting a subdevice (offset 0) and the host memory allocator's
+ 	 * allocate/free commands all just succeed: the memory is the block.
+@@ -1416,6 +1445,381 @@ static long gfas_ping(void __user *arg)
+ 	return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+ }
+ 
++/*
++ * Video decoded by the phone: the pings of c2.goldfish.* go to the renderer
++ * (GFPIPE_MEDIA) and wait for its answer.
++ *
++ * Which file is such a decoder's shows in its first ping: metadata 1, at the start
++ * of a block of the one size they have. gralloc's first is a 5, and only later a 1.
++ * Everybody else is answered as before.
++ *
++ * A ping must not fail if it can be helped: the process would abort. No picture is
++ * an answer that they all know. So a renderer that says nothing for three seconds
++ * costs a frame, and after the third time in a row only a new decoder asks again.
++ *
++ * Locks: slot_lock of a decoder, then tx_lock. gf_media_lock is the innermost.
++ * No other is held while somebody sleeps for the renderer.
++ */
++#define GF_MEDIA_FILES		8
++#define GF_MEDIA_BUSY		(64u << 20)	/* stream on its way to the renderer, of all */
++#define GF_MEDIA_WAIT		(3 * HZ)
++#define GF_MEDIA_LATE		3
++
++struct gf_media {
++	u32 file;
++	struct gf_as_block *block;	/* with a reference */
++	unsigned long used;		/* slots between Init and Destroy */
++	struct mutex slot_lock[GFMEDIA_SLOTS];	/* one ping at a time for each */
++	u8 late[GFMEDIA_SLOTS];		/* without an answer in a row; slot_lock */
++};
++
++/* on the stack of who waits; linked as long as he does */
++struct gf_media_req {
++	struct list_head link;
++	u32 id;
++	bool ok;
++	struct completion done;
++	u8 ret[64];
++};
++
++static DEFINE_SPINLOCK(gf_media_lock);
++static LIST_HEAD(gf_media_reqs);
++static u32 gf_media_seq;
++static u32 gf_media_busy;
++static bool gf_media_heard;
++static u32 gf_media_codecs;
++static DECLARE_WAIT_QUEUE_HEAD(gf_media_wq);	/* a HELLO, less busy, dead */
++static atomic_t gf_media_files = ATOMIC_INIT(0);
++static atomic_t gf_media_file = ATOMIC_INIT(0);
++static atomic64_t gf_media_calls, gf_media_bytes, gf_media_lates, gf_media_bad;
++static struct gf_hist gf_h_media;
++
++static void gf_media_stats(struct seq_file *m)
++{
++	if (!READ_ONCE(gf_media_codecs))
++		return;
++	seq_printf(m, "media: files %d, calls %lld, KiB %lld, timeouts %lld, refused %lld\n",
++		   atomic_read(&gf_media_files), atomic64_read(&gf_media_calls),
++		   atomic64_read(&gf_media_bytes) >> 10, atomic64_read(&gf_media_lates),
++		   atomic64_read(&gf_media_bad));
++	gf_hist_show(m, "media get", &gf_h_media, gf_coarse_names);
++}
++
++static void gf_media_stats_zero(void)
++{
++	atomic64_set(&gf_media_calls, 0);
++	atomic64_set(&gf_media_bytes, 0);
++	atomic64_set(&gf_media_lates, 0);
++	atomic64_set(&gf_media_bad, 0);
++	gf_hist_zero(&gf_h_media);
++}
++
++static struct gf_media_req *gf_media_find(u32 id)
++{
++	struct gf_media_req *r;
++
++	list_for_each_entry(r, &gf_media_reqs, link)
++		if (r->id == id)
++			return r;
++	return NULL;
++}
++
++/* gfpiped: a message from the renderer. -EIO: the connection is gone. */
++static int gf_media_rx(u32 id, u32 len)
++{
++	union {
++		u32 kind;
++		struct gfmedia_hello hello;
++		struct gfmedia_reply reply;
++	} m;
++	struct gf_media_req *r;
++
++	if (len != sizeof(m.hello) && len != sizeof(m.reply))
++		return gf_rx_skip(len);
++	if (gf_rx_full(&m, len))
++		return -EIO;
++	if (len == sizeof(m.hello) && m.kind == GFMEDIA_HELLO) {
++		if (gf_media_heard || m.hello.version != GFMEDIA_VERSION)
++			return 0;
++		WRITE_ONCE(gf_media_codecs, m.hello.codecs & ((1 << GFMEDIA_CODECS) - 1));
++		smp_store_release(&gf_media_heard, true);
++		wake_up_all(&gf_media_wq);
++		/* the App looks for this line: a boot without it was the last with these decoders */
++		if (gf_media_codecs)
++			pr_info("goldfish_pipe: media ready, codecs 0x%x\n", gf_media_codecs);
++	} else if (len == sizeof(m.reply) && m.kind == GFMEDIA_REPLY) {
++		spin_lock(&gf_media_lock);
++		r = gf_media_find(id);
++		if (r && !r->ok) {
++			memcpy(r->ret, m.reply.ret, sizeof(r->ret));
++			r->ok = true;
++			complete(&r->done);
++		}
++		spin_unlock(&gf_media_lock);
++	}
++	return 0;
++}
++
++/* gf_dead is set: nobody gets an answer any more */
++static void gf_media_dead(void)
++{
++	struct gf_media_req *r;
++
++	spin_lock(&gf_media_lock);
++	list_for_each_entry(r, &gf_media_reqs, link)
++		complete(&r->done);
++	spin_unlock(&gf_media_lock);
++	wake_up_all(&gf_media_wq);
++}
++
++/* One message: |msg|, then |len| bytes of a block. -EINTR: killed, and nothing sent. */
++static int gf_media_send(u32 id, const void *msg, u32 n, const void *data, u32 len)
++{
++	struct gfpipe_hdr h = { .id = id, .type = GFPIPE_MEDIA, .len = n + len };
++	char head[sizeof(h) + sizeof(struct gfmedia_call)];
++	int err;
++
++	memcpy(head, &h, sizeof(h));
++	memcpy(head + sizeof(h), msg, n);
++	if (mutex_lock_killable(&tx_lock))
++		return -EINTR;
++	err = gf_tx_full(head, sizeof(h) + n, false);
++	if (!err && len)
++		err = gf_tx_full(data, len, true);
++	mutex_unlock(&tx_lock);
++	return err;
++}
++
++static bool gf_media_take(u32 size)
++{
++	bool ok;
++
++	spin_lock(&gf_media_lock);
++	ok = size <= GF_MEDIA_BUSY - gf_media_busy;
++	if (ok)
++		gf_media_busy += size;
++	spin_unlock(&gf_media_lock);
++	return ok;
++}
++
++static void gf_media_give(u32 size)
++{
++	spin_lock(&gf_media_lock);
++	gf_media_busy -= size;
++	spin_unlock(&gf_media_lock);
++	wake_up_all(&gf_media_wq);
++}
++
++/*
++ * Ask the renderer and sleep until it answers. 0: |ret| is the answer. Otherwise
++ * it is as it was: -EINTR killed, -ETIMEDOUT, -EIO no renderer.
++ */
++static int gf_media_ask(const struct gfmedia_call *c, const void *stream, u8 *ret)
++{
++	struct gf_media_req r = { .ok = false };
++	struct gfmedia_data d = { .kind = GFMEDIA_DATA };
++	u32 cancel = GFMEDIA_CANCEL;
++	bool got = false;
++	int err;
++	long left;
++	u32 n;
++
++	err = wait_event_killable(gf_media_wq, gf_dead || (got = gf_media_take(c->size)));
++	if (err)
++		return -EINTR;
++	if (!got)
++		return -EIO;
++	init_completion(&r.done);
++	spin_lock(&gf_media_lock);
++	do
++		r.id = ++gf_media_seq;
++	while (!r.id || gf_media_find(r.id));
++	list_add_tail(&r.link, &gf_media_reqs);
++	/* from here on gf_media_dead() finds it; before that, this does */
++	if (gf_dead)
++		complete(&r.done);
++	spin_unlock(&gf_media_lock);
++
++	err = gf_media_send(r.id, c, sizeof(*c), NULL, 0);
++	for (; !err && d.at < c->size; d.at += n) {
++		n = min_t(u32, c->size - d.at, GFMEDIA_CHUNK);
++		err = fatal_signal_pending(current) ? -EINTR :
++		      gf_media_send(r.id, &d, sizeof(d), stream + d.at, n);
++	}
++	if (!err) {
++		left = wait_for_completion_killable_timeout(&r.done, GF_MEDIA_WAIT);
++		err = left < 0 ? -EINTR : left ? -EIO : -ETIMEDOUT;
++	}
++	spin_lock(&gf_media_lock);
++	list_del(&r.link);
++	spin_unlock(&gf_media_lock);
++	/* nobody else has it now */
++	if (r.ok) {
++		memcpy(ret, r.ret, sizeof(r.ret));
++		err = 0;
++	} else if (err != -EIO) {
++		gf_tx(r.id, GFPIPE_MEDIA, &cancel, sizeof(cancel));
++	}
++	gf_media_give(c->size);
++	return err;
++}
++
++/* What the guest wrote is looked at once, in the copy. */
++static int gf_media_op(struct gf_media *m, const struct goldfish_address_space_ping *req)
++{
++	struct gfmedia_call c = { .kind = GFMEDIA_CALL, .file = m->file };
++	struct gf_as_block *b = m->block;
++	u64 t0 = ktime_get_ns();
++	u8 ret[64], *late;
++	void *at;
++	int err;
++
++	if (req->offset != b->offset || !gfmedia_parse(req->metadata, &c)) {
++		atomic64_inc(&gf_media_bad);
++		return -EINVAL;
++	}
++	if (mutex_lock_killable(&m->slot_lock[c.slot]))
++		return -EINTR;
++	late = &m->late[c.slot];
++	at = b->vaddr + ((u64)c.slot << 20);
++	memcpy(c.p, at, sizeof(c.p));
++	if (!gfmedia_stream(&c, b->size)) {
++		atomic64_inc(&gf_media_bad);
++		err = -EINVAL;
++		goto out;
++	}
++	gfmedia_none(&c, ret);
++	if (c.op == GFMEDIA_INIT)
++		set_bit(c.slot, &m->used);
++	else if (c.op == GFMEDIA_DESTROY)
++		clear_bit(c.slot, &m->used);
++	c.out = b->offset + ((u64)c.slot << 20) + GFMEDIA_BYTES;
++	c.room = gfmedia_room(c.slot, READ_ONCE(m->used), b->size);
++
++	if (!(READ_ONCE(gf_media_codecs) >> c.codec & 1) || (c.op == GFMEDIA_DECODE && !c.size) ||
++	    (*late >= GF_MEDIA_LATE && c.op != GFMEDIA_INIT && c.op != GFMEDIA_DESTROY)) {
++		err = 0;
++	} else {
++		err = gf_media_ask(&c, at + GFMEDIA_BYTES, ret);
++		atomic64_inc(&gf_media_calls);
++		atomic64_add(c.size, &gf_media_bytes);
++		if (!err) {
++			*late = 0;
++			if (c.op == GFMEDIA_GET)
++				gf_hist_add(&gf_h_media, gf_coarse, ktime_get_ns() - t0);
++		} else if (err == -ETIMEDOUT) {
++			atomic64_inc(&gf_media_lates);
++			if (*late < GF_MEDIA_LATE)
++				++*late;
++			pr_warn_ratelimited("goldfish_pipe: media: no answer, codec %u slot %u op %u\n",
++					    c.codec, c.slot, c.op);
++		}
++		if (err != -EINTR)
++			err = 0;
++	}
++	if (!err)
++		memcpy(at + GFMEDIA_RET, ret, sizeof(ret));
++out:
++	mutex_unlock(&m->slot_lock[c.slot]);
++	return err;
++}
++
++/* The first ping of |f| has a 1. 0: a decoder, and the renderer is there for it. 1: it is none. */
++static int gf_media_select(struct gf_as_file *f, u64 offset)
++{
++	struct gf_as_block *b, *found = NULL;
++	struct gf_media *m;
++	int i, err;
++	long left;
++
++	mutex_lock(&f->lock);
++	list_for_each_entry(b, &f->blocks, link)
++		if (b->offset == offset && b->size == GFMEDIA_BLOCK) {
++			kref_get(&b->ref);
++			found = b;
++			break;
++		}
++	mutex_unlock(&f->lock);
++	if (!found)
++		return 1;
++
++	err = gf_connect();
++	if (err)
++		goto put;
++	/* the renderer says it first of all, so this does not wait */
++	left = wait_event_killable_timeout(gf_media_wq, smp_load_acquire(&gf_media_heard) || gf_dead, 2 * HZ);
++	err = -EINTR;
++	if (left < 0)
++		goto put;
++	err = -ENODEV;
++	if (gf_dead || !READ_ONCE(gf_media_codecs)) {
++		pr_warn_ratelimited("goldfish_pipe: media: the App decodes nothing\n");
++		goto put;
++	}
++	err = -EBUSY;
++	if (atomic_inc_return(&gf_media_files) > GF_MEDIA_FILES)
++		goto dec;
++	err = -ENOMEM;
++	m = kzalloc(sizeof(*m), GFP_KERNEL);
++	if (!m)
++		goto dec;
++	m->file = atomic_inc_return(&gf_media_file);
++	m->block = found;
++	for (i = 0; i < GFMEDIA_SLOTS; i++)
++		mutex_init(&m->slot_lock[i]);
++	mutex_lock(&f->lock);
++	err = f->other;
++	if (!err && !f->media) {
++		smp_store_release(&f->media, m);
++		m = NULL;
++	}
++	mutex_unlock(&f->lock);
++	if (!m)
++		return 0;
++	kfree(m);	/* another thread was faster */
++dec:
++	atomic_dec(&gf_media_files);
++put:
++	gf_as_put(found);
++	return err;
++}
++
++/* 0: answer success, as to everybody */
++static int gf_media_ping(struct gf_as_file *f, const struct goldfish_address_space_ping *req)
++{
++	struct gf_media *m = smp_load_acquire(&f->media);
++	int err;
++
++	if (m)
++		return gf_media_op(m, req);
++	if (READ_ONCE(f->other))
++		return 0;
++	if (req->metadata == 1) {
++		err = gf_media_select(f, req->offset);
++		if (err <= 0)
++			return err;
++	}
++	mutex_lock(&f->lock);
++	f->other = !f->media;
++	mutex_unlock(&f->lock);
++	return 0;
++}
++
++static void gf_media_close(struct gf_as_file *f)
++{
++	struct gf_media *m = f->media;
++	struct gfmedia_close c = { .kind = GFMEDIA_CLOSE };
++
++	if (!m)
++		return;
++	c.file = m->file;
++	if (!gf_dead)
++		gf_tx(0, GFPIPE_MEDIA, &c, sizeof(c));
++	gf_as_put(m->block);
++	kfree(m);
++	atomic_dec(&gf_media_files);
++}
++
+ static long gfas_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	struct gf_as_file *f = file->private_data;
+@@ -1426,7 +1830,7 @@ static long gfas_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case GOLDFISH_ADDRESS_SPACE_IOCTL_DEALLOCATE_BLOCK:
+ 		return gfas_deallocate(f, (void __user *)arg);
+ 	case GOLDFISH_ADDRESS_SPACE_IOCTL_PING:
+-		return gfas_ping((void __user *)arg);
++		return gfas_ping(f, (void __user *)arg);
+ 	default:
+ 		return -ENOTTY;	/* shared slots are not offered */
+ 	}

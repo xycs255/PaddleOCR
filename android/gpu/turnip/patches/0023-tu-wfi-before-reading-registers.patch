@@ -1,0 +1,66 @@
+tu: WFI before reading registers that were just written
+
+Upstream commit 1c87c6018 (Danylo Piliaiev), not in 26.2.8, with the register
+packets spelled the way 26.2.8 does.
+
+On a8xx none of the packets that read a register waits for the writes before
+it, so the old value may come back. That is how our own copies of registers
+went wrong as well (rbnote, patch 0016). Upstream found it in stores that go
+through the 3D path, in transform feedback, and in indirect dispatches whose
+arguments are not aligned.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5752,6 +5752,14 @@
+    const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src_iview, separate_stencil);
+    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+ 
++   /* sync GMEM writes with CACHE. */
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++
++   /* Wait for CACHE_INVALIDATE to land. Without a WFI, CP_REG_TO_SCRATCH may
++    * read stale values.
++    */
++   tu_cs_emit_wfi(cs);
++
+    /* RB_CNTL/GRAS_SC_BIN_CNTL are normally only set once and they
+     * aren't set until we know whether we're HW binning or not, and we want to
+     * avoid a dependence on that here to be able to store attachments before
+@@ -5778,12 +5786,6 @@
+ 
+    r3d_src_gmem<CHIP>(cmd, cs, src_fdl_view, src_format, dst_format, gmem_offset, cpp);
+ 
+-   /* sync GMEM writes with CACHE. */
+-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+-
+-   /* Wait for CACHE_INVALIDATE to land */
+-   tu_cs_emit_wfi(cs);
+-
+    r3d_run(cmd, cs);
+ 
+    r3d_teardown<CHIP>(cmd, cs);
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5562,6 +5562,9 @@
+       tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, counter_buffer_offset));
+ 
+       if (offset) {
++         /* Without a WFI, CP_REG_RMW may read a stale value. */
++         tu_cs_emit_wfi(cs);
++
+          tu_cs_emit_pkt7(cs, CP_REG_RMW, 3);
+          tu_cs_emit(cs, CP_REG_RMW_0_DST_REG(VPC_SO_BUFFER_OFFSET(CHIP, idx).reg) |
+                         CP_REG_RMW_0_SRC1_ADD);
+@@ -9951,7 +9954,12 @@
+           * *and* CP_WAIT_FOR_ME, which is a full pipeline stall that we don't
+           * want, so manually wait for the CP_MEM_TO_REG write to land and
+           * then skip waiting below with SKIP_WAIT_FOR_ME.
++          *
++          * On A8XX, the RMWs may still read a stale SP_CS_NDRANGE_1 without
++          * a WFI.
+           */
++         if (CHIP >= A8XX)
++            tu_cs_emit_wfi(cs);
+          tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+ 
+          /* scratch0 = ((scratch0 & CS_NDRANGE_1) + -1

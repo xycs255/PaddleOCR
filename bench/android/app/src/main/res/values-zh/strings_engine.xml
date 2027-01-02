@@ -907,6 +907,15 @@
   <string name="engine_graphics_renderer_failed_start_2">图形渲染器启动失败</string>
   <string name="engine_graphics_renderer_unavailable">图形渲染器不可用（%1$s）</string>
   <string name="engine_compose_layers_phone">图层由本机合成</string>
+  <string name="engine_video">视频硬件解码</string>
+  <string name="engine_video_none">本机没有可用的视频硬件解码器</string>
+  <string name="engine_video_all">已改用软件解码：%1$s</string>
+  <string name="engine_video_one">%1$s 已改用软件解码：%2$s</string>
+  <string name="engine_video_blank">本机解码器连续 %1$s 次没有画面</string>
+  <string name="engine_video_kernel">虚拟机内核不支持</string>
+  <string name="engine_video_service">虚拟机的视频服务崩溃 %1$s 次</string>
+  <string name="engine_video_app">播放视频时灵卓崩溃 %1$s 次</string>
+  <string name="engine_video_now">本机无法解码 %1$s，重启虚拟机后改用软件解码</string>
   <string name="engine_smooth">流畅</string>
   <string name="engine_balanced">均衡</string>
   <string name="engine_sharp">清晰</string>

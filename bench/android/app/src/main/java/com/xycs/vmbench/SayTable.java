@@ -1036,6 +1036,15 @@ final class SayTable {
     add("图形渲染器没建好 socket", R.string.engine_graphics_renderer_failed_start_2);
     add("没有图形渲染器（{}）", R.string.engine_graphics_renderer_unavailable);
     add("图层直接在手机上合成", R.string.engine_compose_layers_phone);
+    add("视频硬件解码", R.string.engine_video);
+    add("这台手机没有能用的视频硬件解码器", R.string.engine_video_none);
+    add("视频改用系统自己的软件解码：{s}", R.string.engine_video_all);
+    add("{} 改用系统自己的软件解码：{s}", R.string.engine_video_one);
+    add("这台手机的解码器接连 {n} 段一张画面都没出", R.string.engine_video_blank);
+    add("虚拟机的内核没有接上", R.string.engine_video_kernel);
+    add("虚拟机的解码服务一次开机里崩了 {n} 次", R.string.engine_video_service);
+    add("放着视频时 App 连着 {n} 次自己崩了", R.string.engine_video_app);
+    add("这台手机解不了 {}，重启虚拟机后改用系统自己的软件解码", R.string.engine_video_now);
     add("流畅", R.string.engine_smooth);
     add("均衡", R.string.engine_balanced);
     add("清晰", R.string.engine_sharp);

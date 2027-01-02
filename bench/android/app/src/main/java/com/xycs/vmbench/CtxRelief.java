@@ -44,11 +44,11 @@ final class CtxRelief {
     /** 0 没事，1 快到了，2 有应用在等 */
     int want;
     boolean save;
-    int live, peak, cap, guess, hits, saved, lost, shared, sync, readback, window, nowindow;
+    int live, peak, cap, guess, hits, saved, lost, shared, sync, readback, window, nowindow, video;
     final List<Proc> procs = new ArrayList<>();
 
     int own() {
-      return shared + sync + readback + window + nowindow;
+      return shared + sync + readback + window + nowindow + video;
     }
 
     /** 上限：碰到过的，没碰到过就是猜的，0 = 不知道 */
@@ -97,6 +97,7 @@ final class CtxRelief {
         case "readback": readback = v; break;
         case "window": window = v; break;
         case "nowindow": nowindow = v; break;
+        case "video": video = v; break;
         default:
       }
     }
@@ -106,7 +107,7 @@ final class CtxRelief {
       int guest = 0;
       for (Proc p : procs) guest += p.n;
       sb.append("渲染器自己 ").append(own()).append(" 个（公用 ").append(shared).append("、等栅栏 ").append(sync).append("、读回 ").append(readback)
-          .append("、显示窗口 ").append(window).append("、没有窗口时 ").append(nowindow).append("），虚拟机 ").append(guest).append(" 个");
+          .append("、显示窗口 ").append(window).append("、没有窗口时 ").append(nowindow).append(video > 0 ? "、画视频 " + video : "").append("），虚拟机 ").append(guest).append(" 个");
       for (int i = 0; i < procs.size() && i < 30; i++) {
         Proc p = procs.get(i);
         sb.append(i == 0 ? "：" : "、").append(p.pid > 0 ? p.name + "(" + p.pid + ")" : "第 " + p.puid + " 个进程").append(' ').append(p.n);

@@ -21,12 +21,13 @@ add_subdirectory(${GFXSTREAM_SRC} gfxstream EXCLUDE_FROM_ALL)
 # vmshader.h 挂在翻译层的函数表（GLDispatch）上，它的头文件不在 gfxstream 对外的目录里
 include_directories(${GFXSTREAM_SRC}/host/gl/glestranslator/common/include ${GFXSTREAM_SRC}/host/gl/OpenGLESDispatch/include)
 
+set(MEDIA mediadec.cpp mediacodec.cpp mediapaint.cpp)  # 视频硬件解码
 if(VMGFX_MAIN)
-  add_executable(vmgfx vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
+  add_executable(vmgfx vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA} ${GFXSTREAM_SRC}/host/render_api.cpp)
   target_compile_definitions(vmgfx PRIVATE VMGFX_MAIN)
 else()
-  add_library(vmgfx SHARED vmgfx.cpp vmgfx_jni.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
-  target_link_libraries(vmgfx PRIVATE log android)
+  add_library(vmgfx SHARED vmgfx.cpp vmgfx_jni.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA} ${GFXSTREAM_SRC}/host/render_api.cpp)
+  target_link_libraries(vmgfx PRIVATE log android mediandk)
 endif()
 target_link_libraries(vmgfx PRIVATE gfxstream_backend_static)
 # AhbStorage（补丁加的，只有它的头文件不在 gfxstream 对外的目录里）
@@ -37,7 +38,7 @@ if(VMGFX_MAIN)
   add_library(fake_ahb SHARED EXCLUDE_FROM_ALL test/fake_ahb.cpp test/fake_sc.cpp)
   target_link_libraries(fake_ahb PRIVATE -Wl,--no-as-needed -l:libEGL.so.1 -l:libGLESv2.so.2 dl)
   target_include_directories(fake_ahb PRIVATE ${GFXSTREAM_SRC}/third_party/opengl/include)
-  add_executable(ahb_gl_test EXCLUDE_FROM_ALL test/ahb_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+  add_executable(ahb_gl_test EXCLUDE_FROM_ALL test/ahb_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA}
                  ${GFXSTREAM_SRC}/host/render_api.cpp)
   target_link_libraries(ahb_gl_test PRIVATE gfxstream_backend_static z)
   target_include_directories(ahb_gl_test PRIVATE ${GFXSTREAM_SRC}/host/gl
@@ -51,7 +52,7 @@ if(VMGFX_MAIN)
     foreach(san "" address,undefined thread)
       string(REGEX REPLACE "^(.).*" "_\\1san" name "${san}")  # _asan、_tsan
       set(name present_gl_test${name})
-      add_executable(${name} EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+      add_executable(${name} EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA}
                      ${GFXSTREAM_SRC}/host/render_api.cpp)
       target_link_libraries(${name} PRIVATE gfxstream_backend_static z ${X11_LIBRARIES} dl)
       target_include_directories(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
@@ -66,7 +67,7 @@ if(VMGFX_MAIN)
     endforeach()
   endif()
   # 显示模式表（刷新率）
-  add_executable(modes_test EXCLUDE_FROM_ALL test/modes_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+  add_executable(modes_test EXCLUDE_FROM_ALL test/modes_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA}
                  ${GFXSTREAM_SRC}/host/render_api.cpp)
   target_link_libraries(modes_test PRIVATE gfxstream_backend_static)
   target_include_directories(modes_test PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
@@ -74,7 +75,7 @@ if(VMGFX_MAIN)
     $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
   target_compile_definitions(modes_test PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
   # 传感器、定位的服务
-  add_executable(dev_test EXCLUDE_FROM_ALL test/dev_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+  add_executable(dev_test EXCLUDE_FROM_ALL test/dev_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA}
                  ${GFXSTREAM_SRC}/host/render_api.cpp)
   target_link_libraries(dev_test PRIVATE gfxstream_backend_static)
   target_include_directories(dev_test PRIVATE ${GFXSTREAM_SRC}/host/gl
@@ -90,7 +91,7 @@ if(VMGFX_MAIN)
     foreach(san "" address,undefined thread)
       string(REGEX REPLACE "^(.).*" "_\\1san" name "${san}")  # _asan、_tsan
       set(name ${test}${name})
-      add_executable(${name} EXCLUDE_FROM_ALL test/${test}.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+      add_executable(${name} EXCLUDE_FROM_ALL test/${test}.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${MEDIA}
                      ${GFXSTREAM_SRC}/host/render_api.cpp)
       target_link_libraries(${name} PRIVATE gfxstream_backend_static dl)
       target_include_directories(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/gl/gles2_dec ${GFXSTREAM_SRC}/host/renderControl_dec

@@ -907,6 +907,15 @@
   <string name="engine_graphics_renderer_failed_start_2">Graphics renderer failed to start</string>
   <string name="engine_graphics_renderer_unavailable">Graphics renderer unavailable (%1$s)</string>
   <string name="engine_compose_layers_phone">Compose layers on this phone</string>
+  <string name="engine_video">Hardware video decoding</string>
+  <string name="engine_video_none">No supported hardware decoder on this phone</string>
+  <string name="engine_video_all">Using software decoding: %1$s</string>
+  <string name="engine_video_one">Using software decoding for %1$s: %2$s</string>
+  <string name="engine_video_blank">the phone’s decoder returned no picture %1$s times in a row</string>
+  <string name="engine_video_kernel">not supported by the VM kernel</string>
+  <string name="engine_video_service">the VM’s video service crashed %1$s times</string>
+  <string name="engine_video_app">Numen crashed %1$s times while playing video</string>
+  <string name="engine_video_now">This phone can’t decode %1$s. Restart the VM to use software decoding</string>
   <string name="engine_smooth">Smooth</string>
   <string name="engine_balanced">Balanced</string>
   <string name="engine_sharp">Sharp</string>

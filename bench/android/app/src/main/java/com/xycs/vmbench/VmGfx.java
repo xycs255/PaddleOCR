@@ -74,6 +74,13 @@ final class VmGfx {
   // 图形上下文快用完了（v169）。同样可能没有
   private static native String nativeCtxWait(int timeoutMs);
 
+  // 视频硬件解码（v181）。同样可能没有
+  private static native int nativeMediaSet(String list);
+
+  private static native String nativeMediaState();
+
+  private static native void nativeMediaLive(String path);
+
   // 虚拟基带（v161）。同样可能没有
   private static native int nativeSetModem(String imei);
 
@@ -130,7 +137,7 @@ final class VmGfx {
   }
 
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
-      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024, CAP_TUNE = 2048;
+      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024, CAP_TUNE = 2048, CAP_MEDIA = 4096;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard",
       POST_ASYNC_PREF = "postAsync", PICK_FOUR_PREF = "pickFour", PRESENT_AT_PREF = "presentAt", BIN_FMT_PREF = "binFmtZero";
@@ -138,6 +145,8 @@ final class VmGfx {
   static final String ONE_GO_TITLE = "图层直接在手机上合成", COMPOSE_ARG = "vm.hwc.compose=";
   /** 直接送手机的合成器（默认开）、图层直接在手机上合成（默认开：hwc3 的 compose 补丁、合成和送显一次做完、不等显卡读完图层就回话，三样一起开一起关；开机时先关着，vinit 说补丁打上了才用 {@link #tune} 的 one_go 打开）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）、直接送时先挑手机真的用完了的缓冲、不够再多建一块（默认开）、告诉虚拟机没有程序二进制格式（默认开，只有转发的应用用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
   static volatile boolean direct = true, oneGo = true, ctxGuard = true, ctxSave = true, postAsync = true, pickFour = true, presentAt = true, binFmtZero = true;
+  /** 兼容图形里视频的缓冲也用手机显卡画得进去的那种。装渲染器库时「视频硬件解码」开着才要，之后整个进程都不变 */
+  static volatile boolean yuvAhb = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 
@@ -177,6 +186,8 @@ final class VmGfx {
   static final Map<String, Integer> testTune = new java.util.concurrent.ConcurrentHashMap<>();
   /** 单测：{@link #vmbufStats} 要答的；null = 问真的 */
   static volatile String testStats;
+  /** 单测：最后一次给渲染器的解码器名单（null = 没给过），和 {@link #mediaState} 要答的 */
+  static volatile String testMedia, testMediaState = "";
 
   static synchronized void setForTest(Integer listen, String features) {
     fake = listen;
@@ -190,6 +201,8 @@ final class VmGfx {
     testTune.clear();
     testSlides = testSlideStats = "";
     testStats = null;
+    testMedia = null;
+    testMediaState = "";
   }
 
   private VmGfx() {}
@@ -254,6 +267,42 @@ final class VmGfx {
     return nativeSetModem(imei) == 0 && imei != null;
   }
 
+  /** 库装着，可是没有视频硬件解码 */
+  static boolean mediaTooOld() {
+    return (loaded || fake != null) && !canMedia();
+  }
+
+  static boolean canMedia() {
+    return (caps() & CAP_MEDIA) != 0;
+  }
+
+  /** 下一台连上的虚拟机能用哪些解码器（{@link HwVideo#list}，空串 = 不解）；live = 有解码器开着时在的那个文件。每次开机都要说一次，免得上一台的留着 */
+  static boolean setMedia(String list, File live) {
+    if (!canMedia()) return false;
+    if (fake != null) {
+      testMedia = list;
+      return true;
+    }
+    try {
+      nativeMediaLive(live.getPath());
+      return nativeMediaSet(list) == 0;
+    } catch (UnsatisfiedLinkError e) {
+      return false;
+    }
+  }
+
+  /** 视频解码的账（vmgfx.h 的 vmgfx_media_state），从虚拟机上次连上起；没有是空串 */
+  static String mediaState() {
+    if (fake != null) return testMediaState;
+    if (!canMedia()) return "";
+    try {
+      String s = nativeMediaState();
+      return s == null ? "" : s;
+    } catch (UnsatisfiedLinkError e) {
+      return "";
+    }
+  }
+
   /** 渲染器（和画面缓冲服务）的日志从现在起接着写这个文件。没有渲染器库时不做事 */
   static synchronized void logTo(File f) {
     testLog = f;
@@ -271,6 +320,7 @@ final class VmGfx {
     m.put("VMGFX_PICK_OLD", pickFour ? "0" : "1");
     m.put("VMGFX_PRESENT_AT", presentAt ? "1" : "0");
     m.put("VMGFX_BINFMT", binFmtZero ? "0" : "1");
+    m.put("VMGFX_YUV_AHB", yuvAhb ? "1" : "0");
     return m;
   }
 
@@ -404,7 +454,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES | CAP_SLIDES | CAP_VIB;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES | CAP_SLIDES | CAP_VIB | CAP_MEDIA;
     if (!loaded) return 0;
     try {
       return capsNative();

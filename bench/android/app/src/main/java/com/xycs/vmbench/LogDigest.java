@@ -146,7 +146,7 @@ public final class LogDigest {
    * 「最后」「出错行」「崩溃线索」不在里面：它们最要紧，又都排在后面，别的不让的话先被截掉的就是它们。加新的节要写进来
    */
   private static String squeeze(String d, int max) {
-    Object[][] yield = {{"重复最多的行", 100}, {WifiDrops.TITLE, 120}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
+    Object[][] yield = {{"重复最多的行", 100}, {HwVideo.SECTION, 300}, {WifiDrops.TITLE, 120}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
         {PHONE_NET, 250}, {OPENS, 100}, {Kills.TITLE, 60}, {SfTiming.NAME, 280}, {"手机内存", 380}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}, {"启动信息", 160}};  // 都让完还超：启动信息每行只留 160 字
     for (Object[] y : yield) {
       int over = d.length() - max;
@@ -400,9 +400,9 @@ public final class LogDigest {
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
     Carried.TAG, "同址加速：", BOOST, CommonTune.TAG, MakerExtras.TAG, RunMode.DIRECT_TITLE + "：", "同址同步：", "手机信息：", GuestWifi.TAG, UM_WIFI, "vinit: id skipped", "vinit: id warn", "vinit: modem ", "vinit: brightness patch ",
-    "vinit: swcodec libui patch ", "vinit: bg ", "vinit: compose patch ",
+    "vinit: swcodec libui patch ", "vinit: bg ", "vinit: compose patch ", HwVideo.TAG,
   };
-  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, Carried.MAX, 300, 300, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160, 160, 160, 160};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, Carried.MAX, 300, 300, 300, 300, 300, 300, 200, 200, 200, 160, 160, 160, 160, 160, 160, 160, 420};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
   private static final int INFO_OPTIONAL = 9;
   private static final int INFO_START = 2;
@@ -921,7 +921,7 @@ public final class LogDigest {
       String g2sec = g2.section();
       if (g2sec != null) out.append(g2sec);
       int air = 0;  // 带着 Wi-Fi 的多两行：别把排在后面的（亮度补丁、厂商叠加）挤掉
-      for (int i = 0; i < info.length; i++) if (info[i] != null && (INFO_KEYS[i].equals(GuestWifi.TAG) || INFO_KEYS[i].equals(UM_WIFI) || INFO_KEYS[i].equals(Carried.TAG))) air += info[i].length() + 1;
+      for (int i = 0; i < info.length; i++) if (info[i] != null && (INFO_KEYS[i].equals(GuestWifi.TAG) || INFO_KEYS[i].equals(UM_WIFI) || INFO_KEYS[i].equals(Carried.TAG) || INFO_KEYS[i].equals(HwVideo.TAG))) air += info[i].length() + 1;
       section(out, "启动信息", infoLines(), 2400 + air);
       // 开机慢：这一节紧跟在启动信息后面（fit 和下面的超长截断都是从后面去的，去不到它），后面几节让出篇幅。
       // 没开完机又有明确的崩溃：崩溃线索更要紧，它们一个字不让，这一节只拿最少的

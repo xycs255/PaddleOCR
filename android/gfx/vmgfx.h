@@ -26,8 +26,10 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
 // 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带，64 = vmgfx_vsync，
-// 128 = 触摸的时刻，256 = 滑动时逐帧记录，512 = 振动，1024 = 下面的 vmgfx_ctx_wait，2048 = 下面的 vmgfx_tune（老库没有这两个函数，调用方当 0、-1）
+// 128 = 触摸的时刻，256 = 滑动时逐帧记录，512 = 振动，1024 = 下面的 vmgfx_ctx_wait，2048 = 下面的 vmgfx_tune（老库没有这两个函数，调用方当 0、-1），
+// 4096 = 视频硬件解码（下面的 vmgfx_media_*）
 #define VMGFX_CAP_TUNE 2048
+#define VMGFX_CAP_MEDIA 4096
 int vmgfx_caps(void);
 // 现场改一个数，下一帧、下一次报 vsync 起算；只管这个进程，不存。返回改以前的值；value = -1 只看不改。不认的键、不合适的数返回 -1，什么也不改。
 //   pick_old         0 / 1：直接送手机的合成器时，1 = 用以前的三块缓冲、编号最小的空着就用，0 = 先挑手机真的用完了的，不够再多建一块
@@ -35,6 +37,19 @@ int vmgfx_caps(void);
 //   one_go           0 / 1（默认 1）：合成、送显、建栅栏一次做完，和 vinit 给 hwc3 打的 compose 补丁是一套。进程起来时 VMGFX_ONE_GO=0 的不认
 //   thread_table     0 / 1（默认 1）：vmgfx_stats 时要不要顺便往日志里写一张线程表。App 滑完自己取的那几次不要，会把渲染器的日志挤满
 int vmgfx_tune(const char* key, int value);
+// 视频硬件解码（mediadec.h）：虚拟机里的应用放视频时用手机的解码器。给名单，下一台连上时用；NULL、空 = 不解。一行一种：
+//   avc|hevc|vp9|vp8 硬件解码器名 软件解码器名 low-latency支不支持（0/1）        名字只认 [A-Za-z0-9._-]，最长 128，没有就写 -
+// 有一处不对整张不要，返回 -EINVAL；0 = 好了。
+int vmgfx_media_set(const char* list);
+// 从虚拟机上次连上起的账，UTF-8，返回长度，放不下 -1（4 KB 够）：
+//   media codecs 0x位 draw gpu|cpu|none live 几个开着 yuvahb 显卡画得进去没有 undrawn 还了帧没画成的
+//   codec 种类 opened hw sw none frames standin late restart failrun 数… why 最近一次出错（到行尾，可以空）
+//   flow 种类 in 交了几包 out 手机出了几张 skip 出了没用上 decode_us 平均一张从交到出 get_us get_max_us 虚拟机每次等多久
+//   now 种类 宽x高 hw|sw 解码器名                                          每个开着的一行
+// standin = 拿上一张顶的，late = 等满的，failrun = 接着几段硬件软件都一张没出（出了一张就回 0）。
+int vmgfx_media_state(char* out, int size);
+// 有解码器开着时这个文件在，里面是名字；都关了就删。App 崩了以后看它还在不在。NULL = 不写了
+void vmgfx_media_live(const char* path);
 // 手机的图形上下文：每个 App 能有的个数有限，虚拟机里所有应用的都算在我们头上。等到快用完了（返回 1）或者有应用正因为
 // 建不出来在等（返回 2），最多等 timeoutMs 毫秒，没有事返回 0。App 有一个线程一直在等就算在听：渲染器这时才会让建不出来的
 // 应用等着（最多 4 秒），指望 App 去请虚拟机放掉一些。0 = 马上返回，只看一眼（1、2 还留着，下次等的时候照样给）；负数 = 不听了。

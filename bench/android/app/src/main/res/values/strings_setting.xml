@@ -65,6 +65,8 @@
   <string name="setting_memgive">Free memory automatically</string>
   <string name="setting_memgive_sub">In background when memory is low</string>
   <string name="setting_memgive_off">Turned off after a crash</string>
+  <string name="setting_video">Hardware video decoding</string>
+  <string name="setting_video_sub">H.264, HEVC, and VP9 · Restart to apply</string>
   <string name="setting_lean">Lighter manufacturer systems</string>
   <string name="setting_lean_sub">Fewer animations and background apps · Restart to apply</string>
   <string name="setting_crash">Stop services that keep crashing</string>

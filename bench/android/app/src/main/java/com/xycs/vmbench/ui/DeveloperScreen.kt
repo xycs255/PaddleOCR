@@ -132,7 +132,7 @@ fun DevMoreScreen(sub: DevSub) {
 private const val SHORT = 8
 
 /** 「更多设置」里的几行带图标块，和那一页别的行一样；开发者选项里的都没有 */
-private val TILES = mapOf(MemGive.PREF to Tile(Ic.MemoryBars, TileColor.Indigo), VmEngine.LEAN_PREF to Tile(Ic.Leaf, TileColor.Green), CrashWatch.PREF to Tile(Ic.CircleX, TileColor.Pink))
+private val TILES = mapOf(MemGive.PREF to Tile(Ic.MemoryBars, TileColor.Indigo), HwVideo.PREF to Tile(Ic.Video, TileColor.Blue), VmEngine.LEAN_PREF to Tile(Ic.Leaf, TileColor.Green), CrashWatch.PREF to Tile(Ic.CircleX, TileColor.Pink))
 
 /** 一段里的行。都放在 LiveTick 里：开关点了、引擎状态变了，整块重画 */
 @Composable

@@ -260,6 +260,9 @@ struct proc_ops;
 #define gfpipe_user_efaults() 0ul
 #define NSEC_PER_USEC 1000ull
 static bool gf_nb_wait, gf_rt;
+/* the video decoders have a test of their own, ../gfmedia */
+static inline void gf_media_stats(struct seq_file *m) { (void)m; }
+static inline void gf_media_stats_zero(void) { }
 #include "stats.inc"
 #include "pipe.inc"
 
