@@ -128,6 +128,18 @@ say("""
 opt("(allow lmkd proc_swaps (file (read open getattr)))")
 
 say("""
+; ---- 安全密钥服务和门卫（tee.h） ----
+; /dev/vmkeys 里是这台自己的密钥，只有这两个服务读；门卫还要把输错的次数记在 /data/vendor/vmgk
+(type vm_keys)
+(roletype object_r vm_keys)
+(typeattributeset file_type (vm_keys))""")
+for t in "hal_keymint_default hal_gatekeeper_default".split():
+    opt(f"(allow {t} vm_keys (dir (search getattr)))")
+    opt(f"(allow {t} vm_keys (file (read open getattr)))")
+opt("(allow hal_gatekeeper_default vendor_data_file (dir (search getattr write add_name)))")
+opt("(allow hal_gatekeeper_default vendor_data_file (file (create read write open getattr lock)))")
+
+say("""
 ; ---- 6. 真机上也会拒绝、只是我们的内核会多问几次的，不记日志 ----
 ; 内核的 devtmpfs：安卓不用它（/dev 是 tmpfs，节点由 ueventd 建），真机的内核没有打开
 (dontaudit kernel device (dir (add_name remove_name write search)))

@@ -140,6 +140,7 @@ static const char *const SEL_DEVS[][2] = {
     {"/dev/ion", SEL_T("ion_device")}, {"/dev/hvc1", SEL_T("serial_device")},
     // zram.h 在策略加载前建的：init 只会改成 block_device，ueventd 又碰不了还是 tmpfs 的块设备
     {"/dev/block/zram0", SEL_T("ram_device")},
+    {"/dev/vmkeys", SEL_T("vm_keys")}, {"/dev/vmkeys/km", SEL_T("vm_keys")}, {"/dev/vmkeys/att", SEL_T("vm_keys")}, {"/dev/vmkeys/gk", SEL_T("vm_keys")},
     {"/dev/binder", SEL_T("binder_device")}, {"/dev/hwbinder", SEL_T("hwbinder_device")}, {"/dev/vndbinder", SEL_T("vndbinder_device")},
 };
 static const char *const SEL_BASE[] = { "/dev", "/mnt", "/debug_ramdisk", "/second_stage_resources", "/apex", "/metadata", "/proc", "/sys" };

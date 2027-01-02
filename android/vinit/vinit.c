@@ -298,6 +298,7 @@ static void rom_waves_on(void);
 static const char *hapf_lay(void);                      // 见 hapfile.h
 static void id_props(const char *extra, size_t used);    // 见 id.h
 static size_t sf_timing(char *out, size_t sz, size_t used);   // 见 sftiming.h
+static size_t tee_props(char *out, size_t sz, size_t used);   // 见 tee.h
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
@@ -332,6 +333,7 @@ static void prop_overrides(void) {
 
     if (old_api) used = old_props(extra, sizeof extra, used);
     used = sf_timing(extra, sizeof extra, used);
+    used = tee_props(extra, sizeof extra, used);
 
     // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
@@ -1926,6 +1928,7 @@ static void old_env(void) {
 #include "id.h"    // 手机信息 /id/props
 #include "zram.h"  // 压缩内存 vm.zram=<MB>
 #include "sftiming.h"  // 给合成服务多留一个周期 vm.sf.depth=<纳秒>
+#include "tee.h"       // 安全密钥服务和门卫 /tee/on、vm.rkp=0
 
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
@@ -2294,6 +2297,7 @@ int main(int argc, char **argv) {
     must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
     zram_start();
     rom_run(names, nnames);
+    tee_start(names, nnames);   // 要在 setup_root 之前：属性里要写引导状态
     setup_root(gpu);
     sel_setup(names, nnames);   // 要在所有改动之后：按挂载表记标签
 
