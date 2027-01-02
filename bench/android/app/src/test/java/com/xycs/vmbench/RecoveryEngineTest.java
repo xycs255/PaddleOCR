@@ -222,7 +222,7 @@ public class RecoveryEngineTest {
     kernelIs(DESK + "exit 0");
     boot();
     String[] b = boots();
-    assertTrue(b[0], tuned(b[0]) && words(b[0]).containsAll(java.util.Arrays.asList(HEAP4)));
+    assertTrue(b[0], tuned(b[0]) && words(b[0]).containsAll(java.util.Arrays.asList(HEAP4)) && words(b[0]).containsAll(RunMode.EROFS_ARGS));
     assertTrue(log(), log().contains("通用加速：带着。Java 堆用 AOSP 给 4 GB 手机的那组（虚拟机内存 4096 MB）"));
     String say = carried();
     assertTrue(say, say.startsWith("带了 通用加速") && say.contains("自动内存（自己选了 4096 MB）") && say.contains("传感器、相机（这台没打开）") && say.contains("震动（图形渲染器没起来）"));

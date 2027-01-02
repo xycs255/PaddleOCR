@@ -98,6 +98,11 @@ final class RunMode {
    */
   static final List<String> TABLE_ARGS = Arrays.asList("dhash_entries=262144", "ihash_entries=131072");
   /**
+   * 读压缩的系统分区（EROFS 的 LZ4）时先解到一块现成的缓冲，再拷到各页，不再为每一簇建、拆一段内核映射（补丁 0158、0166；v187 起默认带，没在手机上跑过）：
+   * 那段映射在这里是一页一次宿主 mmap、一次 munmap，每个同址进程还要再拆一遍。分区是 ext4 的，带着它不起作用。
+   */
+  static final List<String> EROFS_ARGS = Arrays.asList("erofs.bounce=1");
+  /**
    * 交接时不原地空转（v162，厂商系统；v170 起原版也是，自己打开了「少睡多等」的原版不换）。一加 13 上的探针：换一次人平均 60 → 26.7 微秒，最慢的百分之一 371 → 84。
    * 比「少睡多等」里的 cohost_park_us=150 优先，它的另外两样（um_idle_poll_us、cohost_prewake）照带；附加内核参数里写了的还是听它的。
    */
@@ -173,14 +178,15 @@ final class RunMode {
   }
 
   /**
-   * 补上 {@link #TUNE_ARGS}、{@link #GC_ARGS}、{@link #TABLE_ARGS}，把 {@link #TUNE_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
+   * 补上 {@link #TUNE_ARGS}、{@link #GC_ARGS}、{@link #TABLE_ARGS}、{@link #EROFS_ARGS}，把 {@link #TUNE_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
    * 返回补了几个。
    */
   static int injectTune(List<String> cmd, List<String> extra) {
     if (!"all".equals(finalPolicy(cmd, extra))) return 0;
     String k = argKey(TUNE_PARK);
     if (!hasKey(extra, k)) cmd.removeIf(a -> k.equals(argKey(a)));
-    return injectKnobs(true, TUNE_ARGS, cmd, extra) + injectKnobs(true, GC_ARGS, cmd, extra) + injectKnobs(true, TABLE_ARGS, cmd, extra) + injectKnobs(true, Arrays.asList(TUNE_PARK), cmd, extra);
+    return injectKnobs(true, TUNE_ARGS, cmd, extra) + injectKnobs(true, GC_ARGS, cmd, extra) + injectKnobs(true, TABLE_ARGS, cmd, extra) + injectKnobs(true, EROFS_ARGS, cmd, extra)
+        + injectKnobs(true, Arrays.asList(TUNE_PARK), cmd, extra);
   }
 
   // ---- 压缩内存（vinit 的 vm.zram、内核里的 zram，默认关） ----
