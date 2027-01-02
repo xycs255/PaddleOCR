@@ -983,8 +983,9 @@ static void rom_back(void) {
 //
 // 程序从用户手机上安卓 14 原版的 system 里取（vndksrc 那块盘，补 VNDK 本来就要挂），我们不带。它得用自己那版的库（系统的 libvintf、
 // libhidlbase 版本不同，混用不了）：整个 lib64 目录绑到它旁边，用 LD_LIBRARY_PATH 指过去，只有它看得到。
-// 放在 /system_ext/bin：系统认这一处，15 起原版也在这里，链接器对这个目录里的程序用的是系统那一段配置。那个 lib64 里的 libc 这几个是
-// 指到 /apex/com.android.runtime 的链接，所以 bionic 还是系统自己的。
+// 放在 /system_ext/bin：15 起原版也在这里。底座的程序用的是 VNDK 34 那份旧的 libhidlbase，它只看 /system/bin/hwservicemanager 这一处，
+// 15 起原版在那里留了个链接（hwservicemanager_compat_symlink）；程序没带的系统多半还留着它，放好以后就通了。连链接也没有的，那里也放一个。
+// 链接器对这个目录里的程序用的是系统那一段配置。那个 lib64 里的 libc 这几个是指到 /apex/com.android.runtime 的链接，所以 bionic 还是系统自己的。
 // 服务照 14 原版的写，只少一个 critical：它要是起不来，宁可没有画面也别让 init 反复重启整台机器。
 // 严格模式另外要一条规则（sel/hidl.cil，用上了才加），不然换域时链接器不认 LD_LIBRARY_PATH。
 #define HIDL_DIR "/system_ext/bin"
@@ -1016,6 +1017,9 @@ static void rom_hidl(char *const names[], int nnames) {
         if (c < 0 && (b < 0 || rom_add("/system/etc/selinux", strrchr(HIDL_CTX, '/') + 1, b) < 0)) rom_bad("hidl", HIDL_CTX, "没有，也添不进去", errno);
         if (c >= 0) close(c);
         if (b >= 0) close(b);
+        int old = rom_open(AT[2], O_PATH);
+        if (old < 0 && rom_add("/system/bin", "hwservicemanager", add[0].file) < 0) rom_bad("hidl", AT[2], "没有，也添不进去", errno);
+        if (old >= 0) close(old);
         append_file(init_rc(), "init-hidl.rc", RC, sizeof RC - 1);
         rom_hidl_on = 1;
         rom_good("hidl", AT[0], "系统里没有，用安卓 14 原版的");
@@ -1028,8 +1032,8 @@ static void rom_hidl(char *const names[], int nnames) {
 // 厂商自己的服务里有照它那颗处理器编的，用了这部手机的处理器没有的指令，一起来就 SIGILL，init 每 5 秒再起一次，没完没了（比如 TPU 的服务）。
 // 换多少次都一样，所以同一个服务第二次这样死就停掉它。不按名字：看内核日志里 init 自己写的那一行，并且它得是写在 /system_ext、/product 的
 // 开机脚本里的，安卓自己的和底座的一概不碰。别的死法（SIGABRT、空指针）可能再起就好了，不管。
-// 每次开机重新看，不记盘；zygote 起来以后看 5 分钟（开头从已有的日志看起），停了又被别人叫起来的，再死就再停。只有标准布局做：
-// 一加的有自己的办法（App 的 RomSlot）。$$ 是 init 的写法，就是一个 $；
+// 每次开机重新看，不记盘；zygote 起来以后看 5 分钟（开头从已有的日志看起），停了又被别人叫起来的，再死就再停。
+// 只在上面补过 hwservicemanager 的系统里接：见过的只有这一个，别的系统（Flyme、一加这些已经能开的）开机脚本一个字不变。$$ 是 init 的写法，就是一个 $；
 // 安卓的 sh 不认花括号里带单个圆括号的写法
 #define ROM_ILL "s=; timeout 300 dmesg -w | while read -r l; do case $$l in *init:\\ Service*received\\ SIGILL*) n=$${l#*Service ?}; n=$${n%% *}; n=$${n%?}; " \
     "case $$s in *\\ $$n\\ *) grep -qsF 'service '$$n' ' /system_ext/etc/init/*.rc /product/etc/init/*.rc && setprop ctl.stop $$n && " \
@@ -1047,7 +1051,7 @@ static void rom_lack(char *const names[], int nnames) {
     cmdline_get("vm.rom.lack", v, sizeof v);
     if (!strcmp(v, "0")) { say("rom lack off"); return; }
     rom_hidl(names, nnames);
-    if (rom_std) rom_ill();
+    if (rom_hidl_on) rom_ill();
 }
 
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调

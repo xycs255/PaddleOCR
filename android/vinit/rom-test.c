@@ -347,12 +347,12 @@ static int t_exec(const char *path, char *const argv[]) {
         char to[200] = "";
         CHECK(!strstr(rc, "\nservice hwservicemanager ") == !on && !strstr(rc, "\n    start hwservicemanager\n") == !on, "%s", rc);
         const char *ill = strstr(rc, "\nservice vm-sigill /system/bin/sh -c \"");
-        CHECK(!ill == !strcmp(which, "hidl-none-off"), "停掉一直崩的");
+        CHECK(!ill == !on, "停掉一直崩的");
         if (ill) printf("ILLSH %.*s\n", (int)strcspn(ill + 38, "\""), ill + 38);
         if (on) {
             CHECK(strstr(rc, "\n    setenv LD_LIBRARY_PATH /system_ext/bin/vmhidl\n") && !strstr(rc, "\n    critical\n"), "%s", rc);
             CHECK(same(HW, "14\n") && !stat(HW, &st) && (st.st_mode & 07777) == 0755 && at(mounts, HW, m) == 1 && !strstr(m, "nosuid"), "%o %s", st.st_mode, m);
-            CHECK(same("/system_ext/bin/vmhidl/libvintf.so", "vintf 14\n") && readlink("/system_ext/bin/vmhidl/libc.so", to, sizeof to - 1) > 0 && !strcmp(to, "/apex/com.android.runtime/lib64/bionic/libc.so"), "%s", to);
+            CHECK(same("/system_ext/bin/vmhidl/libvintf.so", "vintf 14\n") && same("/system/bin/hwservicemanager", "14\n") && at(mounts, "/system/bin", m) == !strcmp(which, "hidl") && same("/system/bin/init", "x") && readlink("/system_ext/bin/vmhidl/libc.so", to, sizeof to - 1) > 0 && !strcmp(to, "/apex/com.android.runtime/lib64/bionic/libc.so"), "%s", to);
             CHECK(!strcmp(ls("/system_ext/bin"), "hwservicemanager minidumpreader minidumpreader2 vmhidl") && same("/system_ext/bin/minidumpreader", "elf\n") && ro("/system_ext/bin"), "%s", ls("/system_ext/bin"));
             CHECK(same(CTX, own ? "theirs\n" : "ctx 14\n") && at(mounts, CTX, m) == !own && same("/system/etc/selinux/x", "x\n"), "%s", m);
         } else {

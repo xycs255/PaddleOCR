@@ -531,7 +531,8 @@ L
 cp "$T/plan" "$T/plan.std"
 printf 'vmrom 1\nlayout standard\nend\n' > "$T/plan"
 cp -a "$I/sys" "$I/syslack"; rm "$I/syslack/system/bin/hwservicemanager"; put "$I/syslack/system/etc/selinux/x" 'x\n'; img syslack ext4
-cp -a "$I/syslack" "$I/sysctx"; put "$I/sysctx/system/etc/selinux/plat_hwservice_contexts" 'theirs\n'; img sysctx ext4
+cp -a "$I/syslack" "$I/sysctx"; put "$I/sysctx/system/etc/selinux/plat_hwservice_contexts" 'theirs\n'
+ln -s /system_ext/bin/hwservicemanager "$I/sysctx/system/bin/hwservicemanager"; img sysctx ext4   # 15 起原版留的那个链接，程序没带所以断着；syslack 连它也没有
 mkdir "$I/vndkold"; put "$I/vndkold/system/x" 'x'; img vndkold ext4
 cp -a "$I/ext" "$I/extsm"; ln -s /vendor/none "$I/extsm/bin/hwservicemanager"; img extsm ext4   # 链接断了也算有同名的，不盖
 HW=/system_ext/bin/hwservicemanager; GOT="ok hidl $HW 系统里没有，用安卓 14 原版的"; EXT0="system_ext=ext vndksrc=vndksrc"
@@ -548,7 +549,7 @@ hidl hidl-none-old "" "system=syslack system_ext=ext vndksrc=vndkold" "warn hidl
 hidl hidl-none-dir "" "system=syslack system_ext=ext0 vndksrc=vndksrc" "warn hidl $HW 添不进去（No such file or directory）"
 hidl hidl-none-name "" "system=syslack system_ext=extsm vndksrc=vndksrc" "warn hidl $HW 添不进去（File exists）"
 # 反复 SIGILL 的服务：那段脚本换成假的 dmesg、setprop 真跑
-ARGS="" expect hidl-none-have 0 "system=sys vendor=vendor product=product $EXT0"
+ARGS="" expect hidl 0 "system=syslack vendor=vendor product=product $EXT0"
 mkdir -p "$T/ill"/{ext,prod}; printf 'service edge.tpu /a\nservice  odd /b\n' > "$T/ill/ext/a.rc"; printf 'service prod@1.0 /a\n' > "$T/ill/prod/b.rc"
 S() { echo "[    5.123456] init: Service '$1' (pid $2) received SIG$3"; }
 { S edge.tpu 1 ILL; S zygote 2 ILL; S prod@1.0 3 "ILL oneshot service took 0.1 seconds"; S other 4 ABRT; S zygote 5 ILL; S other 6 ABRT; echo "[ 6.0] x \$HOME * 'a' received SIGILL"
