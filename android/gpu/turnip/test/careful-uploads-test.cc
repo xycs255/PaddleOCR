@@ -3,6 +3,7 @@
 // 被测的几个函数由 ../check.sh 从打好补丁的源码里原样剪出来（careful.inc、usage.inc），发命令的那几个换成记名字。
 // 只看驱动写出的命令对不对；画面对不对只有手机知道。
 
+#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -16,12 +17,12 @@ static uint64_t dbg;
 #define BITMASK_ENUM(e) uint32_t
 
 enum chip { A6XX = 6, A7XX = 7, A8XX = 8 };
-struct fd_dev_info { struct { bool has_rt_workaround; } props; };
+struct fd_dev_info { struct { bool has_rt_workaround, has_gmem_vpc_attr_buf; } props; };
 struct tu_physical_device { struct { uint64_t gpu_id, chip_id; } dev_id; const struct fd_dev_info *info; };
 struct tu_device { struct tu_physical_device *physical_device; };
-struct tu_cs { std::string out; };
-#include "flush-bits.inc" /* enum tu_cmd_flush_bits、struct tu_cache_state，从 tu_cmd_buffer.h 剪出来 */
-struct tu_cmd_buffer { struct tu_device *device; struct tu_cs cs, draw_cs; struct { struct tu_cache_state cache, renderpass_cache; bool unread_uploads; } state; };
+struct tu_cs { std::string out; int cond_stack_depth; };
+#include "flush-bits.inc" /* enum tu_cmd_flush_bits、enum tu_cmd_ccu_state、struct tu_cache_state，从 tu_cmd_buffer.h 剪出来 */
+struct tu_cmd_buffer { struct tu_device *device; struct tu_cs cs, draw_cs; struct { struct tu_cache_state cache, renderpass_cache; bool unread_uploads; enum tu_cmd_ccu_state ccu_state; } state; };
 
 enum ev { FD_CCU_CLEAN_COLOR, FD_CCU_CLEAN_DEPTH, FD_CCU_INVALIDATE_COLOR, FD_CCU_INVALIDATE_DEPTH, FD_CACHE_CLEAN, FD_CACHE_INVALIDATE, FD_CCU_CLEAN_BLIT_CACHE };
 static const char *const ev_name[] = { "写回颜色 ", "写回深度 ", "作废颜色 ", "作废深度 ", "写回UCHE ", "作废UCHE ", "写回解析 " };
@@ -35,6 +36,13 @@ static void tu_cs_emit_pkt7(struct tu_cs *cs, const char *op, int) { cs->out += 
 template <chip CHIP> static void tu_emit_rt_workaround(struct tu_cmd_buffer *, struct tu_cs *) {}
 
 #include "careful.inc"
+template <chip CHIP> static void tu_emit_cache_flush(struct tu_cmd_buffer *cmd) { tu6_emit_flushes<CHIP>(cmd, &cmd->cs, &cmd->state.cache); }
+template <chip CHIP> static void emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *, bool gmem) { cs->out += gmem ? "换到分块 " : "换到不分块 "; }
+template <chip CHIP> static void emit_vpc_attr_buf(struct tu_cs *, struct tu_device *, bool) {}
+enum { CP_SET_THREAD_BOTH };
+static void tu7_thread_control(struct tu_cs *, int) {}
+static void tu7_set_thread_br_patchpoint(struct tu_cmd_buffer *, struct tu_cs *, bool) {}
+#include "ccu.inc"
 #include "usage.inc"
 
 static int bad, checks;
@@ -56,6 +64,18 @@ template <chip CHIP> static std::string ask(uint64_t id, uint64_t flags, uint32_
 	left = cmd.state.unread_uploads;
 	return in_pass ? cmd.draw_cs.out : cmd.cs.out;
 }
+/* 颜色缓存换地方：从 from 到 to，中间发了什么 */
+template <chip CHIP> static std::string turn(uint64_t id, uint64_t flags, enum tu_cmd_ccu_state from, enum tu_cmd_ccu_state to, uint32_t bits, bool uploaded)
+{
+	struct tu_physical_device p = { { 0, id }, &info };
+	struct tu_device d = { &p };
+	struct tu_cmd_buffer cmd = {};
+	dbg = flags, cmd.device = &d, cmd.state.unread_uploads = uploaded, cmd.state.ccu_state = from, cmd.state.cache.flush_bits = bits;
+	tu_emit_cache_flush_ccu<CHIP>(&cmd, &cmd.cs, to);
+	CHECK(cmd.state.ccu_state == to && !cmd.state.cache.flush_bits, "换完没记");
+	left = cmd.state.unread_uploads;
+	return cmd.cs.out;
+}
 #define IS(got, want, ...) do { const std::string g = got, w = want; checks++; if (g != w) { bad++; printf("不对：" __VA_ARGS__); printf("\n  发了：%s\n  应为：%s\n", g.c_str(), w.c_str()); } } while (0)
 
 int main(void)
@@ -75,6 +95,16 @@ int main(void)
 	IS(ask<A8XX>(A830, 0, CC | WFI, true), "写回颜色 等 ", "接着上传下一张");
 	CHECK(left, "没人读就忘了");
 	IS(ask<A8XX>(A830, 0, 0, true), "", "没有要清的");
+
+	/* 上传了还没人读就开始画别的：换地方以前要等写完；有屏障的已经等过；没上传的和不用换的和上游一样 */
+	const enum tu_cmd_ccu_state SYS = TU_CMD_CCU_SYSMEM, BIN = TU_CMD_CCU_GMEM;
+	const char *old = "写回颜色 写回深度 作废颜色 作废深度 换到分块 ";
+	IS(turn<A8XX>(A830, 0, SYS, BIN, 0, true), "写回颜色 写回深度 作废颜色 作废深度 等 换到分块 ", "上传了没人读就分块画");
+	CHECK(left, "没人读就忘了");
+	IS(turn<A8XX>(A830, 0, SYS, BIN, CC | UCHE | CCHE | WFI, true), "写回解析 写回颜色 写回深度 作废颜色 作废深度 写回UCHE 等 作废UCHE 等 作废CCHE 等 换到分块 ", "上传、屏障、分块画");
+	IS(turn<A8XX>(A830, 0, SYS, BIN, 0, false), old, "没上传就分块画");
+	IS(turn<A7XX>(0x43050a01, 0, SYS, BIN, 0, false), old, "别的芯片分块画");
+	IS(turn<A8XX>(A830, 0, SYS, SYS, 0, true), "", "接着上传，不用换");
 
 	/* 渲染通道里面、olduploads、别的芯片：和上游一样 */
 	static const uint32_t sets[] = { 0, WFI, CC, UCHE, CCHE, UCHE | CCHE | WFI, CC | UCHE | CCHE | WFI, CC | CCHE, TU_CMD_FLAG_ALL_INVALIDATE, TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE | WFI };

@@ -55,12 +55,13 @@
   - **CCHE**：上游 `tu6_emit_flushes` 发了 `CACHE_INVALIDATE` 就不发 `CP_CCHE_INVALIDATE`，注释是「seems to also invalidate」。同一份源码里 gallium 的 `fd6_emit_flushes` 两样都发，`fd6_emit_restore` 还特意在 A8xx 的开头加了一条。kgsl 每个进程的地址提示 `va_hint` 都从 `va_start` 起，新进程的第一张图容易和别的进程同址。开头那条和 gallium 一样只在 BR 上发。
   - **先等再作废**：上游是「写回、作废、等」，现在是「写回、等、作废、等、CCHE、等」。分块画完的离屏层去采样也走这里。渲染通道里面（`draw_cs`）不动。
   - **上传以后**：`vkCmdCopyBufferToImage` 末尾发 `CCU_CLEAN_COLOR`，不等。记一个 `unread_uploads`，之后第一个有人读的屏障把 `CCU_CLEAN_BLIT_CACHE`、`CCU_CLEAN_COLOR`、`CACHE_CLEAN` 都补上；命令缓冲里一直没人读，末尾等一次。
+  - **上传了没人读就开始分块画**（复审时加的）：`tu_emit_cache_flush_ccu` 在 A8xx 上换 CCU 的位置时只发写回、作废，不等（上游只给 A6xx 等）。有「上传、屏障、采样」的已经在屏障里等过；先画别的图的没有。不分块时颜色 CCU 占 GMEM 的 0x9f0000–0xab0000（A830，12 MB，照 `fd6_gmem_cache.h` 算的），而 `TU_GMEM_LAYOUT_AVOID_CCU` 的块能用到 0xb4c000，盖得到它。分 bin 的那一趟自己会等，块少不分 bin 的没有。`unread_uploads` 还记着时，现在先等。
   - 升级 Mesa 时看上游 `tu6_emit_flushes` 里那句 CCHE 的条件还在不在。
 
 0019–0025 在电脑上怎么看的（手机上没跑过）：上游自带的 `drm-shim`（假的 msm 内核，什么也不画）把 `chip_id` 改成 0x44050001，x86 上开着断言编一份 Turnip，拿 `gpu-hello` 把对照表和字形图整套命令录一遍，留空、`sysmem`、`noresume`、`gmem,resolvefull` 都没崩、没断言。
 抢占回来跑的那段逐字看过（9 个字，只在 BR 上跑）；只有一条运算的着色器后面多了一条 `mov`；`barrier()` 后面接循环的，那个等待还在。`check.sh` 只查写不写、写什么，不编这一份（要十分钟）。
 
-0026 也这样看过（手机上没跑过）：一张 330x330 的图上传、屏障、再读，录出来的命令是「写回解析、写回颜色、作废颜色、写回 UCHE、等、作废 UCHE、等、作废 CCHE、等」；填 `olduploads` 是「写回颜色、作废颜色、作废 UCHE、等」，和以前一样。只上传的图少了 8 KB 的压缩说明，画得上去的、存储用的大小不变；`chip_id` 是桌面内核那种写法的不变。`gpu-hello` 在留空、`olduploads`、`sysmem`、`gmem` 下录命令都没崩、没断言。平时 `check.sh` 里的 `careful-uploads-test` 查的是先后和哪些图不压缩。
+0026 也这样看过（手机上没跑过）：一张 330x330 的图上传、屏障、再读，录出来的命令是「写回解析、写回颜色、作废颜色、写回 UCHE、等、作废 UCHE、等、作废 CCHE、等」；填 `olduploads` 是「写回颜色、作废颜色、作废 UCHE、等」，和以前一样。上传以后不设屏障、先分块画一张 1296x330 的（不分 bin）：以前是「写回、作废、换到分块、清屏」，中间一次都不等；现在换以前有「等」。上传放在二级命令缓冲里的、`sysmem` 的也录过，先后都对，没有断言。只上传的图少了 8 KB 的压缩说明，画得上去的、存储用的大小不变；`chip_id` 是桌面内核那种写法的不变。`gpu-hello` 在留空、`olduploads`、`sysmem`、`gmem` 下录命令都没崩、没断言。平时 `check.sh` 里的 `careful-uploads-test` 查的是先后和哪些图不压缩。
 
 没抄的：只管深度的 LRZ 几个、只管快慢的几个、只给 A710/720/722 的 65dba12a4。A810 关掉的 `has_fs_tex_prefetch`，上游说 A830「可能也要」，没有依据，没动。
 

@@ -29,10 +29,14 @@ of them cheap:
   (outside of render passes its lines live in GMEM), wait for it at the end of a
   command buffer in which nothing read it, and make the first barrier
   with a reader after the copy a complete one.
+- Before the CCU changes from sysmem to GMEM, wait if there is an upload that
+  nothing has read. There was no wait at all then, and the register and the bins
+  that follow touch the GMEM its lines are written back from.
 
-Cost: no stall at the copy, one more CP_WAIT_FOR_IDLE in barriers that
-invalidate UCHE and had one at their end anyway, more bandwidth when sampling
-the pictures above.
+Cost: no stall at the copy, two more CP_WAIT_FOR_IDLE in barriers that
+invalidate UCHE (most had one at their end anyway, so the GPU drains once, only
+earlier), a cold CCHE after them, more bandwidth when sampling the pictures
+above.
 
 Only for chip_id 0x44050001 (Adreno 830, kgsl).
 
@@ -114,7 +118,23 @@ Not seen on a phone yet.
        /* CP_CCHE_INVALIDATE is just a plain register write underneath, so
         * it needs WFI before it, in order to invalidate at the right point.
         */
-@@ -2738,6 +2765,15 @@
+@@ -737,6 +764,15 @@
+          TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
+          TU_CMD_FLAG_CCU_INVALIDATE_DEPTH |
+          (CHIP == A6XX ? TU_CMD_FLAG_WAIT_FOR_IDLE : 0));
++
++      /* An upload that is not read before the next render pass comes here
++       * without a barrier, so with its write back under way and no wait. The
++       * register below moves the lines to another part of GMEM, and bins that
++       * avoid the CCU (TU_GMEM_LAYOUT_AVOID_CCU) reach into the part they were
++       * in. The binning pass waits, but a pass with few bins has none.
++       */
++      if (CHIP >= A8XX && cmd_buffer->state.unread_uploads)
++         cmd_buffer->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+    }
+ 
+    tu_emit_cache_flush<CHIP>(cmd_buffer);
+@@ -2738,6 +2774,15 @@
           tu_cs_set_writeable(cs, false);
  
        tu7_set_thread_br_patchpoint(cmd, cs, false);
@@ -130,7 +150,7 @@ Not seen on a phone yet.
     }
  
     bool track_preempt_latency = dev->autotune->emit_preempt_latency_tracking_setup(cmd, cs);
-@@ -5716,6 +5752,9 @@
+@@ -5716,6 +5761,9 @@
        cmd_buffer->state.cache.flush_bits |=
           TU_CMD_FLAG_CCU_CLEAN_COLOR |
           TU_CMD_FLAG_CCU_CLEAN_DEPTH;
@@ -140,7 +160,7 @@ Not seen on a phone yet.
        tu_emit_cache_flush<CHIP>(cmd_buffer);
     }
  
-@@ -6921,6 +6960,7 @@
+@@ -6921,6 +6969,7 @@
              }
           }
  
