@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 
@@ -33,7 +34,8 @@ internal object LauncherIcon {
     match(store.ctx, want(store.prefs()))
   }
 
-  fun follows(p: SharedPreferences) = p.getBoolean(PREF, true)
+  /** 默认跟；安卓 9 及以前默认不跟：那时的原版桌面见入口没了就把图标删掉，不在原地换，新的只出现在应用列表里 */
+  fun follows(p: SharedPreferences, sdk: Int = Build.VERSION.SDK_INT) = p.getBoolean(PREF, sdk >= Build.VERSION_CODES.Q)
 
   /** 该是哪个颜色（[ACCENTS] 的下标） */
   fun want(p: SharedPreferences) = if (follows(p)) AccentState.saved(p).coerceIn(0, ACCENTS.lastIndex) else ACCENT_BLUE

@@ -129,7 +129,7 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 - 颜色每个主题色一套，渐变都是竖的（y 从 31 到 77）。加一个主题色：上面几个文件各加一份，`ACCENTS` 里填 `mark` 和 `entry`，清单里加一个 `activity-alias`（默认关）。
 - 桌面入口的名字（`IconBlue` 这些）**不能改、不能删**：哪个开着是手机按名字记的，改了名，选过颜色的人桌面上就没有图标了。默认开的永远是蓝的。
 - 打开主界面一律写 `VmActivity`，不写那几个入口，也不用 `getLaunchIntentForPackage`（它给的就是入口，可能过一会儿就关了）。
-- 换图标在 `LauncherIcon.kt`：离开 App 1 秒后，没有虚拟机、没有别的活才换。图标要几秒才变、有的桌面会挪位置，这些不写进界面；各种桌面会怎样见 `android/README.md` 的 v184。
+- 换图标在 `LauncherIcon.kt`：离开 App 1 秒后，没有虚拟机、没有别的活才换。安卓 9 及以前默认不跟主题色（那时的原版桌面会把图标删掉，不在原地换）。图标要几秒才变、有的桌面会挪位置，这些不写进界面；各种桌面会怎样见 `android/README.md` 的 v184。
 - `IconTest` 查图形、颜色、安全圆，`LauncherIconTest` 查什么时候换、换的先后。总览图是 `app/build/ui-shots/icon-all.png`。
 
 ## 7. 验收一页

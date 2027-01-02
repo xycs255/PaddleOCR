@@ -128,6 +128,14 @@ class LauncherIconTest {
     assertEquals(listOf("IconBlue"), shown())
   }
 
+  /** 安卓 9 及以前换一次桌面上就少一个图标，要自己打开才跟 */
+  @Test fun oldAndroidDoesNotFollowUnlessAsked() {
+    val p = store.prefs()
+    assertEquals(listOf(false, false, true, true), listOf(24, 28, 29, 35).map { LauncherIcon.follows(p, it) })
+    p.edit().putBoolean(LauncherIcon.PREF, true).commit()
+    assertTrue(LauncherIcon.follows(p, 24))
+  }
+
   /** 虚拟机开着、在下载时不换；在后台做完了，不用再打开 App 就换 */
   @Test fun waitsForTheVmAndDownloads() {
     AccentState.set(0)
