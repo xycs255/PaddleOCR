@@ -38,6 +38,9 @@ static char outer[256 * 1024];   // 切换根目录之前的挂载表：临时�
 
 #define FP_XML "/vendor/etc/permissions/android.hardware.fingerprint.xml"
 static int t_ncpu(void);   // 几个核：命令行里的 test.ncpu
+#ifdef BASE   // rom.h 里的
+static const char HIDL_LIST[] = "";
+#endif
 static void readall(const char *path, char *b, size_t cap) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     size_t n = 0;
@@ -345,7 +348,7 @@ static int t_exec(const char *path, char *const argv[]) {
         } else CHECK(access("/vendor/etc/awa", F_OK) == (there ? 0 : -1) && (!there || same("/vendor/etc/awa/10_back.he", "maker\n")), "不该动");
     } else if (!strncmp(which, "hidl", 4)) {   // 补上 hwservicemanager
         const char *HW = "/system_ext/bin/hwservicemanager", *CTX = "/system/etc/selinux/plat_hwservice_contexts", *rc = cat("/system/etc/init/hw/init.rc");
-        int on = strncmp(which, "hidl-none", 9) != 0, own = !strcmp(which, "hidl-ctx");
+        int on = strncmp(which, "hidl-none", 9) != 0, own = !strcmp(which, "hidl-ctx"), old = !strcmp(which, "hidl-old");   // old：/system 又重搭了一层，里面盖过的会多出现一次
         char to[200] = "";
         CHECK(!strstr(rc, "\nservice hwservicemanager ") == !on && !strstr(rc, "\n    start hwservicemanager\n") == !on, "%s", rc);
         const char *ill = strstr(rc, "\nservice vm-sigill /system/bin/sh -c \"");
@@ -354,9 +357,18 @@ static int t_exec(const char *path, char *const argv[]) {
         if (on) {
             CHECK(strstr(rc, "\n    setenv LD_LIBRARY_PATH /system_ext/bin/vmhidl\n") && !strstr(rc, "\n    critical\n"), "%s", rc);
             CHECK(same(HW, "14\n") && !stat(HW, &st) && (st.st_mode & 07777) == 0755 && at(mounts, HW, m) == 1 && !strstr(m, "nosuid"), "%o %s", st.st_mode, m);
-            CHECK(same("/system_ext/bin/vmhidl/libvintf.so", "vintf 14\n") && same("/system/bin/hwservicemanager", "14\n") && at(mounts, "/system/bin", m) == !strcmp(which, "hidl") && same("/system/bin/init", "x") && readlink("/system_ext/bin/vmhidl/libc.so", to, sizeof to - 1) > 0 && !strcmp(to, "/apex/com.android.runtime/lib64/bionic/libc.so"), "%s", to);
+            CHECK(same("/system/bin/hwservicemanager", "14\n") && at(mounts, "/system/bin", m) == (own ? 0 : 1 + old) && same("/system/bin/init", "x") && readlink("/system_ext/bin/vmhidl/libc.so", to, sizeof to - 1) > 0 && !strcmp(to, "/apex/com.android.runtime/lib64/bionic/libc.so"), "%s", to);
+            // 清单：只有它自己那份库里的路径改了；改不了的才放到 /system 顶层，那里别的都还在
+            static const char LIB[] = "/system_ext/bin/vmhidl/libvintf.so", WANT[] = "vintf 14\0/system/etc/vintf/-anifest.xml\0x\0/system_ext/bin/.xml\0y";
+            char lib[200] = "";
+            readall(LIB, lib, sizeof lib);
+            CHECK(old ? !strcmp(lib, "vintf old") && !at(mounts, LIB, m) : !memcmp(lib, WANT, sizeof WANT) && !stat(LIB, &st) && (st.st_mode & 07777) == 0640 && at(mounts, LIB, m) == 1 && !strstr(m, "noexec"), "%s %s", lib, m);
+            CHECK(same("/system_ext/bin/.xml", HIDL_LIST) && !access("/system/etc/vintf/manifest.xml", F_OK) && at(mounts, "/system", m) == old, "%s", m);
+            CHECK(old ? same("/system/manifest.xml", HIDL_LIST) && ro("/system") && !strcmp(ls("/system"), "apex bin build.prop etc lib64 manifest.xml") : access("/system/manifest.xml", F_OK), "%s", ls("/system"));
+            CHECK(same("/system/etc/vintf/manifest.xml", "theirs 9.0\n"), "系统那份不能动");
+            if (!old) printf("HIDLXML %zu\n%s", strlen(HIDL_LIST), HIDL_LIST);   // rom-test.sh 看写得对不对
             CHECK(!strcmp(ls("/system_ext/bin"), "hwservicemanager minidumpreader minidumpreader2 vmhidl") && same("/system_ext/bin/minidumpreader", "elf\n") && ro("/system_ext/bin"), "%s", ls("/system_ext/bin"));
-            CHECK(same(CTX, own ? "theirs\n" : "ctx 14\n") && at(mounts, CTX, m) == !own && same("/system/etc/selinux/x", "x\n"), "%s", m);
+            CHECK(same(CTX, own ? "theirs\n" : "ctx 14\n") && at(mounts, CTX, m) == (own ? 0 : 1 + old) && same("/system/etc/selinux/x", "x\n"), "%s", m);
         } else {
             CHECK(!at(mounts, "/system_ext/bin", m) && !at(mounts, HW, m) && !at(mounts, "/system/etc/selinux", m), "不该动：%s", m);
         }

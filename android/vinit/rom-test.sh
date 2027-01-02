@@ -81,7 +81,7 @@ put "$I/company0/keep" 'K\n'
 mkdir -p "$I/vndksrc/system/apex"
 head -c 300000 /dev/urandom > "$I/vndksrc/system/apex/com.android.vndk.current.apex"
 put "$I/vndksrc/system/bin/hwservicemanager" '14\n'; chmod 755 "$I/vndksrc/system/bin/hwservicemanager"
-put "$I/vndksrc/system/lib64/libvintf.so" 'vintf 14\n'; ln -s /apex/com.android.runtime/lib64/bionic/libc.so "$I/vndksrc/system/lib64/libc.so"
+put "$I/vndksrc/system/lib64/libvintf.so" 'vintf 14\0/system/etc/vintf/manifest.xml\0x\0/system/manifest.xml\0y'; chmod 640 "$I/vndksrc/system/lib64/libvintf.so"; ln -s /apex/com.android.runtime/lib64/bionic/libc.so "$I/vndksrc/system/lib64/libc.so"
 put "$I/vndksrc/system/etc/selinux/plat_hwservice_contexts" 'ctx 14\n'
 ln -s /dev/r/want.apex "$I/vndksrc/system/apex/evil.apex"         # 外面真有这个文件
 # 不怀好意的：绝对链接指着新根外面真有的东西；管道，打开会一直等
@@ -537,18 +537,28 @@ L
 # 系统里没有 hwservicemanager：从 14 原版里补上，只在真没有的时候
 cp "$T/plan" "$T/plan.std"
 printf 'vmrom 1\nlayout standard\nend\n' > "$T/plan"
-cp -a "$I/sys" "$I/syslack"; rm "$I/syslack/system/bin/hwservicemanager"; put "$I/syslack/system/etc/selinux/x" 'x\n'; img syslack ext4
+cp -a "$I/sys" "$I/syslack"; rm "$I/syslack/system/bin/hwservicemanager"; put "$I/syslack/system/etc/selinux/x" 'x\n'; put "$I/syslack/system/etc/vintf/manifest.xml" 'theirs 9.0\n'; img syslack ext4
 cp -a "$I/syslack" "$I/sysctx"; put "$I/sysctx/system/etc/selinux/plat_hwservice_contexts" 'theirs\n'
 ln -s /system_ext/bin/hwservicemanager "$I/sysctx/system/bin/hwservicemanager"; img sysctx ext4   # 15 起原版留的那个链接，程序没带所以断着；syslack 连它也没有
+cp -a "$I/vndksrc" "$I/vndktwo"; printf 'vintf old\0/system/etc/vintf/manifest.xml\0/system/manifest.xml\0/system/manifest.xml\0' > "$I/vndktwo/system/lib64/libvintf.so"; img vndktwo ext4   # 不是我们认识的那份：路径多了一处
 mkdir "$I/vndkold"; put "$I/vndkold/system/x" 'x'; img vndkold ext4
 cp -a "$I/ext" "$I/extsm"; ln -s /vendor/none "$I/extsm/bin/hwservicemanager"; img extsm ext4   # 链接断了也算有同名的，不盖
-HW=/system_ext/bin/hwservicemanager; GOT="ok hidl $HW 系统里没有，用安卓 14 原版的"; EXT0="system_ext=ext vndksrc=vndksrc"
+HW=/system_ext/bin/hwservicemanager; GOT="ok hidl $HW 系统里没有，用安卓 14 原版的，带了清单"; EXT0="system_ext=ext vndksrc=vndksrc"
 hidl() {  # 哪一种 启动参数 盘 日志里说的
     ARGS="$2" expect "$1" 0 "${3%% *} vendor=vendor product=product ${3#* }"
     if [ "$(sed -n 's/^vinit: rom \(\(ok\|warn\) hidl .*\|lack .*\)/\1/p' "$T/log")" = "$4" ]; then ok "[$1] 日志"; else no "[$1] 日志：$(grep 'rom' "$T/log")"; fi
 }
 hidl hidl "" "system=syslack $EXT0" "$GOT"
+# 清单是好好的 XML，列的就是这几样：多一样没人登记的，来找的人会一直等；少一样的后果见 rom.h 的 HIDL_XML
+if python3 -I -c '
+import sys, xml.etree.ElementTree as E
+t = sys.stdin.read()
+m = E.fromstring(t[t.index("<manifest"):t.index("</manifest>") + 11])
+print(m.get("version"), m.get("type"), *[h.get("format") + ":" + h.findtext("transport")[0] + ":" + h.findtext("name") + h.findtext("fqname") for h in m], sep="\n")
+' < <(sed -n '/^HIDLXML /,$p' "$T/log") | diff - <(printf '%s\n' 1.0 framework hidl:h:android.hidl.manager@1.2::IServiceManager/default hidl:h:android.hidl.token@1.0::ITokenManager/default \
+    hidl:p:android.hidl.memory@1.0::IMapper/ashmem hidl:h:android.hardware.media.c2@1.2::IComponentStore/software hidl:h:android.system.wifi.keystore@1.0::IKeystore/default); then ok "[hidl] 清单"; else no "[hidl] 清单"; fi
 hidl hidl-ctx "" "system=sysctx $EXT0" "$GOT"
+hidl hidl-old "" "system=syslack system_ext=ext vndksrc=vndktwo" "${GOT%带了清单}清单在 /system"
 hidl hidl-none-have "" "system=sys $EXT0" ""
 hidl hidl-none-off vm.rom.lack=0 "system=syslack $EXT0" "lack off"
 hidl hidl-none-disk "" "system=syslack system_ext=ext" "warn hidl $HW vm.disks 里没有这块盘"

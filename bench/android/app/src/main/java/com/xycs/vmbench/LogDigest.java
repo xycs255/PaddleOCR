@@ -2065,26 +2065,30 @@ public final class LogDigest {
   /** 厂商系统里没有、开机时补上的硬件服务管理器，和停掉的用不了的服务（android/vinit/rom.h 的 rom_lack()）。只说最后一次开机的，没有这回事不说 */
   static final class Lacked {
     private static final String HIDL = "vinit: rom ok hidl ", NO = "vinit: rom warn hidl ", SVC = "vinit: rom ok svc ", DIED = "init: Service 'hwservicemanager' (pid ";
-    private boolean got;
+    /** 它读系统清单没读成，自己打的。读成了的那句级别低，日志里没有 */
+    private static final String SELF = "E/hwservicemanager(", UNREAD = "getFrameworkHalManifest: status from fetching VINTF information: ";
+    private boolean got, unread;
     private String no;
     private int died;
     private final java.util.Set<String> off = new java.util.LinkedHashSet<>();
 
     void add(String raw, int body) {
       if (raw.startsWith("vinit: rom plan ", body)) {
-        got = false;
+        got = unread = false;
         no = null;
         died = 0;
         off.clear();
       } else if (raw.startsWith(HIDL, body)) got = true;
       else if (raw.startsWith(NO, body)) no = raw.substring(body + NO.length()).trim();
       else if (raw.startsWith(SVC, body) && off.size() < 20) off.add(raw.substring(body + SVC.length()).split(" ")[0]);
-      else if (raw.startsWith(DIED, body)) died++;
+      else if (raw.startsWith(DIED, body)) died += raw.contains("received SIGTERM") ? 0 : 1;  // 关机时 init 停的不算
+      else if (raw.startsWith(SELF, body) && raw.contains(UNREAD)) unread = true;
     }
 
     String line() {
       List<String> l = new ArrayList<>();
-      if (got) l.add("系统里没有硬件服务管理器，开机时用安卓 14 原版的补上了" + (died > 0 ? "，但它自己退出过 " + died + " 次" : ""));
+      if (got) l.add("系统里没有硬件服务管理器，开机时用安卓 14 原版的补上了" + (died > 0 ? "，但它自己退出过 " + died + " 次" : "")
+          + (unread ? (died > 0 ? "，也" : "，但它") + "没读成系统清单，Wi-Fi、声音的服务会崩" : ""));
       if (no != null) l.add("系统里没有硬件服务管理器，" + (got ? "补上了但不齐" : "也没补上，多半到不了桌面") + "：" + no);
       if (!off.isEmpty()) l.add("停掉了一起来就崩的厂商服务 " + String.join("、", off) + "，它们要的处理器指令这部手机没有");
       return l.isEmpty() ? null : cut("系统缺的：" + String.join("；", l), 600);

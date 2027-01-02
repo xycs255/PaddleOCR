@@ -2,6 +2,42 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## v188.1（补上的 hwservicemanager 读不了安卓 16 的清单）
+
+**没在手机上跑过。** 只改 vinit（要重新编）和诊断摘要的一行。没有改内核，安全模式的命令行不变；已经导入的系统不用重新导入。**只有系统里真没有 hwservicemanager、由我们补上的才有变化**，别的系统一个字不变。
+
+**原因**：v188 补的 hwservicemanager 起来了，显存、声音、温度的底座服务都登记上了，也有画面和开机动画【日志，Pixel 10 Pro XL 安卓 16 QPR2】。但哪个服务能登记、能找到，它要照系统清单 `/system/etc/vintf/manifest.xml` 办。安卓 14 的程序只认到 7.0 版的清单，这个系统写的是 9.0，整份读失败，连它自己（`android.hidl.manager`）也算「不存在」：
+
+- `WifiService` 一构造就抛 `NoSuchElementException`，系统服务退出，zygote 反复重来；
+- audioserver 拿到空的也照用，空指针（17 次，和「找不到 `manager@1.0`」的 17 行一一对上）。
+
+**改法**：给它一份自己的清单 `/system_ext/bin/.xml`，并把**它自己那份** `libvintf.so`（内存里的副本）里的两处路径改掉：系统的那份改成不存在的名字，它退回去读的老位置改成我们这份。
+
+- 系统别的程序看到的 `/system/etc/vintf/manifest.xml` 没有动。走老位置时它只读这一个文件，碎片目录、product、system_ext 的清单都不看，版本新了也不碍事。
+- 字符串不是刚好各有一处就不改，清单改放 `/system/manifest.xml`：v188 的日志里它读不成时找的就是那里。
+- 清单只列这几样：`manager@1.2`、`token@1.0`（它自己登记）；`media.c2@1.2` 的 `software`（不列就没有软件解码：系统默认走老接口，新接口登记的是个空壳【源码】）；`wifi.keystore@1.0`（企业 Wi-Fi 的证书）；`memory@1.0`（直接加载的库，不用等）。**列了而没人登记的，来找的人会一直等**，所以别的都不列；netd、相机、传感器的老接口登记不成只打一行字，开机照走【日志】。
+- **没有补 `android.hidl.allocator`**：列了它又没起来，声音服务会一直等。没有它，音效（均衡器一类）用不了，声音本身不靠它【源码】。
+
+**怎么看**：内核日志 `rom ok hidl … 带了清单`（退路是 `清单在 /system`）；系统日志 `hwservicemanager: getFrameworkHalManifest: Successfully processed VINTF information`，不再有 `Device is missing framework manifest`。还是没读成的话，摘要「系统缺的」会写「但它没读成系统清单」。摘要里「它自己退出过」不再把关机时停掉的那次算进去。
+
+**后面的路在电脑上对过**（安卓 16 QPR2 的清单、源码，和这次的日志）：清单好了以后，这个系统和普通安卓 16 的 GSI 配同一份底座相比，老接口这边只差 allocator、netd、相机、传感器这几样，都不拦开机。依据：
+
+- **没列的和真机上的回答一样**：真机没有这个程序，系统的 libhidlbase 用一个替身（`NoHwServiceManager`），除了管理器自己，问什么都答「没有」，马上返回。所以 WifiService 后面的系统代码碰到没列的老接口，走的是真机走过的路；替身对管理器自己答「有」，所以这次只有它崩【源码】。后面还有两处也是直接找管理器、不接这个异常的：USB（`UsbPortHidl`）和收音机（`BroadcastRadioService`），列了 `manager` 就一起好了。
+- netd：登记不成只打一行字，接着跑新接口的那条线程【`netd` 的 `main()`；日志里进程一直在】。相机：`Did not register`，cameraserver 照跑【日志】。传感器：先问清单，没列就跳过；列了却登记不成才会中止 system_server，所以不列【`com_android_server_SystemServer.cpp`】。
+- allocator：只有音效的缓冲用它，拿不到就返回出错，不等也不崩【`EffectBufferHalHidl::init()`】。
+- 这个系统是 AxionAOSP，对过它公开的 `SystemServer.java`（行号和日志差 35 行，不是同一天的）：WifiService 后面它自己一定会加的只有一个振动服务，不用老接口。但它的沙盒服务在日志里还没见到起，这个版本多半也排在后面，那个文件没有公开，看不到。
+
+这几处还不能确定：
+
+- `Manager wrapper not available: ax_sandbox` 是这个系统自己的毛病，和老接口无关。它的沙盒服务还没起来时，系统服务每报一次错又去找它，又报一次，于是一个线程空转。第一次开机要先编译 198 个应用（约 36 秒），所以刷了 32 秒。应该等那个服务起来就停；它起来之前系统服务就退出了，日志里没看到停（它公开的新代码把那个服务挪到了最前面）。
+- `WifiService` 后面的系统服务、桌面，这个系统还一次都没走到过。它改过的别的系统服务、锁屏和桌面没有逐个看。
+- 每次开机它要在「InitVBMetaDigest」那里等 5 秒（找一个还没起来的证书服务，等不到就往下走【日志】），不是卡住。
+- TPU 服务（SIGILL，已经停掉）、`vendor.dlkm_loader`、`gs_watchdogd`、`misctrl` 是找 Pixel 自己的硬件，退了不影响开机。
+
+**怎么关**：附加内核参数 `vm.rom.lack=0`，和 v188 一样。
+
+测试：`android/vinit/rom-test.sh` 多了清单内容、换路径、退路三种；另外拿原版安卓 14 的真 `libvintf.so`，用 `rom.h` 里同一段代码改过，在 qemu 里跑，确认读的是这份、每一样都查得到。真的 `hwservicemanager` 要有 binder 才能跑，没有跑过。严格 SELinux 下的标签只读过代码。
+
 ## v188（导入时分区全部留下；一加的相机配置）
 
 **没在手机上跑过。** 改了 App 的导入和开机清单、vinit；没有改内核，安全模式的命令行不变。以前导入的厂商系统一字不变，照旧能开。
