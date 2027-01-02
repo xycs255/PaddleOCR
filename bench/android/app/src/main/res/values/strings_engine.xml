@@ -335,7 +335,7 @@
   <string name="engine_fewer_page_mappings_same_memory_use">Fewer page mappings, same memory use</string>
   <string name="engine_keeps_kernel_memory_2_mb_pages">Keeps kernel memory in 2 MB pages</string>
   <string name="engine_batch_memory_mapping">Batch memory mapping</string>
-  <string name="engine_compress_idle_memory">Compress idle memory</string>
+  <string name="engine_compress_idle_memory">Compress idle memory and allocate thread stacks as needed</string>
   <string name="engine_sync_changed_pages_only">Sync changed pages only</string>
   <string name="engine_compile_bpf_programs">Compile bpf programs</string>
   <string name="engine_direct_file_mapping">Direct file mapping</string>
@@ -1967,6 +1967,8 @@
   <string name="engine_reclaims_memory_earlier_reduce">Reclaims memory earlier to reduce stutter</string>
   <string name="engine_lets_setup_finish_without_network">Lets setup finish without a network</string>
   <string name="engine_compatible_graphics_doesnt_support">Compatible graphics doesn’t support Vulkan</string>
+  <string name="engine_camera_app_not_kept_in_memory">Lets Android free the camera app when memory is low</string>
+  <string name="engine_webview_not_kept_in_memory">Lets Android free WebView when memory is low</string>
   <string name="engine_hardware_composition_isnt_supported">Hardware composition isn’t supported for virtual displays</string>
   <string name="engine_removes_manufacturers_log_limit">Removes the manufacturer’s log limit</string>
   <string name="engine_uses_lighter_animations_avoid_blur">Uses lighter animations to avoid a blur service crash</string>

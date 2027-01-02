@@ -99,6 +99,7 @@ struct page { struct list_head lru; unsigned long private; };
 struct page *alloc_pages(gfp_t gfp, unsigned int order);
 void __free_pages(struct page *page, unsigned int order);
 void *page_address(struct page *page);
+struct page *virt_to_page(void *addr);
 void drain_all_pages(void *zone);
 unsigned long totalram_pages(void);
 static inline int get_order(unsigned long size) { int o = 0; while ((PAGE_SIZE << o) < size) o++; return o; }
@@ -155,5 +156,14 @@ unsigned long os_cohost_thread_tls_size(void);
 int os_cohost_spawner_tid(void);
 unsigned long os_cohost_entry_room(void);
 long os_cohost_entry_used(void *base);
-int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls, unsigned long tls_size, int *ctid);
+int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls, unsigned long tls_size, int clear, int *ctid);
+int os_cohost_entry_alive(void *base);
+/* kernel/stackwin.c, which has a test of its own (../stackwin): here it has as many slots as the test says, none at first */
+#define UM_STACKWIN_TLS (32UL << 10)
+bool um_stackwin_on(void);
+int um_stackwin_get(void);
+void um_stackwin_put(int slot);
+void *um_stackwin_tls(int slot);
+void *um_stackwin_entry(int slot);
+long um_stackwin_used(int slot);
 static unsigned long fake_tp;		/* TPIDR_EL0 for bionic_measure() */

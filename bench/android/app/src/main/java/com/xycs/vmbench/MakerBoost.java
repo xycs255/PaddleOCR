@@ -9,9 +9,10 @@ import java.util.List;
 /**
  * 开发者选项「新加速（试验）」：v162 新加的几样内核参数，都没有在手机上跑过，所以默认关，一档一档地试。
  * 选了档就管厂商系统；原版安卓和 GSI 要另外打开 {@link #STOCK_PREF}（v170），以前在厂商系统上选过档的，不会一升级连原版一起变。
- * 高的档带着低的档，从稳到猛；每一档只多一样，哪一档变坏了就知道是谁。
+ * 高的档带着低的档，从稳到猛；每一档只多一样，哪一档变坏了就知道是谁。第 5 档有两样：v181 的 um_stackwin 也并在里面，
+ * 怀疑是它就在附加内核参数里写 um_stackwin=0，只退这一样。
  *
- * <p>后两档就是 {@link MemFlow} 和压缩内存（{@link RunMode#injectZram}）自己的开关，选档时一起改（{@link #set}）。
+ * <p>第 4 档、第 5 档的压缩内存就是 {@link MemFlow} 和 {@link RunMode#injectZram} 自己的开关，选档时一起改（{@link #set}）。
  * 连着 {@link BadBoots#MAX} 次没开到桌面，或者开着时内核出错停了，整个关掉，每次开机在日志和摘要里说一声。原版的单独数，关的只是原版那个开关。
  */
 final class MakerBoost {
@@ -29,11 +30,15 @@ final class MakerBoost {
       "系统整理内存时少停一下（要先打开同址加速里的「新进程按需映射」）",
       "系统文件成块地放进内存，桌面和系统界面不容易把手机给每个程序的映射条数用完",
       "手机内存不多时，虚拟机空闲的内存随时还给手机",
-      "很久没碰的内存压缩了放着，腾出来给正在用的。最猛，厂商系统可能因此多关几个后台应用",
+      "很久没碰的内存压缩了放着，每个线程的栈用多少占多少，腾出来给正在用的。最猛，厂商系统可能因此多关几个后台应用",
   };
-  /** 每一档自己的内核参数；后两档的由 MemFlow、injectZram 带 */
+  /**
+   * 每一档自己的内核参数；随时归还、压缩内存的由 MemFlow、injectZram 带。um_stackwin=1（补丁 0220）：线程的入口栈和宿主 TLS 放进单独的稀疏文件；
+   * 给了 4 GB 以上时内核自己少要 128 MB，抵那个文件，所以 mem= 不用跟着改。
+   */
   private static final List<List<String>> ARGS = Arrays.asList(
-      Arrays.<String>asList(), Arrays.asList("cohost_pin=1", "binder.wake_here=1"), Arrays.asList("um_mremap_lazy=1"), Arrays.asList("um_file_order=4"));
+      Arrays.<String>asList(), Arrays.asList("cohost_pin=1", "binder.wake_here=1"), Arrays.asList("um_mremap_lazy=1"), Arrays.asList("um_file_order=4"),
+      Arrays.<String>asList(), Arrays.asList("um_stackwin=1"));
 
   private final SharedPreferences prefs;
   private final BadBoots bad, other;
@@ -92,7 +97,7 @@ final class MakerBoost {
     return prefs.edit().putInt(PREF, level).putBoolean(MemFlow.PREF, level >= FLOW).putBoolean(RunMode.ZRAM_PREF, level >= ZRAM);
   }
 
-  /** 这一档一共带哪些内核参数（不算后两档自己那几个） */
+  /** 这一档一共带哪些内核参数（不算随时归还、压缩内存自己那几个） */
   static List<String> args(int level) {
     List<String> l = new ArrayList<>();
     for (int i = 1; i <= level && i < ARGS.size(); i++) l.addAll(ARGS.get(i));

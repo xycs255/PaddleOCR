@@ -61,6 +61,7 @@ public class CommonTuneTest {
       String say = t.boot(true, false, 4096, 34, l, NONE);
       assertEquals(was, l.subList(0, was.size()));
       assertEquals(say, c[1] == 1, l.contains(CommonTune.BG) && l.containsAll(RunMode.TUNE_ARGS));
+      assertEquals("两张表最后才补：放不下只少它们", c[2] == 1, l.containsAll(RunMode.TABLE_ARGS));
       assertEquals(say, c[2] == 1 ? 7 : 0, l.stream().filter(a -> a.contains("dalvik")).count());
       assertTrue(say, c[2] == 1 || say.contains("放不下") || say.contains("太长"));
       assertEquals(c[1] == 1, t.active());

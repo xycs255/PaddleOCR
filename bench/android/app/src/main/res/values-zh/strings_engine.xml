@@ -335,7 +335,7 @@
   <string name="engine_fewer_page_mappings_same_memory_use">减少逐页映射，内存用量不变</string>
   <string name="engine_keeps_kernel_memory_2_mb_pages">用 2 MB 大页存放内核内存</string>
   <string name="engine_batch_memory_mapping">批量内存映射</string>
-  <string name="engine_compress_idle_memory">压缩闲置内存</string>
+  <string name="engine_compress_idle_memory">压缩闲置内存，线程栈按需占用</string>
   <string name="engine_sync_changed_pages_only">仅同步已修改的页</string>
   <string name="engine_compile_bpf_programs">编译 bpf 程序</string>
   <string name="engine_direct_file_mapping">系统文件直接映射</string>
@@ -1967,6 +1967,8 @@
   <string name="engine_reclaims_memory_earlier_reduce">提前回收内存，减少卡顿</string>
   <string name="engine_lets_setup_finish_without_network">未联网时可完成开机引导</string>
   <string name="engine_compatible_graphics_doesnt_support">兼容图形不支持 Vulkan</string>
+  <string name="engine_camera_app_not_kept_in_memory">内存不足时可释放相机应用</string>
+  <string name="engine_webview_not_kept_in_memory">内存不足时可释放网页内核</string>
   <string name="engine_hardware_composition_isnt_supported">虚拟显示屏不支持硬件合成</string>
   <string name="engine_removes_manufacturers_log_limit">解除厂商日志限制</string>
   <string name="engine_uses_lighter_animations_avoid_blur">使用精简动画，避免模糊服务崩溃</string>

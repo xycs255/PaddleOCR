@@ -1337,7 +1337,7 @@ final class SayTable {
     add("系统整理内存时少停一下（要先打开同址加速里的「新进程按需映射」）", R.string.engine_fewer_memory_pauses_needs_demand);
     add("系统文件成块地放进内存，桌面和系统界面不容易把手机给每个程序的映射条数用完", R.string.engine_load_system_files_blocks);
     add("手机内存不多时，虚拟机空闲的内存随时还给手机", R.string.engine_release_idle_memory_when_memory_low);
-    add("很久没碰的内存压缩了放着，腾出来给正在用的", R.string.engine_compress_idle_memory);
+    add("很久没碰的内存压缩了放着，每个线程的栈用多少占多少，腾出来给正在用的", R.string.engine_compress_idle_memory);
     add("最猛，厂商系统可能因此多关几个后台应用", R.string.engine_manufacturer_systems_may_close_more);
     add("上面选了第几档，用同址模式开的原版安卓和 GSI 也带第几档", R.string.engine_stock_android_gsis_use_same_level);
     add("没开到桌面，App 会自动不带它再开", R.string.engine_turned_off_automatically_if_startup);
@@ -2194,6 +2194,8 @@ final class SayTable {
     add("默认不联网，开机向导走不完", R.string.engine_lets_setup_finish_without_network);
     add("兼容图形没有 Vulkan，一用就崩", R.string.engine_compatible_graphics_doesnt_support);
     add("兼容图形没有 Vulkan，一用就崩。安卓先看这一条，再看 ro.hwui.use_vulkan", R.string.engine_compatible_graphics_doesnt_support);
+    add("系统服务把相机应用锁在内存里，内存再紧也丢不掉", R.string.engine_camera_app_not_kept_in_memory);
+    add("系统服务把网页内核锁在内存里，内存再紧也丢不掉", R.string.engine_webview_not_kept_in_memory);
     add("虚拟屏不走硬件合成，底座的画面合成做不了", R.string.engine_hardware_composition_isnt_supported);
     add("厂商给日志限了量，查问题要全的", R.string.engine_removes_manufacturers_log_limit);
     add("用厂商给低端机的动画，不拉起模糊服务，它在我们的图形上一起来就崩（真机日志）", R.string.engine_uses_lighter_animations_avoid_blur);
