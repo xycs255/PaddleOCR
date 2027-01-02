@@ -12,16 +12,18 @@ last level to four rows. A window buffer comes from someone else and has no such
 rows: 330 rows are 1774080 bytes, 1777664 with the page rounding. Rows 330 and
 331 end at 1784640 (without the 192 bytes of padding in the last row), 6976 =
 0x1b40 bytes behind it. kgsl puts the objects of a process one behind the other,
-so this is the start of whatever was allocated next, and there is no fault. What
-it writes is what was left in GMEM.
+so this is the start of whatever was allocated next. (An import of 1 MB or more
+starts at a multiple of 1 MB. With a gap behind the buffer it is a page fault,
+which kgsl by default drops and does not count.) What it writes is what was left
+in GMEM.
 
 One more thing fits only this: the padding of row 330 (48 pixels) is not
 written. It falls on the bytes 1600-1791 of the picture, which are the pixels
 4-15 x 4-7, and on the screenshot exactly this block is clean.
 
 So: when the rows that are rounded up do not fit in the memory of the image,
-call the store unaligned. It then goes through the 2D engine (3D for a resolve)
-with the exact rectangle, and the layout without the CCU in GMEM is chosen as
+call the store unaligned. It then goes through the 2D engine with the exact
+rectangle (a resolve too, 3D only to store all the samples), and the layout without the CCU in GMEM is chosen as
 always for such stores. The number that is compared is the size of the BO, so
 buffers whose page rounding has room for it, or whose height is a multiple of
 four (full screen: 2852), keep the fast path.
