@@ -245,7 +245,7 @@ public class RomSlotTest {
     pkg.ota = false;
     again();
     said(rep);
-    assertTrue(rep.conclusion(), rep.conclusion().startsWith("现在不能导入：现在只能导入 OTA"));
+    assertEquals("线刷包也一样判断", "现在不能导入：有要处理的地方，App 还不会：hwservicemanager。", rep.conclusion());
     rep.slot = null;
     assertTrue(!rep.canImport() && rep.conclusion().contains("重新检查"));
   }
@@ -723,11 +723,14 @@ public class RomSlotTest {
     assertTrue(s.names().isEmpty());
   }
 
+  /** 线刷包和 OTA 一样判断：拿得出来就能导入 */
   @Test
-  public void otherFormatsAreRefused() throws Exception {
-    slot();
+  public void otherFormatsAreTheSame() throws Exception {
+    String was = slot().text();
     pkg.ota = false;
-    refused("payload.bin", again());
+    RomSlot s = again();
+    assertNull(s.why, s.why);
+    assertEquals(was, s.text());
   }
 
   @Test
@@ -763,11 +766,17 @@ public class RomSlotTest {
     assertNotNull(RomSlot.parse(s.text()));
   }
 
+  /** 包里没写校验的（线刷包都没有）：先空着，导入时写完读回来再算。没算出来的不能当成能用的 */
   @Test
-  public void aPartWithoutAChecksumIsRefused() throws Exception {
+  public void aPartWithoutAChecksumIsCheckedLater() throws Exception {
     slot();
     pkg.parts.get("my_bigball").sha = null;
-    refused("my_bigball 的校验", again());
+    RomSlot s = again();
+    assertNull(s.why, s.why);
+    for (RomSlot.Part p : s.parts) assertEquals(p.name, p.name.equals("my_bigball"), p.sha.isEmpty());
+    assertNull("没算出来的读不回来", RomSlot.parse(s.text()));
+    for (RomSlot.Part p : s.parts) if (p.sha.isEmpty()) p.sha = RomExtract.hex(new byte[32]);
+    assertNotNull(RomSlot.parse(s.text()));
   }
 
   @Test

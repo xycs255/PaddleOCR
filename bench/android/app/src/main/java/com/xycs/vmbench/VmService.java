@@ -189,6 +189,7 @@ public class VmService extends Service {
         : vm ? Words.get(closing ? R.string.engine_note_closing : booted ? R.string.engine_note_running : R.string.engine_note_booting, name)
         : e.downloading ? pct(e.canPause() ? Words.get(R.string.engine_note_getting) : Words.get(R.string.engine_note_image, Say.of(e.dlWhat)), e.dlDone, e.dlTotal)
         : e.gsi.active ? pct(Words.get(R.string.engine_note_gsi, e.gsi.name(), Say.of(e.gsi.what)), e.gsi.done, e.gsi.total)
+        : e.rom.phase == RomScan.Phase.UNPACK ? pct(Words.get(R.string.engine_note_unpack), e.rom.percent, 100)
         : e.importingSys ? pct(Words.get(R.string.engine_note_importing), e.sysDone, e.sysAll)
         : e.job != null ? pct(Words.get(R.string.engine_note_job, Say.of(e.job)), e.jobDone, e.jobAll)
         : e.gap.busy ? Say.of(Gap.TITLE)

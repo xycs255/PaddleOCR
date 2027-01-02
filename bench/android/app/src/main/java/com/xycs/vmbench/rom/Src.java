@@ -107,6 +107,11 @@ abstract class Src {
         at += n;
         return n;
       }
+
+      @Override
+      public int available() {  // GZIPInputStream 靠它知道后面还有没有接着的一段
+        return at < have || pos < me.size() ? 1 : 0;
+      }
     };
   }
 
@@ -133,6 +138,26 @@ abstract class Src {
           g.tick();
           if (ch.read(bb, pos + len - bb.remaining()) <= 0) throw RomException.broken("文件读到一半没有了");
         }
+      }
+    };
+  }
+
+  interface Count {
+    void add(long n);
+  }
+
+  /** 读了多少记下来，报进度用 */
+  static Src counted(final Src in, final Count c) {
+    return new Src() {
+      @Override
+      long size() {
+        return in.size();
+      }
+
+      @Override
+      void at(long pos, byte[] b, int off, int len) throws IOException {
+        in.read(pos, b, off, len);
+        c.add(len);
       }
     };
   }
@@ -203,6 +228,15 @@ abstract class Src {
       size = p;
       this.from = from;
       this.at = at;
+    }
+
+    interface Each {
+      void piece(long to, long from, long len) throws IOException;
+    }
+
+    /** 有数据的每一段：放在这里的哪里、从哪里来、多长 */
+    void each(Each e) throws IOException {
+      for (int i = 0; i < start.length; i++) if (from[i] != null) e.piece(start[i], at[i], (i + 1 < start.length ? start[i + 1] : size) - start[i]);
     }
 
     @Override

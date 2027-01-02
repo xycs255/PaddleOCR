@@ -250,7 +250,7 @@ public class RomStandardTest {
     slot();
     pkg.ota = false;
     again();
-    assertTrue(rep.conclusion(), rep.conclusion().contains("OTA 完整包"));
+    assertTrue("线刷包也一样能导入：" + rep.conclusion(), rep.canImport());
   }
 
   /** 说明里不再写「只能导入哪几家」：能不能导入只由上面那一句说 */

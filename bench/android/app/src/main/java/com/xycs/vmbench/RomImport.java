@@ -1,19 +1,20 @@
 package com.xycs.vmbench;
 
-import android.net.Uri;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import com.xycs.vmbench.rom.RomInput;
 import com.xycs.vmbench.rom.RomReport;
 import com.xycs.vmbench.rom.RomSlot;
 import com.xycs.vmbench.rom.RomUnpack;
-import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 把「ROM 检查」刚查过的厂商包导入成一个系统：分区解到系统库的一个新位置里，以后新建虚拟手机时能选。
- * 只读用户选的那个文件，不改它。要占满手机几分钟，所以虚拟机开着时不做，做的时候也不能开机（{@link VmEngine#cannotStart}）。
+ * 只读用户选的文件，不改它们。检查时就解开了的（{@link RomScan}）直接用解好的那份。要占满手机几分钟，所以虚拟机开着时不做，做的时候也不能开机（{@link VmEngine#cannotStart}）。
  */
 public final class RomImport {
   private final VmEngine engine;
@@ -40,7 +41,7 @@ public final class RomImport {
   public String cannotStart(RomReport r) {
     if (r.slot() == null) return "请重新检查一次";
     if (r.slot().why != null) return r.slot().why;
-    if (engine.rom.copied) return "这个文件不能直接读（多半在网盘里）。先把它下载到手机里，再从手机里选、重新检查";
+    if (engine.rom.copied && !engine.rom.kept()) return "这个文件不能直接读（多半在网盘里）。先把它下载到手机里，再从手机里选、重新检查";
     if (engine.rom.report != r || engine.rom.uri == null) return "请重新选这个包，再检查一次";
     if (active) return "正在导入";
     if (engine.running() || engine.busy) return "导入要占满手机几分钟，先把虚拟机关掉";
@@ -48,7 +49,7 @@ public final class RomImport {
     if (engine.measuring()) return "正在测试，等它做完";
     if (engine.importingSys) return "正在导入系统，等它做完";
     if (engine.job != null) return engine.job + "，等它做完";
-    return VmStore.noSpace(engine.store.ctx.getFilesDir(), r.slot().bytes());
+    return VmStore.noSpace(engine.store.ctx.getFilesDir(), engine.rom.room(r.slot().bytes()));
   }
 
   /** 开始导入。界面线程调；开始不了返回原因 */
@@ -64,9 +65,7 @@ public final class RomImport {
     signal = new CancellationSignal();
     engine.changed();
     VmService.update(engine.store.ctx);
-    Uri u = engine.rom.uri;
-    String name = engine.rom.name;
-    new Thread(() -> work(u, name, r), "rom-import").start();
+    new Thread(() -> work(r), "rom-import").start();
     return null;
   }
 
@@ -85,27 +84,30 @@ public final class RomImport {
   }
 
   /** 解压用几个线程：每个线程要一二十 MB，手机一般 8 个核、有几个小的 */
-  private static int threads() {
+  static int threads() {
     return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 2));
   }
 
-  private void work(Uri u, String name, RomReport r) {
+  private void work(RomReport r) {
     PowerManager.WakeLock wl = engine.workLock(RomUnpack.LIMIT_MS);
     RomSlot slot = r.slot();
     SystemImport s = null;
     String err = null, id = null;
     CancellationSignal c = signal;
     try {
-      s = engine.store.newGsiSlot();
+      List<java.io.Closeable> open = new ArrayList<>();
+      s = engine.rom.takeStage();  // 检查时已经解好了的
+      if (s == null) s = engine.store.newGsiSlot();
       engine.sysSlot = s;
       if (stopping) throw new GuestShell.Cancelled();
       int n = threads();
       long t = System.nanoTime();
       RomUnpack un = new RomUnpack(n, () -> android.os.Process.setThreadPriority(5));  // 和检查时一样，让着界面一点
-      try (FileInputStream in = RomScan.ask(() -> engine.rom.files.seek(u, c), () -> stopping)) {
+      try {
+        List<RomInput> in = engine.rom.open(() -> stopping, c, open);
         if (in == null) throw new IOException("打不开这个文件，请重新选一次");
         long[] said = {0};
-        String line = s.importRom(in.getChannel(), name, slot, un, (what, d, all) -> {
+        String line = s.importRom(in, slot, un, (what, d, all) -> {
           synchronized (said) {  // 几个线程都会来；一秒最多说几次
             long now = System.nanoTime();
             if (now - said[0] < 200_000_000L && d < all) return;
@@ -121,6 +123,8 @@ public final class RomImport {
         double sec = (System.nanoTime() - t) / 1e9;
         engine.post("导入厂商系统完成：" + line + String.format(java.util.Locale.ROOT, "，%d 个线程，%.0f 秒", n, sec));
         for (String x : un.notes) engine.post("  " + x);
+      } finally {
+        RomScan.shutAll(open);
       }
       engine.store.relinkGsis();  // 删掉过又导回来的：原来用它的虚拟手机接着用，/data 不动
       id = s.id();
@@ -130,6 +134,7 @@ public final class RomImport {
       err = stopping || s != null && s.cancel ? new GuestShell.Cancelled().getMessage()
           : e instanceof OutOfMemoryError ? "手机给 App 的内存不够，关掉别的 App 再试" : FriendlyError.of(e);
     }
+    boolean again = engine.rom.used();
     if (err != null) {
       if (s != null) s.delete();  // 只删这次新建的位置，以前导入的都不动
       engine.post("导入厂商系统没做成");  // 原因里可能有文件名，不进日志
@@ -142,6 +147,7 @@ public final class RomImport {
       doneId = made;
       doneFor = r;
       error = why;
+      if (why != null && again) engine.rom.uri = null;  // 解好的也删了：要重新选、重新检查
       if (made != null) VmService.notifyDone(engine.store.ctx, "厂商系统导入好了", "可以用它新建虚拟手机了");
       VmEngine.unlock(wl);
       VmService.update(engine.store.ctx);

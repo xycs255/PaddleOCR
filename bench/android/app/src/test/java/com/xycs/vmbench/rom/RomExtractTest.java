@@ -2,7 +2,6 @@ package com.xycs.vmbench.rom;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -45,7 +44,7 @@ public class RomExtractTest {
       AtomicLong done = new AtomicLong();
       AtomicInteger started = new AtomicInteger();
       Src s = part(new RomKit.Pay().part("system", img, "raw", "xz", "bz", "zero"), "system");
-      assertTrue(new RomExtract(RomKit.guard(), threads, started::incrementAndGet).write(s, out(), done::addAndGet));
+      assertEquals(sha(img), new RomExtract(RomKit.guard(), threads, started::incrementAndGet).write(s, out(), done::addAndGet));
       assertArrayEquals(img, Files.readAllBytes(out().toPath()));
       assertEquals(2L * img.length, done.get());  // 写一遍、核对一遍
       assertEquals(threads, started.get());
@@ -71,9 +70,16 @@ public class RomExtractTest {
   public void plainSourcesAreCopied() throws Exception {
     byte[] img = image(3, (2 << 20) + 4096);
     AtomicLong done = new AtomicLong();
-    assertFalse(new RomExtract(RomKit.guard(), 4, null).write(Src.of(img), out(), done::addAndGet));
+    assertEquals(sha(img), new RomExtract(RomKit.guard(), 4, null).write(Src.of(img), out(), done::addAndGet));
     assertArrayEquals(img, Files.readAllBytes(out().toPath()));
     assertEquals(2L * img.length, done.get());
+    done.set(0);
+    assertEquals("已经写好的只算校验，进度一样多", sha(img), new RomExtract(RomKit.guard(), 1, null).hash(out(), done::addAndGet));
+    assertEquals(2L * img.length, done.get());
+  }
+
+  private static String sha(byte[] b) throws IOException {
+    return RomExtract.hex(RomExtract.sha256(b));
   }
 
   @Test

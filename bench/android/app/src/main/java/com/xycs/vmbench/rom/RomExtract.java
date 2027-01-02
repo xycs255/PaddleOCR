@@ -41,8 +41,11 @@ final class RomExtract {
     this.onThread = onThread;
   }
 
-  /** 写成 out。出错、取消时文件留着，由叫的人删。返回有没有和整个分区的 SHA-256 核对过 */
-  boolean write(Src s, File out, Progress p) throws IOException {
+  /**
+   * 写成 out，再从头读一遍核对：和包里写的整个分区的 SHA-256；包里没写就和读的时候算的。返回这个 SHA-256。
+   * 出错、取消时文件留着，由叫的人删
+   */
+  String write(Src s, File out, Progress p) throws IOException {
     try (RandomAccessFile f = new RandomAccessFile(out, "rw"); FileChannel ch = f.getChannel()) {
       f.setLength(0);
       f.setLength(s.size());
@@ -52,25 +55,36 @@ final class RomExtract {
         whole = ((PayloadBin.Part) s).whole;
         payload((PayloadBin.Part) s, to, p);
       } else {
-        copy(s, to, p);
+        whole = copy(s, to, p);
       }
       ch.force(true);
-      if (whole != null) check(ch, s.size(), whole, ((PayloadBin.Part) s).name(), p);
-      else p.add(s.size());
-      return whole != null;
+      byte[] got = read(ch, s.size(), p);
+      if (!(s instanceof PayloadBin.Part) && !Arrays.equals(got, whole)) throw new IOException("写好的镜像读回来不一样");
+      if (whole != null && !Arrays.equals(got, whole)) throw RomException.broken("分区 " + ((PayloadBin.Part) s).name() + " 解出来的和包里写的校验对不上");
+      return hex(got);
     }
   }
 
-  private void copy(Src s, Out to, Progress p) throws IOException {
+  /** 已经写好的：只算校验。一样报两遍的进度 */
+  String hash(File f, Progress p) throws IOException {
+    try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+      return hex(read(r.getChannel(), r.length(), n -> p.add(n * 2)));
+    }
+  }
+
+  private byte[] copy(Src s, Out to, Progress p) throws IOException {
     byte[] b = new byte[CHUNK];
+    MessageDigest d = digest();
     for (long pos = 0; pos < s.size(); ) {
       guard.tick();
       int n = (int) Math.min(b.length, s.size() - pos);
       s.read(pos, b, 0, n);
+      d.update(b, 0, n);
       to.put(pos, b, 0, n);
       pos += n;
       p.add(n);
     }
+    return d.digest();
   }
 
   private void payload(PayloadBin.Part s, Out to, Progress p) throws IOException {
@@ -99,8 +113,16 @@ final class RomExtract {
         }
       }
     };
-    Thread[] t = new Thread[Math.min(threads, Math.max(1, s.ops()))];
-    for (int i = 0; i < t.length; i++) (t[i] = new Thread(work, "rom-extract-" + i)).start();
+    together(Math.min(threads, Math.max(1, s.ops())), "rom-extract-", work, guard);
+    if (bad[0] instanceof IOException) throw (IOException) bad[0];
+    if (bad[0] instanceof Error) throw (Error) bad[0];
+    if (bad[0] != null) throw (RuntimeException) bad[0];
+  }
+
+  /** 几个线程做同一件事，都停了才回来 */
+  static void together(int n, String name, Runnable work, Guard g) {
+    Thread[] t = new Thread[Math.max(1, n)];
+    for (int i = 0; i < t.length; i++) (t[i] = new Thread(work, name + i)).start();
     boolean stopped = false;
     for (Thread x : t) {
       while (true) {
@@ -109,14 +131,11 @@ final class RomExtract {
           break;
         } catch (InterruptedException e) {  // 等它们停下来再走：文件还开着
           stopped = true;
-          guard.cancel();
+          g.cancel();
         }
       }
     }
     if (stopped) Thread.currentThread().interrupt();
-    if (bad[0] instanceof IOException) throw (IOException) bad[0];
-    if (bad[0] instanceof Error) throw (Error) bad[0];
-    if (bad[0] != null) throw (RuntimeException) bad[0];
   }
 
   private synchronized int take(int want) {
@@ -158,7 +177,7 @@ final class RomExtract {
   }
 
   /** 写完从头读一遍：解错了、存储写坏了都看得出来 */
-  private void check(FileChannel ch, long size, byte[] want, String name, Progress p) throws IOException {
+  private byte[] read(FileChannel ch, long size, Progress p) throws IOException {
     MessageDigest d = digest();
     ByteBuffer b = ByteBuffer.allocate(CHUNK);
     for (long pos = 0; pos < size; ) {
@@ -171,11 +190,11 @@ final class RomExtract {
       pos += n;
       p.add(n);
     }
-    if (!Arrays.equals(d.digest(), want)) throw RomException.broken("分区 " + name + " 解出来的和包里写的校验对不上");
+    return d.digest();
   }
 
   /** 相邻的非零块一起写 */
-  private static void put(FileChannel ch, long pos, byte[] b, int off, int len) throws IOException {
+  static void put(FileChannel ch, long pos, byte[] b, int off, int len) throws IOException {
     int end = off + len;
     for (int i = off; i < end; ) {
       int j = i;

@@ -138,7 +138,7 @@ class ImportNarrowTest {
     set(engine.romImport, "doneId", g.id())
     shot("$tag-9-done", h)
     set(engine.romImport, "doneId", null)
-    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "现在只能导入 OTA 完整包（里面有 payload.bin）"))
+    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "要紧的地方没读出来或者没找到，不敢导入：linkerconfig"))
     AppState.reset(Route.Library, Route.Import)
     shot("$tag-10-bad", h)
     Importing.clear()

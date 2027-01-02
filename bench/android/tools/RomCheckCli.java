@@ -8,6 +8,7 @@ import java.util.List;
  *
  * <p>romcheck.sh 包.zip          检查，输出和 App 里「复制」的一样
  * <p>romcheck.sh -v 包.zip       每一条的依据全写出来
+ * <p>romcheck.sh -u 目录 包……     先整个解到这个空目录里再检查（压缩着的包用）；可以给几个文件
  * <p>romcheck.sh -l 包.zip 路径   列目录（分析用）
  * <p>romcheck.sh -c 包.zip 路径   把一个文件写到标准输出（分析用）
  * <p>romcheck.sh -b vendor.img  列出我们的底座里有哪些文件，写成 RomBase.java 的样子。换底座时重跑一遍，先存到别处再盖掉原来的
@@ -19,7 +20,7 @@ public final class RomCheckCli {
     String mode = "";
     if (a.length > 0 && a[0].startsWith("-")) mode = a[i++];
     if (i >= a.length) {
-      System.err.println("用法：romcheck.sh [-v | -l | -c | -b | -p] 包 [包里的路径]");
+      System.err.println("用法：romcheck.sh [-v | -u 目录 | -l | -c | -b | -p] 包 [包里的路径]");
       System.exit(2);
     }
     File f = new File(a[i++]);
@@ -36,6 +37,10 @@ public final class RomCheckCli {
         look(f, mode, i < a.length ? a[i] : "/");
         return;
       }
+      if (mode.equals("-u")) {
+        unpack(f, java.util.Arrays.asList(a).subList(i, a.length));
+        return;
+      }
       RomCheck c = new RomCheck();
       RomReport r = c.run(f, (w, p) -> System.err.println(p + "% " + w));
       if (mode.equals("-v")) all(r);
@@ -46,6 +51,32 @@ public final class RomCheckCli {
       System.err.println(e.kind + "：" + e.getMessage());
       System.exit(1);
     }
+  }
+
+  /** 和 App 里一样：认格式、整个解开、再查一遍解出来的 */
+  private static void unpack(File dir, List<String> files) throws Exception {
+    if (files.isEmpty() || !dir.isDirectory() || dir.list().length > 0) {
+      System.err.println("用法：romcheck.sh -u 空目录 包……");
+      System.exit(2);
+    }
+    List<RomInput> in = new java.util.ArrayList<>(), got = new java.util.ArrayList<>();
+    for (String s : files) in.add(new RomInput(new File(s).getName(), new java.io.FileInputStream(s).getChannel()));
+    int[] last = {-1};
+    RomStage st = new RomStage(dir, 4, null, n -> {
+      if (dir.getUsableSpace() - n < 1L << 30) throw new java.io.IOException("空间不够");
+    }, (what, done, all) -> {
+      int p = (int) (done * 100 / Math.max(1, all));
+      synchronized (last) {
+        if (p > last[0]) System.err.println((last[0] = p) + "% " + what);
+      }
+    });
+    long t = System.nanoTime();
+    for (File f : st.run(in)) {
+      System.err.println(f.getName() + " " + f.length());
+      got.add(new RomInput(f.getName(), new java.io.FileInputStream(f).getChannel()));
+    }
+    System.err.println("解开用了 " + (System.nanoTime() - t) / 1000000000 + " 秒");
+    System.out.print(new RomCheck().run(got, st, null).toText());
   }
 
   private static void all(RomReport r) {

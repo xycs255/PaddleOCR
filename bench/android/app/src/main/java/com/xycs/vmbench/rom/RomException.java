@@ -9,6 +9,8 @@ public final class RomException extends IOException {
     NOT_ROM,
     /** 认得，但现在不会读 */
     UNSUPPORTED,
+    /** 认得，只是里面压缩着，不能随机读：要先整个解开（{@link RomStage}）再查。不给用户看 */
+    UNPACK,
     /** 增量包 */
     INCREMENTAL,
     /** 加密的刷机包 */
@@ -36,6 +38,10 @@ public final class RomException extends IOException {
 
   static RomException unsupported(String what) {
     return new RomException(Kind.UNSUPPORTED, what);
+  }
+
+  static RomException unpack() {
+    return new RomException(Kind.UNPACK, "里面是压缩着的，要先解开");
   }
 
   static RomException big(String what) {

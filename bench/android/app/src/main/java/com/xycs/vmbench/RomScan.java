@@ -10,15 +10,19 @@ import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import com.xycs.vmbench.rom.RomCheck;
 import com.xycs.vmbench.rom.RomException;
+import com.xycs.vmbench.rom.RomInput;
 import com.xycs.vmbench.rom.RomReport;
+import com.xycs.vmbench.rom.RomStage;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * 「ROM 检查」在 App 里的这一半：打开用户选的文件、在后台查、记住结果。怎么查在 {@link com.xycs.vmbench.rom.RomCheck}。
@@ -27,7 +31,10 @@ import java.nio.charset.StandardCharsets;
  * 页面关了、切到后台都接着查：前台服务和唤醒锁跟着 {@link VmEngine#working}。
  *
  * <p>给不了随机读的文件（多半在网盘里）：说清楚，用户同意了才复制一份。复制出来的文件一建好就删掉名字，
- * 只靠打开着的描述符读，查完、出错、App 被杀都不会留下几个 GB。
+ * 只靠打开着的描述符读，App 被杀也不会留下几个 GB。能导入的接着留到导入完（{@link #drop}）。
+ *
+ * <p>里面压缩着的包（线刷包大多是）：先整个解到系统库的一个新位置里再查，导入时就用解好的。那几分钟占满手机，所以虚拟机要先关掉，
+ * 也不能开机。没写完 INFO 的位置系统页看不到，App 下次启动时自己删。
  */
 public final class RomScan {
   static final String TITLE = "ROM 检查";
@@ -53,12 +60,19 @@ public final class RomScan {
 
     /** 手机可用内存 MB；不知道是 -1 */
     long avail();
+
+    /** 一个文件夹里的文件，往里最多三层 */
+    default List<Uri> list(Uri tree, CancellationSignal c) throws IOException {
+      return Collections.emptyList();
+    }
   }
 
   public enum Phase {
     IDLE,
     OPEN,
     COPY,
+    /** 里面压缩着，整个解开 */
+    UNPACK,
     CHECK
   }
 
@@ -66,10 +80,13 @@ public final class RomScan {
   private final Handler ui = new Handler(Looper.getMainLooper());
   Files files;
 
+  /** 一个文件夹里最多几个文件。刷机包最多的也就一百多个 */
+  private static final int MAX_FILES = 512;
+
   public volatile Phase phase = Phase.IDLE;
   /** 用户点了取消，还没停下来 */
   public volatile boolean stopping;
-  /** 正在做的那一步；检查时的百分比；复制时复制了多少（all 不知道是 -1） */
+  /** 正在做的那一步；检查、解开时的百分比；复制时复制了多少（all 不知道是 -1） */
   public volatile String what = "";
   public volatile int percent;
   public volatile long done, all;
@@ -88,9 +105,21 @@ public final class RomScan {
   public volatile int seq;
 
   volatile Uri uri;
-  /** 查的是复制进来的那份（早删了）：原来的文件不能随机读，导入不了 */
+  /** 一次选了几个文件（或者一个文件夹）时是全部，第一个就是 uri */
+  private volatile List<Uri> uris = Collections.emptyList();
+  /** 从哪个文件夹来的；不是就是 null */
+  volatile Uri tree;
+  /** 查的是复制进来的那份：原来的文件不能随机读，导入要靠 {@link #held} */
   volatile boolean copied;
+  /** 复制进来的那份，名字已经删了 */
+  private RandomAccessFile held;
+  /** 解好的放在系统库的哪里、是哪几个文件 */
+  private SystemImport stage;
+  private List<File> staged = Collections.emptyList();
   private volatile RomCheck check;
+  private volatile RomStage unpack;
+  /** 解开以前看到的：{@link RomCheck#seen} */
+  private volatile String before = "";
   private volatile CancellationSignal signal;
   /** 正在复制的那个流。取消时从别的线程关掉它，不然读会一直等网络 */
   private volatile InputStream source;
@@ -144,6 +173,28 @@ public final class RomScan {
       @Override
       public long avail() {
         return PhoneMem.availMb(new File("/proc"));
+      }
+
+      @Override
+      public List<Uri> list(Uri tree, CancellationSignal c) throws IOException {
+        List<Uri> r = new ArrayList<>();
+        folder(tree, android.provider.DocumentsContract.getTreeDocumentId(tree), 0, r, c);
+        if (r.isEmpty()) throw new IOException("这里面没有找到手机系统");
+        return r;
+      }
+
+      private void folder(Uri tree, String id, int depth, List<Uri> to, CancellationSignal s) throws IOException {
+        String dir = android.provider.DocumentsContract.Document.MIME_TYPE_DIR;
+        List<String> in = new ArrayList<>();
+        try (android.database.Cursor c = cr().query(android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, id),
+            new String[] {android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null, s)) {
+          while (c != null && c.moveToNext()) {
+            if (to.size() >= MAX_FILES) throw new IOException("文件夹里的文件太多，请选刷机包自己的那个文件夹");
+            if (dir.equals(c.getString(1))) in.add(c.getString(0));
+            else to.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0)));
+          }
+        }
+        if (depth < 2) for (String x : in) folder(tree, x, depth + 1, to, s);
       }
     };
   }
@@ -204,9 +255,100 @@ public final class RomScan {
 
   /** 查这个文件。界面线程调；开始不了返回原因 */
   public String start(Uri u) {
+    return start(Collections.singletonList(u), null);
+  }
+
+  /** 几个文件是一个包拆开的；tree 是它们所在的文件夹，没有是 null */
+  public String start(List<Uri> l, Uri from) {
     String why = cannotStart();
-    if (why == null) begin(u, false);
-    return why;
+    if (why != null) return why;
+    uris = new ArrayList<>(l);
+    tree = from;
+    begin(l.get(0), false);
+    return null;
+  }
+
+  /** 这次的不要了：复制进来的、解好的都删掉。正在查、正在导入时别调 */
+  synchronized void drop() {
+    RandomAccessFile h = held;
+    SystemImport s = stage;
+    held = null;
+    stage = null;
+    staged = Collections.emptyList();
+    try {
+      if (h != null) h.close();
+    } catch (IOException ignored) {
+    }
+    if (s != null) new Thread(s::delete, "rom-drop").start();  // 十来个 GB，删也要一会儿
+  }
+
+  /** 解好的那份交给导入，以后归它管；没有是 null */
+  synchronized SystemImport takeStage() {
+    SystemImport s = stage;
+    stage = null;
+    return s;
+  }
+
+  /** 复制进来的还在手里，能导入 */
+  synchronized boolean kept() {
+    return held != null || stage != null;
+  }
+
+  /** 导入用的是复制来的或者解好的。导入完就放掉。返回是不是 */
+  synchronized boolean used() {
+    boolean y = held != null || !staged.isEmpty();
+    drop();
+    return y;
+  }
+
+  /** 导入还要再写多少 */
+  long room(long all) {
+    synchronized (this) {
+      if (stage == null) return all;
+      for (File f : staged) if (!f.getName().endsWith(".img")) return all;
+      return 0;
+    }
+  }
+
+  /** 要读的文件全打开。to 里的由叫的人关（{@link #shutAll}） */
+  List<RomInput> open(java.util.function.BooleanSupplier stop, CancellationSignal c, List<java.io.Closeable> to) throws IOException {
+    List<RomInput> r = new ArrayList<>();
+    List<File> ready;
+    RandomAccessFile h;
+    synchronized (this) {
+      ready = staged;
+      h = held;
+    }
+    if (!ready.isEmpty()) {
+      for (File f : ready) {
+        FileInputStream in = new FileInputStream(f);
+        to.add(in);
+        r.add(new RomInput(f.getName(), in.getChannel()));
+      }
+    } else if (h != null) {
+      r.add(new RomInput(name, h.getChannel()));
+    } else if (uris.size() < 2) {
+      FileInputStream in = ask(() -> files.seek(uri, c), stop);
+      if (in == null) return null;
+      to.add(in);
+      r.add(new RomInput(name, in.getChannel()));
+    } else {
+      for (Uri u : uris) {
+        String n = ask(() -> files.name(u, c), stop);
+        FileInputStream in = ask(() -> files.seek(u, c), stop);
+        if (in == null) throw new IOException("有文件打不开，请先都下载到手机里");
+        to.add(in);
+        r.add(new RomInput(n, in.getChannel()));
+      }
+    }
+    return r;
+  }
+
+  static void shutAll(List<java.io.Closeable> l) {
+    for (java.io.Closeable x : l) try {
+      x.close();
+    } catch (IOException | RuntimeException ignored) {
+    }
   }
 
   /** 上次那个文件不能随机读：先复制到手机里再查。界面线程调；开始不了返回原因 */
@@ -231,6 +373,8 @@ public final class RomScan {
     }, "rom-cancel").start();
     RomCheck c = check;
     if (c != null) c.cancel();
+    RomStage st = unpack;
+    if (st != null) st.cancel();
     engine.changed();
   }
 
@@ -289,22 +433,24 @@ public final class RomScan {
     return v;
   }
 
-  /** 选文件的那一页关了以后，导入时还要再打开一次：把读它的许可留着。只留现在这一个 */
-  private void keep(Uri u) {
+  /** 选文件的那一页关了以后，导入时还要再打开一次：把读它们的许可留着。只留现在这一次的 */
+  private void keep() {
+    List<Uri> all = tree == null ? uris : Collections.singletonList(tree);
     android.content.ContentResolver r = engine.store.ctx.getContentResolver();
     int read = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION;
-    try {
+    for (Uri u : all) try {
       r.takePersistableUriPermission(u, read);
     } catch (RuntimeException ignored) {  // 有的 App 不给长期的：照旧能查，页面关了再导入时要重新选
     }
     try {
-      for (android.content.UriPermission p : new java.util.ArrayList<>(r.getPersistedUriPermissions())) if (!p.getUri().equals(u)) r.releasePersistableUriPermission(p.getUri(), read);
+      for (android.content.UriPermission p : new java.util.ArrayList<>(r.getPersistedUriPermissions())) if (!all.contains(p.getUri())) r.releasePersistableUriPermission(p.getUri(), read);
     } catch (RuntimeException ignored) {
     }
   }
 
   private void begin(Uri u, boolean copy) {
-    keep(u);
+    drop();
+    keep();
     uri = u;
     stopping = false;
     low = false;
@@ -313,6 +459,7 @@ public final class RomScan {
     errorText = null;
     canCopy = false;
     what = "";
+    before = "";
     percent = 0;
     done = 0;
     all = -1;
@@ -341,28 +488,31 @@ public final class RomScan {
       if (!copy) name = ask(() -> files.name(u, c), () -> stopping);
       engine.changed();
       if (copy) {
-        try (RandomAccessFile f = copyIn(u)) {
-          r = run(f.getChannel());
+        RandomAccessFile f = copyIn(u);
+        synchronized (this) {
+          held = f;
         }
-      } else {
-        FileInputStream in = null;
+      }
+      List<java.io.Closeable> open = new ArrayList<>();
+      try {
+        List<RomInput> in = null;
         try {
-          in = ask(() -> files.seek(u, c), () -> stopping);
+          in = open(() -> stopping, c, open);
         } catch (IOException e) {  // 「不是一个完整的文件」之类：从头读也许还行
-          if (stopping) throw e;
+          if (stopping || uris.size() > 1) throw e;
         }
         if (in == null) {
           err = "打不开这个文件，或者它不能随机读";
           can = true;
         } else {
-          try (FileInputStream x = in) {
-            r = run(x.getChannel());
-          }
+          r = check(in, open);
         }
+      } finally {
+        shutAll(open);
       }
     } catch (RomException e) {
       err = e.getMessage();
-      can = !copy && e.kind == RomException.Kind.NOT_SEEKABLE;
+      can = !copy && uris.size() < 2 && e.kind == RomException.Kind.NOT_SEEKABLE;
       halted = e.kind == RomException.Kind.CANCELLED;
     } catch (OperationCanceledException | GuestShell.Cancelled e) {
       halted = true;
@@ -376,6 +526,7 @@ public final class RomScan {
       err = low ? "手机内存快不够了，先停下来，免得开着的虚拟机被系统关掉。关机以后再查" : new GuestShell.Cancelled().getMessage();
       can = false;
     }
+    if (r == null || !r.canImport()) drop();
     save(r == null ? null : copyText(r));
     long sec = (android.os.SystemClock.elapsedRealtime() - t) / 1000;
     engine.post(TITLE + "：" + (r != null ? r.result.label : "没查成") + "，用了 " + sec + " 秒");  // 原因里可能有文件名，不进日志
@@ -383,10 +534,11 @@ public final class RomScan {
     String why = err;
     RomCheck done = check;
     String text = r != null || halted || stopping ? null
-        : "==ROM 检查==\n没查成：" + (share == null ? err : share) + "\n" + (done == null ? "" : done.seen()) + "App 版本 " + engine.version() + "\n";
+        : "==ROM 检查==\n没查成：" + (share == null ? err : share) + "\n" + before + (done == null ? "" : done.seen()) + "App 版本 " + engine.version() + "\n";
     boolean again = can;
     ui.post(() -> {
       check = null;
+      unpack = null;
       signal = null;
       report = ok;
       error = ok == null ? why : null;
@@ -402,12 +554,61 @@ public final class RomScan {
     });
   }
 
-  private RomReport run(FileChannel ch) throws RomException {
+  /** 能直接查的直接查；里面压缩着的先解开再查 */
+  private RomReport check(List<RomInput> in, List<java.io.Closeable> open) throws IOException {
+    try {
+      return run(in, null);
+    } catch (RomException e) {
+      if (e.kind != RomException.Kind.UNPACK) throw e;
+    }
+    before = check.seen();
+    check = null;
+    if (guarding()) throw new IOException("这个包要先整个解开，先把虚拟机关掉再查");
+    String why = engine.claimImport(name);
+    if (why != null) throw new IOException(why + "，等它做完再查");
+    try {
+      SystemImport to = engine.store.newGsiSlot();
+      synchronized (this) {
+        stage = to;
+      }
+      phase = Phase.UNPACK;
+      percent = 0;
+      RomStage st = new RomStage(to.dir, RomImport.threads(), () -> android.os.Process.setThreadPriority(5), n -> VmStore.requireSpace(to.dir, n), (w, d, all) -> {
+        int p = all > 0 ? (int) Math.min(99, d * 100 / all) : 0;
+        synchronized (this) {  // 几个线程都会来
+          if (p <= percent && w.equals(what)) return;
+          percent = Math.max(percent, p);
+          what = w;
+        }
+        engine.changed();
+        VmService.progress(engine.store.ctx);
+      });
+      unpack = st;
+      if (stopping) st.cancel();
+      List<File> got = st.run(in);
+      shutAll(open);
+      open.clear();
+      held(got);
+      return run(open(() -> stopping, signal, open), st);
+    } finally {
+      engine.releaseImport();
+    }
+  }
+
+  /** 解好了：原来的文件用不着了 */
+  private synchronized void held(List<File> got) throws IOException {
+    staged = got;
+    if (held != null) held.close();
+    held = null;
+  }
+
+  private RomReport run(List<RomInput> in, RomStage from) throws RomException {
     RomCheck c = new RomCheck();  // 时间从这里开始算，不能早建
     check = c;
     if (stopping) c.cancel();
+    percent = 0;
     phase = Phase.CHECK;
-    return c.run(ch, name, (w, p) -> {
+    return c.run(in, from, (w, p) -> {
       what = w;
       percent = p;
       engine.changed();

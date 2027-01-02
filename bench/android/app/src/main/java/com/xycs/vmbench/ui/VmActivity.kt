@@ -44,6 +44,12 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     pickManyCb = null
     if (uris.isNotEmpty() && cb != null) cb(uris)
   }
+  private var pickTreeCb: ((Uri) -> Unit)? = null
+  private val pickerTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+    val cb = pickTreeCb
+    pickTreeCb = null
+    if (uri != null && cb != null) cb(uri)
+  }
   private var createCb: ((Uri) -> Unit)? = null
   // 类型写死 octet-stream：写成 zip 之类，有的文件管理器会自作主张给名字补后缀
   private val creator = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -313,6 +319,15 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     pickManyCb = cb
     try {
       pickerMany.launch(mimes)
+    } catch (e: Exception) {
+      toast(Words.get(R.string.phone_picker_bad))
+    }
+  }
+
+  override fun pickTree(cb: (Uri) -> Unit) {
+    pickTreeCb = cb
+    try {
+      pickerTree.launch(null)
     } catch (e: Exception) {
       toast(Words.get(R.string.phone_picker_bad))
     }

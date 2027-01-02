@@ -98,6 +98,25 @@ public class SystemImportTest {
     assertTrue(r, r.contains("ext4") && r.endsWith("" + img.length));
   }
 
+  /** 以前只说「先在电脑上解压」的两种；坏一个字节、少一截都要知道 */
+  @Test public void zstdAndOldLz4() throws IOException {
+    for (String x : new String[] {"zst", "old.lz4", "lz4"}) {
+      byte[] z = com.xycs.vmbench.rom.RomSamples.packed(x);
+      String r = run(z, "system.img." + x);
+      assertTrue(r, r.contains("ext4") && r.endsWith("|4194304"));
+      r = run(zip(new String[] {"a/system.img." + x.replace("old.", "")}, new byte[][] {z}), "gsi.zip");
+      assertTrue(r, r.endsWith("|4194304"));
+      byte[] bad = z.clone();
+      bad[z.length / 2] ^= 1;
+      for (byte[] b : new byte[][] {java.util.Arrays.copyOf(z, z.length / 2), x.equals("old.lz4") ? java.util.Arrays.copyOf(z, 20) : bad}) try {
+        run(b, "system.img." + x);
+        fail(x);
+      } catch (IOException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("没下完整"));
+      }
+    }
+  }
+
   @Test public void bzip2Raw() throws IOException {
     byte[] img = ext4(1 << 20);
     ByteArrayOutputStream bo = new ByteArrayOutputStream();

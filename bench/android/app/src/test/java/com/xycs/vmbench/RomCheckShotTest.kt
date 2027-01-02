@@ -217,7 +217,7 @@ class RomCheckShotTest {
     RuntimeEnvironment.setFontScale(1.6f)
     AppState.reset(Route.Library)
     ctl.configurationChange(Configuration(ctl.get().resources.configuration))
-    show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "现在只能导入 OTA 完整包（里面有 payload.bin）"))
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "要紧的地方没读出来或者没找到，不敢导入：linkerconfig"))
     shot("6-bigfont", 1800)
     show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), null))
     shot("6-bigfont-ready", 1900)
@@ -237,9 +237,9 @@ class RomCheckShotTest {
     var mimes: Array<String>? = null
     val h = AppState.host
     AppState.host = object : Host by h {
-      override fun pick(mimes_: Array<String>, cb: (Uri) -> Unit) {
+      override fun pickMany(mimes_: Array<String>, cb: (List<Uri>) -> Unit) {
         mimes = mimes_
-        cb(uri)
+        cb(listOf(uri))
       }
       override fun copy(text: String) { copied = text }
     }
@@ -311,7 +311,7 @@ class RomCheckShotTest {
     }
     assertEquals(null, s.start(uri))
     pump { !s.busy() }
-    page().let { assertTrue(it, it.contains("请先复制到本机") && it.contains("检查完成后自动删除副本")) }
+    page().let { assertTrue(it, it.contains("请先复制到本机") && it.contains("未导入时自动删除副本")) }
     tap("复制并检查")
     pump { s.done > 32 shl 20 }
     page().let { assertTrue(it, it.contains("正在复制文件") && it.contains("6.0 GB")) }

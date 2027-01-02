@@ -239,6 +239,7 @@ class JourneyWalkTest {
   private fun walk() {
     AppState.host = object : Host by a {
       override fun pick(mimes: Array<String>, cb: (Uri) -> Unit) = cb(picked ?: throw AssertionError("没说选哪个文件"))
+      override fun pickMany(mimes: Array<String>, cb: (List<Uri>) -> Unit) = cb(listOf(picked ?: throw AssertionError("没说选哪个文件")))
     }
     FakeImage(3).into(engine.store.image)
     settle()

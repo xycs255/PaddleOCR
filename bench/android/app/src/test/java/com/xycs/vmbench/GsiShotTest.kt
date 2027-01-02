@@ -316,7 +316,7 @@ class GsiShotTest {
     val h = AppState.host
     var picks = 0
     AppState.host = object : Host by h {
-      override fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit) { picks++; cb(uri) }
+      override fun pickMany(mimes: Array<String>, cb: (List<android.net.Uri>) -> Unit) { picks++; cb(listOf(uri)) }
     }
     val real = engine.rom.files
     var gate = java.util.concurrent.CountDownLatch(1)
@@ -382,7 +382,7 @@ class GsiShotTest {
     shadowOf(RuntimeEnvironment.getApplication().contentResolver).registerInputStreamSupplier(uri) { java.io.ByteArrayInputStream(zip) }
     val h = AppState.host
     AppState.host = object : Host by h {
-      override fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit) = cb(uri)
+      override fun pickMany(mimes: Array<String>, cb: (List<android.net.Uri>) -> Unit) = cb(listOf(uri))
     }
     try {
       AppState.reset(Route.NewSystem)
@@ -560,7 +560,7 @@ class GsiShotTest {
     shadowOf(RuntimeEnvironment.getApplication().contentResolver).registerInputStreamSupplier(uri) { java.io.ByteArrayInputStream(ByteArray(9000) { 7 }) }
     val h = AppState.host
     AppState.host = object : Host by h {
-      override fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit) = cb(uri)
+      override fun pickMany(mimes: Array<String>, cb: (List<android.net.Uri>) -> Unit) = cb(listOf(uri))
     }
     try {
       Importing.clear()

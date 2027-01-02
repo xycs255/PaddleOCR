@@ -252,7 +252,7 @@ class SystemPagesTest {
     rom(RomSamples.oplusReport(ota))
     AppState.reset(Route.Library, Route.Import)
     draw("check", 1400)
-    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "现在只能导入 OTA 完整包（里面有 payload.bin）"))
+    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "要紧的地方没读出来或者没找到，不敢导入：linkerconfig"))
     AppState.reset(Route.Library, Route.Import)
     draw("check-bad", 1068)
     Importing.clear()

@@ -6,7 +6,7 @@ import java.util.Arrays;
 /** 安卓稀疏镜像（libsparse 的格式）当成展开后的盘来读，不真的展开。拆成几份的（super.img.0、.1……）叠在一起读 */
 final class SparseSrc extends Src {
   static final int MAGIC = 0xed26ff3a;
-  private static final int MAX_CHUNKS = 1 << 18;
+  static final int MAX_CHUNKS = 1 << 18;
 
   private final Src[] in;
   private final long size;
@@ -36,8 +36,7 @@ final class SparseSrc extends Src {
       long blk = u32(h, 12), blocks = u32(h, 16), chunks = u32(h, 20);
       if (le32(h, 0) != MAGIC || le16(h, 4) != 1 || fh < 28 || ch < 12 || blk == 0 || blk % 4 != 0 || blk > 1 << 20)
         throw RomException.broken("稀疏镜像的文件头");
-      if (all >= 0 && all != blk * blocks) throw RomException.broken("几份稀疏镜像的大小对不上");
-      all = blk * blocks;
+      all = Math.max(all, blk * blocks);  // 拆成几份的，有的工具每份只写到自己的末尾
       if (chunks > MAX_CHUNKS) throw RomException.big("稀疏镜像分的段太多");
       long p = fh, b = 0;
       for (long c = 0; c < chunks; c++) {

@@ -70,6 +70,15 @@ public final class RomCheck {
    * @param progress 可以是 null
    */
   public RomReport run(FileChannel ch, String name, final Progress progress) throws RomException {
+    return run(java.util.Collections.singletonList(new RomInput(name, ch)), null, progress);
+  }
+
+  /**
+   * 一次选的几个文件。里面压缩着的抛 {@link RomException.Kind#UNPACK}：用 {@link RomStage} 解开，再拿解出来的文件来查一次。
+   *
+   * @param from 这些文件是它解出来的；不是就是 null
+   */
+  public RomReport run(List<RomInput> in, RomStage from, final Progress progress) throws RomException {
     long t = System.nanoTime();
     try {
       final int[] last = {-1};
@@ -82,7 +91,11 @@ public final class RomCheck {
         if (progress != null) progress.step(what, v);
       };
       st.step("认格式", 0);
-      RomPackage pkg = RomPackage.open(Src.file(ch, guard), name == null ? "" : name, cache, guard, seen);
+      RomPackage pkg = RomPackage.open(in, cache, guard, seen);
+      if (from != null) {  // 解开以后看不出原来是什么包
+        if (!from.format.isEmpty()) pkg.format = from.format;
+        for (java.util.Map.Entry<String, String> e : from.meta.entrySet()) pkg.meta.putIfAbsent(e.getKey(), e.getValue());
+      }
       st.step("读分区", 5);
       RomFacts f = new RomFacts(pkg, guard, st);
       f.gather();

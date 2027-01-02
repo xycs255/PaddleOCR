@@ -47,6 +47,10 @@ public class RomLookTest {
     both(RomLook.Kind.ROM, "pixel.zip", zip("flash-all.sh", "image-husky-ap1a.zip"));
     both(RomLook.Kind.ROM, "三星.zip", zip("AP_S928.tar.md5", "BL_S928.tar.md5"));
     both(RomLook.Kind.ROM, "AP_S928.tar.md5", RomKit.text(1, 9000));
+    both(RomLook.Kind.ROM, "a.zip", RomKit.zip(false, "readme.txt", RomKit.text(1, 900), "rom/update.zip", RomSamples.ota()));
+    for (String n : new String[] {"images/super.img", "a/payload.bin", "AP_S928.tar.md5", "system.new.dat.br"})
+      both(RomLook.Kind.ROM, "a.tgz", RomStageTest.gz(RomStageTest.tar("a/readme", RomKit.text(1, 900), "a/" + n, RomKit.text(2, 9000), "system.transfer.list", RomKit.text(3, 9))));
+    both(RomLook.Kind.ROM, "super.img.zst", RomStageTest.zst(RomKit.superImg("system_a", RomKit.res("ext4.img.xz"))));
     both(RomLook.Kind.ROM, "x.ozip", RomKit.pad(RomKit.b("OPPOENCRYPT!"), 9000));
     // 里面两样都有：是刷机包
     assertEquals(RomLook.Kind.ROM, at("a.zip", zip("system.img", "payload.bin")).kind);

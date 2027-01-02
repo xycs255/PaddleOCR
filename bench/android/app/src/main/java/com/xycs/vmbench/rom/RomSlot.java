@@ -36,8 +36,10 @@ public final class RomSlot {
   private static final List<String> TOLD = java.util.Arrays.asList("gap.none");
 
   static final class Part {
-    final String name, sha;
+    final String name;
     final long size;
+    /** 包里写的校验；没写的是空的，导入时算出来再填，见 {@link RomUnpack} */
+    volatile String sha;
 
     Part(String name, long size, String sha) {
       this.name = name;
@@ -105,7 +107,7 @@ public final class RomSlot {
     }
     Map<String, Part> my = new TreeMap<>();
     for (RomPackage.Part p : f.pkg.parts.values())
-      if (RomKnow.isSystemPart(p.name)) my.put(p.name, new Part(p.name, p.size, RomExtract.hex(p.sha)));
+      if (RomKnow.isSystemPart(p.name)) my.put(p.name, new Part(p.name, p.size, p.sha == null ? "" : RomExtract.hex(p.sha)));
     for (String n : new String[] {"system", "system_ext", "product"}) s.parts.add(my.remove(n));
     s.parts.addAll(my.values());
     s.blank.addAll(f.blank);
@@ -184,7 +186,6 @@ public final class RomSlot {
   }
 
   private static String refuse(RomFacts f, RomReport r) throws IOException {
-    if (!f.pkg.ota) return "现在只能导入 OTA 完整包（里面有 payload.bin）";
     String no = other(f);
     if (no != null) return no;
     no = blocked(r.items, RomReport.State.CANNOT);
@@ -197,7 +198,6 @@ public final class RomSlot {
       if (!RomKnow.isSystemPart(p.name)) continue;
       n++;
       if (p.fs == null || p.src == null || p.size == 0) return "分区 " + p.name + " 读不出来";
-      if (p.sha == null) return "包里没写分区 " + p.name + " 的校验，解出来对不对没法核对";
     }
     for (String x : new String[] {"system_ext", "product"}) if (!f.pkg.parts.containsKey(x)) return "包里没有 " + x + " 分区";
     if (!f.lack.isEmpty() || !f.away.isEmpty()) return "包里缺分区：" + RomFacts.some(f.lack.isEmpty() ? f.away : f.lack, 6);
