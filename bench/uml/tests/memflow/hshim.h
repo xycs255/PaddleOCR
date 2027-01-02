@@ -68,9 +68,9 @@ struct zone { int x; };
 extern struct zone zone0;
 #define for_each_populated_zone(z) for (z = &zone0; z; z = NULL)
 #define low_wmark_pages(z) ((void)(z), 132ul << 8)
-enum { WORKINGSET_REFAULT_ANON };
-extern unsigned long refault;
-#define global_node_page_state(i) refault
+enum { WORKINGSET_REFAULT_ANON, NR_INACTIVE_ANON };
+extern unsigned long refault, inactive;
+#define global_node_page_state(i) ((i) == NR_INACTIVE_ANON ? inactive : refault)
 extern long total_swap_pages, swap_free;
 #define get_nr_swap_pages() swap_free
 extern unsigned long long physmem_size;

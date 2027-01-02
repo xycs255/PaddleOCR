@@ -7,7 +7,7 @@ static int bad;
 #define OK(c) EQ(!!(c), 1)
 #define MB *256ul
 
-unsigned long jiffies = 1000, refault;
+unsigned long jiffies = 1000, refault, inactive;
 long total_swap_pages, swap_free;
 unsigned long long physmem_size = 6144ull << 20;
 struct zone zone0;
@@ -18,7 +18,8 @@ int drains;
 /* free blocks of each order; what each squeeze gives, how long it takes */
 static unsigned long blocks[MAX_PAGE_ORDER + 1], pfns, punched, cache = 2000 MB, cold = 1ul << 30, asked_most;
 static int allocs, frees, hole_err, sq_calls, drop_calls;
-static unsigned sq_took = 2;
+static unsigned sq_took = 2, sq_looks = 2;	/* ms of a squeeze; pages it looks at for each that it gives */
+static unsigned long fresh, looked_sum;	/* so many pages still have the mark of their first use: looked at, but not given */
 
 unsigned long nr_free_pages(void) { unsigned long n = 0; for (int i = 0; i <= MAX_PAGE_ORDER; i++) n += blocks[i] << i; return n; }
 struct page *alloc_pages(gfp_t gfp, unsigned order)
@@ -43,10 +44,19 @@ void __free_pages(struct page *p, unsigned order) { EQ(p->order, order); EQ(p->p
 int um_gb_hole(unsigned long pfn, unsigned long nr, unsigned long *given) { *given = hole_err ? 0 : nr / 2; punched += *given; return hole_err; }
 void um_gb_now(unsigned long *b, unsigned long *f, unsigned long *c) { *b = *f = 0; *c = cache; }
 unsigned long um_drop_file_cache(unsigned long nr, unsigned ms, bool little) { OK(little); drop_calls++; cache -= nr; blocks[0] += nr; return nr; }
-unsigned long um_squeeze_anon(unsigned long nr, unsigned ms)
+unsigned long um_squeeze_anon(unsigned long nr, unsigned ms, unsigned long *looked)
 {
 	sq_calls++;
 	asked_most = max(asked_most, nr);
+	if (fresh) {
+		*looked = min(fresh, 2000ul);
+		fresh -= *looked;
+		looked_sum += *looked;
+		jiffies += sq_took;
+		return 0;
+	}
+	*looked = nr * sq_looks;
+	looked_sum += *looked;
 	nr = min(nr, cold);
 	cold -= nr;
 	jiffies += sq_took;
@@ -144,7 +154,20 @@ int main(void)
 	asked_most = 0; squeeze_tick(); OK(asked_most <= 1 MB);
 	fill(0, 400 MB); EQ(second(), 0);			/* enough is free */
 	/* slow pages: it stays within its share of the time */
-	sq_took = 30; fill(0, 80 MB); unsigned long t = jiffies; squeeze_tick(); OK(jiffies - t <= 105); sq_took = 1;
+	sq_took = 30; fill(0, 80 MB); unsigned long t = jiffies; squeeze_tick(); OK(jiffies - t <= 105);
+	/* new pages: looked at before the memory is needed, once; then the first tick that needs some has it */
+	sq_took = 10; sq_seen = 0; inactive = fresh = 100000; fill(0, 900 MB); second(); EQ(fresh, 100000);	/* plenty */
+	fill(0, 700 MB); second(); OK(fresh > 0 && fresh < 60000); second(); second(); EQ(fresh, 0);
+	looked_sum = 0; fill(0, 700 MB); second(); EQ(looked_sum, 0);
+	fill(0, 190 MB); squeeze_tick(); OK(nr_free_pages() > 195 MB);
+	/* more new ones than can be given at once: it goes on looking within the tick */
+	fresh = 12000; fill(0, 190 MB); squeeze_tick(); EQ(fresh, 0); OK(nr_free_pages() > 190 MB);
+	/* nothing but pages in use, for a round and a half: a small look a tick, until it finds enough again */
+	inactive = 20000; fresh = 1ul << 30; fill(0, 190 MB); for (int i = 0; i < 20; i++) squeeze_tick();
+	looked_sum = 0; squeeze_tick(); EQ(looked_sum, 2000);
+	fresh = 0; fill(0, 190 MB); squeeze_tick(); EQ(nr_free_pages(), 191 MB);
+	for (int i = 0; i < 10; i++) { fill(0, 190 MB); squeeze_tick(); } OK(nr_free_pages() > 195 MB);
+	sq_took = 1; inactive = sq_barren = 0;
 	/* something is still to be held: it makes room for that, too */
 	ask(1900, 64, 384, 1 << 20, 4); fill(0, 390 MB); OK(second() > 0);
 	ask(1800, 64, 384, 1 << 20, 4);

@@ -83,6 +83,10 @@ s/free >= VALVE_LOW || /0 || /
 s/um_hold_pages + VALVE_MOST > aim/1/
 s/goal += min(aim - have, HOLD_AHEAD)/goal += 0/
 s/ && ktime_ms_delta(ktime_get(), t0) < SQ_WORK_MS//
+s/ && sq_seen < anon;/ \&\& 0;/
+s/ && sq_seen < anon;/;/
+s/ || sq_barren > anon + anon \/ 2//
+s/ - min(sq_barren, n \* 8)//
 s/free <= goal \/ 2 ? rate :/1 ? rate :/
 s/		__free_pages(page, order);\r*$/		;/
 s/left-- > 0/1/
@@ -104,7 +108,7 @@ v = dict(flush=between(vm, 'static void flush_reclaim_state(', '\n}\n') + '\n}\n
          squeeze=between(vm, 'unsigned long um_squeeze_anon(', '\n}\n') + '\n}\n',
          erofs=between(er, 'static unsigned int um_erofs_strategy(', '\n}\n') + '\n}\n')
 MUT = {'slab': ('slab', 'if (!sc->no_slab)', ''), 'count': ('flush', 'if (!sc->no_slab)', ''), 'deep': ('drop', 'little ? 5 : 2', '2'),
-       'sq_deep': ('squeeze', '>= 3', '>= 0'), 'sq_time': ('squeeze', 'time_before(jiffies, stop)', '1'), 'sq_all': ('squeeze', 'int swappiness = SWAPPINESS_ANON_ONLY', 'int swappiness = 100'), 'sq_gen': ('squeeze', 'lru_gen_enabled()', '0'),
+       'sq_deep': ('squeeze', '>= 3', '>= 0'), 'sq_time': ('squeeze', 'time_before(jiffies, stop)', '1'), 'sq_all': ('squeeze', 'int swappiness = SWAPPINESS_ANON_ONLY', 'int swappiness = 100'), 'sq_gen': ('squeeze', 'lru_gen_enabled()', '0'), 'sq_seen': ('squeeze', '*looked = sc.nr_scanned;', ''),
        'old_way': ('drop', '.no_slab = little', '.no_slab = 1'), 'old_depth': ('drop', 'little ? 5 : 2', '5'), 'erofs': ('erofs', '!um_erofs_cache && um_file_order', '0')}
 if m == 'list': print(' '.join(MUT)); sys.exit()
 if m:
