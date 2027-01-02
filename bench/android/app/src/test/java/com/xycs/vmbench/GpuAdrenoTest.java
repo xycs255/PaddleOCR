@@ -67,8 +67,17 @@ public class GpuAdrenoTest {
     assertEquals("手机里没有高通的 Vulkan 驱动", GpuAdreno.check(tmp.newFolder(), true).why);
     File vk = new File(d, "hw/vulkan.adreno.so");
     byte[] good = Files.readAllBytes(vk.toPath());
-    Files.write(vk.toPath(), elf("vulkan.adreno.so", 1, "libc.so", "libbrandnew.so"));
-    assertEquals("这个版本的驱动还要 libbrandnew.so，还没适配", GpuAdreno.check(d, true).why);
+    assertEquals("", c.oddText());
+    // 没见过的库不挡，全列出来
+    File gsl = new File(d, "libgsl.so");
+    byte[] goodGsl = Files.readAllBytes(gsl.toPath());
+    Files.write(vk.toPath(), elf("vulkan.adreno.so", 1, "libc.so", "libbrandnew.so", "libtwo.so"));
+    Files.write(gsl.toPath(), elf("libgsl.so", 1, "libtwo.so", "libthree.so"));
+    c = GpuAdreno.check(d, true);
+    assertNull(c.why, c.why);
+    assertEquals(5, c.files.size());
+    assertEquals("（要的库里没见过：libbrandnew.so（vulkan.adreno.so）、libtwo.so（vulkan.adreno.so、libgsl.so）、libthree.so（libgsl.so））", c.oddText());
+    Files.write(gsl.toPath(), goodGsl);
     Files.write(vk.toPath(), elf("other.so", 1, "libc.so"));
     assertTrue(GpuAdreno.check(d, true).why.contains("名字对不上"));
     byte[] arm32 = good.clone();
@@ -99,29 +108,82 @@ public class GpuAdrenoTest {
     GpuAdreno.Progress p = new GpuAdreno.Progress();
     assertEquals("手机自带驱动：加载…", p.summary(null));
     assertNull(p.line(said("surfaceflinger ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830"), 20));
-    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 缓冲…；Adreno (TM) 830，驱动 512.800.72", p.summary(null));
+    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 20.0s 缓冲…；Adreno (TM) 830，驱动 512.800.72", p.summary(null));
     assertNull(p.line(said("surfaceflinger buf 1080x2376 fmt=1 stride=1088"), 21));
-    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 缓冲✓ 第一帧✗（图形服务退出了）；Adreno (TM) 830，驱动 512.800.72", p.summary("图形服务退出了"));
+    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 20.0s 缓冲✓ 21.0s 第一帧✗（图形服务退出了）；Adreno (TM) 830，驱动 512.800.72", p.summary("图形服务退出了"));
     assertNull(p.line(said("surfaceflinger firstframe"), 22));
     assertNull(p.line(said("com.a.b ok=cxx fail=gsl r=0 why=x"), 23));
-    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 缓冲✓ 第一帧✓；Adreno (TM) 830，驱动 512.800.72；1 个程序自己换成了 Turnip", p.summary(null));
+    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 20.0s 缓冲✓ 21.0s 第一帧✓ 22.0s；Adreno (TM) 830，驱动 512.800.72；1 个程序自己换成了 Turnip", p.summary(null));
   }
 
   @Test public void whereItStopped() {
     GpuAdreno.Progress p = new GpuAdreno.Progress();
     String why = p.line(said("surfaceflinger ok=cxx,gsl,utils fail=glnext r=0 why=cannot locate symbol \"foo\""), 20);
     assertEquals("驱动在虚拟机里加载不了（glnext cannot locate symbol \"foo\"）", why);
-    assertEquals("手机自带驱动：加载✗（" + why + "），已改用 Turnip", p.summary(null));
+    assertEquals("手机自带驱动：加载✗ 20.0s（" + why + "），已改用 Turnip", p.summary(null));
     assertFalse(p.lost());
     p = new GpuAdreno.Progress();
     assertNull(p.line("kgslpt: qcom refused cmd=0xc0400946 GPU_COMMAND why=flags err=-22 flags=0x10 arg=0x0 list=0x20 aux=0x0 pid=512 surfaceflinger", 19));
     why = p.line(said("surfaceflinger ok=cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi,instance fail=create r=-3 why=vkCreateDevice"), 20);
     assertTrue(why, why.startsWith("驱动打不开显卡（create r=-3 vkCreateDevice）；内核没放行 cmd=0xc0400946 GPU_COMMAND why=flags"));
-    assertTrue(p.summary(null), p.summary(null).startsWith("手机自带驱动：加载✓ 实例✓ 设备✗（"));
+    assertTrue(p.summary(null), p.summary(null).startsWith("手机自带驱动：加载✓ 实例✓ 设备✗ 20.0s（"));
     // 起不来的那一步是实例本身
     p = new GpuAdreno.Progress();
     p.line(said("surfaceflinger ok=cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi fail=instance r=-9 why=x"), 20);
-    assertTrue(p.summary(null), p.summary(null).startsWith("手机自带驱动：加载✓ 实例✗（驱动起不来"));
+    assertTrue(p.summary(null), p.summary(null).startsWith("手机自带驱动：加载✓ 实例✗ 20.0s（驱动起不来"));
+  }
+
+  private static String refused(String cmd, String name, String why, String flags, int pid) {
+    return "[   19.0] kgslpt: qcom refused cmd=" + cmd + " " + name + " why=" + why + " err=-22 flags=" + flags + " arg=0x0 list=0x0 aux=0x0 pid=" + pid + " surfaceflinger";
+  }
+
+  /** 没放行的一种不落；原因里说的是要紧的那条，不是碰巧最先的 */
+  @Test public void everyRefusalIsKept() {
+    GpuAdreno.Progress p = new GpuAdreno.Progress();
+    assertEquals("", p.details());
+    assertFalse(p.takeNews());
+    assertNull(p.line(refused("0x40180932", "?", "unknown", "0x0", 512), 19));
+    assertTrue(p.takeNews());
+    assertFalse(p.takeNews());
+    assertNull(p.line(refused("0xc040094a", "GPU_COMMAND", "pre", "0x8", 512), 20));
+    assertNull(p.line(refused("0xc040094a", "GPU_COMMAND", "pre", "0x8", 600), 20));
+    assertNull(p.line(refused("0xc040094a", "GPU_COMMAND", "pre", "0xc", 600), 20));
+    assertNull(p.line(refused("0xc0200999", "SYNCSOURCE", "pre", "0x1", 600), 20));
+    String why = p.line(said("surfaceflinger ok=cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi,instance fail=create r=-3 why=x"), 21);
+    assertTrue(why, why.endsWith("；内核没放行 cmd=0xc040094a GPU_COMMAND why=pre flags=0xc surfaceflinger"));
+    assertEquals("\n内核没放行的 4 种：\n  cmd=0xc040094a GPU_COMMAND why=pre：flags=0x8 surfaceflinger；flags=0xc surfaceflinger"
+        + "\n  cmd=0x40180932 ? why=unknown：flags=0x0 surfaceflinger\n  cmd=0xc0200999 SYNCSOURCE why=pre：flags=0x1 surfaceflinger", p.details());
+    // 虚拟机里乱写也撑不爆：种数、字数都有数
+    for (int i = 0; i < 500; i++) p.line(refused("0xc040094a", "GPU_COMMAND", "pre", "0x" + i + "00000000000000000000000000000000000", 1), 22);
+    assertTrue(p.details(), p.details().length() < 2700 && p.details().startsWith("\n内核没放行的 64 种：") && p.details().matches("(?s).*还有 \\d+ 种没列"));
+  }
+
+  /** 别的程序换成 Turnip、提交没成：说得出几种原因，不算图形服务的错 */
+  @Test public void whyOthersSwitched() {
+    GpuAdreno.Progress p = new GpuAdreno.Progress();
+    for (String a : new String[] {"com.a", "com.b"}) assertNull(p.line(said(a + " ok=cxx fail=gsl r=0 why=no such file"), 30));
+    assertNull(p.line(said("com.c submit r=5"), 31));
+    assertNull(p.line(said("com.c device r=-3"), 31));
+    assertNull(p.line(said("com.d ok=cxx fail=qgl r=0 why=y"), 32));
+    assertEquals("\n别的程序出的错（前 3 种）：\n  com.a：gsl r=0 no such file\n  com.c：submit r=5\n  com.c：device r=-3", p.details());
+    assertTrue(p.summary(null), p.summary(null).endsWith("；3 个程序自己换成了 Turnip"));
+    assertNull(p.dead());
+  }
+
+  /** 接手以后图形服务的提交、建设备没成：自己换不回 Turnip，要马上重启 */
+  @Test public void submitFailed() {
+    for (String s : new String[] {"submit r=5", "device r=-3"}) {
+      GpuAdreno.Progress p = new GpuAdreno.Progress();
+      p.line(said("surfaceflinger ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830"), 20);
+      p.line(refused("0xc040094a", "GPU_COMMAND", "pre", "0x8", 512), 20);
+      String why = p.line(said("surfaceflinger " + s), 21.25);
+      assertTrue(why, why.contains("（" + s + "）；内核没放行 cmd=0xc040094a GPU_COMMAND why=pre flags=0x8"));
+      assertEquals(why, p.dead());
+      assertFalse(p.lost());
+      assertTrue(p.summary(null), p.summary(null).startsWith("手机自带驱动：加载✓ 实例✓ 设备✓ 20.0s 缓冲✗ 21.3s（" + why));
+      assertFalse(p.summary(null), p.summary(null).contains("已改用 Turnip"));
+    }
+    assertNull(new GpuAdreno.Progress().line(said("surfaceflinger device r=0"), 1));
   }
 
   /** 图形服务丢一次显卡就算；别的程序要短时间里好几次；不是包装驱动说的不认 */

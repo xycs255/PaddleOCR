@@ -367,6 +367,7 @@
   <string name="phone_fail_more">Other options</string>
   <string name="phone_fail_gpu">GPU passthrough failed</string>
   <string name="phone_fail_gpu_sub">Compatible graphics will be used next time</string>
+  <string name="phone_fail_own_sub">Turnip will be used next time</string>
   <string name="phone_fail_sel">SELinux enforcing failed</string>
   <string name="phone_fail_sel_sub">Permissive will be used next time</string>
   <string name="phone_fail_guard">Startup mode changed</string>

@@ -487,6 +487,31 @@ public class AppExitTest {
     assertFalse(e.takeGpuHold(c));
   }
 
+  /** 本机驱动的开机途中被手机的清理、内存不够关掉：换 Turnip 省不下多少内存，头一次什么都不怪，只提一句；连着第二次才算没成 */
+  @Test public void killedWhileBootingWithThePhonesDriver() throws Exception {
+    long t = System.currentTimeMillis() - 300_000;
+    Object[][] all = {{13, 2109, "[UNKNOWN] o-kill(109)"}, {3, 0, "low memory"}};
+    String ver = "ab|" + app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionCode;
+    for (Object[] a : all) {
+      org.robolectric.shadows.ShadowActivityManager.reset();
+      died(t + 60_000, (Integer) a[0], (Integer) a[1], 0, (String) a[2]);
+      for (int i = 0; i < 2; i++) {
+        left(t);
+        store.prefs().edit().putString("gpuBooting", c.id).putBoolean("gpuBootingAdreno", true).putString("gpuFailAdrenoBuild." + c.id, ver)
+            .putString("accelBooting", "x").putBoolean("accelLazy", true).commit();
+        open();
+        assertEquals(a[2] + " " + i, i == 1, e.gpuAdrenoFailure(c) != null);
+        assertNull(e.gpuFailure(c));
+        assertTrue("加速也不怪", store.prefs().getBoolean("accelLazy", false));
+        assertNull(e.guardNote());
+        assertFalse(store.prefs().contains("gpuBooting") || store.prefs().contains("accelBooting"));
+        assertEquals("头一次先不自动开", i == 0, e.takeGpuHold(c));
+        if (i == 0) assertTrue(e.gpuSoft(c).text, e.gpuSoft(c).text.contains("开了 60 秒还没到桌面") && e.gpuSoft(c).text.contains("不算没成"));
+      }
+      e.gpuTryAgain(c);
+    }
+  }
+
   /** 崩溃、内存不够、没有记录：和以前一样记着，话里带上原因 */
   @Test public void crashesAndTheUnclearCountAsBefore() throws Exception {
     Object[][] all = {{5, 11, "信号 11"}, {3, 0, "内存不够"}, {2, 9, "没写是谁"}, {-1, 0, "App 就没了"}};

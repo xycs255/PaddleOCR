@@ -1436,6 +1436,7 @@ final class SayTable {
     add("图形服务用着的时候显卡出错了", R.string.engine_ad_lost);
     add("{} 这些程序在 {n} 分钟里有 {n} 次显卡出错", R.string.engine_ad_lost_apps);
     add("图形服务的画面缓冲用不了", R.string.engine_ad_buffer);
+    add("图形服务交给显卡的画面没被收下", R.string.engine_ad_submit);
     add("内核没放行 {}", R.string.engine_ad_refused);
     add("头一次带直通，等了 {n} 秒没到桌面", R.string.engine_first_gpu_passthrough_start_didnt);
     add("上次用 GPU 直通开机，开了 {n} 秒还停在「{s}」，被你停掉了", R.string.engine_last_gpu_passthrough_start_stopped);

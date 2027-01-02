@@ -742,7 +742,8 @@ public class GpuEngineTest {
     assertFalse(new File(StoreFixture.files(), "boot-ramdisk.img").exists());
     nothingLeft();
     assertNull(e.gpuAdrenoFailure(c));
-    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 缓冲✓ 第一帧✓；Adreno (TM) 830，驱动 512.800.72", e.gpuAdrenoSteps(c));
+    String steps = e.gpuAdrenoSteps(c);
+    assertTrue(steps, steps.matches("\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d 开机，手机自带驱动：加载✓ 实例✓ 设备✓[ .\\ds]* 缓冲✓[ .\\ds]* 第一帧✓[ .\\ds]*；Adreno \\(TM\\) 830，驱动 512.800.72"));
     assertTrue(log(), log().contains("图形方式：GPU 直通，用手机自带的驱动"));
     assertTrue(e.digestNow(c), e.digestNow(c).contains("设置：GPU 直通，" + GpuAdreno.TITLE));
     // 安全模式不带它
@@ -798,6 +799,70 @@ public class GpuEngineTest {
     assertTrue(e.gpuAdrenoSteps(c), e.gpuAdrenoSteps(c).endsWith("已改用 Turnip"));
     boot();
     assertEquals("turnip", how(1));
+    open();
+    boot();
+    assertEquals("同一版 App：记着", "turnip", how(2));
+    // App 换了版本：驱动没换也再试，不用用户自己去点
+    android.content.Context app = RuntimeEnvironment.getApplication();
+    shadowOf(app.getPackageManager()).getInternalMutablePackageInfo(app.getPackageName()).versionCode++;
+    open();
+    assertNull(e.gpuAdrenoFailure(c));
+    assertNull(e.gpuAdrenoWhy(c));
+    boot();
+    assertEquals("adreno", how(3));
+  }
+
+  /** 每走一步就存，不等虚拟机停：App 半路被关掉，走到哪一步还在；一步没走的，不拿上一次的顶上 */
+  @Test public void stepsAreSavedAsTheyCome() throws Exception {
+    adrenoPhone();
+    String key = "gpuAdrenoSteps." + c.id, ok = say("ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830") + say("buf 1080x2376 fmt=1 stride=1088");
+    kernels("echo 'kgslpt: qcom refused cmd=0xc040094a GPU_COMMAND why=pre err=-22 flags=0x8 arg=0x0 list=0x0 aux=0x0 pid=5 x'; " + ok + "exec sleep 20", UP, UP);
+    e.start(c);
+    until("存着缓冲那一步", () -> store.prefs().getString(key, "").contains("缓冲✓"));
+    assertTrue(store.prefs().getString(key, ""), store.prefs().getString(key, "").contains("\n内核没放行的 1 种：\n  cmd=0xc040094a GPU_COMMAND why=pre：flags=0x8 x"));
+    e.forceStop();
+    idle();
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("GPU_COMMAND why=pre：flags=0x8 x"));
+    kernels("exec sleep 20", UP, UP);
+    e.start(c);
+    until("从头记", () -> store.prefs().getString(key, "").endsWith("手机自带驱动：加载…"));
+    e.forceStop();
+    idle();
+  }
+
+  /** 虚拟机进程被手机杀掉（信号 9）：头一次不怪驱动，下次还用它；连着第二次才换 Turnip。到过桌面就从头数 */
+  @Test public void thePhoneKilledTheVm() throws Exception {
+    adrenoPhone();
+    String kill = "kill -9 $$", ok = FINE + UP;
+    kernels(kill, UP, UP);
+    boot();
+    assertNull(e.gpuAdrenoFailure(c));
+    assertNull(e.gpuFailure(c));
+    kernels(ok, UP, UP);
+    boot();
+    assertEquals("adreno", how(0));
+    kernels(kill, UP, UP);
+    boot();
+    assertEquals("adreno", how(0));
+    assertNull(e.gpuAdrenoFailure(c));
+    boot();
+    assertEquals("adreno", how(1));
+    assertNotNull(e.gpuAdrenoFailure(c));
+    assertNull(e.gpuFailure(c));
+    boot();
+    assertEquals("turnip", how(2));
+  }
+
+  /** 驱动要的库没见过：照样试，日志和摘要里全列出来 */
+  @Test public void librariesNeverSeen() throws Exception {
+    File phone = adrenoPhone();
+    Files.write(new File(phone, "libgsl.so").toPath(), GpuAdrenoTest.elf("libgsl.so", 7, "libc.so", "libnew1.so", "libnew2.so"));
+    kernels(FINE + UP, "exit 1", "exit 1");
+    boot();
+    assertEquals("adreno", how(0));
+    String odd = "（要的库里没见过：libnew1.so（libgsl.so）、libnew2.so（libgsl.so））";
+    assertTrue(log(), log().contains("图形方式：GPU 直通，用手机自带的驱动" + odd));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("最近一次开机：GPU 直通，手机自带的驱动" + odd));
   }
 
   /** 还没到桌面、驱动已经接手才坏的：图形服务自己换不回去，不干等，马上重启换 Turnip */
@@ -809,6 +874,12 @@ public class GpuEngineTest {
     assertEquals("turnip", how(1));
     assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("画面缓冲用不了"));
     assertNull(e.gpuFailure(c));
+    e.gpuTryAgain(c);
+    kernels(say("ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830") + say("buf 1080x2376 fmt=1 stride=1088") + say("submit r=5") + "read x; exit 99", UP, UP);
+    boot();
+    assertEquals(2, boots().length);
+    assertEquals("turnip", how(1));
+    assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("submit r=5"));
   }
 
   /** 到了桌面以后图形服务丢了显卡：替用户重启一次，换 Turnip */

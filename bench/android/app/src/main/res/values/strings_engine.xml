@@ -1267,6 +1267,7 @@
   <string name="engine_ad_lost">GPU error in the graphics service</string>
   <string name="engine_ad_lost_apps">%3$s GPU errors in %2$s min in %1$s and other apps</string>
   <string name="engine_ad_buffer">graphics buffers don’t work</string>
+  <string name="engine_ad_submit">graphics service couldn’t submit frames</string>
   <string name="engine_ad_refused">kernel refused %1$s</string>
   <string name="engine_ad_title">Phone driver (experimental)</string>
   <string name="engine_ad_back">Switch to Turnip</string>
