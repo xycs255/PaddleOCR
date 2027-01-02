@@ -3948,10 +3948,12 @@ public final class VmEngine {
     trialAt = SystemClock.elapsedRealtime();
     trialLooking = false;
     if (trialBoot) trialTick(c, p, g);
+    kernTicks = kernStill = kernStage = 0;
+    if (kernDoubt) kernWatch(p);
     ui.postDelayed(() -> {
       if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
-      if (kernSlow(c, p) || quickSlow(c, p) || selSlow(c, p) || trialing(c) != null) return;
+      if (kernCanRestart(verdict) || quickSlow(c, p) || selSlow(c, p) || trialing(c) != null) return;  // 内核还没转正的，停没停住由 kernWatch 看
       boolean first = gpuCanRestart(verdict);  // 先怪直通，不怪厂商系统那几个开关，也不怪 Wi-Fi
       if (first ? gpuSlow(c, p, gg) : extrasSlow(p)) return;
       note(BootDoctor.TAG + BootDoctor.slowText());
@@ -4394,6 +4396,7 @@ public final class VmEngine {
       if (pl.again) toast("「" + c.name + "」" + pl.text);
     }
     plan = pl;
+    kernBoth(c, d, v, reached, asked, pl);
     if (gg == null) return;
     if (!asked && se == null && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && BootDoctor.gfx(pl.remedy));
     boolean plainAgain = pl != null && pl.again && (pl.remedy == BootDoctor.Remedy.AGAIN || pl.whole);  // 还要带着它原样再开：这次先不怪
@@ -4410,7 +4413,7 @@ public final class VmEngine {
 
   private void guardAct(VmConfig c, CohostGuard g, int act) {
     if (act == CohostGuard.NONE) return;
-    if (kernDoubt && !bootMeasured) {  // 丢过进程的新内核不能转正；加速先不怪
+    if (kernDoubt && !bootMeasured && !hostKilled) {  // 丢过进程的新内核不能转正；加速先不怪
       kernOut(c, g.why());
       return;
     }
@@ -4616,8 +4619,13 @@ public final class VmEngine {
   private volatile KernelTrust.Prev kernPrev;
   /** 这次用的是自带的内核，它还没转正，而且有上一版可换 */
   private volatile boolean kernDoubt;
-  /** 这台的这个系统以前到过桌面：什么样的开不成都先怪新内核；没到过的只认内核自己停了的 */
+  /** 这台的这个系统以前到过桌面：什么样的开不成都先怪新内核；没到过的（自带的系统除外，见 kernStock）只认内核自己停了的 */
   private volatile boolean kernHad;
+  /** App 自带的系统：没到过桌面也知道它是好的，反复崩、自己重启的也先怪新内核。第一次开机可能很久，光是慢不算 */
+  private volatile boolean kernStock;
+  /** 每 10 秒一格：这次开了几格、开机步骤几格没动。手机把 App 冻住、睡着的时候不走，解冻也只补一格，不会算成卡住 */
+  private volatile int kernTicks, kernStill, kernStage;
+  private static final int KERN_TICK_MS = 10_000;
   private volatile String kernMode = KernelTrust.SAFE;
   /** App 自己重启它、好换上一版内核的原因；没有是 null */
   private volatile String kernGiveUp;
@@ -4675,9 +4683,10 @@ public final class VmEngine {
     kernMode = RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+"))) ? KernelTrust.ALL : KernelTrust.SAFE;
     kernPrev = r.old ? p : null;
     kernDoubt = p != null && !r.old && !r.ok.contains(kernMode);
+    kernStock = !c.isGsi();
     kernHad = r.good != null ? r.sys.equals(kernSys(c)) : c.bootSec > 0;
     String t = KernelTrust.TAG + (kernPrev != null ? "这次用上一版（" + p.from + " 的 " + KernelTrust.cut(p.sha) + "），App 自带的 " + KernelTrust.cut(r.sha) + " 没开成过：" + r.why
-        : "App 自带的 " + KernelTrust.cut(r.sha) + (kernDoubt ? "，还没转正，开不成就换上一版（" + p.from + "）" : p == null ? "，包里没有上一版" : "，已转正"));
+        : "App 自带的 " + KernelTrust.cut(r.sha) + (kernDoubt ? "，还没转正" + (r.oldFailed ? "（上次两份都没开成，从自带的重新试）" : "") + "，开不成就换上一版（" + p.from + "）" : p == null ? "，包里没有上一版" : "，已转正"));
     writeLog(t);
     post(t);
   }
@@ -4712,7 +4721,10 @@ public final class VmEngine {
       KernelTrust.Prev p = kernPrev;
       if (p != null) r.oldWorks = true;
       else if (r.old) return;  // 这次丢过进程（kernOut），或者用户刚换了主意
-      else if (r.ok.add(kernMode) && kernHave() != null) logOnly(KernelTrust.TAG + "App 自带的 " + KernelTrust.cut(r.sha) + " 转正了");
+      else {
+        r.again();  // 以前两份都没开成的那段过去了
+        if (r.ok.add(kernMode) && kernHave() != null) logOnly(KernelTrust.TAG + "App 自带的 " + KernelTrust.cut(r.sha) + " 转正了");
+      }
       r.sys = kernSys(c);
       r.good = new java.util.EnumMap<>(BootDoctor.Remedy.class);
       r.good.putAll(d.now);
@@ -4747,7 +4759,7 @@ public final class VmEngine {
       kernSteady(c, d);
       return null;
     }
-    if (kernPrev != null && !reached && !asked && !bootTest && !d.measured && !hostKilled && v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED) {
+    if (kernPrev != null && !reached && !bootTest && !d.measured && !hostKilled && (asked ? bootSlow || v.looping() || v.stuck() : v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED)) {
       synchronized (kernSync) {
         KernelTrust.Record r = kernRecord(c);
         if (r.old && !r.oldWorks && !r.oldFailed) {
@@ -4760,8 +4772,8 @@ public final class VmEngine {
     if (!gave) {
       if (hostKilled || v.kind == BootVerdict.Kind.HOST_KILLED || !asked && (lastExit < 0 || lastExit == 137 || lastExit == 9)) return null;
       if (!reached && gg != null && gg.failed()) return null;
-      if (asked && (reached || !kernHad || !bootSlow && !v.looping() && !v.stuck() && SystemClock.elapsedRealtime() - gpuArmedAt < BadBoots.WAITED_MS)) return null;
-      if (!reached && !kernHad && !KernelTrust.died(v)) return null;
+      if (asked && (reached || !kernKnown(v) || !bootSlow && !v.looping() && !v.stuck() && !kernWaited(c))) return null;
+      if (!asked && !reached && !kernHad && !kernStock && !KernelTrust.died(v)) return null;
     }
     String why = v.kind == BootVerdict.Kind.UNKNOWN && v.reason.isEmpty() && !asked ? v.cause() + "（" + exitReason(lastExit) + "）" : asked && !v.looping() && !v.stuck() ? "开了很久没到桌面" : v.cause();
     kernOut(c, why);
@@ -4775,9 +4787,20 @@ public final class VmEngine {
     return new BootDoctor.Plan(true, null, why + "。这就再开一次：" + KernelTrust.TITLE);
   }
 
+  /** 现在这个样子怪得到内核：连 vinit 都没起来的；以前到过桌面的；App 自带的系统反复崩、停住的 */
+  private boolean kernKnown(BootVerdict v) {
+    return kernHad || stage == 0 || kernStock && (v.looping() || v.stuck());
+  }
+
+  /** 用户停掉它以前等得够久了：内核那一步 90 秒；后面的要比平时久三倍，而且半分钟没往前走。平时要多久都不知道的不算 */
+  private boolean kernWaited(VmConfig c) {
+    long ms = (long) kernTicks * KERN_TICK_MS;
+    return ms >= BadBoots.WAITED_MS && (stage == 0 || c.bootSec > 0 && ms >= 3000L * c.bootSec && kernStill >= 3);
+  }
+
   private boolean kernCanRestart(BootVerdict v) {
     BootDoctor d = doctor;
-    return kernDoubt && kernHad && v != null && !v.ours && kernGiveUp == null && d != null && !d.measured && !bootTest && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
+    return kernDoubt && v != null && kernKnown(v) && !v.ours && kernGiveUp == null && d != null && !d.measured && !bootTest && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
   }
 
   /** 看得出开不成了（反复崩、停住不动）：替用户重启，换上一版内核 */
@@ -4787,20 +4810,21 @@ public final class VmEngine {
     return true;
   }
 
-  /** 开了很久没到桌面：停住了就换上一版内核，还在往前走就过一会儿再看，和 {@link #selSlow} 一样 */
-  private boolean kernSlow(VmConfig c, Process p) {
-    BootVerdict v = verdict;
-    if (!kernCanRestart(v)) return false;
-    selStep();
-    long left = SelinuxMode.STILL_MS - (SystemClock.elapsedRealtime() - selStageAt);
-    if (left <= 0) {
-      kernRestart(v, SelinuxMode.slowText(STAGES[stage][1]));
-      return true;
-    }
+  /** 卡住不动了就换上一版内核：内核那一步平常几秒，2 分钟就算；后面的要先开了 {@link CohostGuard#SLOW_MS}，又有 3 分钟没往前走 */
+  private void kernWatch(Process p) {
     ui.postDelayed(() -> {
-      if (vm == p && verdict == v) kernSlow(c, p);
-    }, left);
-    return true;
+      BootVerdict v = verdict;
+      if (vm != p || stage >= DONE || v == null) return;
+      kernTicks++;
+      kernStill = stage == kernStage ? kernStill + 1 : 0;
+      kernStage = stage;
+      if (kernCanRestart(v) && (stage == 0 ? kernStill >= 12 : bootSlow && kernStill >= SelinuxMode.STILL_MS / KERN_TICK_MS)) {
+        bootSlow = true;
+        kernRestart(v, "开了 " + kernTicks * KERN_TICK_MS / 60_000 + " 分钟还没到桌面，卡在「" + STAGES[stage][1] + "」");
+        return;
+      }
+      kernWatch(p);
+    }, KERN_TICK_MS);
   }
 
   private void kernRestart(BootVerdict v, String why) {
@@ -4811,8 +4835,28 @@ public final class VmEngine {
     toast(t);
     setStatus(t, WORK);
     failedGone();
-    if (!v.stuck()) rebootOurs(false);
-    else if (vm != null) vm.destroy();  // vinit 停在那儿等，里面没有人接重启
+    Process p = vm;
+    if (p == null) return;
+    boolean deaf = v.stuck() || stage < SHELL_STAGE;  // 里面还没有人接重启，/data 也没挂
+    if (deaf) p.destroy();
+    else rebootOurs(false);
+    ui.postDelayed(() -> {  // 卡死的内核可能连停也不理
+      if (vm == p && stage < DONE) killCheck(p, true);
+    }, deaf ? 10_000 : 45_000);
+  }
+
+  /** 上一版从没到过桌面，能自动试的也都试完了：下次点开机从自带的重新开始。不然错怪了一次、上一版又配不上，这台就再也开不了；一次点开机里还是不来回换 */
+  private void kernBoth(VmConfig c, BootDoctor d, BootVerdict v, boolean reached, boolean asked, BootDoctor.Plan pl) {
+    if (kernPrev == null || reached || bootTest || d.measured || hostKilled || trialStep != null || trialing(c) != null || (pl != null ? pl.again : !asked)) return;
+    if (asked ? !bootSlow && !v.looping() && !v.stuck() : v.kind == BootVerdict.Kind.HOST_KILLED || v.kind == BootVerdict.Kind.ASKED) return;
+    if (v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST) return;
+    synchronized (kernSync) {
+      KernelTrust.Record r = kernRecord(c);
+      if (!r.old || r.oldWorks || !r.oldFailed) return;
+      r.old = false;
+      kernSave(c, r);
+    }
+    note(KernelTrust.TAG + "两份都没开成，下次开机从 App 自带的重新试");
   }
 
   // ---- 自动恢复（BootVerdict / BootDoctor）：没到桌面就看原因，少带一样再开一次；能到桌面的办法按虚拟机记着 ----
@@ -6417,13 +6461,13 @@ public final class VmEngine {
   }
 
   private void checkStage(VmConfig c, String line, double sec) {
+    if (line.contains(HOST_KILLED)) hostKilled = true;  // 要在看护前面：这一行也是 panic，不能怪到新内核头上
     guardLine(c, line, sec);
     teeLine(c, line);
     memFlow.line(line);
     if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
     vib.vinit(line);
     partsLine(line);
-    if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
     composeLine(line);

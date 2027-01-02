@@ -151,7 +151,7 @@ final class KernelTrust {
     boolean old;
     String why = "", at = "";
     long time;
-    /** 换了上一版以后：开到过桌面、也没开成过 */
+    /** 换了上一版以后：开到过桌面、也没开成过。old 是 false 而 oldFailed 是 true = 两份都没开成，正从自带的重新试 */
     boolean oldWorks, oldFailed;
     /** 上次能开的整套：系统、内核、带着的每一样和它的值。没有过是空的、null */
     String sys = "", goodSha = "";
@@ -234,6 +234,7 @@ final class KernelTrust {
             .append("，停在「").append(at).append("」。换上以后").append(oldWorks ? "到过桌面" : oldFailed ? "也没开成，不一定是内核的事" : "还没到过桌面").append("。App 换了内核会重新试自带的\n");
       } else {
         b.append("用的是 App 自带的 ").append(cut(sha)).append("，").append(ok.isEmpty() ? "还没转正（到桌面稳 3 分钟，或者干净关机一次）" : "已转正（" + (ok.contains(ALL) ? "同址模式" : "") + (ok.size() > 1 ? "、" : "") + (ok.contains(SAFE) ? "安全模式" : "") + "）")
+            .append(oldFailed ? "；" + date(time) + " 没开成（" + why + "，停在「" + at + "」），上一版也没开成，从自带的重新试" : "")
             .append(p == null ? "；这个包里没有上一版可退" : "；没转正时开不成会换上一版（" + p.from + " 的 " + cut(p.sha) + "）").append('\n');
       }
       if (good != null) b.append("  上次能开的整套（").append(date(goodTime)).append("）：内核 ").append(cut(goodSha)).append("，带着 ").append(good.isEmpty() ? "（都没带）" : LogDigest.cut(good.toString(), 300)).append('\n');

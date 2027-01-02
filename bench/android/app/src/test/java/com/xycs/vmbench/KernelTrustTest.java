@@ -90,6 +90,10 @@ public class KernelTrustTest {
 
   private void boot() throws Exception {
     e.start(c);
+    quiet();
+  }
+
+  private void quiet() throws Exception {
     int quiet = 0;
     for (int i = 0; i < 3000 && quiet < 40; i++) {
       Thread.sleep(10);
@@ -184,19 +188,62 @@ public class KernelTrustTest {
     assertTrue(e.status, e.status.startsWith("意外停止"));
   }
 
-  /** 手机杀的不怪内核；从没到过桌面的系统，服务没起来也不怪，内核自己停了才怪 */
+  /** 手机杀的不怪内核：整个被杀的、到了桌面以后只杀掉一个子进程的（那一行也是 panic）。自带的系统没到过桌面也知道是好的，开到一半自己重启就换 */
   @Test public void notEverythingIsTheKernel() throws Exception {
     kernels("exit 137", OFF);
     boot();
     assertEquals("新", which());
     c.bootSec = 0;
     c.save();
-    kernels("echo \"init: Service netd1shot has 'reboot_on_failure' option and failed, shutting down system.\"; echo \"init: Got shutdown_command 'reboot,netd1shot-fail' Calling HandlePowerctlMessage()\"; exit 99", OFF);
+    store.prefs().edit().putBoolean("accelSvc", true).commit();
+    e.setRunMode(1);
+    kernels(DESK + "echo 'Kernel panic - not syncing: cohost: borrower host pid 5 is gone under a live task (signal 9)'; sleep 0.3; exit 134", OFF);
     boot();
     assertEquals("新", which());
-    kernels("echo 'Kernel panic - not syncing: x'; exit 134", OFF);
+    assertNull(e.recoveryWay(c));
+    e.setRunMode(0);
+    kernels("echo \"init: Service netd1shot has 'reboot_on_failure' option and failed, shutting down system.\"; echo \"init: Got shutdown_command 'reboot,netd1shot-fail' Calling HandlePowerctlMessage()\"; exit 99", OFF);
     boot();
     assertEquals("新旧", which());
+  }
+
+  /** 内核卡死、连停也不理：2 分钟后自己换；没到 90 秒用户就停掉的不怪它 */
+  @Test public void aHungKernelIsReplacedAndAnEarlyStopIsNot() throws Exception {
+    kernels("trap '' TERM; while [ ! -e " + lib + "/go ]; do sleep 0.05; done", OFF);
+    e.start(c);
+    hung(60);
+    assertTrue(new File(lib, "go").createNewFile());
+    e.forceStop();
+    quiet();
+    assertEquals("新", which());
+    assertNull(e.recoveryWay(c));
+    assertTrue(new File(lib, "go").delete());
+    e.start(c);
+    hung(150);
+    quiet();
+    assertEquals("新新旧", which());
+    assertEquals(KernelTrust.TITLE, e.recoveryWay(c));
+  }
+
+  private void hung(int sec) throws Exception {
+    for (int i = 0; i < 500 && !e.running(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    Thread.sleep(300);
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(sec));
+  }
+
+  /** 两份都开不成：一次点开机里只换一次，不来回换；停下以后再点，从自带的重新开始，不会一直卡在配不上的上一版 */
+  @Test public void twoBadKernelsDoNotAlternate() throws Exception {
+    kernels(DIE, DIE);
+    boot();
+    String w = which();
+    assertTrue(w, w.matches("新旧{1,4}"));
+    assertNull(e.recoveryWay(c));
+    assertTrue(e.digestNow(c).contains("上一版也没开成"));
+    boot();
+    assertTrue(which(), which().substring(w.length()).matches("新旧{1,4}"));
   }
 
   /** 内核和参数都变过：先换内核，再把参数一次退回上次能开的，一共多开两次；用户写的参数不改 */
