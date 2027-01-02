@@ -339,7 +339,7 @@ private fun gpuSub(kind: Int, sub: Int): String = w(
 private fun boostSub(): String? {
   val n = engine.boost.level()
   return line(
-    w(R.string.setting_dev_boost_sub), if (n >= 2 && !pref(RunMode.ACCEL[1].pref)) Words.get(R.string.setting_dev_boost_need, w(R.string.setting_dev_accel_lazy)) else null,
+    w(R.string.setting_dev_boost_sub),
     if (engine.boost.autoOff()) w(R.string.setting_dev_failed_off) else if (n >= MakerBoost.FLOW && !pref(MemFlow.PREF)) w(R.string.setting_dev_boost_flow) else null,
   )
 }

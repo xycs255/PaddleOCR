@@ -741,6 +741,25 @@ public class RomWhyTest {
   /** v174 那份日志里的：安卓 16，交换区在第 13、14 项 */
   private static final String INFO16 = "[4137,2000,985,200,73036,11,140100,1968224,0,13796,0,11136,124060,2359292,2199388,137164,1489560,1046956,818356,72408,160640,49748,116336,0,0,0,6188,100,64,0,2680,0,0,0,1.930000,1.600000,3.350000,2.320000,9.970000]";
 
+  private static String gc(String tag, String kind, String heap, String pause) {
+    return "12-27 21:13:31.372   904   914 I " + tag + ": " + kind + " GC freed 70MB AllocSpace bytes, 859(34MB) LOS objects, 63% free, 27MB/" + heap + ", paused " + pause + " total 200.204ms";
+  }
+
+  /** 应用回收内存停了多久：哪种、中位、九成、最长是谁；堆大的另算搬堆那一段 */
+  @Test public void howLongTheCollectorStops() throws Exception {
+    String cmc = "Background concurrent mark compact";
+    assertEquals("==应用内存回收==\n应用内存回收：3 次，停顿中位 11.7 / 九成 1054.9 / 最长 1054.9 ms（com.a.b）,超过一帧（8.3 ms）2 次；用的是标记整理（CMC，停着搬堆）。堆 50 MB 以上的 2 次，搬堆那一段中位 1054.2 ms\n（系统只记停得久的和应用自己要的，短的不在里面）\n".replace("）,超", "），超"),
+        why(gc("system_server", cmc, "75MB", "287us,11.445ms"), gc("app_process64", "Explicit concurrent mark compact", "36MB", "61us,6.896ms"), gc("com.a.b", cmc, "1GB", "712us,1.0542s").replace("200.204ms", "1.200s")));
+    String t = why(gc("a", "Background young concurrent copying", "9252KB", "1.5ms,20us"), gc("b", cmc, "60MB", "1ms,7ms"), gc("c", "Background young concurrent mark compact", "60MB", "1ms,3ms"));
+    assertTrue(t, t.contains("3 次（只收新对象的 2），停顿中位 4.0 / 九成 8.0 / 最长 8.0 ms（b），超过一帧（8.3 ms）0 次；用的是边跑边抄（CC） 1 次、标记整理（CMC，停着搬堆） 2 次。堆 50 MB 以上的 2 次，"));
+    // 一加日志里的原样
+    t = why("12-28 17:37:31.372   904   914 I system_server: Background concurrent mark compact GC freed 50MB AllocSpace bytes, 38(1068KB) LOS objects, 40% free,70MB(67MB_0B_2776KB)/118MB, paused 1.174ms,41.870ms total 1.010s binder:821_E:1544:2722KB_binder:821");
+    assertTrue(t, t.contains("最长 43.0 ms（system_server），超过一帧（8.3 ms）1 次；") && t.contains("堆 50 MB 以上的 1 次，搬堆那一段中位 41.9 ms"));
+    assertTrue(why(gc("com.a:push", cmc, "9MB", "145us,9ms")).contains("最长 9.1 ms（com.a:push），"));
+    // 没有的、写了一半的、应用随口说的，都不算
+    assertEquals("", why(gc("a", cmc, "75MB", "").substring(0, 120), "12-27 21:13:31.372   904   914 I a: 1 GC freed it", "12-27 21:13:31.372   904   914 I dex2oat64: Using CollectorTypeCMC GC."));
+  }
+
   /** 虚拟机里的系统为了腾内存杀后台：几个、第几秒、为什么、交换区还空多少、日志收到哪 */
   @Test public void whatTheSystemKilled() throws Exception {
     String boot = "12-28 17:36:54.867   438   438 I boot_progress_start: 4075", end = "12-28 17:40:04.862   265   265 E lowmemorykiller: Zone: Normal pgskip_deltas_val: 0";

@@ -69,6 +69,14 @@ public class PerfDigestTest {
         + "换人 13.7万 次 9.6 秒，慢的 9412；最忙 user_ptl_lock、page_vma_mapped_walk、cohost_shoot", l[2]);
   }
 
+  /** 补丁 0225 的那一行：应用停着时搬堆用了多久，抄回去的页有多少是成块的 */
+  @Test public void whatTheCollectorsDid() {
+    List<String> l = log(true, 28, true, 60);
+    l.add(at(301, "cohost: profile ticks 10s/10000ms cpus 8: idle 10 kproc 20 bkern 30 guest 40 hand 0"));
+    l.add(at(301, "cohost: profile gc moves 12 pages 123554 ms 62 longest us 54329 ahead 11 late 0; copied pages 9000 blocks 40 large 30 singles 1000 unused 5"));
+    assertTrue(part(digest(l)), part(digest(l)).contains("；回收搬堆 12 次 62 ms 开机以来最长 54 ms 抄回的页成块 90%\n"));
+  }
+
   /** 老内核少几行：有什么写什么。不是厂商系统的没有这一节 */
   @Test public void whatIsNotThereIsLeftOut() {
     String s = part(digest(log(true, 28, false, 60)));

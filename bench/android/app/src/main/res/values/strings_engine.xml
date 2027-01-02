@@ -1204,9 +1204,9 @@
   <string name="engine_level">Level %1$s</string>
   <string name="engine_level_2">Level %1$s: %2$s</string>
   <string name="engine_level_also">Level %1$s: also %2$s</string>
-  <string name="engine_keep_processes_same_core">Keep processes on the same core</string>
+  <string name="engine_keep_processes_same_core">Keeps each virtual CPU on the same phone core</string>
   <string name="engine_most_stable">Most stable</string>
-  <string name="engine_fewer_memory_pauses_needs_demand">Fewer memory pauses (needs On-demand process mapping)</string>
+  <string name="engine_wake_one_cpu_less">Wakes one CPU less when apps call each other</string>
   <string name="engine_load_system_files_blocks">Load system files in blocks</string>
   <string name="engine_release_idle_memory_when_memory_low">Release idle memory when memory is low</string>
   <string name="engine_manufacturer_systems_may_close_more">Manufacturer systems may close more background apps</string>

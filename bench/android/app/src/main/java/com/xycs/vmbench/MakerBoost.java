@@ -11,6 +11,7 @@ import java.util.List;
  * 选了档就管厂商系统；原版安卓和 GSI 要另外打开 {@link #STOCK_PREF}（v170），以前在厂商系统上选过档的，不会一升级连原版一起变。
  * 高的档带着低的档，从稳到猛；每一档只多一样，哪一档变坏了就知道是谁。第 5 档有两样：v181 的 um_stackwin 也并在里面，
  * 怀疑是它就在附加内核参数里写 um_stackwin=0，只退这一样。
+ * v184 起第 2 档不再是 um_mremap_lazy：它在 {@link RunMode#GC_ARGS} 里，不选档也带；第 2 档换成以前在第 1 档里的 binder.wake_here。
  *
  * <p>第 4 档、第 5 档的压缩内存就是 {@link MemFlow} 和 {@link RunMode#injectZram} 自己的开关，选档时一起改（{@link #set}）。
  * 连着 {@link BadBoots#MAX} 次没开到桌面，或者开着时内核出错停了，整个关掉，每次开机在日志和摘要里说一声。原版的单独数，关的只是原版那个开关。
@@ -26,8 +27,8 @@ final class MakerBoost {
   /** 每一档比前一档多的 */
   static final String[] MORE = {
       "",
-      "程序之间交接时留在原来的处理器核上，少叫醒一次。不碰内存，最稳",
-      "系统整理内存时少停一下（要先打开同址加速里的「新进程按需映射」）",
+      "虚拟机的每个处理器留在手机原来的核上。不碰内存，最稳",
+      "程序之间交接时少叫醒一次处理器",
       "系统文件成块地放进内存，桌面和系统界面不容易把手机给每个程序的映射条数用完",
       "手机内存不多时，虚拟机空闲的内存随时还给手机",
       "很久没碰的内存压缩了放着，每个线程的栈用多少占多少，腾出来给正在用的。最猛，厂商系统可能因此多关几个后台应用",
@@ -37,7 +38,7 @@ final class MakerBoost {
    * 给了 4 GB 以上时内核自己少要 128 MB，抵那个文件，所以 mem= 不用跟着改。
    */
   private static final List<List<String>> ARGS = Arrays.asList(
-      Arrays.<String>asList(), Arrays.asList("cohost_pin=1", "binder.wake_here=1"), Arrays.asList("um_mremap_lazy=1"), Arrays.asList("um_file_order=4"),
+      Arrays.<String>asList(), Arrays.asList("cohost_pin=1"), Arrays.asList("binder.wake_here=1"), Arrays.asList("um_file_order=4"),
       Arrays.<String>asList(), Arrays.asList("um_stackwin=1"));
 
   private final SharedPreferences prefs;
@@ -144,17 +145,8 @@ final class MakerBoost {
     sb.setLength(sb.length() - 1);
     if (now >= FLOW) sb.append("，加上随时归还").append(now >= ZRAM ? "、压缩内存" : "");
     sb.append("）");
-    if (now >= 2 && lazy(RunMode.knobValue(cmd, "cohost_around"), RunMode.knobValue(extra, "cohost_around")) < 2) sb.append("。「新进程按需映射」没开，第 2 档那一样不起作用");
     if (bad.warned()) sb.append("。上一次带着它没开好，再有一次就自动关掉");
     return sb.toString();
-  }
-
-  private static int lazy(String cmd, String extra) {
-    try {
-      return Integer.parseInt(extra != null ? extra : cmd);
-    } catch (NumberFormatException e) {
-      return 0;
-    }
   }
 
   /** 到桌面了 */

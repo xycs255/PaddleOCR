@@ -198,11 +198,10 @@
   <string name="setting_dev_tune_sub">原版 Android 和 GSI</string>
   <string name="setting_dev_boost">厂商系统加速</string>
   <string name="setting_dev_boost_sub">高档位包含低档位的功能</string>
-  <string name="setting_dev_boost_need">第 2 档需要开启“%1$s”</string>
   <string name="setting_dev_boost_flow">第 4 档在异常停止后已关闭，重新选择可开启</string>
   <string name="setting_dev_level">第 %1$d 档</string>
-  <string name="setting_dev_level_1">第 1 档：减少处理器唤醒</string>
-  <string name="setting_dev_level_2">第 2 档：加快内存整理</string>
+  <string name="setting_dev_level_1">第 1 档：留在同一个处理器核心</string>
+  <string name="setting_dev_level_2">第 2 档：减少处理器唤醒</string>
   <string name="setting_dev_level_3">第 3 档：成块映射系统文件</string>
   <string name="setting_dev_level_4">第 4 档：归还空闲内存</string>
   <string name="setting_dev_level_5">第 5 档：压缩闲置内存</string>

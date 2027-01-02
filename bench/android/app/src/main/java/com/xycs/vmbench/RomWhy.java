@@ -246,6 +246,8 @@ final class RomWhy {
   private final LogFlood flood = new LogFlood();
   /** 系统为了腾内存杀后台；自成一节 */
   private final LogDigest.Kills kills = new LogDigest.Kills();
+  /** 应用回收内存时停了多久；也自成一节 */
+  private final LogDigest.Gcs gcs = new LogDigest.Gcs();
 
   private static RomWhy read(List<File> logs, boolean count) {
     RomWhy w = new RomWhy();
@@ -278,7 +280,10 @@ final class RomWhy {
     String at = m.group(1), pid = m.group(3), tid = m.group(4), tag = m.group(6).trim(), msg = m.group(7), key = pid + "/" + tid + "/" + tag;
     char level = m.group(5).charAt(0);
     long now = ms(at, m.group(2));
-    if (count) kills.add(now, tag, msg);
+    if (count) {
+      kills.add(now, tag, msg);
+      gcs.add(tag, msg);
+    }
     if (!sys.isEmpty() && !pid.equals(sys) && (old.contains(pid) || tag.equals("am_proc_start") && !started.containsKey(pid))) fooled();
     if (count && !down) lacks(now, pid, tid, tag, msg, key);
     if (level == 'F') {
@@ -870,7 +875,7 @@ final class RomWhy {
     w += gaps(!w.isEmpty());
     List<String> spins = flood.spins(names);
     if (!spins.isEmpty()) w += SPIN + "\n" + String.join("\n", spins) + "\n";
-    w += kills.section();
+    w += kills.section() + gcs.section();
     if (b.length() == 0) return w;
     return TITLE + "\n" + b + (left > 0 ? "（还有 " + left + " 种没放，在完整日志里）\n" : "") + (downDied > 0 ? "（关机以后又死了 " + downDied + " 个，不算）\n" : "") + w;
   }

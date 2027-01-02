@@ -147,7 +147,7 @@ public final class LogDigest {
    */
   private static String squeeze(String d, int max) {
     Object[][] yield = {{"重复最多的行", 100}, {HwVideo.SECTION, 300}, {WifiDrops.TITLE, 120}, {"时间空档", 300}, {"同址统计", 100}, {"里程碑", 0}, {"bpf 加载", 300}, {"启动信息", 0}, {NAMES, 100}, {PERF_NAME, 400},
-        {PHONE_NET, 250}, {OPENS, 100}, {Kills.TITLE, 60}, {SfTiming.NAME, 280}, {"手机内存", 380}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}, {"启动信息", 160}};  // 都让完还超：启动信息每行只留 160 字
+        {PHONE_NET, 250}, {OPENS, 100}, {Kills.TITLE, 60}, {Gcs.TITLE, 60}, {SfTiming.NAME, 280}, {"手机内存", 380}, {"滑动", 500}, {AppCompile.TITLE, 300}, {STALL_NAME, 100}, {"启动信息", 160}};  // 都让完还超：启动信息每行只留 160 字
     for (Object[] y : yield) {
       int over = d.length() - max;
       if (over <= 0) return d;
@@ -2344,6 +2344,71 @@ public final class LogDigest {
     }
   }
 
+  /**
+   * 虚拟机里的应用（ART）回收 Java 内存时，整个应用停了多久。和 {@link Kills} 一样只有厂商系统的那份系统日志里有。
+   * ART 只记停了 5 毫秒以上、总共 100 毫秒以上、应用自己要的那几种，短的不在里面，所以中位数偏大。
+   */
+  static final class Gcs {
+    static final String TITLE = "应用内存回收";
+    /** 一帧：120 Hz */
+    static final double FRAME = 8.3;
+    /** 堆这么大（MB）以上的另外说第二段停顿：那一段就是搬堆，该跟堆大小走 */
+    static final int BIG = 50;
+    private static final int KEEP = 20000;
+    /** 一加的在堆大小里多一截括号、后面多一串线程，别处和 AOSP 一样 */
+    private static final Pattern GC = Pattern.compile("([A-Za-z ]{1,80}) GC freed .{0,300}?/(\\d+)([KMG]?)B, paused ([0-9.]+)(us|ms|s)(?:,([0-9.]+)(us|ms|s))?(?:,([0-9.]+)(us|ms|s))* total .*");
+    private final List<Double> all = new ArrayList<>(), big = new ArrayList<>();
+    private final Map<String, Integer> kinds = new LinkedHashMap<>();
+    private int over, minor;
+    private double max;
+    private String who = "";
+
+    void add(String tag, String msg) {
+      int g = msg.indexOf(" GC freed "), c = msg.indexOf(": ");
+      if (g < 0 || all.size() >= KEEP) return;
+      if (c > 0 && c < g) {  // 标签是进程名，里面有冒号的（com.a:push）在第一个冒号就断开了
+        tag += ":" + msg.substring(0, c);
+        msg = msg.substring(c + 2);
+      }
+      Matcher m = GC.matcher(msg);
+      if (!m.matches()) return;
+      double a = ms(m.group(4), m.group(5)), b = m.group(6) == null ? 0 : ms(m.group(6), m.group(7)), t = a + b;
+      String k = m.group(1);
+      all.add(t);
+      if (t > FRAME) over++;
+      if (k.contains("young")) minor++;
+      if (t >= max) {
+        max = t;
+        who = cut(tag, 40);
+      }
+      kinds.merge(k.contains("mark compact") ? "标记整理（CMC，停着搬堆）" : k.contains("concurrent copying") ? "边跑边抄（CC）" : "别的", 1, Integer::sum);
+      double heap = Double.parseDouble(m.group(2)) * (m.group(3).equals("G") ? 1024 : m.group(3).equals("M") ? 1 : 0);
+      if (heap >= BIG && m.group(6) != null && k.contains("mark compact")) big.add(b);
+    }
+
+    private static double ms(String n, String unit) {
+      return Double.parseDouble(n) * (unit.equals("s") ? 1000 : unit.equals("ms") ? 1 : 0.001);
+    }
+
+    private static String at(List<Double> sorted, double part) {
+      return String.format(Locale.ROOT, "%.1f", sorted.get(Math.min(sorted.size() - 1, (int) (sorted.size() * part))));
+    }
+
+    /** 摘要里的一节；一次都没有是空串 */
+    String section() {
+      if (all.isEmpty()) return "";
+      Collections.sort(all);
+      Collections.sort(big);
+      StringBuilder b = new StringBuilder("==" + TITLE + "==\n应用内存回收：").append(all.size()).append(" 次");
+      if (minor > 0) b.append("（只收新对象的 ").append(minor).append("）");
+      b.append("，停顿中位 ").append(at(all, .5)).append(" / 九成 ").append(at(all, .9)).append(" / 最长 ").append(at(all, 1)).append(" ms（").append(who).append("），超过一帧（").append(FRAME).append(" ms）").append(over).append(" 次；用的是");
+      int i = 0;
+      for (Map.Entry<String, Integer> e : kinds.entrySet()) b.append(i++ == 0 ? "" : "、").append(e.getKey()).append(kinds.size() > 1 ? " " + e.getValue() + " 次" : "");
+      if (!big.isEmpty()) b.append("。堆 ").append(BIG).append(" MB 以上的 ").append(big.size()).append(" 次，搬堆那一段中位 ").append(at(big, .5)).append(" ms");
+      return b.append("\n（系统只记停得久的和应用自己要的，短的不在里面）\n").toString();
+    }
+  }
+
   /** 一次进程扫描（可以有好几行）写进日志的样子：每行都带时间和 {@link #SCAN} */
   static String scanLog(double at, String scan) {
     String head = String.format(Locale.ROOT, "[%6.1f] %s", at, SCAN);
@@ -2423,6 +2488,10 @@ public final class LogDigest {
             else if (k.equals("anon") || k.equals("zero") || k.equals("cow") || k.equals("cowzero")) anon += n;
           }
           b.append("；缺页 ").append(count(all)).append("（文件 ").append(count(file)).append(" 匿名 ").append(count(anon)).append('）');
+        } else if (s.startsWith("profile gc ")) {  // 补丁 0225：应用停着、回收线程在搬堆的 mremap
+          long n = num(s, " moves "), ms = num(s, " ms "), max = num(s, " longest us "), block = num(s, "; copied pages "), one = num(s, " singles ");
+          if (n > 0 && ms >= 0 && max >= 0) b.append("；回收搬堆 ").append(count(n)).append(" 次 ").append(ms).append(" ms 开机以来最长 ").append(max / 1000).append(" ms");
+          if (block >= 0 && one >= 0 && block + one > 0) b.append(n > 0 ? " " : "；回收").append("抄回的页成块 ").append(block * 100 / (block + one)).append('%');
         } else if (s.startsWith("profile mem ")) {
           long free = num(s, " free "), low = num(s, " low ");
           if (free >= 0) b.append("；内存 MB 空 ").append(free).append(low >= 0 ? "（低线 " + low + "）" : "").append(" 匿名 ").append(num(s, " anon ")).append(" 文件 ").append(num(s, " file "));

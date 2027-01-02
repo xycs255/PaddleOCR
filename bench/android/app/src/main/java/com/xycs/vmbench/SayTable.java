@@ -1355,9 +1355,9 @@ final class SayTable {
     add("第 {n} 档", R.string.engine_level);
     add("第 {n} 档：{s}", R.string.engine_level_2);
     add("第 {n} 档：再加上——{s}", R.string.engine_level_also);
-    add("程序之间交接时留在原来的处理器核上，少叫醒一次", R.string.engine_keep_processes_same_core);
+    add("虚拟机的每个处理器留在手机原来的核上", R.string.engine_keep_processes_same_core);
     add("不碰内存，最稳", R.string.engine_most_stable);
-    add("系统整理内存时少停一下（要先打开同址加速里的「新进程按需映射」）", R.string.engine_fewer_memory_pauses_needs_demand);
+    add("程序之间交接时少叫醒一次处理器", R.string.engine_wake_one_cpu_less);
     add("系统文件成块地放进内存，桌面和系统界面不容易把手机给每个程序的映射条数用完", R.string.engine_load_system_files_blocks);
     add("手机内存不多时，虚拟机空闲的内存随时还给手机", R.string.engine_release_idle_memory_when_memory_low);
     add("很久没碰的内存压缩了放着，每个线程的栈用多少占多少，腾出来给正在用的", R.string.engine_compress_idle_memory);

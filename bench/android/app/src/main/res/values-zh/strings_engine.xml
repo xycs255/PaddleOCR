@@ -1204,9 +1204,9 @@
   <string name="engine_level">第 %1$s 档</string>
   <string name="engine_level_2">第 %1$s 档：%2$s</string>
   <string name="engine_level_also">第 %1$s 档：另加%2$s</string>
-  <string name="engine_keep_processes_same_core">进程切换时保持原核心</string>
+  <string name="engine_keep_processes_same_core">虚拟处理器留在手机的同一个核心</string>
   <string name="engine_most_stable">稳定性最好</string>
-  <string name="engine_fewer_memory_pauses_needs_demand">减少内存整理停顿（需要“新进程按需映射”）</string>
+  <string name="engine_wake_one_cpu_less">进程互相调用时少唤醒一次处理器</string>
   <string name="engine_load_system_files_blocks">按块载入系统文件</string>
   <string name="engine_release_idle_memory_when_memory_low">内存不足时释放空闲内存</string>
   <string name="engine_manufacturer_systems_may_close_more">厂商系统可能关闭更多后台应用</string>

@@ -49,9 +49,9 @@ public class MakerBoostTest {
     assertEquals(MakerBoost.NAME.length, MakerBoost.MORE.length);
     assertEquals(MakerBoost.NAME.length, MakerBoost.choices().size());
     for (int i = 1; i <= 3; i++) assertTrue(MakerBoost.args(i).containsAll(MakerBoost.args(i - 1)) && MakerBoost.args(i).size() > MakerBoost.args(i - 1).size());
-    // 碰内存的不能混进第 1 档；没在推荐单子里的一个也不带
-    assertEquals("[cohost_pin=1, binder.wake_here=1]", MakerBoost.args(1).toString());
-    assertEquals("[cohost_pin=1, binder.wake_here=1, um_mremap_lazy=1, um_file_order=4, um_stackwin=1]", MakerBoost.args(MakerBoost.MAX).toString());
+    // 碰内存的不能混进前两档；没在推荐单子里的一个也不带
+    assertEquals("[cohost_pin=1, binder.wake_here=1]", MakerBoost.args(2).toString());
+    assertEquals("[cohost_pin=1, binder.wake_here=1, um_file_order=4, um_stackwin=1]", MakerBoost.args(MakerBoost.MAX).toString());
     assertEquals("随时归还那一档自己没有参数", MakerBoost.args(3), MakerBoost.args(4));
     for (int i = 0; i <= MakerBoost.MAX; i++) {
       b.set(i);
@@ -73,7 +73,7 @@ public class MakerBoostTest {
     l = cmd();
     assertNull("手写 cohost=off", b.boot(true, true, l, Arrays.asList("cohost=off")));
     assertEquals(cmd(), l);
-    assertEquals(MakerBoost.TAG + "第 3 档（cohost_pin=1 binder.wake_here=1 um_mremap_lazy=1 um_file_order=4）", b.boot(true, true, l, NONE));
+    assertEquals(MakerBoost.TAG + "第 3 档（cohost_pin=1 binder.wake_here=1 um_file_order=4）", b.boot(true, true, l, NONE));
     assertTrue(l.containsAll(MakerBoost.args(3)));
   }
 
@@ -105,9 +105,7 @@ public class MakerBoostTest {
     List<String> l = cmd();
     String t = b.boot(true, true, l, Arrays.asList("cohost_pin=2", "cohost_around=0"));
     assertFalse(l.toString(), l.contains("cohost_pin=1"));
-    assertTrue(t, t.contains("cohost_pin=2 ") && t.contains("第 2 档那一样不起作用"));
-    b.set(1);
-    assertFalse(b.boot(true, true, new ArrayList<>(Arrays.asList("cohost=all")), NONE).contains("不起作用"));
+    assertTrue(t, t.contains("cohost_pin=2 ") && !t.contains("不起作用"));
     b.set(MakerBoost.MAX);
     l = cmd();
     t = b.boot(true, true, l, Arrays.asList("um_stackwin=0"));

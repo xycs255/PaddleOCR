@@ -201,11 +201,10 @@
   <string name="setting_dev_tune_sub">Stock Android and GSI</string>
   <string name="setting_dev_boost">Manufacturer system boost</string>
   <string name="setting_dev_boost_sub">Each level includes the ones below</string>
-  <string name="setting_dev_boost_need">Level 2 needs “%1$s”</string>
   <string name="setting_dev_boost_flow">Level 4 was turned off after a crash. Select again to turn on</string>
   <string name="setting_dev_level">Level %1$d</string>
-  <string name="setting_dev_level_1">Level 1: Fewer CPU wakeups</string>
-  <string name="setting_dev_level_2">Level 2: Faster memory compaction</string>
+  <string name="setting_dev_level_1">Level 1: Stay on the same CPU core</string>
+  <string name="setting_dev_level_2">Level 2: Fewer CPU wakeups</string>
   <string name="setting_dev_level_3">Level 3: Map system files in blocks</string>
   <string name="setting_dev_level_4">Level 4: Return idle memory</string>
   <string name="setting_dev_level_5">Level 5: Compress unused memory</string>

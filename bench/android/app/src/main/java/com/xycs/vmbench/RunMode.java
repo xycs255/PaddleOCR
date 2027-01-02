@@ -86,6 +86,12 @@ final class RunMode {
    */
   static final List<String> TUNE_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=1");
   /**
+   * 应用回收 Java 内存时少停一会（v184，给安卓 14 起的 CMC 回收；后两样没在手机上跑过）：搬堆时目标位置已经整段拆空，不用再一页页记账；回收时抄过去的页成块拿，
+   * 下次搬堆手机要拆的映射少；应用全停着的那一小段，回收线程不排队等处理器。第一样要「新进程按需映射」开着才起作用，以前在新加速第 2 档里，
+   * 一加的日志里带着它跑过。和上面那组分开：启动参数太长时只少这几个。
+   */
+  static final List<String> GC_ARGS = Arrays.asList("um_mremap_lazy=1", "um_uffd_contig=1", "um_gc_pause=1");
+  /**
    * 文件名的两张表改小（v181，没在手机上跑过）：内核按内存大小给了 104 万格、52 万格，12 MB，开机就占着、从不还；改成 26 万、13 万格，3 MB。
    * 和上面那组分开：启动参数太长时只少这两个，不连累上面的。
    */
@@ -166,14 +172,14 @@ final class RunMode {
   }
 
   /**
-   * 补上 {@link #TUNE_ARGS}、{@link #TABLE_ARGS}，把 {@link #TUNE_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
+   * 补上 {@link #TUNE_ARGS}、{@link #GC_ARGS}、{@link #TABLE_ARGS}，把 {@link #TUNE_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
    * 返回补了几个。
    */
   static int injectTune(List<String> cmd, List<String> extra) {
     if (!"all".equals(finalPolicy(cmd, extra))) return 0;
     String k = argKey(TUNE_PARK);
     if (!hasKey(extra, k)) cmd.removeIf(a -> k.equals(argKey(a)));
-    return injectKnobs(true, TUNE_ARGS, cmd, extra) + injectKnobs(true, TABLE_ARGS, cmd, extra) + injectKnobs(true, Arrays.asList(TUNE_PARK), cmd, extra);
+    return injectKnobs(true, TUNE_ARGS, cmd, extra) + injectKnobs(true, GC_ARGS, cmd, extra) + injectKnobs(true, TABLE_ARGS, cmd, extra) + injectKnobs(true, Arrays.asList(TUNE_PARK), cmd, extra);
   }
 
   // ---- 压缩内存（vinit 的 vm.zram、内核里的 zram，默认关） ----

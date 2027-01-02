@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * 通用加速：厂商系统里早就一直带着、在手机上跑稳了的几样，v170 起原版安卓和 GSI 用同址模式开时也带（默认开，可以关）。
- * v179 加的 um_mprot_keep、um_fork_copy，v181 加的 {@link RunMode#TABLE_ARGS} 是例外：哪种系统都还没在手机上带着跑过。
+ * v179 加的 um_mprot_keep、um_fork_copy，v181 加的 {@link RunMode#TABLE_ARGS}，v184 加的 {@link RunMode#GC_ARGS} 是例外：哪种系统都还没在手机上带着跑过（GC_ARGS 里的 um_mremap_lazy 在厂商系统上跑过）。
  * 七个内核参数（{@link RunMode#TUNE_ARGS} 和 {@link RunMode#TUNE_PARK}）、早一点回收内存、后台应用只用一半的核、按虚拟机内存放大 Java 堆。
  *
  * <p>厂商系统不归这里管：它有自己的一份（RunMode.injectTune、RomSlot.PROPS、rom.h 的 rom_bg），数一个没动，关掉这个开关也照带。
@@ -109,6 +109,7 @@ final class CommonTune {
     bad.begin(1);
     int heap = heapOf(mem, api);
     boolean own = ownHeap(extra), fits = own || GuestDefaults.addGroup(heapArgs(heap), cmd, extra);
+    GuestDefaults.addGroup(RunMode.GC_ARGS, cmd, extra);
     GuestDefaults.addGroup(RunMode.TABLE_ARGS, cmd, extra);  // 放不下就用内核自己定的大小，只是多占 9 MB
     return TAG + "带着。Java 堆" + (own ? "照附加内核参数里写的" : !fits ? "没改（启动参数太长，放不下）" : heap == 0 ? "没改（虚拟机内存 " + mem + " MB，用系统自带的）" : "用 " + HEAP_NAME[heap] + "（虚拟机内存 " + mem + " MB）");
   }
