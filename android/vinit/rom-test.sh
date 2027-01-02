@@ -29,10 +29,10 @@ if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok 
 named="$(grep -nE 'mount\("overlay' "$HERE"/*.c "$HERE"/*.h || true)"
 if [ -z "$named" ] && grep -q 'mount("vm", rom_fd' "$HERE/rom.h"; then ok "叠加的来源名"; else no "叠加的来源名：$named"; fi
 
-# ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram、sel、hapfile 的那几行的（对照：没有计划时要一模一样） ----
+# ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram、sel、hapfile、parts 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
-grep -vE '\b(rom|id|zram|sel|sf|hapf)_|\b(rom|id|zram|sel|sftiming|hapfile)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+grep -vE '\b(rom|id|zram|sel|sf|hapf|parts)_|\b(rom|id|zram|sel|sftiming|hapfile|parts)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
 gcc "${CF[@]}" -iquote "$HERE" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
 wait $P
 

@@ -210,6 +210,7 @@
   <string name="engine_no_virtual_battery">关闭虚拟电池</string>
   <string name="engine_no_bpf_compilation">关闭 bpf 编译</string>
   <string name="engine_no_virtual_modem">关闭虚拟基带</string>
+  <string name="engine_no_device_partitions">关闭底层分区</string>
   <string name="engine_retry_as">按原方式重试</string>
   <string name="engine_safe_mode">安全模式</string>
   <string name="engine_fast_mode">快速模式</string>
@@ -240,6 +241,7 @@
   <string name="engine_other_start_settings_probably_wont">更换开机方式可能无效</string>
   <string name="engine_possibly_caused_by_virtual_battery">可能与虚拟电池有关</string>
   <string name="engine_possibly_caused_by_virtual_modem">可能与虚拟基带有关</string>
+  <string name="engine_possibly_caused_by_device_partitions">可能与底层分区有关</string>
   <string name="engine_possibly_caused_by_bpf_compilation">可能与 bpf 编译有关</string>
   <string name="engine_possibly_caused_by_direct_file">可能与系统文件直接映射有关</string>
   <string name="engine_possibly_caused_by_fast_mode">可能与快速模式有关</string>

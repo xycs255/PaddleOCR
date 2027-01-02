@@ -14,19 +14,19 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 没到桌面以后怎么办：看原因（{@link BootVerdict}）决定再开一次时先不带哪一样，还是停下来说清楚。用户点一次开机一个对象，只有纯逻辑。
+ * 没到桌面以后怎么办：看原因（{Remedy.PARTS, Remedy.DIRECTlink BootVerdict}）决定再开一次时先不带哪一样，还是停下来说清楚。用户点一次开机一个对象，只有纯逻辑。
  * 第一次总是原样再开：碰巧失败一次，不能就把 KernelSU 之类的去掉、还一直记着。
  *
- * <p>只会少带 App 自己加上去的东西（{@link Remedy}），而且只管那一次的命令行和临时的 ramdisk：不写 /data、init_boot 和用户的设置，
+ * <p>只会少带 App 自己加上去的东西（{Remedy.PARTS, Remedy.DIRECTlink Remedy}），而且只管那一次的命令行和临时的 ramdisk：不写 /data、init_boot 和用户的设置，
  * 不格式化，不听系统的「清空数据」。所以每一样不用它就退回去了。
  *
- * <p>和另外两个看护的分工：GPU 直通开着时，看不出是系统自己的毛病就总是先怪它（{@link GpuGuard} 自己记，之后一直用兼容图形）；{@link CohostGuard} 只管
+ * <p>和另外两个看护的分工：GPU 直通开着时，看不出是系统自己的毛病就总是先怪它（{Remedy.PARTS, Remedy.DIRECTlink GpuGuard} 自己记，之后一直用兼容图形）；{Remedy.PARTS, Remedy.DIRECTlink CohostGuard} 只管
  * 到过桌面的那次；其余没到桌面的都归这里。
  */
 final class BootDoctor {
   /** 能少带的东西。ADRENO 是直通还在、只把手机自带的驱动换成 Turnip；AGAIN 是什么都不变再开一次，看是不是碰巧；BACK 是什么都带上，只在平时用的是记着的办法时才有 */
   enum Remedy {
-    ADRENO("换回 Turnip 驱动"), GPU("兼容图形"), DIRECT("不带「系统文件直接映射」"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), MODEM("不带虚拟基带"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
+    ADRENO("换回 Turnip 驱动"), GPU("兼容图形"), DIRECT("不带「系统文件直接映射」"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), MODEM("不带虚拟基带"), PARTS("不带底层分区"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
 
     final String title;
 
@@ -58,23 +58,23 @@ final class BootDoctor {
   /** 每次没开成的情况，一次一行 */
   final List<String> steps = new ArrayList<>();
   String evidence = "";
-  /** 带着模拟的 Wi-Fi 没开到桌面：这一路再开都不带（{@link WifiSet#skip}），所以后面几次换的、怪的都和它无关 */
+  /** 带着模拟的 Wi-Fi 没开到桌面：这一路再开都不带（{Remedy.PARTS, Remedy.DIRECTlink WifiSet#skip}），所以后面几次换的、怪的都和它无关 */
   boolean noWifi;
   /** 第一次没开成的那次的完整日志（logs 里的文件名）：后面几次多半已经换过东西，要看的是它 */
   String log = "";
   private int boots;
   /**
-   * 这次能去掉的加速只有默认就开着的通用加速（{@link CommonTune}），没有用户自己打开的。每台原版都带着它，所以：不带它再开的那一次
+   * 这次能去掉的加速只有默认就开着的通用加速（{Remedy.PARTS, Remedy.DIRECTlink CommonTune}），没有用户自己打开的。每台原版都带着它，所以：不带它再开的那一次
    * 不占 MAX 的次数（不然不带 KernelSU、换兼容图形的再加上它，次数就用完了，轮不到安全模式）；系统自检没过也不怪它。
    */
   boolean onlyTune;
   /** 不占次数的用过几次 */
   private int free;
-  /** 上一次没开成是只崩过一次就停了的，崩在哪儿（{@link CrashBlame#key}）；不是是空串 */
+  /** 上一次没开成是只崩过一次就停了的，崩在哪儿（{Remedy.PARTS, Remedy.DIRECTlink CrashBlame#key}）；不是是空串 */
   private String crashed = "";
   /** 实验室、测速对比开的：要的就是这种开法，不自动换方式再开，也不往记录里写 */
   boolean measured;
-  /** 厂商系统：还在试，开不成就停下看日志，不自动换方式再开（带着 GPU 直通没开成的例外，见 {@link #gpuOnce}）；没开成照样记下来。停掉崩的那个组件再开是 {@link com.xycs.vmbench.rom.RomTrial} 的事，次数也归它数 */
+  /** 厂商系统：还在试，开不成就停下看日志，不自动换方式再开（带着 GPU 直通没开成的例外，见 {Remedy.PARTS, Remedy.DIRECTlink #gpuOnce}）；没开成照样记下来。停掉崩的那个组件再开是 {Remedy.PARTS, Remedy.DIRECTlink com.xycs.vmbench.rom.RomTrial} 的事，次数也归它数 */
   boolean trial;
   /** 这一路用的附加内核参数；已经不带参数的，是被去掉的那些 */
   String args = "";
@@ -218,7 +218,7 @@ final class BootDoctor {
 
   private Plan more(BootVerdict v, Remedy r) {
     use(r);
-    if (r == Remedy.ACCEL && onlyTune || r == Remedy.ADRENO) free++;  // 试验的驱动是多出来的一步，不能挤掉后面的
+    if (r == Remedy.ACCEL && onlyTune || r == Remedy.ADRENO || r == Remedy.PARTS) free++;  // 试验的驱动、底层分区是多出来的一步，不能挤掉后面的
     else boots++;
     return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
   }
@@ -232,7 +232,7 @@ final class BootDoctor {
 
   /** 系统自己的毛病。r = 还有哪一样值得换，没有是 null */
   static String faultText(Remedy r) {
-    return "看起来和图形没有关系" + (r == null ? "，换开机方式多半没有用。" : r == Remedy.BATTERY ? "，可能和虚拟电池有关。" : r == Remedy.MODEM ? "，可能和虚拟基带有关。" : r == Remedy.JIT ? "，可能和编译 bpf 程序有关。" : r == Remedy.DIRECT ? "，可能和「系统文件直接映射」有关。" : "，可能和快速模式有关。");
+    return "看起来和图形没有关系" + (r == null ? "，换开机方式多半没有用。" : r == Remedy.BATTERY ? "，可能和虚拟电池有关。" : r == Remedy.MODEM ? "，可能和虚拟基带有关。" : r == Remedy.JIT ? "，可能和编译 bpf 程序有关。" : r == Remedy.PARTS ? "，可能和底层分区有关。" : r == Remedy.DIRECT ? "，可能和「系统文件直接映射」有关。" : "，可能和快速模式有关。");
   }
 
   /**
@@ -277,14 +277,14 @@ final class BootDoctor {
     return r;
   }
 
-  // 系统文件直接映射、编译 bpf 程序、虚拟基带是还在试的功能，默认关：开着就先怪它们，最新的在前
-  private static final Remedy[] USUAL = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+  // 系统文件直接映射、编译 bpf 程序、虚拟基带是还在试的功能，默认关：开着就先怪它们，最新的在前。底层分区默认开，排在直接映射后面：不带的那次会把它删掉，里面留下的东西一起清了
+  private static final Remedy[] USUAL = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
       // 安卓的 init 都没起来：先看改过启动过程的两样。虚拟基带是 init 起来以后才用的，但 vinit 要先换它的库
-      EARLY = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.BATTERY, Remedy.MODEM, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
+      EARLY = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.BATTERY, Remedy.MODEM, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
       // 等了十分钟才停掉的、一次开机里反复崩溃的，不像是碰巧：先不带加速
-      SLOW = {Remedy.ADRENO, Remedy.GPU, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
-      // 系统自检里有装 bpf 程序的（bpfloader）和试它们的（netd1shot）
-      SELF_TEST = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL}, FAULT = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL, Remedy.SAFE}, LAST = {Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.BATTERY};
+      SLOW = {Remedy.ADRENO, Remedy.GPU, Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+      // 系统自检里有装 bpf 程序的（bpfloader）和试它们的（netd1shot）；读写 /metadata 的是 vold、apexd，只有它们没过才怪底层分区
+      SELF_TEST = {Remedy.PARTS, Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL}, FAULT = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL, Remedy.SAFE}, LAST = {Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.MODEM, Remedy.BATTERY};
 
   /** 换的是图形那条路 */
   static boolean gfx(Remedy r) {
@@ -296,7 +296,7 @@ final class BootDoctor {
     if (!v.selfTest()) resume();
     boolean early = at.equals(VmEngine.STAGES[0][1]) || at.equals(VmEngine.STAGES[1][1]);
     for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED || v.kind == BootVerdict.Kind.LOOP && v.ours ? SLOW : early ? EARLY : USUAL)
-      if (!tried.contains(r) && !(gfx(r) && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
+      if (!tried.contains(r) && !(gfx(r) && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && !(r == Remedy.PARTS && v.selfTest() && !String.valueOf(v.service).matches("vold|apexd.*")) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
     return null;
   }
 

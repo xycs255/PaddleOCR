@@ -152,6 +152,9 @@ internal val DEV: List<DevSection> = listOf(
     toggle(GuestDefaults.PREF_BATTERY_DEV, R.string.setting_dev_battery, GuestDefaults.BATTERY_DEV_DEF, "电量 电压 电池 voltage", put = { makerSwitch(GuestDefaults.PREF_BATTERY_DEV, it) }) {
       line(w(if (pref(GuestDefaults.PREF_BATTERY, true)) R.string.setting_dev_battery_sub else R.string.setting_dev_battery_need), dropped())
     },
+    toggle(Parts.PREF, R.string.setting_dev_parts, true, "底层分区 分区 metadata misc frp oem 解锁 parts.img partition", put = { makerSwitch(Parts.PREF, it); if (it) engine.recoveryAllow(BootDoctor.Remedy.PARTS) }) {
+      line(w(R.string.setting_dev_parts_sub), dropped())
+    },
     DevGo("selinux", R.string.system_s_selinux, "", { w(R.string.setting_dev_selinux_sub) }, needVm = true) { AppState.jump(vmPage(it!!.id, VmAt.SELINUX), VmAt.SELINUX) },
   )),
   DevSection(DevPart.Boot, "maker", R.string.setting_dev_maker, listOf(

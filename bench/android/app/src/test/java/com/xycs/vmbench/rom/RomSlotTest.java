@@ -777,12 +777,12 @@ public class RomSlotTest {
     assertNotNull(again().why);
   }
 
-  /** 最多 16 块盘：包里 12 个加我们的 4 个正好 */
+  /** 最多 20 块盘：包里 15 个加我们的 5 个正好 */
   @Test
   public void tooManyPartsAreRefused() throws Exception {
-    for (int i = 0; i < 6; i++) add("my_z" + i);
+    for (int i = 0; i < 9; i++) add("my_z" + i);
     assertNull(slot().why);
-    add("my_z6");
+    add("my_z9");
     refused("分区太多", slot());
   }
 

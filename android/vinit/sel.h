@@ -322,6 +322,7 @@ static void sel_setup(char *const *names, int n) {
         for (size_t k = 0; k < sizeof DISK / sizeof *DISK; k++)
             if (!strcmp(names[i], DISK[k].name))
                 snprintf(disks + strlen(disks), sizeof disks - strlen(disks), "/dev/block/ubd%c u:object_r:%s:s0\n", 'a' + i, DISK[k].type);
+    parts_contexts(disks, sizeof disks);
 
     const char *const cil[] = { SEL_DIR "/vm.cil", old_api == 29 ? SEL_DIR "/vm29.cil" : NULL, NULL };
     const char *const ctx[] = { SEL_DIR "/vm_contexts", NULL }, *const svc[] = { SEL_DIR "/vm_service_contexts", NULL };

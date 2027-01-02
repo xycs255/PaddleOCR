@@ -210,6 +210,7 @@
   <string name="engine_no_virtual_battery">No virtual battery</string>
   <string name="engine_no_bpf_compilation">No bpf compilation</string>
   <string name="engine_no_virtual_modem">No virtual modem</string>
+  <string name="engine_no_device_partitions">No device partitions</string>
   <string name="engine_retry_as">Retry as is</string>
   <string name="engine_safe_mode">Safe mode</string>
   <string name="engine_fast_mode">Fast mode</string>
@@ -240,6 +241,7 @@
   <string name="engine_other_start_settings_probably_wont">Other start settings probably won’t help</string>
   <string name="engine_possibly_caused_by_virtual_battery">Possibly caused by the virtual battery</string>
   <string name="engine_possibly_caused_by_virtual_modem">Possibly caused by the virtual modem</string>
+  <string name="engine_possibly_caused_by_device_partitions">Possibly caused by device partitions</string>
   <string name="engine_possibly_caused_by_bpf_compilation">Possibly caused by bpf compilation</string>
   <string name="engine_possibly_caused_by_direct_file">Possibly caused by direct file mapping</string>
   <string name="engine_possibly_caused_by_fast_mode">Possibly caused by Fast mode</string>

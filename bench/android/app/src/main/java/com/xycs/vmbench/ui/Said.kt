@@ -65,7 +65,7 @@ internal fun failSay(reason: String?): String = reason?.let { WHY.say(it) } ?: W
 
 private val WAYS = mapOf(
   BootDoctor.Remedy.ADRENO to R.string.phone_way_turnip, BootDoctor.Remedy.GPU to R.string.phone_way_gpu, BootDoctor.Remedy.DIRECT to R.string.phone_way_direct, BootDoctor.Remedy.ACCEL to R.string.phone_way_accel, BootDoctor.Remedy.BATTERY to R.string.phone_way_battery,
-  BootDoctor.Remedy.JIT to R.string.phone_way_jit, BootDoctor.Remedy.MODEM to R.string.phone_way_modem, BootDoctor.Remedy.AGAIN to R.string.phone_way_again, BootDoctor.Remedy.SAFE to R.string.phone_way_safe,
+  BootDoctor.Remedy.JIT to R.string.phone_way_jit, BootDoctor.Remedy.MODEM to R.string.phone_way_modem, BootDoctor.Remedy.PARTS to R.string.phone_way_parts, BootDoctor.Remedy.AGAIN to R.string.phone_way_again, BootDoctor.Remedy.SAFE to R.string.phone_way_safe,
   BootDoctor.Remedy.RAMDISK to R.string.phone_way_root, BootDoctor.Remedy.ARGS to R.string.phone_way_args, BootDoctor.Remedy.BACK to R.string.phone_way_back,
 )
 

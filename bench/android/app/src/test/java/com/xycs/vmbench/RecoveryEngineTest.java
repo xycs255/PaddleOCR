@@ -46,6 +46,7 @@ public class RecoveryEngineTest {
     RuntimeEnvironment.getApplication().getApplicationInfo().nativeLibraryDir = lib.getPath();
     c = store.create("主力机");
     open();
+    put(Parts.PREF, false);  // 默认开着，没开成会多开一次；它有自己的测试（PartsEngineTest）
   }
 
   @After public void tearDown() {
@@ -253,7 +254,7 @@ public class RecoveryEngineTest {
   /** 安全模式：命令行和 v169 一字不差。下面这一串是在 v169 的代码上跑出来的 */
   @Test public void safeModeIsWordForWordWhatItWas() throws Exception {
     memory(4096);
-    put(GuestDefaults.PREF_LOCALE, false);
+    put(GuestDefaults.PREF_LOCALE, false, Parts.PREF, true);
     kernelIs(DESK + "exit 0");
     e.setRunMode(0);
     boot();
@@ -263,7 +264,7 @@ public class RecoveryEngineTest {
     put("commonTune", false);
     boot();
     assertEquals("开关开不开都一样", boots()[0], boots()[1]);
-    assertTrue(carried(), carried().contains("没带 通用加速、同址加速、按手机的余量给虚拟机内存、新加速、跟着手机的屏幕刷新、应用优先用核、图层直接在手机上合成（只在同址模式里带）"));
+    assertTrue(carried(), carried().contains("没带 通用加速、同址加速、按手机的余量给虚拟机内存、新加速、跟着手机的屏幕刷新、应用优先用核、图层直接在手机上合成、底层分区（只在同址模式里带）"));
   }
 
   private static final String SAFE = "mem=4096M ncpus=4 initrd=F/boot-ramdisk.img reboot_exit ubd0rd=F/android14/system.img ubd1rd=F/android14/vendor.img ubd2rd=F/android14/product.img ubd3rd=F/android14/system_ext.img "

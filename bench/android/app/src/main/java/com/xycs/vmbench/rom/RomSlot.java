@@ -22,8 +22,8 @@ public final class RomSlot {
   private static final String HEAD = "vmrom-facts 1";
   /** 原版安卓 14 的 system.img 作为拿 VNDK 的来源时，这块盘的名字。不能叫 system，vinit 会把它挂到 /system 上 */
   public static final String VNDK_DISK = "vndksrc";
-  /** 除了包里的分区还要几块盘：vendor、拿 VNDK 的原版 system、userdata、init_boot */
-  private static final int OUR_DISKS = 4;
+  /** 除了包里的分区还要几块盘：vendor、拿 VNDK 的原版 system、userdata、init_boot、底层分区 */
+  private static final int OUR_DISKS = RomKnow.OUR_DISKS;
   /** 「要处理」里导入和开机时会处理的。改这几张名单，报告的三栏和能不能导入跟着一起变，见 {@link #fate} */
   private static final List<String> HANDLED = java.util.Arrays.asList("vndk", "vndk.list", "init.abi32", "prop.path");
   /** 「要处理」里没有动它，先开机看看的。不在这两张名单里的，导入了也肯定开不了 */

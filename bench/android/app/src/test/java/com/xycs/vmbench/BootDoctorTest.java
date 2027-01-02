@@ -14,9 +14,9 @@ import org.junit.Test;
 
 /** 原因 → 先不带哪一样 → 什么时候停 */
 public class BootDoctorTest {
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM)), NONE = EnumSet.noneOf(Remedy.class);
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.PARTS)), NONE = EnumSet.noneOf(Remedy.class);
   /** 没开虚拟电池、虚拟基带：默认就是这样 */
-  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM));
+  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.PARTS));
   private static final String LATE = "图形服务（手机 GPU）", EARLY = "内核";
 
   private static BootVerdict v(Kind k, String service) {

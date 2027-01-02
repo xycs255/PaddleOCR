@@ -381,4 +381,35 @@ public class SnapshotStoreTest {
     assertFalse(half.dir.exists());
     assertTrue(ok.ready());
   }
+
+  /** 底层分区跟着 /data 走：一起拍、一起换回来；旧快照里没有的、坏了的，就把现在的删掉（下次开机建空的），不拦着恢复 */
+  @Test public void devicePartitionsGoWithTheData() throws Exception {
+    java.io.File ps = Parts.file(c);
+    SnapshotStore.Snap old = take("旧版拍的");
+    put(ps, (byte) 1);
+    SnapshotStore.Snap s = take("带着的");
+    change(5);
+    put(ps, (byte) 2);
+    SnapshotStore.restore(st, c, s, "恢复前", false, null);
+    assertArrayEquals(new byte[] {1}, all(ps));
+    SnapshotStore.Snap keep = SnapshotStore.list(c).get(0);
+    assertEquals("恢复前", keep.name);
+    assertArrayEquals(new byte[] {2}, all(new java.io.File(keep.dir, Parts.FILE)));
+
+    assertArrayEquals("复制一台也带着", new byte[] {1}, all(Parts.file(st.cloneVm(c, "副本", null))));
+
+    SnapshotStore.restore(st, c, old, null, false, null);
+    assertFalse("旧快照里没有：不能留着新的", ps.exists());
+    SnapshotStore.restore(st, c, keep, null, false, null);
+    assertArrayEquals(new byte[] {2}, all(ps));
+    for (boolean consume : new boolean[] {false, true}) {
+      put(new java.io.File(s.dir, Parts.FILE), (byte) 9);
+      SnapshotStore.restore(st, c, s, null, consume, null);
+      assertEquals(1, mark(c.userdata()));
+      assertFalse("坏了的不用", ps.exists());
+    }
+    put(ps, (byte) 3);
+    st.factoryReset(c);
+    assertFalse(ps.exists());
+  }
 }

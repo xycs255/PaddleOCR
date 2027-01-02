@@ -31,6 +31,7 @@
 // vm.hwc.compose=1 时图层交给渲染器一次画完。见 hwc_patch()。
 // 振动：vm.vib=<手机的马达会什么> 时把底座的振动服务换成 vmvib，见 vibrator()。
 // 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
+// 底层分区 metadata、misc、frp：vm.disks 里有 parts 这块盘时挂上，见 parts.h。
 // 给合成服务多留一个周期：vm.sf.depth=<一个周期几纳秒> 时加七条属性，见 sftiming.h。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -298,6 +299,7 @@ static void rom_waves_on(void);
 static const char *hapf_lay(void);                      // 见 hapfile.h
 static void id_props(const char *extra, size_t used);    // 见 id.h
 static size_t sf_timing(char *out, size_t sz, size_t used);   // 见 sftiming.h
+static size_t parts_props(char *out, size_t sz, size_t used); // 见 parts.h
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
@@ -332,6 +334,7 @@ static void prop_overrides(void) {
 
     if (old_api) used = old_props(extra, sizeof extra, used);
     used = sf_timing(extra, sizeof extra, used);
+    used = parts_props(extra, sizeof extra, used);
 
     // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
@@ -1926,6 +1929,7 @@ static void old_env(void) {
 #include "id.h"    // 手机信息 /id/props
 #include "zram.h"  // 压缩内存 vm.zram=<MB>
 #include "sftiming.h"  // 给合成服务多留一个周期 vm.sf.depth=<纳秒>
+#include "parts.h"   // 底层分区 metadata、misc、frp
 
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
@@ -2082,9 +2086,11 @@ static void setup_root(int gpu) {
     int fd = open(ours, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     const char *tab = old_api && old_api <= 30 ? OLD_FSTAB : FSTAB;
     if (fd < 0 || write(fd, tab, strlen(tab)) != (ssize_t)strlen(tab)) die("写 fstab");
+    if (write(fd, parts_fstab(), strlen(parts_fstab())) < 0) say("写 fstab 的 misc：%s", strerror(errno));
     close(fd);
     if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
     say("已替换 /vendor/etc/fstab.%s", hw);
+    parts_rules();
     prop_overrides();
     rom_users();
     id_reset();
@@ -2231,9 +2237,9 @@ int main(int argc, char **argv) {
     char list[512];
     snprintf(list, sizeof list, "%s", disks);
     int idx = 0;
-    char *names[16];
+    char *names[20];   // 内核的 MAX_DEV，补丁 0222
     int nnames = 0;
-    for (char *name = strtok(list, ","); name && nnames < 16; name = strtok(NULL, ","), idx++) {
+    for (char *name = strtok(list, ","); name && nnames < 20; name = strtok(NULL, ","), idx++) {
         names[nnames++] = name;
         char dev[32], dst[128];
         snprintf(dev, sizeof dev, "/dev/ubd%c", 'a' + idx);
@@ -2241,6 +2247,7 @@ int main(int argc, char **argv) {
         // init_boot：裸分区，不挂载，只给 /dev/block/by-name/init_boot 链接。里面是安卓 boot 镜像，
         // App 开机时从里面取 ramdisk 当 initrd（App 就是 bootloader）；KernelSU 的 ksud 直接往里刷修补后的镜像。
         if (!strcmp(name, "init_boot") || !strcmp(name, "boot") || !strcmp(name, "misc")) continue;
+        if (parts_is(name)) continue;    // 后面 parts_mount() 挂
         if (rom_takes(name)) continue;   // 厂商的分区，后面 rom_run() 挂
         if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
         else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
@@ -2254,6 +2261,7 @@ int main(int argc, char **argv) {
 
     // 没有 metadata 盘（手机上省掉了）：给 /metadata 一个 tmpfs，init.rc 往里建目录不会失败
     int has_metadata = 0;
+    has_metadata = parts_mount(names, nnames);
     for (int i = 0; i < nnames; i++) has_metadata |= !strcmp(names[i], "metadata");
     if (!has_metadata) {
         must_mount("tmpfs", NEWROOT "/metadata", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
@@ -2283,6 +2291,7 @@ int main(int argc, char **argv) {
         snprintf(l, sizeof l, NEWROOT "/dev/block/by-name/%s", names[i]);
         if (symlink(p, l) < 0 && errno != EEXIST) die("symlink %s", l);
     }
+    parts_nodes();
     must_mount("proc", NEWROOT "/proc", "proc", 0, "hidepid=2,gid=3009");
     // AOSP 的第一阶段也这么做。启动参数里有序列号、手机上的路径，应用读到就知道是虚拟机；init 自己是 root，照样能读
     if (chmod(NEWROOT "/proc/cmdline", 0440) < 0) say("chmod /proc/cmdline：%s", strerror(errno));

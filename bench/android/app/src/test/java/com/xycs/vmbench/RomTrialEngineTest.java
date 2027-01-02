@@ -51,7 +51,7 @@ public class RomTrialEngineTest {
     VmGfx.setForTest(0, null);
     VmService.visible = true;
     open();
-    e.store.prefs().edit().putBoolean("topShare", false).putBoolean(PhoneVsync.PREF, false).commit();  // 默认开着，没开成会多开一次；它们各有自己的测试
+    e.store.prefs().edit().putBoolean("topShare", false).putBoolean(Parts.PREF, false).putBoolean(PhoneVsync.PREF, false).commit();  // 默认开着，没开成会多开一次；它们各有自己的测试
     VmGfx.oneGo = false;
     e.store.image.dir.mkdirs();
     for (String p : AndroidImage.PARTS) StoreFixture.img(e.store.image.part(p), 1, false);
@@ -491,6 +491,18 @@ public class RomTrialEngineTest {
     assertEquals("安全模式和 v169 一样", 0, with(boots()[boots().length - 1]));
     assertFalse("震动也不带：v169 没有", boots()[boots().length - 1].contains(VibHub.ARG + "="));
     assertTrue(carried(), carried().contains("（厂商系统只在同址模式里带）"));
+  }
+
+  /** 底层分区：厂商系统头一次带着没开成，马上不带它再开一次，文件也删掉 */
+  @Test public void theDevicePartitionsAreDroppedAfterOneFailure() throws Exception {
+    e.store.prefs().edit().putInt("runMode", 1).putBoolean(Parts.PREF, true).commit();
+    kernel(UP + "case \"$*\" in *,parts*) exit 3;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("自己再开一次就到了", () -> boots().length == 2 && e.booted());
+    assertTrue(boots()[0].contains(",userdata,init_boot,parts") && !boots()[1].contains("parts"));
+    assertTrue(e.extras.note(), e.extras.note().contains("「" + Parts.TITLE + "」头一次带着就没开好"));
+    assertTrue(carried(), carried().contains(Parts.TITLE));
+    assertFalse(Parts.file(c).exists());
   }
 
   /** 升级以后头一次带上、没开到桌面：马上不带它们再开一次，说清楚是哪几样，别的加速不跟着记；用户再动一次开关才重新试 */
