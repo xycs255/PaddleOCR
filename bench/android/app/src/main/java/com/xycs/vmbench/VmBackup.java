@@ -24,6 +24,7 @@ import org.json.JSONObject;
  * 备份文件（.vmbak.zip）：普通 zip，顺着写、顺着读（系统文件选择器给的流不能回头）。依次是 vmbackup.json、init_boot.img、
  * userdata.simg（安卓稀疏镜像，电脑上 simg2img 能解）、end。每一项 zip 自带 CRC32；没有 end = 文件不完整。
  * /data 没有加密；有自己密钥的那台（{@link TeeKeys}）把密钥用密码包着写在头里，这种是第 2 版，别的还是第 1 版，旧的 App 也能读。
+ * 底层分区（{@link Parts}）不带：里面没有用户的东西，导入以后第一次开机建空的就行；带了的话旧版 App 就打不开这份备份了。
  */
 final class VmBackup {
   static final String MAGIC = "vmbench-backup", SUFFIX = ".vmbak.zip";

@@ -65,6 +65,10 @@ ALLOW = [
     ("system_server", "vm_vendor_service", "service_manager", "add find", "厂商框架自己注册的服务"),
     # 标准布局留着指纹功能：连不上 App 那头它就又空转了
     ("hal_fingerprint_default", "qemu_device", "chr_file", "open read write", "指纹 HAL 连 App"),
+    # 底层分区（parts.h）
+    ("system_server", "frp_block_device", "blk_file", "open read write ioctl getattr", "OEM 解锁开关和防盗数据"),
+    ("uncrypt init", "misc_block_device", "blk_file", "open write", "给引导程序留话"),
+    ("init vold apexd", "metadata_file", "dir", "search", "进 /metadata"),
     # 安全密钥服务和门卫（tee.h）
     ("init", "hal_keymint_default hal_gatekeeper_default", "process", "transition", "起换过的两个服务（.rc 里写明了域）"),
     ("hal_keymint_default", "hal_keymint_default_exec", "file", "entrypoint execute open read map", "换过的 keymint"),
@@ -106,6 +110,7 @@ DENY = [
     (APPS + ["shell"], "system_server_startup_tmpfs", "file", "read write append open", "碰 system_server 的 JIT 代码"),
     (UNTRUSTED, "artd_tmpfs dumpstate_tmpfs perfetto_tmpfs crosvm_tmpfs traced_probes_tmpfs viewcompiler_tmpfs", "file", "read write", "没有依据要交给应用的共享内存"),
     (UNTRUSTED, "userdata_block_device boot_block_device block_device", "blk_file", "open read write", "磁盘"),
+    (UNTRUSTED, "frp_block_device misc_block_device metadata_block_device", "blk_file", "open read write", "底层分区"),
     (UNTRUSTED, "loop_control_device", "chr_file", "open read write", "loop 设备"),
     (UNTRUSTED, "vendor_configs_file", "file", "write", "改 vendor 的配置"),
     (UNTRUSTED + ["shell", "system_server", "system_app", "platform_app", "priv_app", "hal_vibrator_default"], "vendor_configs_file", "dir", "write add_name create", "往放波形文件的目录里添东西（那一处没有挂成只读。App 学到新名字是控制台去添的，那个域是宽容的，拦不住也不用拦）"),

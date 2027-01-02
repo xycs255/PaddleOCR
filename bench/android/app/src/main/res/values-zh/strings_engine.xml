@@ -94,6 +94,8 @@
   <string name="engine_keys_base">当前系统无法使用设备密钥，请换回原系统</string>
   <string name="engine_keys_failed">未收到设备密钥，请重新开机</string>
   <string name="engine_keys_odd">设备密钥服务未启动，请分享日志</string>
+  <string name="engine_keys_again">设备密钥服务未启动，正在不使用独立密钥重新开机</string>
+  <string name="engine_keys_last">正在不使用独立设备密钥重新开机</string>
 
   <!-- 现在不能做：正忙 -->
   <string name="engine_shut_down_first">请先关机</string>
@@ -215,6 +217,7 @@
   <string name="engine_no_virtual_battery">关闭虚拟电池</string>
   <string name="engine_no_bpf_compilation">关闭 bpf 编译</string>
   <string name="engine_no_virtual_modem">关闭虚拟基带</string>
+  <string name="engine_no_device_partitions">关闭底层分区</string>
   <string name="engine_retry_as">按原方式重试</string>
   <string name="engine_safe_mode">安全模式</string>
   <string name="engine_fast_mode">快速模式</string>
@@ -245,6 +248,7 @@
   <string name="engine_other_start_settings_probably_wont">更换开机方式可能无效</string>
   <string name="engine_possibly_caused_by_virtual_battery">可能与虚拟电池有关</string>
   <string name="engine_possibly_caused_by_virtual_modem">可能与虚拟基带有关</string>
+  <string name="engine_possibly_caused_by_device_partitions">可能与底层分区有关</string>
   <string name="engine_possibly_caused_by_bpf_compilation">可能与 bpf 编译有关</string>
   <string name="engine_possibly_caused_by_direct_file">可能与系统文件直接映射有关</string>
   <string name="engine_possibly_caused_by_fast_mode">可能与快速模式有关</string>

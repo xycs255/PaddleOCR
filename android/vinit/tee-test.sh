@@ -3,7 +3,7 @@
 # 用法：tee-test.sh [vendor.img [libcrypto.so [aidl 目录]]]
 #   vendor.img    底座的：用真的 keymint 和库来改，核对每个名字都接得上
 #   libcrypto.so  底座用的那份（system 的 com.android.vndk.current.apex 里 lib64/ 下），核对要的函数都有
-#   aidl 目录     aidl/ 下是 AOSP（Apache 2.0）的 gatekeeper、keymint、secureclock 接口，ndk/android/ 下同 vmvib-test.sh：拿官方 aidl 工具生成的客户端来对
+#   aidl 目录     aidl/ 下是 AOSP（Apache 2.0）的 gatekeeper、keymint、secureclock 接口，ndk/android/ 下同 vmvib-test.sh（要安卓 16 起的头文件，旧的编不过）：拿官方 aidl 工具生成的客户端来对
 # MUTATE=1       再把几处关键的地方故意写坏，每一处都要被抓到
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

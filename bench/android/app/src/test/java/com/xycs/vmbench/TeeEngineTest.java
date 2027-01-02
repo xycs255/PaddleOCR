@@ -85,11 +85,12 @@ public class TeeEngineTest {
   }
 
   @Test public void aNewOneGetsItsKeyOverTheConsole() throws Exception {
-    kernelIs(ASK + OK + FORMAT + DESK + "sleep 0.3; echo 'vinit: TEE ask 1'; read -t 1 k && echo \"again $k\" >>$L/keys; echo 'reboot: Power down'");
+    kernelIs(ASK + OK + FORMAT + DESK + "sleep 0.3; echo 'vinit: TEE ask 1'; read -t 1 k && echo \"again $k\" >>$L/keys; echo 'vinit: TEE no lib'; echo 'vinit: TEE FAIL bind'; sleep 0.3; echo late >>$L/late; echo 'reboot: Power down'");
     boot();
     byte[] root = TeeKeys.load(c.dir).root;
     String hex = TeeKeys.hex(root);
     assertEquals("只给一次，后来虚拟机里有人照着问：不给", Arrays.asList("tee-key " + hex + TeeKeys.id(c.dir)), Arrays.asList(lines("keys")));
+    assertTrue("照着 vinit 的样子打印：不停它", new File(lib, "late").exists());
     assertTrue(in(1, "tee/on") && in(1, "tee/att") && !in(1, "tee/rescue"));
     assertTrue("ramdisk 里没有根密钥", BootLoader.indexOf(Files.readAllBytes(new File(lib, "rd1").toPath()), root) < 0);
     assertFalse(lines("boots")[0].contains(hex));
@@ -144,6 +145,91 @@ public class TeeEngineTest {
     assertFalse(TeeKeys.has(c.dir));
     assertTrue(new File(c.dir, TeeKeys.OFF).exists());
     assertNull(e.guardNote());
+  }
+
+  /** 没看出是密钥服务的错，别的办法也都用完了：没到过桌面的，最后不用它再开一次 */
+  @Test public void aNewOneThatNothingElseHelpsIsTriedWithoutItAtLast() throws Exception {
+    kernelIs("case \"$(grep -c tee/on $L/rd$n)\" in 0) ;; *) " + ASK + OK + FORMAT + "echo 'init: init second stage started!'; exit 3;; esac; " + DESK + "echo 'reboot: Power down'");
+    boot();
+    int n = lines("boots").length;
+    assertTrue(String.valueOf(n), n > 2);
+    for (int i = 1; i < n; i++) assertTrue("别的先试", in(i, "tee/on"));
+    assertFalse(in(n, "tee/on"));
+    assertFalse(TeeKeys.has(c.dir));
+    assertFalse(log(), e.level == VmEngine.ERR);
+    // 用过的：同样的事，密钥和 /data 都不动
+    e.store.factoryReset(c);
+    kernelIs(ASK + OK + FORMAT + DESK + "echo 'reboot: Power down'");
+    boot();
+    String id = TeeKeys.id(c.dir);
+    kernelIs(ASK + OK + "echo 'init: init second stage started!'; exit 3");
+    boot();
+    assertEquals(id, TeeKeys.id(c.dir));
+    assertFalse(new File(c.dir, TeeKeys.BAD).exists() || TeeKeys.blank(c.userdata()));
+    for (int i = 1; i <= lines("boots").length; i++) assertTrue(in(i, "tee/on"));
+  }
+
+  /** 和底层分区（Parts）一起：在「设置」里清除所有数据、清掉锁屏密码，frp 都不能留着按旧密钥算的东西 */
+  @Test public void theFirmwarePartitionsFollowTheKey() throws Exception {
+    kernelIs(ASK + OK + FORMAT + DESK + "echo 'reboot: Power down'");
+    boot();
+    String id = TeeKeys.id(c.dir);
+    File p = Parts.file(c);
+    frp(p, 7);
+    box.key = TeeKeys.random(32);
+    e.teeRescue(c, null, "清除锁屏密码前");
+    assertFalse(p.exists());
+    kernelIs("p=" + p + "\n[ $n = 1 ] && { " + ASK + "echo 'vinit: TEE rescued'; " + OK + DESK + "say() { printf \"$1\" | dd of=$p bs=1 seek=$2 conv=notrunc 2>/dev/null; }\n"
+        + "say boot-recovery 68157440; say 'recovery\\n--wipe_data\\n--reason=MainClearConfirm,2027\\n' 68157504; printf x | dd of=$p bs=1 seek=69206016 conv=notrunc 2>/dev/null\n"
+        + "echo \"init: Got shutdown_command 'reboot,recovery' Calling HandlePowerctlMessage()\"; exit 99; }\n" + ASK + OK + FORMAT + DESK + "echo 'reboot: Power down'");
+    boot();
+    assertEquals(log(), 2, lines("boots").length);
+    assertTrue(in(1, "tee/rescue") && !in(2, "tee/rescue") && in(2, "tee/on"));
+    assertNotEquals("新的 /data 配新的密钥", lines("keys")[0], lines("keys")[1]);
+    assertNotEquals(id, TeeKeys.id(c.dir));
+    assertEquals("frp 是空的", 0, frp(p, -1));
+  }
+
+  private static int frp(File p, int v) throws Exception {
+    try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(p, "rw")) {
+      r.seek(Parts.START[2]);
+      if (v >= 0) r.write(v);
+      return v >= 0 ? v : r.read();
+    }
+  }
+
+  /** 从旧版升级上来的一台：第一次开机 /data 一个字节不动，不加密钥，只多一块空的盘；以前拍的快照照样能换回来，再换回去密钥还在 */
+  @Test public void anUpgradedOneKeepsEverything() throws Exception {
+    StoreFixture.img(c.userdata(), 1, true);
+    byte[] was = Files.readAllBytes(c.userdata().toPath());
+    SnapshotStore.Snap old = SnapshotStore.take(e.store, c, "旧版拍的", null);
+    kernelIs(DESK + "echo 'reboot: Power down'");
+    boot();
+    assertArrayEquals(was, Files.readAllBytes(c.userdata().toPath()));
+    assertFalse(in(1, "tee/on") || TeeKeys.has(c.dir) || new File(c.dir, TeeKeys.OFF).exists());
+    assertTrue(lines("boots")[0], lines("boots")[0].contains(",parts"));
+    assertEquals(0, frp(Parts.file(c), -1));
+
+    e.store.factoryReset(c);
+    kernelIs(ASK + OK + FORMAT + DESK + "echo 'reboot: Power down'");
+    boot();
+    String id = TeeKeys.id(c.dir);
+    StoreFixture.img(c.userdata(), 2, true);  // 假内核写的不是 ext4，换成像样的
+    frp(Parts.file(c), 7);
+    SnapshotStore.restore(e.store, c, old, "现在的", false, null);
+    assertArrayEquals(was, Files.readAllBytes(c.userdata().toPath()));
+    assertFalse("旧的数据不能配新的密钥和 frp", TeeKeys.has(c.dir) || Parts.file(c).exists());
+    kernelIs(DESK + "echo 'reboot: Power down'");
+    boot();
+    assertFalse(in(1, "tee/on") || TeeKeys.has(c.dir));
+
+    SnapshotStore.Snap keep = SnapshotStore.list(c).stream().filter(x -> x.name.equals("现在的")).findFirst().get();
+    SnapshotStore.restore(e.store, c, keep, null, false, null);
+    assertEquals(id, TeeKeys.id(c.dir));
+    assertEquals(7, frp(Parts.file(c), -1));
+    kernelIs(ASK + OK + DESK + "echo 'reboot: Power down'");
+    boot();
+    assertEquals("tee-key " + TeeKeys.hex(TeeKeys.load(c.dir).root) + id, lines("keys")[0]);
   }
 
   /** 用过的一台：同样的事什么也不动，也不停它 */

@@ -26,7 +26,7 @@ import org.json.JSONObject;
 final class BootDoctor {
   /** 能少带的东西。ADRENO 是直通还在、只把手机自带的驱动换成 Turnip；AGAIN 是什么都不变再开一次，看是不是碰巧；BACK 是什么都带上，只在平时用的是记着的办法时才有 */
   enum Remedy {
-    ADRENO("换回 Turnip 驱动"), GPU("兼容图形"), DIRECT("不带「系统文件直接映射」"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), MODEM("不带虚拟基带"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
+    ADRENO("换回 Turnip 驱动"), GPU("兼容图形"), DIRECT("不带「系统文件直接映射」"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), MODEM("不带虚拟基带"), PARTS("不带底层分区"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
 
     final String title;
 
@@ -218,7 +218,7 @@ final class BootDoctor {
 
   private Plan more(BootVerdict v, Remedy r) {
     use(r);
-    if (r == Remedy.ACCEL && onlyTune || r == Remedy.ADRENO) free++;  // 试验的驱动是多出来的一步，不能挤掉后面的
+    if (r == Remedy.ACCEL && onlyTune || r == Remedy.ADRENO || r == Remedy.PARTS) free++;  // 试验的驱动、底层分区是多出来的一步，不能挤掉后面的
     else boots++;
     return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
   }
@@ -232,7 +232,7 @@ final class BootDoctor {
 
   /** 系统自己的毛病。r = 还有哪一样值得换，没有是 null */
   static String faultText(Remedy r) {
-    return "看起来和图形没有关系" + (r == null ? "，换开机方式多半没有用。" : r == Remedy.BATTERY ? "，可能和虚拟电池有关。" : r == Remedy.MODEM ? "，可能和虚拟基带有关。" : r == Remedy.JIT ? "，可能和编译 bpf 程序有关。" : r == Remedy.DIRECT ? "，可能和「系统文件直接映射」有关。" : "，可能和快速模式有关。");
+    return "看起来和图形没有关系" + (r == null ? "，换开机方式多半没有用。" : r == Remedy.BATTERY ? "，可能和虚拟电池有关。" : r == Remedy.MODEM ? "，可能和虚拟基带有关。" : r == Remedy.JIT ? "，可能和编译 bpf 程序有关。" : r == Remedy.PARTS ? "，可能和底层分区有关。" : r == Remedy.DIRECT ? "，可能和「系统文件直接映射」有关。" : "，可能和快速模式有关。");
   }
 
   /**
@@ -277,14 +277,14 @@ final class BootDoctor {
     return r;
   }
 
-  // 系统文件直接映射、编译 bpf 程序、虚拟基带是还在试的功能，默认关：开着就先怪它们，最新的在前
-  private static final Remedy[] USUAL = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+  // 系统文件直接映射、编译 bpf 程序、虚拟基带是还在试的功能，默认关：开着就先怪它们，最新的在前。底层分区默认开，排在直接映射后面：不带的那次会把它删掉，里面留下的东西一起清了
+  private static final Remedy[] USUAL = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
       // 安卓的 init 都没起来：先看改过启动过程的两样。虚拟基带是 init 起来以后才用的，但 vinit 要先换它的库
-      EARLY = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.JIT, Remedy.BATTERY, Remedy.MODEM, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
+      EARLY = {Remedy.ADRENO, Remedy.GPU, Remedy.AGAIN, Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.BATTERY, Remedy.MODEM, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
       // 等了十分钟才停掉的、一次开机里反复崩溃的，不像是碰巧：先不带加速
-      SLOW = {Remedy.ADRENO, Remedy.GPU, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
-      // 系统自检里有装 bpf 程序的（bpfloader）和试它们的（netd1shot）
-      SELF_TEST = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL}, FAULT = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL, Remedy.SAFE}, LAST = {Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.BATTERY};
+      SLOW = {Remedy.ADRENO, Remedy.GPU, Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.MODEM, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+      // 系统自检里有装 bpf 程序的（bpfloader）和试它们的（netd1shot）；读写 /metadata 的是 vold、apexd，只有它们没过才怪底层分区
+      SELF_TEST = {Remedy.PARTS, Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL}, FAULT = {Remedy.DIRECT, Remedy.JIT, Remedy.ACCEL, Remedy.SAFE}, LAST = {Remedy.DIRECT, Remedy.PARTS, Remedy.JIT, Remedy.MODEM, Remedy.BATTERY};
 
   /** 换的是图形那条路 */
   static boolean gfx(Remedy r) {
@@ -296,7 +296,7 @@ final class BootDoctor {
     if (!v.selfTest()) resume();
     boolean early = at.equals(VmEngine.STAGES[0][1]) || at.equals(VmEngine.STAGES[1][1]);
     for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED || v.kind == BootVerdict.Kind.LOOP && v.ours ? SLOW : early ? EARLY : USUAL)
-      if (!tried.contains(r) && !(gfx(r) && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
+      if (!tried.contains(r) && !(gfx(r) && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && !(r == Remedy.PARTS && v.selfTest() && !String.valueOf(v.service).matches("vold|apexd.*")) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
     return null;
   }
 

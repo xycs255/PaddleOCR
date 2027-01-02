@@ -12,9 +12,9 @@
 #include <map>
 #include <string>
 #include <vector>
+extern "C" int EVP_PBE_scrypt(const char *, size_t, const uint8_t *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t *, size_t);
 #ifdef AIDL
 #include <aidl/android/hardware/gatekeeper/IGatekeeper.h>
-extern "C" int EVP_PBE_scrypt(const char *, size_t, const uint8_t *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t *, size_t);
 namespace gk = aidl::android::hardware::gatekeeper;
 #endif
 struct AIBinder_Class { std::string name; AIBinder_Class_onCreate create; AIBinder_Class_onDestroy destroy; AIBinder_Class_onTransact call; };

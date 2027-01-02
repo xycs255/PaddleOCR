@@ -94,6 +94,8 @@
   <string name="engine_keys_base">This system can’t use the device keys. Switch back to the original system</string>
   <string name="engine_keys_failed">The device keys weren’t received. Start it again</string>
   <string name="engine_keys_odd">The device key service didn’t start. Share the log</string>
+  <string name="engine_keys_again">The device key service didn’t start. Restarting without separate keys</string>
+  <string name="engine_keys_last">Restarting without separate device keys</string>
 
   <!-- 现在不能做：正忙 -->
   <string name="engine_shut_down_first">Shut down first</string>
@@ -215,6 +217,7 @@
   <string name="engine_no_virtual_battery">No virtual battery</string>
   <string name="engine_no_bpf_compilation">No bpf compilation</string>
   <string name="engine_no_virtual_modem">No virtual modem</string>
+  <string name="engine_no_device_partitions">No device partitions</string>
   <string name="engine_retry_as">Retry as is</string>
   <string name="engine_safe_mode">Safe mode</string>
   <string name="engine_fast_mode">Fast mode</string>
@@ -245,6 +248,7 @@
   <string name="engine_other_start_settings_probably_wont">Other start settings probably won’t help</string>
   <string name="engine_possibly_caused_by_virtual_battery">Possibly caused by the virtual battery</string>
   <string name="engine_possibly_caused_by_virtual_modem">Possibly caused by the virtual modem</string>
+  <string name="engine_possibly_caused_by_device_partitions">Possibly caused by device partitions</string>
   <string name="engine_possibly_caused_by_bpf_compilation">Possibly caused by bpf compilation</string>
   <string name="engine_possibly_caused_by_direct_file">Possibly caused by direct file mapping</string>
   <string name="engine_possibly_caused_by_fast_mode">Possibly caused by Fast mode</string>

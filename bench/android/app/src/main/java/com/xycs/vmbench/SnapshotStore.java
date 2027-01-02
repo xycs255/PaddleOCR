@@ -13,7 +13,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 一台虚拟手机的快照：vms/vmN/snaps/&lt;编号&gt;/{userdata.img, init_boot.img, keys.bin, meta.json}。只在关机时能拍、能恢复。
+ * 一台虚拟手机的快照：vms/vmN/snaps/&lt;编号&gt;/{userdata.img, init_boot.img, parts.img, keys.bin, meta.json}。只在关机时能拍、能恢复。
  *
  * <p>拍：先写进 snaps/.tmp-编号/，都落盘了再改名。被杀了只留下 .tmp-，下次打开 App 清掉。
  *
@@ -25,8 +25,8 @@ import org.json.JSONObject;
  */
 final class SnapshotStore {
   private static final String DATA = "userdata.img", BOOT = "init_boot.img", META = "meta.json", TMP = "restore.tmp";
-  /** 一起拍、一起换的。没有 keys.bin（{@link TeeKeys}）的快照恢复以后，这台也就没有它 */
-  private static final String[] FILES = {DATA, BOOT, TeeKeys.FILE, TeeKeys.RESCUE};
+  /** 一起拍、一起换的。没有 keys.bin（{@link TeeKeys}）、parts.img（{@link Parts}）的快照恢复以后，这台也就没有它 */
+  private static final String[] FILES = {DATA, BOOT, TeeKeys.FILE, TeeKeys.RESCUE, Parts.FILE};
 
   static final class Snap {
     File dir;
@@ -34,7 +34,7 @@ final class SnapshotStore {
     String id, name, system, systemTitle, info, root;
     long created, len;
     /** 内容校验值，-1 = 没算过（恢复前保留下来的那种：只改名，没读过一遍） */
-    long crcData = -1, crcBoot = -1;
+    long crcData = -1, crcBoot = -1, crcParts = -1;
     /** 是哪一把根密钥（{@link TeeKeys#id}）；没有是空的 */
     String keys = "";
     /** SparseFiles.ext4State */
@@ -46,7 +46,7 @@ final class SnapshotStore {
       try {
         return new JSONObject().put("v", 1).put("name", name).put("created", created).put("system", system)
             .put("systemTitle", systemTitle).put("info", info).put("root", root).put("len", len)
-            .put("crcData", crcData).put("crcBoot", crcBoot).put("fs", fs).put("keys", keys.isEmpty() ? null : keys);
+            .put("crcData", crcData).put("crcBoot", crcBoot).put("crcParts", crcParts).put("fs", fs).put("keys", keys.isEmpty() ? null : keys);
       } catch (JSONException e) {
         throw new IOException(e);
       }
@@ -65,6 +65,7 @@ final class SnapshotStore {
       s.len = o.optLong("len", -1);
       s.crcData = o.optLong("crcData", -1);
       s.crcBoot = o.optLong("crcBoot", -1);
+      s.crcParts = o.optLong("crcParts", -1);
       s.fs = o.optInt("fs", -1);
       s.keys = o.optString("keys");
       return s;
@@ -108,7 +109,7 @@ final class SnapshotStore {
     return l;
   }
 
-  /** 把 dir 里的两个镜像拷一份要多少空间 */
+  /** 把 dir 里的镜像都拷一份要多少空间 */
   static long need(File dir) {
     long n = 0;
     for (String f : FILES) n += VmStore.usedBytes(new File(dir, f));
@@ -118,7 +119,7 @@ final class SnapshotStore {
   /** 现在不能动这台磁盘的原因（查文件，不看引擎）：上次恢复没做完、虚拟机进程其实还在。null = 可以 */
   static String blocked(VmConfig c) {
     if (pending(c)) return "上次恢复快照没做完，先到「快照」页接着做完";
-    if (SparseFiles.locked(c.userdata()) || SparseFiles.locked(BootLoader.initBoot(c.dir)))
+    if (SparseFiles.locked(c.userdata()) || SparseFiles.locked(BootLoader.initBoot(c.dir)) || SparseFiles.locked(Parts.file(c)))
       return "这台的磁盘还被虚拟机占着，等它停干净再试；一直这样就在手机设置里强行停止「灵卓」再打开";
     return null;
   }
@@ -140,6 +141,8 @@ final class SnapshotStore {
       Snap s = meta(st, c, name, fs);
       File ib = BootLoader.initBoot(c.dir);
       if (ib.exists()) s.crcBoot = SparseFiles.copy(ib, new File(tmp, BOOT), null);
+      File ps = Parts.file(c);
+      if (ps.exists()) s.crcParts = SparseFiles.copy(ps, new File(tmp, Parts.FILE), null);
       s.crcData = SparseFiles.copy(c.userdata(), new File(tmp, DATA), pr);
       TeeKeys.copy(c.dir, tmp);
       SparseFiles.writeAtomic(new File(tmp, META), bytes(s.json()));
@@ -196,6 +199,12 @@ final class SnapshotStore {
       if ((s.crcData != -1 && cd != s.crcData) || (s.crcBoot != -1 && cb != s.crcBoot) || (s.crcBoot != -1 && !boot.exists())
           || SparseFiles.ext4State(new File(src, DATA)) < 0 || !s.keys.equals(TeeKeys.id(src)))
         throw new IOException("这份快照的文件坏了（校验不对），没有恢复；现在的数据没动");
+      // 这几个小分区空着也能开机：坏了就不换上去，下次开机重建，不为它拦着恢复。旧快照里没有，也是这样
+      File ps = new File(s.dir, Parts.FILE);
+      if (ps.exists()) {
+        long cp = consume ? SparseFiles.crc(ps, null) : SparseFiles.copy(ps, new File(tmp, Parts.FILE), null);
+        if (s.crcParts != -1 && cp != s.crcParts) new File(src, Parts.FILE).delete();
+      }
       JSONArray files = new JSONArray();
       for (String f : FILES) if (new File(src, f).exists()) files.put(f);
       JSONObject j = new JSONObject().put("v", 1).put("system", system).put("root", s.root).put("files", files)
@@ -250,7 +259,7 @@ final class SnapshotStore {
       }
       if (live.exists() && doKeep && !kept.exists()) SparseFiles.move(live, kept);
       if (in) SparseFiles.move(neu, live);
-      else if (live.exists() && !live.delete()) throw new IOException("删不掉 " + f);  // 快照里没有 init_boot：开机时按 Root 重新准备
+      else if (live.exists() && !live.delete()) throw new IOException("删不掉 " + f);  // 快照里没有的：init_boot 开机时按 Root 重新准备，parts.img 开机时建空的
     }
     SparseFiles.syncDir(c.dir);
     if (doKeep) {

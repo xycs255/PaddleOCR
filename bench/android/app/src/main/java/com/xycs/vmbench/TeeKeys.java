@@ -373,6 +373,11 @@ final class TeeKeys {
       return null;
     }
 
+    /** 已经给完、或者用不着了：以后控制台上再出现这些话都不是 vinit 说的 */
+    synchronized boolean over() {
+      return over;
+    }
+
     synchronized void end() {
       over = true;
       Arrays.fill(k.root, (byte) 0);

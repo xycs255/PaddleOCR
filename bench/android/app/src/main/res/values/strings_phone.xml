@@ -225,6 +225,7 @@
   <string name="phone_way_battery">without virtual battery</string>
   <string name="phone_way_jit">without BPF compilation</string>
   <string name="phone_way_modem">without virtual modem</string>
+  <string name="phone_way_parts">without device partitions</string>
   <string name="phone_way_again">same settings</string>
   <string name="phone_way_safe">safe mode</string>
   <string name="phone_way_root">without KernelSU</string>
