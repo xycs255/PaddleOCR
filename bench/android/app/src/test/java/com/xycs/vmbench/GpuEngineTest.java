@@ -108,6 +108,27 @@ public class GpuEngineTest {
     return new String(Files.readAllBytes(new File(c.logs(), "last.log").toPath()), StandardCharsets.UTF_8);
   }
 
+  /** 证实能用的芯片上：以前选 Turnip 的换成本机驱动，只换一次；自己再选回 Turnip 就不动。兼容图形的不动，别的芯片不动 */
+  @Test public void provenChipsMoveToTheirOwnDriverOnce() throws Exception {
+    VmConfig std = store.create("兼容的");
+    try {
+      GpuAdreno.socForTest = "SM8550";
+      open();
+      assertEquals(GpuPass.TURNIP, VmConfig.load(c.dir).gpuMode);
+      assertEquals(GpuPass.TURNIP, GpuAdreno.first());
+      GpuAdreno.socForTest = "SM8750P";
+      open();
+      assertEquals(GpuPass.ADRENO, VmConfig.load(c.dir).gpuMode);
+      assertEquals(GpuPass.STD, VmConfig.load(std.dir).gpuMode);
+      assertEquals(GpuPass.ADRENO, GpuAdreno.first());
+      for (VmConfig v : store.list()) if (v.id.equals(c.id)) e.setGpuMode(v, GpuPass.TURNIP);
+      open();
+      assertEquals(GpuPass.TURNIP, VmConfig.load(c.dir).gpuMode);
+    } finally {
+      GpuAdreno.socForTest = null;
+    }
+  }
+
   @Test public void aGoodBoot() throws Exception {
     kernelIs("echo '" + BOOT + "'; exit 0", "exit 1");
     c.gpuSkiaVk = true;

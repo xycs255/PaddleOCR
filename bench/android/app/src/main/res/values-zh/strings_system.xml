@@ -494,6 +494,7 @@
   <string name="system_gpu_now_std">当前使用兼容图形</string>
   <string name="system_gpu_driver">GPU 驱动</string>
   <string name="system_gpu_own">本机驱动（试验）</string>
+  <string name="system_gpu_own_good">本机驱动</string>
   <string name="system_gpu_own_sub">使用本机自带的高通驱动，无法使用时自动改用 Turnip</string>
   <string name="system_gpu_own_cannot">本机驱动不受支持</string>
   <string name="system_gpu_own_failed">使用本机驱动失败</string>

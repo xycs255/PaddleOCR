@@ -18,7 +18,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * GPU 直通的第二种驱动：手机自带的高通 Vulkan 驱动（试验，默认不用，android/docs/gpu-adreno.md）。这里是开机前看手机上那五个文件能不能用，
+ * GPU 直通的第二种驱动：手机自带的高通 Vulkan 驱动（在 {@link #proven} 的芯片上默认先用它，别的是试验，android/docs/gpu-adreno.md）。这里是开机前看手机上那五个文件能不能用，
  * 和开机时听包装驱动（android/gpu/adreno/hal.c）说做到了哪一步。不依赖 Android，没在手机上跑过。
  *
  * <p>厂商文件每次开机从这部手机的 /vendor 现读，只进那一次的 ramdisk（App 私有目录），虚拟机停了就删；不改内容，不进备份、日志和安装包。
@@ -42,6 +42,23 @@ final class GpuAdreno {
   private static final long MAX = 96L << 20;
 
   private GpuAdreno() {}
+
+  /** 测试用：换掉手机报的芯片型号 */
+  static String socForTest;
+
+  /**
+   * 这颗芯片上真用过、能正常用的：打开直通时就先用它，不行再自己换回 Turnip。骁龙 8 Elite（Adreno 830）在安卓 17 和一加 OxygenOS 16 上画面正常，
+   * 一加上 Turnip 的花屏也没了（2027-01-02）。第二代骁龙 8（Adreno 740）那台进不了系统，所以别的芯片照旧先用 Turnip，想试的自己选
+   */
+  static boolean proven() {
+    String s = socForTest != null ? socForTest : android.os.Build.VERSION.SDK_INT >= 31 ? android.os.Build.SOC_MODEL : null;
+    return s != null && s.startsWith("SM8750");
+  }
+
+  /** 打开直通时先用哪个驱动 */
+  static String first() {
+    return proven() ? GpuPass.ADRENO : GpuPass.TURNIP;
+  }
 
   // ---- 开机前：手机上的文件 ----
 

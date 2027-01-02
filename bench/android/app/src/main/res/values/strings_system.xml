@@ -504,6 +504,7 @@
   <string name="system_gpu_now_std">Using compatible graphics</string>
   <string name="system_gpu_driver">GPU driver</string>
   <string name="system_gpu_own">Phone driver (experimental)</string>
+  <string name="system_gpu_own_good">Phone driver</string>
   <string name="system_gpu_own_sub">Uses this phone’s Qualcomm driver. Falls back to Turnip if it can’t be used</string>
   <string name="system_gpu_own_cannot">Phone driver isn’t supported</string>
   <string name="system_gpu_own_failed">Phone driver failed</string>

@@ -105,12 +105,12 @@ internal fun GpuBlock(c: VmConfig, modifier: Modifier, tag: String?) {
   }
 }
 
-/** 直通用哪个驱动：Turnip / 本机自带的（试验，用不了时引擎自己换回 Turnip，原因在 [GpuNotes]）。下次开机生效 */
+/** 直通用哪个驱动：Turnip / 本机自带的（没在这种芯片上用过的写「试验」，用不了时引擎自己换回 Turnip，原因在 [GpuNotes]）。下次开机生效 */
 @Composable
 internal fun DriverBlock(c: VmConfig, tag: String?) {
   val name = stringResource(R.string.system_gpu_driver)
   SetBlock(name, null, Modifier, tag) {
-    Seg(listOf(GpuAdreno.TURNIP_NAME, stringResource(R.string.system_gpu_own)), if (c.after().gpuAdreno()) 1 else 0, {
+    Seg(listOf(GpuAdreno.TURNIP_NAME, stringResource(if (GpuAdreno.proven()) R.string.system_gpu_own_good else R.string.system_gpu_own)), if (c.after().gpuAdreno()) 1 else 0, {
       engine.setGpuMode(c, if (it == 1) GpuPass.ADRENO else GpuPass.TURNIP)
       AppState.refresh()
     }, label = name)

@@ -68,6 +68,7 @@ public final class VmStore {
     migrate86();
     relinkGsis();
     migrateFollow();
+    migrateDriver();
   }
 
   // ---- 手机屏幕（客户机「跟随手机」用） ----
@@ -298,6 +299,18 @@ public final class VmStore {
         c.save();
       }
     p.edit().putBoolean("resFollowMigrated", true).apply();
+  }
+
+  /** 一次性：在本机驱动真用过没问题的芯片上，以前选了 Turnip 的换成本机驱动（那时还没有它，或者还是试验）。以后自己再选 Turnip 就不动 */
+  private void migrateDriver() {
+    SharedPreferences p = prefs();
+    if (!GpuAdreno.proven() || p.getBoolean("ownDriverMigrated", false)) return;
+    for (VmConfig c : list())
+      if (GpuPass.TURNIP.equals(c.gpuMode)) {
+        c.gpuMode = GpuPass.ADRENO;
+        c.save();
+      }
+    p.edit().putBoolean("ownDriverMigrated", true).apply();
   }
 
   public SharedPreferences prefs() {

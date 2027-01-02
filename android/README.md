@@ -2,6 +2,10 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## v184（骁龙 8 Elite 默认用本机驱动）
+
+主力机（Adreno 830）上，手机自带的高通驱动在安卓 17 和一加 OxygenOS 16 上都正常，一加上 Turnip 的花屏也没了（用户确认，v183.1）。所以这种芯片上打开直通就先用它，不行自动换回 Turnip；已经选了 Turnip 的虚拟机升级时换一次，想用 Turnip 再选回去就行。别的芯片不变：Adreno 740 那台用它进不了系统，等日志。见 `android/docs/gpu-adreno.md`。
+
 ## v184（一加系统：正在用的应用先用核）
 
 **没在手机上跑过。** 只改 vinit 一处判断，没有新内核补丁。

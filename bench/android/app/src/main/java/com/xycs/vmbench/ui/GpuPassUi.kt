@@ -50,7 +50,7 @@ internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
     Words.get(if (cohost) R.string.system_turn_on else R.string.system_gpu_ask_both),
   ) {
     if (!cohost) setRunModeUi(1)
-    e.setGpuMode(c, GpuPass.TURNIP)
+    e.setGpuMode(c, GpuAdreno.first())
     AppState.refresh()
   }
 }
