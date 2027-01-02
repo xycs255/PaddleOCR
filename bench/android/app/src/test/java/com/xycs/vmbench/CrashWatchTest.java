@@ -270,6 +270,22 @@ public class CrashWatchTest {
     assertTrue(w.line(), w.line().contains("没停 com.oplus.demo"));
   }
 
+  /** 光有次数查不出原因（v187 的 Chrome）：报错的头几行要进摘要，网址不进 */
+  @Test public void theErrorIsInTheDigest() {
+    open(null);
+    demo(5);
+    int p = pid;
+    put(crash("com.oplus.demo", "com.oplus.demo.server.DemoService", "https://secret.example/a?b")
+        + l(sec, p, "E AndroidRuntime: Caused by: java.lang.IllegalStateException: no renderer") + "\n" + l(sec, p, "E AndroidRuntime: \tat org.chromium.Foo.bar(Foo.java:7)") + "\n");
+    put(l(sec, 821, "I am_crash: [1,0,com.only.event,1,Native crash,Segmentation fault,x,3,0]") .concat("\n").repeat(4));
+    tick();
+    String t = w.line();
+    assertTrue(t, t.contains("com.oplus.demo 最近一次的报错：\njava.lang.RuntimeException: Unable to create service"));
+    assertTrue(t, t.contains("Caused by: java.lang.IllegalStateException: no renderer\n  at org.chromium.Foo.bar(Foo.java:7)"));
+    assertTrue(t, t.contains("com.only.event 最近一次的报错：\nNative crash"));
+    assertTrue(t, !t.contains("secret.example"));
+  }
+
   @Test public void threeAtMost() {
     open(a);
     for (int i = 0; i < 6; i++) for (int j = 0; j < 4; j++) put(crash("com.oplus.d" + i + "x", "com.oplus.d" + i + "x.S", "same" + (char) ('a' + i)));

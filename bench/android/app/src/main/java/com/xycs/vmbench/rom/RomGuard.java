@@ -185,6 +185,12 @@ public final class RomGuard {
     return !anr;
   }
 
+  /** 它最近一次崩，系统记的是什么异常（数字换成 #）；没有是空串 */
+  public static String last(Log g, String proc) {
+    for (int i = g.events.size() - 1; i >= 0; i--) if (g.events.get(i).proc.equals(proc)) return g.events.get(i).what;
+    return "";
+  }
+
   /** 有没有哪个进程崩够了 {@link #TIMES} 回 */
   public static boolean looping(Log g) {
     Set<String> procs = new LinkedHashSet<>();

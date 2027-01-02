@@ -13,6 +13,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 到桌面以后看着反复崩的，一次开机一个。规矩在 {@link RomGuard}，这里管收日志、停、放回、告诉用户。
@@ -78,6 +80,12 @@ final class CrashWatch {
   private boolean next;
   private long from, until;
   private int stopped, storms;
+  /** 进程名 → 它最近一次的 Java 报错：异常和每层原因，各带头几层调用栈。摘要只列 {@link #hints} 里有的 */
+  private final Map<String, List<String>> errors = new LinkedHashMap<>();
+  /** 正在收的那一段：哪个进程号的（报错的行可能和别的进程的交错）；进程名的那一行还没到是 null */
+  private final Map<String, List<String>> open = new LinkedHashMap<>();
+  private static final int ERRORS = 32, BLOCK = 24, EACH = 6;
+  private static final Pattern ERROR = Pattern.compile("\\S+ +\\S+ +(\\d+) +\\d+ E AndroidRuntime *: (.*)"), OF = Pattern.compile("Process: ([\\w.:]{1,150}), PID: \\d+.*");
   /** 停整个包的命令没等到回音：可能没做，也可能做完了。下一眼起问虚拟机它还在不在；unsureAsks = 问过几回；sent = 发命令前日志到哪了 */
   private final List<RomAdapt.Item> unsure = new ArrayList<>();
   private static final int UNSURE = 6;
@@ -201,12 +209,40 @@ final class CrashWatch {
         String l = new String(b, start, Math.min(LINE, i - start), StandardCharsets.UTF_8);
         lines++;
         if (RomGuard.line(log, l)) dirty = true;
+        error(l);
         start = i + 1;
       }
       return from + (start == 0 && b.length == READ ? b.length : start);
     } catch (IOException e) {
       return -1;
     }
+  }
+
+  /** 报错的那几行。应用自己写的那句话里可能有网址、文件名，抹掉 */
+  private void error(String l) {
+    Matcher m = ERROR.matcher(l);
+    if (!m.matches()) return;
+    String pid = m.group(1), t = m.group(2);
+    if (t.startsWith("FATAL EXCEPTION")) {
+      if (open.size() >= ERRORS) open.remove(open.keySet().iterator().next());
+      open.put(pid, new ArrayList<>());
+      return;
+    }
+    List<String> b = open.get(pid);
+    if (b == null) return;
+    Matcher p = OF.matcher(t);
+    if (b.isEmpty() && p.matches()) {
+      errors.remove(p.group(1));
+      if (errors.size() >= ERRORS) errors.remove(errors.keySet().iterator().next());
+      errors.put(p.group(1), b);
+      return;
+    }
+    if (b.size() >= BLOCK) return;
+    boolean at = t.startsWith("\tat ") || t.startsWith("\t... ");
+    int n = 0;
+    while (n < b.size() && b.get(b.size() - 1 - n).startsWith("  ")) n++;
+    if (at && n >= EACH) return;
+    b.add(at ? "  " + LogDigest.cut(t.trim(), 160) : LogDigest.cut(Tombstones.mask(t), 300));
   }
 
   /** 收到的从头看一遍，说得出是哪个组件的才有 pkg、cls */
@@ -414,6 +450,14 @@ final class CrashWatch {
       for (Map.Entry<String, String> e : hints.entrySet()) l.add("没停 " + e.getKey() + "，" + e.getValue());
       b.append(String.join("；", l));
     }
-    return LogDigest.cut(b.toString(), 500);
+    b = new StringBuilder(LogDigest.cut(b.toString(), 500));
+    int n = 0;
+    for (String p : hints.keySet()) {
+      if (++n > 3) break;
+      List<String> e = errors.get(p);
+      String one = e == null || e.isEmpty() ? RomGuard.last(log, p) : String.join("\n", e);
+      if (!one.isEmpty()) b.append('\n').append(p).append(" 最近一次的报错：\n").append(e == null || e.isEmpty() ? LogDigest.cut(Tombstones.mask(one), 300) : one);
+    }
+    return b.toString();
   }
 }
