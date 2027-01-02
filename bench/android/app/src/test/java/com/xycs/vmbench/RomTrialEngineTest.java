@@ -445,17 +445,16 @@ public class RomTrialEngineTest {
     return n;
   }
 
-  /** 厂商系统平常开机：三个开关真的带上，自己那份加速和堆没变，不归通用加速管；自己试、安全模式、测速对比的第二次不带。传感器、相机一直不带 */
+  /** 厂商系统平常开机：三个开关真的带上，自己那份加速和堆没变，不归通用加速管；自己试、安全模式、测速对比的第二次不带。这台打开的传感器、相机也一样 */
   @Test public void dailyUseHonoursTheSwitches() throws Exception {
     three(true);
     e.tune.set(false);
-    c.sensors = DevHub.REAL;
-    c.camera = CamHub.PICTURE;
-    c.save();
+    askedFor();
     kernel(UP + "fine; " + DESK + SIT);
     trial();
     until("到桌面", () -> boots().length == 1 && e.booted());
     assertEquals("自己试：" + boots()[0], 0, with(boots()[0]));
+    assertFalse(boots()[0], asks(boots()[0]));
     e.shutdown();
     off();
     kernel(UP + "fine; " + DESK + SIT);
@@ -466,10 +465,9 @@ public class RomTrialEngineTest {
     assertEquals(b, 3, with(b));
     assertTrue(b, w.containsAll(RunMode.TUNE_ARGS) && w.contains(RunMode.TUNE_PARK) && w.contains("androidboot.dalvik.vm.heapsize=512m"));
     assertFalse(b, b.contains("vm.prop.dalvik") || b.contains(CommonTune.WATERMARK) || b.contains(" vm.bg="));
-    assertFalse(b, b.contains("vm.sensors") || b.contains("vm.camera"));
-    assertFalse("重启了也不会有，不说要重启", e.sensorsStale(c) || e.cameraStale(c));
+    assertTrue(b, w.contains("vm.sensors=1") && w.contains("vm.camera=both"));
     String say = carried();
-    assertTrue(say, say.startsWith("带了 厂商系统自己那份通用加速、") && say.contains(PhoneVsync.TITLE + "、" + RunMode.JIT_TITLE + "、" + GuestDefaults.BATTERY_TITLE) && say.contains("传感器、相机（厂商系统不带）"));
+    assertTrue(say, say.startsWith("带了 厂商系统自己那份通用加速、") && say.contains(PhoneVsync.TITLE + "、" + RunMode.JIT_TITLE + "、" + GuestDefaults.BATTERY_TITLE) && say.contains("传感器、相机、"));
     e.shutdown();
     off();
     // 对比的第二次
@@ -482,6 +480,7 @@ public class RomTrialEngineTest {
     e.start(c);
     off();
     assertEquals(boots()[0], 0, with(boots()[0]));
+    assertFalse(boots()[0], asks(boots()[0]));
     assertTrue("厂商系统一直带的那几样照带", java.util.Arrays.asList(boots()[0].split(" ")).containsAll(RunMode.TUNE_ARGS));
     assertTrue("不是它们的错", e.extras.allowed());
     e.store.prefs().edit().remove("perfPlan").commit();
@@ -491,6 +490,78 @@ public class RomTrialEngineTest {
     assertEquals("安全模式和 v169 一样", 0, with(boots()[boots().length - 1]));
     assertFalse("震动也不带：v169 没有", boots()[boots().length - 1].contains(VibHub.ARG + "="));
     assertTrue(carried(), carried().contains("（厂商系统只在同址模式里带）"));
+    String on = boots()[boots().length - 1];
+    e.setSensors(c, false);
+    e.setCamera(c, CamHub.OFF);
+    e.start(c);
+    off();
+    assertEquals("安全模式：打开了传感器、相机，命令行也一字不差", boots()[boots().length - 1], on);
+  }
+
+  /** 这台打开了传感器、相机 */
+  private void askedFor() {
+    shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.hardware.SensorManager.class))
+        .addSensor(org.robolectric.shadows.ShadowSensor.newInstance(android.hardware.Sensor.TYPE_ACCELEROMETER));
+    e.setSensors(c, true);
+    e.setCamera(c, CamHub.PICTURE);
+  }
+
+  private static boolean asks(String boot) {
+    return boot.contains(" vm.sensors") || boot.contains(" vm.camera");
+  }
+
+  /** 早就好用的几样不受连累：新打开的相机、传感器没开成，只放下它们，只管这一台；再开的那次也不行就停下；再选一次只重新试那一样 */
+  @Test public void onlyTheNewlyTurnedOnOnesAreDropped() throws Exception {
+    three(true);
+    kernel(UP + "case \"$*\" in *vm.camera=*) exit 3;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面", e::booted);
+    e.shutdown();
+    off();
+    askedFor();
+    e.start(c);
+    until("自己再开一次就到了", () -> boots().length == 3 && e.booted());
+    assertTrue(boots()[1], asks(boots()[1]));
+    assertFalse(boots()[2], asks(boots()[2]));
+    assertEquals("别的还在", 3, with(boots()[2]));
+    assertTrue(e.extras.allowed());
+    assertTrue("别的虚拟机不受影响", e.extras.allowed(e.store.create("另一台"), MakerExtras.CAMERA));
+    assertFalse("不说重启就有", e.cameraStale(c) || e.sensorsStale(c));
+    assertTrue(carried(), carried().contains("上次带着没开好，厂商系统先不带"));
+    assertEquals("均已关闭", PrivacyScreenKt.privacyLine(c, 34));
+    e.setCamera(c, CamHub.PICTURE);
+    assertTrue("重新选了，重启就有", e.cameraStale(c) && !e.sensorsStale(c));
+    e.shutdown();
+    off();
+    kernel("exit 3");
+    e.start(c);
+    off();
+    assertEquals("只自动再开一次", 2, boots().length);
+    assertTrue(boots()[0].contains(" vm.camera=") && !boots()[0].contains(" vm.sensors") && !asks(boots()[1]));
+  }
+
+  /** v185 以前在厂商系统里选过、界面却写着关的：升级以后还是关，不能没再问就给；以后自己打开的留着 */
+  @Test public void anOldChoiceIsNotHonouredSilently() throws Exception {
+    askedFor();
+    e.store.prefs().edit().remove("makerAsks").commit();
+    open();
+    assertTrue(CamHub.OFF.equals(c.camera) && DevHub.OFF.equals(c.sensors));
+    askedFor();
+    open();
+    assertTrue(CamHub.PICTURE.equals(c.camera) && DevHub.REAL.equals(c.sensors));
+  }
+
+  /** v185 以前放下的记录里没写是哪几样：那时的全算，传感器、相机不算 */
+  @Test public void anOldRecordDoesNotCountTheNewOnes() throws Exception {
+    three(true);
+    e.store.prefs().edit().putString("makerExtrasOff", "以前放下的").putString("makerExtrasOk", c.id + ":7").commit();
+    open();
+    askedFor();
+    kernel(UP + "fine; " + DESK + SIT);
+    e.start(c);
+    until("到桌面", e::booted);
+    assertEquals(0, with(boots()[0]));
+    assertTrue(boots()[0], asks(boots()[0]));
   }
 
   /** 底层分区：厂商系统头一次带着没开成，马上不带它再开一次，文件也删掉 */

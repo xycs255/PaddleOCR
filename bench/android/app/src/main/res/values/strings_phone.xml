@@ -89,7 +89,6 @@
   <string name="phone_sen_none">No usable sensors on this phone</string>
   <string name="phone_all_off">Turn all off</string>
   <string name="phone_old">Not supported on Android 13 or earlier</string>
-  <string name="phone_maker">Not available on imported manufacturer systems</string>
   <string name="phone_no_cam">This phone has no camera</string>
   <string name="phone_restart_to">Restart to apply</string>
   <string name="phone_restart_gone">Shows black until restart</string>

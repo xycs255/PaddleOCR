@@ -94,15 +94,15 @@ private fun toggle(
 ) = DevToggle(pref, name, words, def, { store.prefs().getBoolean(pref, def) }, put, sub, ask, shown = shown)
 
 /** 厂商系统没开成时会先放下的几个（[MakerExtras]）：用户动过一个就重新试；放下了的写明白 */
-private fun maker(pref: String, name: Int, def: Boolean, words: String, hint: Int? = null, now: Int? = null) =
-  toggle(pref, name, def, words, put = { makerSwitch(pref, it) }, sub = { line(hint?.let(::w), now?.let(::w), dropped()) })
+private fun maker(pref: String, name: Int, def: Boolean, words: String, bit: Int, hint: Int? = null, now: Int? = null) =
+  toggle(pref, name, def, words, put = { makerSwitch(pref, it) }, sub = { line(hint?.let(::w), now?.let(::w), dropped(bit)) })
 
 private fun makerSwitch(pref: String, on: Boolean) {
   store.prefs().edit().putBoolean(pref, on).apply()
   engine.extras.forget()
 }
 
-private fun dropped() = if (engine.extras.allowed()) null else w(R.string.setting_dev_failed_off)
+private fun dropped(bit: Int) = if (engine.extras.allowed(bit)) null else w(R.string.setting_dev_failed_off)
 
 private fun pref(k: String, def: Boolean = false) = store.prefs().getBoolean(k, def)
 
@@ -147,13 +147,13 @@ internal val DEV: List<DevSection> = listOf(
     toggle("bpfSkip", R.string.setting_dev_bpf, false, "gsi 应急 bpfloader 重启 安卓 16", R.string.setting_dev_bpf_sub, ask = R.string.setting_dev_bpf_ask to R.string.setting_dev_bpf_body),
     DevPick(
       RunMode.JIT_PREF, R.string.setting_dev_jit, "bpf jit 联网 流量 network", names(R.string.setting_dev_off, R.string.setting_dev_jit_test, R.string.setting_dev_on), { engine.bpfJit() },
-      { store.prefs().edit().putString(RunMode.JIT_PREF, RunMode.JIT_VALUES[it]).apply(); engine.extras.forget() }, { dropped() },
+      { store.prefs().edit().putString(RunMode.JIT_PREF, RunMode.JIT_VALUES[it]).apply(); engine.extras.forget() }, { dropped(MakerExtras.JIT) },
     ),
     toggle(GuestDefaults.PREF_BATTERY_DEV, R.string.setting_dev_battery, GuestDefaults.BATTERY_DEV_DEF, "电量 电压 电池 voltage", put = { makerSwitch(GuestDefaults.PREF_BATTERY_DEV, it) }) {
-      line(w(if (pref(GuestDefaults.PREF_BATTERY, true)) R.string.setting_dev_battery_sub else R.string.setting_dev_battery_need), dropped())
+      line(w(if (pref(GuestDefaults.PREF_BATTERY, true)) R.string.setting_dev_battery_sub else R.string.setting_dev_battery_need), dropped(MakerExtras.BATTERY))
     },
     toggle(Parts.PREF, R.string.setting_dev_parts, true, "底层分区 分区 metadata misc frp oem 解锁 parts.img partition", put = { makerSwitch(Parts.PREF, it); if (it) engine.recoveryAllow(BootDoctor.Remedy.PARTS) }) {
-      line(w(R.string.setting_dev_parts_sub), dropped())
+      line(w(R.string.setting_dev_parts_sub), dropped(MakerExtras.PARTS))
     },
     DevGo("selinux", R.string.system_s_selinux, "", { w(R.string.setting_dev_selinux_sub) }, needVm = true) { AppState.jump(vmPage(it!!.id, VmAt.SELINUX), VmAt.SELINUX) },
   )),
@@ -162,7 +162,7 @@ internal val DEV: List<DevSection> = listOf(
   )),
   DevSection(DevPart.Boot, "keys", R.string.engine_keys, listOf(
     toggle(VmEngine.TEE_PREF, R.string.setting_dev_keys, true, "安全密钥 密钥 tee keymint keystore gatekeeper 锁屏密码 keys", R.string.setting_dev_keys_sub),
-    maker(VmEngine.RKP_PREF, R.string.setting_dev_rkp, true, "远程证书 远程认证 rkp rkpd keymint 证书 vm.rkp attestation", now = RESTART),
+    maker(VmEngine.RKP_PREF, R.string.setting_dev_rkp, true, "远程证书 远程认证 rkp rkpd keymint 证书 vm.rkp attestation", MakerExtras.RKP, now = RESTART),
   )),
   // ---------------- 加速 ----------------
   DevSection(DevPart.Accel, "accel", R.string.setting_dev_accel, RunMode.ACCEL.map { a ->
@@ -186,7 +186,7 @@ internal val DEV: List<DevSection> = listOf(
       line(w(R.string.setting_dev_boost_stock_sub), if (engine.boost.stockOff()) w(R.string.setting_dev_failed_off) else null)
     },
     maker(
-      VmEngine.TOP_SHARE_PREF, R.string.setting_dev_top, true, "应用优先用核 卡顿 滑动 topshare cpu.shares 抢核 后台 调度 时钟 um_sched_clock um_wake_heavy um_fifo_ui 实时 主线程 foreground lag",
+      VmEngine.TOP_SHARE_PREF, R.string.setting_dev_top, true, "应用优先用核 卡顿 滑动 topshare cpu.shares 抢核 后台 调度 时钟 um_sched_clock um_wake_heavy um_fifo_ui 实时 主线程 foreground lag", MakerExtras.TOP,
       R.string.setting_dev_top_sub,
     ),
   )),
@@ -226,7 +226,7 @@ internal val DEV: List<DevSection> = listOf(
     DevPick("gfxMode", R.string.setting_dev_gfx, "gfx 画面 花屏 异步 同步 glitch", names(R.string.setting_dev_gfx_0, R.string.setting_dev_gfx_1, R.string.setting_dev_gfx_2), { engine.gfxMode }, { engine.setGfxMode(it) },
       { if (engine.gfxModeStale()) w(APP) else null }),
     DevText("gpuDebug", R.string.setting_dev_gpu_debug, "直通驱动的调试选项 tu_debug turnip 花屏 错位 分块 gmem sysmem 驱动 直通 driver", { engine.gpuDebug() }, { engine.setGpuDebug(it) }, ::askGpuDebug),
-    maker(VmGfx.ONE_GO_PREF, R.string.setting_dev_one_go, true, "图层直接在手机上合成 合成和送显一次做完 合成服务 hwc 延迟 帧 掉帧 整屏 compose", now = APP),
+    maker(VmGfx.ONE_GO_PREF, R.string.setting_dev_one_go, true, "图层直接在手机上合成 合成和送显一次做完 合成服务 hwc 延迟 帧 掉帧 整屏 compose", MakerExtras.COMPOSE, now = APP),
     more(DevSub.Cache),
   )),
   DevSection(DevPart.Graphics, "cache", null, listOf(
@@ -235,9 +235,9 @@ internal val DEV: List<DevSection> = listOf(
     toggle(VmGfx.BIN_FMT_PREF, R.string.setting_dev_bin, true, "应用别白存着色器 gpu 程序 二进制 缓存 冷启动 打开应用 卡顿 opengl 转发 cache", R.string.setting_dev_bin_sub, APP),
   ), DevSub.Cache),
   DevSection(DevPart.Graphics, "show", R.string.setting_dev_g_show, listOf(
-    maker(PhoneVsync.PREF, R.string.setting_dev_vsync, true, "vsync 刷新率 卡顿 重复帧 跟着手机的屏幕刷新", now = RESTART),
+    maker(PhoneVsync.PREF, R.string.setting_dev_vsync, true, "vsync 刷新率 卡顿 重复帧 跟着手机的屏幕刷新", MakerExtras.VSYNC, now = RESTART),
     toggle(VmGfx.DIRECT_PREF, R.string.setting_dev_direct_show, true, "直接送手机的合成器 延迟 拷贝 帧 latency", now = APP),
-    maker(SfTiming.PREF, R.string.setting_dev_sf, false, "合成多留一个周期 合成服务 surfaceflinger 掉帧 漏帧 卡顿 高刷 sfdepth vm.sf.depth", R.string.setting_dev_sf_sub, RESTART),
+    maker(SfTiming.PREF, R.string.setting_dev_sf, false, "合成多留一个周期 合成服务 surfaceflinger 掉帧 漏帧 卡顿 高刷 sfdepth vm.sf.depth", MakerExtras.SF, R.string.setting_dev_sf_sub, RESTART),
     more(DevSub.Buffers),
   )),
   DevSection(DevPart.Graphics, "buffers", null, listOf(

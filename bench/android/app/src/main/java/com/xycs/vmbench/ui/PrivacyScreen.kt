@@ -64,13 +64,17 @@ private object Refused {
 private var picRev by mutableIntStateOf(0)
 
 /** 要读文件、问系统的 */
-private data class PermFacts(val api: Int = 0, val location: Int = DevHub.NONE, val camera: Boolean = false, val noCamera: Boolean = false, val sensors: Boolean = true, val maker: Boolean = false)
+private data class PermFacts(val api: Int = 0, val location: Int = DevHub.NONE, val camera: Boolean = false, val noCamera: Boolean = false, val sensors: Boolean = true, val slow: Boolean = false)
+
+/** 实际会给的：厂商系统没开成先放下了的（[MakerExtras]）算关着，再选一次就重新试 */
+internal fun cameraOf(c: VmConfig): String = if (engine.extras.allowed(c, MakerExtras.CAMERA)) c.camera else CamHub.OFF
+internal fun sensorsOf(c: VmConfig): String = if (engine.extras.allowed(c, MakerExtras.SENSORS)) c.sensors else DevHub.OFF
 
 /** 三项要写的，都是内存里的（这台的选项、引擎的字段）。引擎说一次话就算一次，算出来一样就不重画 */
 internal data class PermNow(
   val location: String, val lat: Double, val lng: Double, val locProblem: DevHub.Trouble?, val away: Boolean,
-  val camera: String, val camStale: String?, val camDead: Boolean, val camProblem: String?,
-  val sensors: String, val senStale: String?, val senDead: Boolean,
+  val camera: String, val camStale: String?, val camDead: Boolean, val camProblem: String?, val camDropped: Boolean,
+  val sensors: String, val senStale: String?, val senDead: Boolean, val senDropped: Boolean,
 )
 
 internal fun permNow(c: VmConfig): PermNow {
@@ -79,9 +83,9 @@ internal fun permNow(c: VmConfig): PermNow {
   val up = on && e.booted()
   return PermNow(
     c.location, c.lat, c.lng, if (on) e.dev.locationProblem() else null, !store.prefs().getBoolean("fgService", true),
-    c.camera, if (!e.cameraStale(c)) null else if (c.camera == CamHub.OFF) Words.get(R.string.phone_restart_gone) else restart("vm.camera"),
-    up && c.camera != CamHub.OFF && e.cam.lens != 0 && !e.cam.ready, if (on) e.cam.problem() else null,
-    c.sensors, if (e.sensorsStale(c)) restart("vm.sensors") else null, up && c.sensors == DevHub.REAL && e.dev.mask != 0 && !e.dev.sensorsReady,
+    cameraOf(c), if (!e.cameraStale(c)) null else if (c.camera == CamHub.OFF) Words.get(R.string.phone_restart_gone) else restart("vm.camera"),
+    up && c.camera != CamHub.OFF && e.cam.lens != 0 && !e.cam.ready, if (on) e.cam.problem() else null, cameraOf(c) != c.camera,
+    sensorsOf(c), if (e.sensorsStale(c)) restart("vm.sensors") else null, up && c.sensors == DevHub.REAL && e.dev.mask != 0 && !e.dev.sensorsReady, sensorsOf(c) != c.sensors,
   )
 }
 
@@ -108,7 +112,7 @@ private fun AskParts(c: VmConfig, back: Int) {
   val n by remember(c.id) { derivedStateOf { AppState.tick; permNow(c) } }
   // 问系统的：进来、从手机设置和权限框回来、改了选项时才问，不跟着引擎
   val f = rememberOff(PermFacts(), c.id, back, n.location, n.camera, n.sensors) {
-    PermFacts(store.gsiOf(c)?.api() ?: 0, PhoneDevices.allowed(store.ctx), PhoneCamera.allowed(store.ctx), e.cam.none(c), e.dev.available().isNotEmpty(), store.isMaker(c))
+    PermFacts(store.gsiOf(c)?.api() ?: 0, PhoneDevices.allowed(store.ctx), PhoneCamera.allowed(store.ctx), e.cam.none(c), e.dev.available().isNotEmpty(), e.needsFast(c))
   }
   // 正在用的是不是这台
   val r = if (e.current?.id == c.id) Readings.now else Reading()
@@ -196,7 +200,7 @@ private fun LocationPart(c: VmConfig, n: PermNow, f: PermFacts, r: Reading) {
 
 @Composable
 private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts, r: Reading) {
-  val ok = CamHub.works(f.api) && !f.maker
+  val ok = CamHub.works(f.api)
   val at = if (ok) CAM.indexOf(n.camera).coerceAtLeast(0) else 0
   val problem = if (ok) n.camProblem else null
   val pic = rememberOff<ImageBitmap?>(null, c.id, n.camera, picRev) { if (c.camera == CamHub.PICTURE) thumb(c) else null }
@@ -213,8 +217,9 @@ private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts, r: Reading) {
     }),
   ) {
     when {
-      f.maker -> PermNote(stringResource(R.string.phone_maker))
       !ok -> PermNote(stringResource(R.string.phone_old))
+      n.camDropped -> PermNote(stringResource(R.string.setting_dev_failed_off), true)
+      f.slow && at > 0 -> PermNote(stringResource(R.string.engine_needs_fast_mode), true)
       f.noCamera -> PermNote(stringResource(R.string.phone_no_cam))
       Refused.camera && !f.camera -> PermNote(stringResource(R.string.phone_cam_denied), true, settings)
       n.camStale != null -> PermNote(n.camStale, true)
@@ -227,13 +232,14 @@ private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts, r: Reading) {
 
 @Composable
 private fun SensorPart(c: VmConfig, n: PermNow, f: PermFacts, r: Reading) {
-  val on = n.sensors == DevHub.REAL && !f.maker
+  val on = n.sensors == DevHub.REAL
   PermCard(
     Tile(Ic.Sensors, TileColor.Teal), stringResource(R.string.phone_sen), stringResource(if (on) R.string.phone_sen_on_sub else R.string.base_off), r.sensorsSince,
-    listOf(stringResource(R.string.phone_loc_off), stringResource(R.string.phone_sen_on)), if (on) 1 else 0, { turnSensors(c, it == 1) }, if (f.maker) setOf(1) else emptySet(),
+    listOf(stringResource(R.string.phone_loc_off), stringResource(R.string.phone_sen_on)), if (on) 1 else 0, { turnSensors(c, it == 1) },
   ) {
     when {
-      f.maker -> PermNote(stringResource(R.string.phone_maker))
+      n.senDropped -> PermNote(stringResource(R.string.setting_dev_failed_off), true)
+      f.slow && on -> PermNote(stringResource(R.string.engine_needs_fast_mode), true)
       n.senStale != null -> PermNote(n.senStale, true)
       n.senDead -> PermNote(stringResource(R.string.phone_dead), true)
       on && !f.sensors -> PermNote(stringResource(R.string.phone_sen_none))
@@ -417,10 +423,10 @@ private fun askPoint(c: VmConfig, was: String = if (c.lat == 0.0 && c.lng == 0.0
 }
 
 /** 详情页那一行：只写开着的，「位置 大致 · 相机 图片」；都关着写「均已关闭」。api = 这台系统的（VmFact） */
-internal fun privacyLine(c: VmConfig, api: Int, maker: Boolean = false): String {
+internal fun privacyLine(c: VmConfig, api: Int): String {
   val loc = if (DevHub.canLocate(api)) LOC_NAME[LOC.indexOf(c.location).coerceAtLeast(0)] else LOC_NAME[0]
-  val cam = if (CamHub.works(api) && !maker) CAM_NAME[CAM.indexOf(c.camera).coerceAtLeast(0)] else CAM_NAME[0]
-  val sen = if (c.sensors == DevHub.REAL && !maker) R.string.phone_sen_on else R.string.phone_loc_off
+  val cam = if (CamHub.works(api)) CAM_NAME[CAM.indexOf(cameraOf(c)).coerceAtLeast(0)] else CAM_NAME[0]
+  val sen = if (sensorsOf(c) == DevHub.REAL) R.string.phone_sen_on else R.string.phone_loc_off
   val on = listOf(R.string.phone_privacy_loc to loc, R.string.phone_privacy_cam to cam, R.string.phone_privacy_sen to sen).filter { it.second != R.string.phone_loc_off }
   return if (on.isEmpty()) Words.get(R.string.phone_privacy_none) else on.joinToString(" · ") { Words.get(it.first, Words.get(it.second)) }
 }
