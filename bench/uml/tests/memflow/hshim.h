@@ -69,6 +69,9 @@ extern struct zone zone0;
 #define for_each_populated_zone(z) for (z = &zone0; z; z = NULL)
 #define low_wmark_pages(z) ((void)(z), 132ul << 8)
 enum { WORKINGSET_REFAULT_ANON, NR_INACTIVE_ANON };
+enum { PSWPOUT, NR_VM_EVENT_ITEMS };
+void all_vm_events(unsigned long *ev);
+#define CONFIG_UML_KGSLPT 1
 extern unsigned long refault, inactive;
 #define global_node_page_state(i) ((i) == NR_INACTIVE_ANON ? inactive : refault)
 extern long total_swap_pages, swap_free;

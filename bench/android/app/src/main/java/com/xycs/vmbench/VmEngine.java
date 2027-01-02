@@ -460,6 +460,23 @@ public final class VmEngine {
       }
 
       @Override
+      public boolean direct() {
+        return memDirect;
+      }
+
+      private final MemWeigh scale = new MemWeigh(new File("/proc"), new File("/sys"));
+      private PhoneMem weighMem;
+      private int weighPid;
+
+      /** 在 {@link MemFlow} 的另一条线程里：不和上面那个共用 */
+      @Override
+      public MemWeigh.Now weigh() {
+        int pid = vmPid;
+        if (weighMem == null || weighPid != pid) weighMem = new PhoneMem(weighPid = pid);
+        return scale.weigh(pid, weighMem.heldMb());
+      }
+
+      @Override
       public GuestShell.Res run(String script) throws IOException {
         return guest.run(script, 30_000);
       }
@@ -467,7 +484,7 @@ public final class VmEngine {
       @Override
       public void log(String msg) {
         writeLog(String.format(Locale.ROOT, "[%6.1f] %s", (System.nanoTime() - memFlowT0) / 1e9, msg));
-        if (!msg.startsWith(LogDigest.FLOW) && !msg.startsWith(LogDigest.CAP)) HostWatch.event(msg);
+        if (!msg.startsWith(LogDigest.FLOW) && !msg.startsWith(LogDigest.CAP) && !msg.startsWith(LogDigest.WEIGH)) HostWatch.event(msg);
         flushLogFile();  // App 随时可能被杀，这几行正是要留下的
       }
     }, new File("/proc"));
@@ -619,7 +636,9 @@ public final class VmEngine {
     }
     AppExit gone = appGone();
     boolean capped = capBad.left() != 0;
-    MemCap.killed(store.prefs(), gone);  // 因为内存被关的，下次多让一点
+    MemBox.Last box = gone == null ? null : memBox(gone);
+    if (box != null && gone.trace.isEmpty() && (gone.kind == AppExit.Kind.MEMORY || gone.okill() || gone.raw == null)) gone = gone.with(box.say(), false);
+    MemCap.killed(store.prefs(), gone, box, memLimits(), store.totalRamMb());  // 因为内存被关的，下次多让一点
     capOff(capBad.killed(gone != null && (gone.kind == AppExit.Kind.MEMORY || gone.innocentBoot())));
     boolean byGpu = gpuKilled(gone);
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
@@ -695,6 +714,17 @@ public final class VmEngine {
     if (!store.prefs().contains(MemHint.PREF + c.id)) return;
     store.prefs().edit().remove(MemHint.PREF + c.id).apply();
     changed();
+  }
+
+  private MemBox.Last memBox(AppExit x) {
+    VmConfig c = store.find(x.run.vm);
+    File f = c == null ? null : MemBox.file(MemFlow.file(c.dir));
+    return f == null || f.lastModified() < x.run.start ? null : MemBox.read(f);  // 更早的哪次留下的：那次没带着它开
+  }
+
+  /** 这家手机会按一个应用一共占多少来关 */
+  static boolean memLimits() {
+    return MemCap.limits(Build.MANUFACTURER) || MemCap.limits(Build.BRAND);
   }
 
   private static File exitFile(VmConfig c) {
@@ -902,6 +932,20 @@ public final class VmEngine {
 
   /** 这次开机的起点（System.nanoTime），{@link MemFlow} 的行按它写时间 */
   private volatile long memFlowT0;
+  /** 这次开机用的是直通：显存记在虚拟机名下 */
+  private volatile boolean memDirect;
+  private final PhoneWarn phoneWarn = new PhoneWarn(new PhoneWarn.Io() {
+    @Override
+    public void warned(boolean kill, boolean heap, long pss, String say) {
+      if (heap) note(LogDigest.WARN + "说 App 自己的 Java 内存太多（" + say + "）");
+      else memFlow.warned(kill, pss, say);
+    }
+
+    @Override
+    public void save() throws IOException {
+      if (booted()) guest.run("sync", 3_000);
+    }
+  });
 
   /** 现在不能让虚拟机归还内存的原因：除了 {@link #guestBusy}，后台活（快照、备份、自检、各种测试）、测速、对比、实验室开的机也不能打扰 */
   String memBusy() {
@@ -953,7 +997,7 @@ public final class VmEngine {
     }
     if (!on || own != null && want < 0 || !store.prefs().getBoolean(MemCap.PREF, true) || !"all".equals(RunMode.finalPolicy(cmd, ex)) || RunMode.hasKey(ex, MemFlow.ARG)) return null;
     String z = RunMode.knobValue(ex, RunMode.ZRAM_ARG);
-    return new MemCap.Plan(store.memMb(c), store.totalRamMb(), PhoneMem.availMb(new File("/proc")), MemCap.limits(Build.MANUFACTURER) || MemCap.limits(Build.BRAND),
+    return new MemCap.Plan(store.memMb(c), store.totalRamMb(), PhoneMem.availMb(new File("/proc")), MemCap.lines(store.prefs(), memLimits(), store.totalRamMb()),
         gpu, z == null || !z.matches("0*") && !RunMode.zramOdd(ex), MemCap.strict(store.prefs()), want);
   }
 
@@ -3180,7 +3224,7 @@ public final class VmEngine {
     // 手机宽裕、一点也没扣的那次不算它的：没开好多半是别的
     if (cap != null && cap.hold() > 0) capBad.begin(1);
     else capBad.without();
-    if (cap != null) note(MemCap.TITLE + "：给 " + cap.mem + " MB，先用 " + cap.use + "，以后手机有余量再放开" + (cap.strict > 0 ? "；以前因为内存被关过，多让 " + cap.strict * MemCap.STRICT_MB : ""));
+    if (cap != null) note(MemCap.TITLE + "：给 " + cap.mem + " MB，先用 " + cap.use + "，以后有余量再放开" + (cap.lines == null ? "" : "；整个 App 的线：前台 " + cap.lines.front + "、后台 " + cap.lines.back) + (cap.strict > 0 ? "；手机内存不够关过，给手机多留 " + cap.strict * MemCap.STRICT_MB : ""));
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -3393,6 +3437,8 @@ public final class VmEngine {
         }
       });
       memFlowT0 = t0;
+      memDirect = gpu;
+      if ("all".equals(RunMode.finalPolicy(cmd, ex))) phoneWarn.listen(ctx);  // 安全模式照旧
       if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl, cap);
       else if (rom != null || boost.stock()) memFlow.sayOff();
       if (r != null) unlock(r.lock);
@@ -3431,6 +3477,7 @@ public final class VmEngine {
       lastExit = p.waitFor();
     } finally {
       memFlow.end();
+      phoneWarn.stop(ctx);
       // 中途出错（比如内存不够）：不能留着它，自动再开的会和它同时用一个 /data
       if (p.isAlive()) {
         p.destroyForcibly();

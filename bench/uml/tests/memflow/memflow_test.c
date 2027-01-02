@@ -47,7 +47,7 @@ int um_hold_start(void) { hold.starts++; return 0; }
 void um_hold_set(const struct um_hold_ask *a) { hold.sets++; hold.last = *a; }
 unsigned int um_hold_step(unsigned int tick) { hold.calls++; now += hold.ms * 1000000ll; worked_ms += hold.ms; return hold.ms; }
 bool um_hold_hand(void) { return hold.hand; }
-int um_hold_say(char *b, int n) { return snprintf(b, n, "hold=1792 aim=1800 htaken=900 squeezed=812 sqms=4100 swapped=700 swapin=40 yields=3 hot=1 valve=2 "); }
+int um_hold_say(char *b, int n) { return snprintf(b, n, "hold=1792 aim=1800 htaken=900 squeezed=812 sqms=4100 swapped=700 swapout=2900 swapin=40 yields=3 hot=1 valve=2 gpu=500 "); }
 void schedule_timeout_idle(long ms)
 {
 	now += ms * 1000000ll;

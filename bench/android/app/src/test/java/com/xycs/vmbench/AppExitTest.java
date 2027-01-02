@@ -546,6 +546,23 @@ public class AppExitTest {
     assertTrue("不是它没开好", store.prefs().getBoolean(MemCap.PREF, true));
   }
 
+  /** 一加上被关的：被关前的内存账进摘要，线挪到那时的合计以下 */
+  @Test public void theLastMinutesAreInTheDigest() throws Exception {
+    org.robolectric.shadows.ShadowBuild.setManufacturer("OnePlus");
+    long t = System.currentTimeMillis();
+    died(t + 77_000, 13, 2109, 0, "[UNKNOWN] o-kill(109)");
+    left(t);
+    File f = MemBox.file(MemFlow.file(c.dir));
+    new MemBox(f).put(76_000, "前台 合计 3100 = 虚拟机 2000", 3100, false, 5000, false);
+    store.prefs().edit().putBoolean(MemCap.RUN_PREF, true).commit();
+    open();
+    String s = AppExit.section(AppExit.load(new File(c.logs(), AppExit.FILE)), new ArrayList<>());
+    assertTrue(s, s.contains("上次被关前的内存") && s.contains("  76 前台 合计 3100 = 虚拟机 2000"));
+    assertTrue(store.prefs().contains(MemCap.LINE_PREF));
+    assertTrue(e.memHint(c).big);
+    assertTrue(MemHint.parse(e.memHint(c).toText()).big);
+  }
+
   /** 带着它连着两次没开到桌面整个 App 就没了，又不是因为内存：自动关掉，用户再打开就从头数 */
   @Test public void sizingIsTurnedOffWhenItKeepsFailing() throws Exception {
     long t = System.currentTimeMillis() - 300_000;

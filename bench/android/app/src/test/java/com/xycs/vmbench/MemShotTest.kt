@@ -126,6 +126,36 @@ class MemShotTest {
     assertFalse(store.prefs().contains(MemHint.PREF + c.id))
   }
 
+  /** 一加、OPPO 上写明是占得太多：多说一句去哪儿添加，装了游戏助手才有；别家的没有 */
+  @Test fun gameAssistant() {
+    val app = RuntimeEnvironment.getApplication()
+    val pm = shadowOf(app.packageManager)
+    val root = open(15234, 5200)
+    val c = store.create("主力机").apply { memMb = 9728; save() }
+    val x = AppExit(AppExit.Kind.CLEANER, "", AppExit.Run(c.id, 1, 1, -1, false, "144"),
+      AppExit.Raw().apply { at = System.currentTimeMillis(); reason = 13; desc = "[UNKNOWN] o-kill(109)" }, listOf(), false)
+    store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, 9728, 15234).toText()).commit()
+    org.robolectric.shadows.ShadowBuild.setManufacturer("OnePlus")
+    AppState.reset(Route.Detail(c.id))
+    shot(root, "10-no-assistant", 2700)
+    assertFalse(texts(root), texts(root).contains("游戏助手"))
+    val main = android.content.ComponentName(MemHint.GAMES, "x.Start")
+    pm.addActivityIfNotPresent(main)
+    pm.addIntentFilterForActivity(main, android.content.IntentFilter(android.content.Intent.ACTION_MAIN).apply { addCategory(android.content.Intent.CATEGORY_LAUNCHER); addCategory(android.content.Intent.CATEGORY_DEFAULT) })
+    AppState.reset(Route.Home)
+    shot(root, "11-fix-first", 2700)
+    assertTrue("能一键改小就先给那颗", texts(root).contains("改为自动（4.5 GB）") && !texts(root).contains("游戏助手"))
+    c.memMb = VmStore.MIN_MEM_MB
+    c.save()
+    store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, VmStore.MIN_MEM_MB.toLong(), 15234).toText()).commit()
+    AppState.reset(Route.Detail(c.id))
+    shot(root, "11-assistant", 2700)
+    assertTrue(texts(root), texts(root).contains("在游戏助手的“游戏管理”中添加灵卓") && texts(root).contains("打开游戏助手"))
+    click(root, "打开游戏助手")
+    assertEquals(MemHint.GAMES, shadowOf(app).nextStartedActivity?.component?.packageName)
+    assertEquals("只是去看一眼，内存没改", VmStore.MIN_MEM_MB, VmConfig.load(c.dir).memMb)
+  }
+
   private fun click(root: View, text: String) {
     var hit = false
     fun walk(n: SemanticsNode): Boolean {

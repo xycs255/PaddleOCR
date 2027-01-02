@@ -667,6 +667,14 @@ public final class LogDigest {
         mem.cap(raw.substring(body + CAP.length()), ts, seenTs);
         return;
       }
+      if (raw.startsWith(WEIGH, body)) {
+        mem.weigh(raw.substring(body), ts, seenTs);
+        return;
+      }
+      if (raw.startsWith(WARN, body)) {
+        mem.warn(raw.substring(body), ts, seenTs);
+        return;
+      }
       if (raw.startsWith(GIVE, body)) {  // MemFlow 记的带时间，MemGive 记的不带
         mem.gave(raw.substring(body), seenTs);
         return;
@@ -2059,8 +2067,12 @@ public final class LogDigest {
   static final String FAULTS = "读盘缺页 ";
   /** {@link MemFlow} 每 20 秒写的一行的开头（时间后面）：虚拟机的内存都是什么、还了多少。不能以 {@link #MEM} 开头 */
   static final String FLOW = "内存账：";
-  /** {@link MemCap} 每 10 秒（后来 20 秒、一分钟）写的一行的开头：虚拟机给了多少、压了还了多少、手机最低到多少，都是开机以来的，所以只留最后一行 */
+  /** {@link MemCap} 每 10 秒（后来 20 秒、一分钟）写的一行的开头：虚拟机给了多少、合计多少、压了还了多少、手机最低到多少，都是开机以来的，所以只留最后一行 */
   static final String CAP = "内存收放：";
+  /** {@link MemWeigh} 量了一次整个 App：只留最后一行 */
+  static final String WEIGH = "整个 App 量了一次：";
+  /** 手机的清理说 App 占得太多、马上要关（{@link PhoneWarn}） */
+  static final String WARN = "手机的清理：";
   /** {@link MemGive} 记的一行的开头。放在这里：tools 里的测试单独编 LogDigest，不能带上整个 App */
   static final String GIVE = "内存归还：";
   /** 上面那种行里的两种：开机后第一眼看到的数、该还没还的原因。各留最后一条，不挤掉真的归还 */
@@ -2087,9 +2099,10 @@ public final class LogDigest {
 
   /** 手机内存那几行：开头一行、可用最少的一行、最后几行、最近几次系统提醒和归还。中途重启过的只说最后一次开机 */
   static final class Mem {
-    static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2, FLOWS = 9, FLOW_LAST = 3, FLOW_EACH = 260, CAP_EACH = 330;
+    static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2, FLOWS = 9, FLOW_LAST = 3, FLOW_EACH = 260, CAP_EACH = 520, WEIGH_EACH = 180, WARNS = 3;
     private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB"), FLT = Pattern.compile(FAULTS + "(\\d{1,12}) 次（(\\d{1,6}) 秒");
-    private String first, low, hidden, look, miss, tight, fault, cap;
+    private String first, low, hidden, look, miss, tight, fault, cap, weigh;
+    private final ArrayDeque<String> warns = new ArrayDeque<>();
     /** 读盘缺页最密的那一段，每秒几次 */
     private double rate;
     private long lowMb;
@@ -2107,7 +2120,8 @@ public final class LogDigest {
     }
 
     private void clear() {
-      first = low = hidden = look = miss = tight = fault = cap = null;
+      first = low = hidden = look = miss = tight = fault = cap = weigh = null;
+      warns.clear();
       rate = 0;
       tights = 0;
       lowMb = Long.MAX_VALUE;
@@ -2133,9 +2147,20 @@ public final class LogDigest {
       cap = String.format(Locale.ROOT, "%6s  %s%s", t(ts), CAP, cut(text, CAP_EACH));
     }
 
+    void weigh(String text, double ts, double seen) {
+      fresh(ts, seen);
+      weigh = String.format(Locale.ROOT, "%6s  %s", t(ts), cut(text, WEIGH_EACH));
+    }
+
+    void warn(String text, double ts, double seen) {
+      fresh(ts, seen);
+      warns.addLast(String.format(Locale.ROOT, "%6s  %s", t(ts), cut(text, WEIGH_EACH)));
+      if (warns.size() > WARNS) warns.removeFirst();
+    }
+
     /** 这一节最多多少字 */
     int max() {
-      return MAX + (cap == null ? 0 : CAP_EACH + 20) + (flows.size() + flowEnd.size()) * (FLOW_EACH - 40);
+      return MAX + (cap == null ? 0 : CAP_EACH + 20) + (weigh == null ? 0 : WEIGH_EACH + 20) + warns.size() * (WEIGH_EACH + 20) + (flows.size() + flowEnd.size()) * (FLOW_EACH - 40);
     }
 
     /** {@link MemGive} 记的一行，没带时间：seen = 虚拟机的行到了几秒 */
@@ -2207,6 +2232,8 @@ public final class LogDigest {
     List<String> lines(boolean lean) {
       List<String> l = new ArrayList<>();
       if (cap != null) l.add(cap);  // 最前面：篇幅不够时从末尾去
+      l.addAll(warns);
+      if (weigh != null) l.add(weigh);
       if (lean) {
         if (low != null && !low.equals(last.peekLast())) l.add(low + "（可用最少的一次）");
         if (n > 0) l.add(last.peekLast());

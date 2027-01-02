@@ -18,19 +18,22 @@ um_mem_hold=<MB>, with um_mem_flow=:
   um_squeeze_anon() is um_drop_file_cache() for the other kind. Meanwhile kswapd takes from both kinds
   (um_fair_scan).
 - Both wait for 1.5 s after a touch (um_hand.h, set by the pipe of the input events), and the requests
-  for memory for up to 10 s. Squeezing stops when a quarter of it comes back, or at 6/10 of the swap.
-- With less than 70 MB free, held blocks are freed without asking, up to 512 MB below what the App said,
-  and before the OOM killer runs. So an App that has gone silent does not starve the guest.
+  for memory for up to 10 s. Squeezing stops when a quarter of what went to the swap comes back, whoever
+  sent it there, or at 6/10 of the swap.
+- With less than 70 MB free, held blocks are freed without asking, up to 256 MB below what the App said,
+  and before the OOM killer runs. Not more: a phone that closes an App for having too much counts that. So an App that has gone silent does not starve the guest.
 
 MemFree and "backed, but free" do not count what is held. The answer has hold=, aim=, htaken= (taken
-back while shrinking), squeezed=, sqms=, swapped=, swapin=, yields=, hot=, valve= then. Lines of v1 are
-still read and leave the size alone.
+back while shrinking), squeezed=, sqms=, swapped=, swapout= (all that went to the swap, kswapd's part as
+well), swapin=, yields=, hot=, valve=, gpu= (what the host has allocated for the guest's GPU) then. Lines
+of v1 are still read and leave the size alone.
 
 Not given (or -1): nothing of this, no thread, no field; 0: nothing held at first. With the multi-gen
 LRU nothing is squeezed.
 
-bench/uml/tests/memflow has the size, the thread and both kinds of line, tests/giveback the holes. Only
-built, no phone has run it yet.
+bench/uml/tests/memflow has the size, the thread and both kinds of line, tests/giveback the holes. On a
+phone once (v182): it does what it says, but 3063 MB went to the swap and half of it came back, for the App
+had asked for too small a guest; and the rest after that was judged by our share of it alone.
 
 diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
 index 24ebb04c5..b14c491f4 100644
@@ -247,7 +250,7 @@ index 686b8edb7..340be653c 100644
  {
  	unsigned long zs = 0;		/* what is in a compressed swap takes that much */
  	unsigned long backed, bfree, cache;
-+	char hold[200] = "";
++	char hold[256] = "";
  	unsigned long file = global_node_page_state(NR_ACTIVE_FILE) +
  			     global_node_page_state(NR_INACTIVE_FILE);
  
@@ -328,7 +331,7 @@ new file mode 100644
 index 000000000..738d9299d
 --- /dev/null
 +++ b/mm/um_mem_hold.c
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,437 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * um_mem_hold=<MB>, with um_mem_flow=: the guest starts smaller than mem= says,
@@ -378,11 +381,18 @@ index 000000000..738d9299d
 +#include <linux/oom.h>
 +#include <linux/sched.h>
 +#include <linux/swap.h>
++#include <linux/vm_event_item.h>
 +#include <linux/vmstat.h>
 +#include <asm/um_hand.h>
 +#include <mem.h>
 +#include "internal.h"
 +#include "um_mem.h"
++
++#ifdef CONFIG_UML_KGSLPT
++unsigned long long gpu_mem_used(void);		/* hostfd_kern.c */
++#else
++#define gpu_mem_used() 0ULL
++#endif
 +
 +#define HOLD_ORDER	MAX_PAGE_ORDER
 +/* freed at a time, when more is held than asked for */
@@ -395,7 +405,7 @@ index 000000000..738d9299d
 +/* how little may be free before held blocks are freed unasked; how much, and how far below what was asked */
 +#define VALVE_LOW	MB_TO_PAGES(70UL)
 +#define VALVE_FREE	MB_TO_PAGES(32UL)
-+#define VALVE_MOST	MB_TO_PAGES(512UL)
++#define VALVE_MOST	MB_TO_PAGES(256UL)
 +/* a finger was on the screen: lists still scroll for about so long */
 +#define HAND_MS		1500
 +
@@ -434,7 +444,7 @@ index 000000000..738d9299d
 +	unsigned int ms, yields, hot, valve;
 +} sum;
 +
-+/* looked at every HOT_LOOK_MS: what was squeezed, what came back */
++/* looked at every HOT_LOOK_MS: what went to the swap, whoever sent it there, and what came back */
 +static struct {
 +	unsigned long at, out, in, rest;
 +	unsigned int slow;
@@ -602,13 +612,22 @@ index 000000000..738d9299d
 +	return n;
 +}
 +
++/* All that went to the swap since the boot: kswapd sends most of it, and what comes back does not say who had sent it. */
++static unsigned long swapped_out(void)
++{
++	unsigned long ev[NR_VM_EVENT_ITEMS];
++
++	all_vm_events(ev);
++	return ev[PSWPOUT];
++}
++
 +/* Whether what was squeezed comes back: then the cold ones are gone for now. */
 +static bool too_hot(void)
 +{
 +	unsigned long in = global_node_page_state(WORKINGSET_REFAULT_ANON);
 +
 +	if (time_after_eq(jiffies, hot.at + msecs_to_jiffies(HOT_LOOK_MS))) {
-+		unsigned long back = in - hot.in, out = sum.squeezed - hot.out;
++		unsigned long gone = swapped_out(), back = in - hot.in, out = gone - hot.out;
 +
 +		if (out && back > HOT_LEAST && back > out / 4) {
 +			hot.rest = jiffies + msecs_to_jiffies(HOT_REST_MS);
@@ -619,7 +638,7 @@ index 000000000..738d9299d
 +		}
 +		hot.at = jiffies;
 +		hot.in = in;
-+		hot.out = sum.squeezed;
++		hot.out = gone;
 +	}
 +	return hot.slow && time_before(jiffies, hot.rest);
 +}
@@ -711,12 +730,12 @@ index 000000000..738d9299d
 +	if (!hold_on)
 +		return 0;
 +	return scnprintf(buf, size,
-+		"hold=%lu aim=%lu htaken=%lu squeezed=%lu sqms=%u swapped=%lu swapin=%lu yields=%u hot=%u valve=%u ",
++		"hold=%lu aim=%lu htaken=%lu squeezed=%lu sqms=%u swapped=%lu swapout=%lu swapin=%lu yields=%u hot=%u valve=%u gpu=%llu ",
 +		PAGES_TO_MB(um_hold_pages), PAGES_TO_MB(hold_aim), PAGES_TO_MB(sum.taken),
 +		PAGES_TO_MB(sum.squeezed), sum.ms,
 +		PAGES_TO_MB((unsigned long)(total_swap_pages - get_nr_swap_pages())),
-+		PAGES_TO_MB(global_node_page_state(WORKINGSET_REFAULT_ANON)),
-+		sum.yields, sum.hot, sum.valve);
++		PAGES_TO_MB(swapped_out()), PAGES_TO_MB(global_node_page_state(WORKINGSET_REFAULT_ANON)),
++		sum.yields, sum.hot, sum.valve, gpu_mem_used() >> 20);
 +}
 +
 +/* The thread of um_mem_flow.c is there: take what is to be held before init runs. */

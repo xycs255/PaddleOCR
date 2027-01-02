@@ -311,6 +311,9 @@
   <string name="phone_mem_hint_clean">灵卓曾被本机清理功能关闭</string>
   <string name="phone_mem_hint_sub">%1$s · 虚拟机内存 %2$s，本机共 %3$s</string>
   <string name="phone_mem_hint_less">%1$s · 下次开机减少内存占用</string>
+  <string name="phone_mem_hint_games">在游戏助手的“游戏管理”中添加灵卓，可提高本机对它的内存限额</string>
+  <string name="phone_mem_games">打开游戏助手</string>
+  <string name="phone_mem_games_no">无法打开游戏助手</string>
   <string name="phone_mem_to">改为 %1$s</string>
   <string name="phone_mem_to_auto">改为自动（%1$s）</string>
   <string name="phone_mem_done">下次开机使用 %1$s 内存</string>

@@ -19,6 +19,9 @@ int drains;
 static unsigned long blocks[MAX_PAGE_ORDER + 1], pfns, punched, cache = 2000 MB, cold = 1ul << 30, asked_most;
 static int allocs, frees, hole_err, sq_calls, drop_calls;
 static unsigned sq_took = 2, sq_looks = 2;	/* ms of a squeeze; pages it looks at for each that it gives */
+static unsigned long by_kswapd;		/* pages that went to the swap without our doing */
+void all_vm_events(unsigned long *ev) { ev[PSWPOUT] = sum.squeezed + by_kswapd; }
+unsigned long long gpu_mem_used(void) { return 500ull << 20; }
 static unsigned long fresh, looked_sum;	/* so many pages still have the mark of their first use: looked at, but not given */
 
 unsigned long nr_free_pages(void) { unsigned long n = 0; for (int i = 0; i <= MAX_PAGE_ORDER; i++) n += blocks[i] << i; return n; }
@@ -72,10 +75,10 @@ static void ask(unsigned hold, unsigned squeeze, unsigned want, unsigned floor, 
 }
 static long say(const char *k)
 {
-	static char b[200];
+	static char b[256];
 
 	b[0] = 0;
-	EQ(um_hold_say(b, sizeof(b)) < 200, 1);
+	EQ(um_hold_say(b, sizeof(b)) < 256, 1);
 	const char *p = strstr(b, k);
 	return p ? atol(p + strlen(k)) : -1;
 }
@@ -192,12 +195,19 @@ int main(void)
 	jiffies += HOT_REST_MS; fill(0, 80 MB); squeeze_tick(); EQ(nr_free_pages(), 88 MB);
 	/* nothing came back: the full rate again */
 	jiffies += HOT_LOOK_MS; fill(0, 80 MB); squeeze_tick(); EQ(hot.slow, 0); EQ(nr_free_pages(), 96 MB);
+	/* what kswapd sent there counts as well: 100 MB of 500 is not too much, 200 of 500 is */
+	jiffies += HOT_LOOK_MS; squeeze_tick(); unsigned h = sum.hot;
+	by_kswapd += 500 MB; refault += 100 MB; jiffies += HOT_LOOK_MS; fill(0, 380 MB); squeeze_tick(); EQ(sum.hot, h);
+	by_kswapd += 500 MB; refault += 200 MB; jiffies += HOT_LOOK_MS; squeeze_tick(); EQ(sum.hot, h + 1);
+	jiffies += HOT_REST_MS + HOT_LOOK_MS; by_kswapd += 1 MB; fill(0, 380 MB); squeeze_tick();
+	EQ(say("swapout="), PAGES_TO_MB(sum.squeezed + by_kswapd)); EQ(say("gpu="), 500);
 
 	/* the valve: nearly nothing free, 32 MB at once, sooner again, and not without end */
 	ask(1800, 0, 384, 1 << 20, 4);
 	fill(0, 60 MB); EQ(um_hold_pages, 1800 MB);
 	EQ(squeeze_tick(), 20); OK(nr_free_pages() >= 92 MB);
 	for (int i = 0; i < 100; i++) { fill(0, 60 MB); squeeze_tick(); }
+	OK(um_hold_pages >= (1800 - 300) MB);	/* the App counts: too much of it, and the phone closes the App */
 	OK(um_hold_pages + VALVE_MOST <= 1800 MB && um_hold_pages + VALVE_MOST + (36 MB) > 1800 MB);
 	fill(0, 60 MB); EQ(squeeze_tick(), SQ_IDLE_MS);
 

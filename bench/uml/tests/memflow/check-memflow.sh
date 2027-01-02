@@ -78,6 +78,8 @@ s/swap \* 10 <= total_swap_pages \* (10 - HOT_PART)/0/
 s/hand() && free > low_pages() + MB_TO_PAGES(16UL)/hand()/
 s/hand() && free > low_pages() + MB_TO_PAGES(16UL)/0/
 s/back > HOT_LEAST && back > out \/ 4/0/
+s/gone = swapped_out()/gone = sum.squeezed/
+s/VALVE_MOST\tMB_TO_PAGES(256UL)/VALVE_MOST\tMB_TO_PAGES(512UL)/
 s/hot.slow = 0;/;/
 s/free >= VALVE_LOW || /0 || /
 s/um_hold_pages + VALVE_MOST > aim/1/

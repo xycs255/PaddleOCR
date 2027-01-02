@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.stringResource
@@ -244,7 +245,7 @@ internal fun DetailErrNote(c: VmConfig) {
   )
 }
 
-/** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存，不点就什么也不改；下次开机自己会少用的（[MemCap]）只说一句 */
+/** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存，不点就什么也不改；下次开机自己会少用的（[MemCap]）只说一句。手机按占多少来关的，再给一个去游戏助手的按钮（[MemHint.GAMES]） */
 @Composable
 internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
   // 自动内存要问系统（binder），放后台
@@ -253,11 +254,21 @@ internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
   val to = MemHint.advice(m.mem, auto, c.after().memMb == 0)
   val less = engine.memCapNext(c)
   val ok = stringResource(R.string.base_got_it) to { engine.memHintClear(c) }
+  val ctx = LocalContext.current
+  val fix = !less && to >= 0  // 一键改小更管用，有它就不说游戏助手：按钮只放得下两颗
+  val games = if (!fix && m.big && VmEngine.memLimits()) ctx.packageManager.getLaunchIntentForPackage(MemHint.GAMES) else null
   Notice(
     stringResource(if (m.kind == AppExit.Kind.MEMORY) R.string.phone_mem_hint else R.string.phone_mem_hint_clean),
-    if (less) stringResource(R.string.phone_mem_hint_less, c.name) else stringResource(R.string.phone_mem_hint_sub, c.name, VmStore.memText(m.mem), VmStore.memText(total / 512 * 512)), Ic.MemoryBars, modifier,
+    (if (less) stringResource(R.string.phone_mem_hint_less, c.name) else stringResource(R.string.phone_mem_hint_sub, c.name, VmStore.memText(m.mem), VmStore.memText(total / 512 * 512)))
+      + if (games == null) "" else "\n" + stringResource(R.string.phone_mem_hint_games), Ic.MemoryBars, modifier,
     actions = listOfNotNull(
-      if (less || to < 0) null else stringResource(if (to == 0) R.string.phone_mem_to_auto else R.string.phone_mem_to, VmStore.memText(if (to == 0) auto else to.toLong())) to {
+      if (games != null) stringResource(R.string.phone_mem_games) to {
+        try {
+          ctx.startActivity(games)
+        } catch (e: RuntimeException) {
+          AppState.host.toast(Words.get(R.string.phone_mem_games_no))
+        }
+      } else if (!fix) null else stringResource(if (to == 0) R.string.phone_mem_to_auto else R.string.phone_mem_to, VmStore.memText(if (to == 0) auto else to.toLong())) to {
         setNext(c, VmPending.MEM, to)
         engine.memHintClear(c)
         AppState.host.toast(Words.get(R.string.phone_mem_done, VmStore.memText(if (to == 0) auto else to.toLong())))
