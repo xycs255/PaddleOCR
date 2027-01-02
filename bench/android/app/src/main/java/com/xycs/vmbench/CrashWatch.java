@@ -86,8 +86,9 @@ final class CrashWatch {
   private final Map<String, List<String>> open = new LinkedHashMap<>();
   private static final int ERRORS = 32, BLOCK = 24, EACH = 6;
   private static final Pattern ERROR = Pattern.compile("\\S+ +\\S+ +(\\d+) +\\d+ E AndroidRuntime *: (.*)"), OF = Pattern.compile("Process: ([\\w.:]{1,150}), PID: \\d+.*");
-  /** 进程名 → 它是不是只带了 32 位的程序库；没问成的不记，下回崩了再问 */
+  /** 进程名 → 它是不是只带了 32 位的程序库；asked32 = 什么时候问的，过五分钟又崩了再问：用户可能照提示更新过了。命令没跑起来的不记 */
   private final Map<String, Boolean> only32 = new LinkedHashMap<>();
+  private final Map<String, Long> asked32 = new LinkedHashMap<>();
   static final String ONLY32 = "它只带了 32 位的程序库，虚拟机只能跑 64 位的，所以打不开。要换成 64 位版：先在虚拟机的应用商店里更新它试试";
   private static final Pattern LIB = Pattern.compile("\\s*(\\d{1,18})\\s.*\\slib/(arm64-v8a|armeabi[\\w-]*)/[^/]+");
   /** 停整个包的命令没等到回音：可能没做，也可能做完了。下一眼起问虚拟机它还在不在；unsureAsks = 问过几回；sent = 发命令前日志到哪了 */
@@ -194,14 +195,17 @@ final class CrashWatch {
     List<String> e = errors.get(proc);
     if (e == null || e.stream().noneMatch(s -> s.contains("UnsatisfiedLinkError"))) return false;
     Boolean b = only32.get(proc);
-    if (b != null) return b;
+    if (b != null && io.now() - asked32.get(proc) < RomGuard.WINDOW_MS) return b;
     try {
-      GuestShell.Res r = io.run("pm path --user 0 " + GuestShell.sq(proc.split(":")[0]) + " | sed -n 's/^package://p' | while read -r f; do unzip -l \"$f\" 'lib/*' </dev/null || exit 1; done");
-      if (r.rc != 0) return false;
-      only32.put(proc, no64Libs(r.outText()));
-      return only32.get(proc);
+      // 安卓 10 的 unzip 不认通配，所以全列出来再挑
+      GuestShell.Res r = io.run("P=$(pm path --user 0 " + GuestShell.sq(proc.split(":")[0]) + ") || exit 1\n"
+          + "echo \"$P\" | sed -n 's/^package://p' | while read -r f; do L=$(unzip -l \"$f\" </dev/null) || exit 1; echo \"$L\" | grep ' lib/' || :; done");
+      boolean v = r.rc == 0 ? no64Libs(r.outText()) : b != null && b;
+      only32.put(proc, v);
+      asked32.put(proc, io.now());
+      return v;
     } catch (IOException x) {
-      return false;
+      return b != null && b;
     }
   }
 
