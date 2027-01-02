@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""hwc3 的主机合成、交栅栏补丁（vinit.c 的 HWC_COMPOSE、HWC_PASS）：把打好的副本反汇编，用一个只认得这几条指令的小解释器真的跑一遍改过的函数，
+"""hwc3 的主机合成、视频、交栅栏补丁（vinit.c 的 HWC_COMPOSE、HWC_VIDEO、HWC_PASS）：把打好的副本反汇编，用一个只认得这几条指令的小解释器真的跑一遍改过的函数，
 和直接写的答案比。写错一个字开机时 hwc3 就反复崩，所以不只看字节。不需要虚拟机。由 vintf-test.sh 调。
 
-用法：hwc-compose-check.py <llvm-objdump> <原来的 hwc3> <打好的 hwc3> [这一份里另外打了哪几样：every pass]
+用法：hwc-compose-check.py <llvm-objdump> <原来的 hwc3> <打好的 hwc3> [这一份里另外打了哪几样：every video pass]
 """
 import itertools, random, re, struct, subprocess, sys, tempfile
 
@@ -103,6 +103,8 @@ class Cpu:
             elif op == "ccmp":
                 if cond()[a[3]]: x, y = self.val(a[0]), self.val(a[1]); self.z, self.c = x == y, x >= y
                 else: f = self.imm(a[2]); self.z, self.c = bool(f & 4), bool(f & 2)
+            elif op == "ubfx": self.w(a[0], self.r(a[1]) >> self.imm(a[2]) & (1 << self.imm(a[3])) - 1)
+            elif op == "tst": self.z, self.c = self.val(a[0]) & self.val(a[1]) == 0, False
             elif op in ("cbz", "cbnz"): nxt = self.imm(a[1]) if (self.r(a[0]) == 0) == (op == "cbz") else nxt
             elif op == "svc": self.log.append(("svc", self.x[8] & M32, self.x[0] & M32, self.x[1] & M32)); self.x[0] = self.answer & M64
             elif op == "csinc": self.w(a[0], self.r(a[1]) if cond()[a[3]] else self.r(a[2]) + 1)
@@ -172,6 +174,12 @@ assert c.x[0] == 4 and OBJ + 0xC4 not in c.mem, "太短的矩阵"
 # 画得了画不了。数据空间：标准 <<16、传输 <<22、范围 <<27（AIDL Dataspace）。只有没写的、BT.709、sRGB、全范围画得了
 SPACES = {0: 1, 0x08810000: 1, 0x00010000: 1, 0x08000000: 1, 0x00810000: 1,
           0x10C10000: 0, 0x11010000 | 2 << 22: 0, 0x08C10000: 0, 0x08410000: 0, 0x18810000: 0, 0x088A0000: 0, 0x09C60000: 0, 0x0A060000: 0, 0x201: 0, 0x10010000: 0}
+if "video" in WITH:  # 多认普通视频（2 = 只有 DEVICE 图层）：BT.709 / BT.601、传输已经被 SurfaceFlinger 换成 sRGB、全或限。170M、HDR、P3、BT.2020、扩展范围、没写全的都不认
+    for std, tr, rng in itertools.product((*range(8), 33, 63), (*range(8), 10, 18, 31), range(8)):
+        ds = std << 16 | tr << 22 | rng << 27
+        SPACES[ds] = int(ds & ~0x08810000 == 0) or 2 * (1 <= std <= 5 and tr == 2 and rng in (1, 2))
+    SPACES.update({0x10810001: 0, 0x10818000: 0, 0x50810000: 0, 0x90810000: 0})
+    assert SPACES[0x10810000] == 2 and SPACES[0x10C10000] == SPACES[0x09C60000] == SPACES[0x0A060000] == SPACES[0x18810000] == 0
 for t, (ds, ok), bright, own in itertools.product(range(9), SPACES.items(), (1.0, 0.5, 0.0, 1.0000001), (0, 1)):
     c = Cpu(new, {0: OBJ, **{k: CANARY + k for k in range(19, 30)}})
     c.wr(OBJ + 0x34, struct.pack("<2I", t, ds)); c.wr(OBJ + 0xC8, struct.pack("<f", bright)); c.wr(OBJ + 0xC4, bytes([own]))
@@ -179,7 +187,7 @@ for t, (ds, ok), bright, own in itertools.product(range(9), SPACES.items(), (1.0
     call = new[0x401D8].split()
     assert call[0] == "bl"
     c.run(int(call[1], 16))
-    want = t if ok and bright == 1.0 and not own and t <= 4 else 1
+    want = t if ok and bright == 1.0 and not own and (t <= 4 if ok == 1 else t == 2) else 1
     assert c.x[0] & M32 == want and c.mem == before and all(c.x[k] == CANARY + k for k in range(19, 30)), (t, hex(ds), bright, own, c.x[0])
     c = Cpu(new, {0: OBJ}); c.wr(OBJ + 0x34, struct.pack("<I", t)); c.run(0x42270)
     assert c.x[0] == t, "getCompositionType"
@@ -200,7 +208,7 @@ else:
 assert old[0x4102C] == "bl %#x" % DUP and new[0x4102C] == "mov w0, #-0x1" and new[0x41034] == "mov w1, w0"
 
 # 改到的只有这几段，也没有别处跳进腾出来的地方
-AREAS = ((0x2E584, 0x2E5B4), (0x401D8, 0x401DC), (0x4102C, 0x41030), (0x42270, 0x422E8), (0x42CD4, 0x42D04))
+AREAS = ((0x2E584, 0x2E5B4), (0x401D8, 0x401DC), (0x4102C, 0x41030), (0x42270, 0x422E8), (0x42CD4, 0x42D04)) + (((0x4A3AC, 0x4A428),) if "video" in WITH else ())
 diff = [k for k in old if old[k] != new.get(k)]
 if "every" not in WITH: assert all(any(a <= k < b for a, b in AREAS) for k in diff), [hex(k) for k in diff]
 free = range(0x42274, 0x422F4)

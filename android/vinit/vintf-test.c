@@ -1060,7 +1060,7 @@ static void test_hwc(const char *outdir) {
     static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1",
                                       "vm.vsync=0", "vm.vsync", "vm.vsync=", "vm.vsync=11", "xvm.vsync=1",
                                       "vm.hwc.compose=0", "vm.hwc.compose", "vm.hwc.compose=", "vm.hwc.compose=11", "xvm.hwc.compose=1",
-                                      "vm.hwc.fence=1",  // 要直通，也要主机合成
+                                      "vm.hwc.fence=1", "vm.hwc.video=1", "vm.hwc.video=1 vm.hwc.compose=0",  // 一个要直通也要主机合成，一个要主机合成
                                       "vm.hwc.bright=1", "vm.hwc.bright", "vm.hwc.bright=0"};  // 原版安卓：亮度怎么写都不打
     fake_vsync = 1;
     for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0 && !hwc_out[0], "%s：%s", OFF[i], hwc_out); SAME(OFF[i]); }
@@ -1191,29 +1191,46 @@ static void test_hwc(const char *outdir) {
         SAME("卸掉以后");
         free(b); free(r2);
     }
-    // 主机合成：自己一个、和别的全部一起（叠着改的那一条由 from 对上，对不上 hwc_patch 会说 word）、直通但内核不会交栅栏、直通但没要交栅栏、没有直通
-    const int compose = sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0], pass = sizeof HWC_PASS / sizeof HWC_PASS[0];
+    // 主机合成：自己一个、和别的全部一起（叠着改的那一条由 from 对上，对不上 hwc_patch 会说 word）、直通但内核不会交栅栏、直通但没要交栅栏、没有直通、加上视频（全部里也有它）
+    const int compose = sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0], pass = sizeof HWC_PASS / sizeof HWC_PASS[0], video = sizeof HWC_VIDEO / sizeof HWC_VIDEO[0];
+    static const char PROP[] = "debug.sf.treat_170m_as_sRGB=1\n";
     fake_vsync = 1;
-    for (int every = 0; every < 5; every++) {
-        static const char *const ARG[] = {"a=1 vm.hwc.compose=1\n", "vm.fps.modes=1 vm.hwc.compose=1 vm.vsync=1 vm.hwc.fence=1",
-            "vm.hwc.fence=1 vm.hwc.compose=1", "vm.hwc.fence=0 vm.hwc.compose=1", "vm.hwc.fence=1 vm.hwc.compose=1"};
-        static const int LINES[] = {1, 6, 3, 2, 1};
-        const int more[] = {0, 21 + pass - 1, 7, 7, 0};
+    for (int every = 0; every < 6; every++) {
+        static const char *const ARG[] = {"a=1 vm.hwc.compose=1\n", "vm.fps.modes=1 vm.hwc.compose=1 vm.vsync=1 vm.hwc.fence=1 vm.hwc.video=1",
+            "vm.hwc.fence=1 vm.hwc.compose=1", "vm.hwc.fence=0 vm.hwc.compose=1 vm.hwc.video=0", "vm.hwc.fence=1 vm.hwc.compose=1", "vm.hwc.video=1 vm.hwc.compose=1"};
+        static const int LINES[] = {1, 7, 3, 2, 1, 2};
+        const int more[] = {0, 21 + pass - 1 + video - 1, 7, 7, 0, video - 1};
         rom_on = every == 1;
         fake_fence = every == 2 ? -1 : 0;
         CMD(ARG[every]);
+        const int on = every == 1 || every == 5;
+        char pb[64] = "a=b\n";
+        size_t pn = video_prop(pb, sizeof pb, 4);
+        CHECK(pn == (on ? 4 + sizeof PROP - 1 : 4) && !strncmp(pb, "a=b\n", 4) && !strcmp(pb + 4, on ? PROP : ""), "属性：%s", pb);
         CHECK(hwc_go(every >= 1 && every <= 3) == 1 && count(hwc_out, "vinit: compose patch ok\n") == 1 && count(hwc_out, "\n") == LINES[every], "%s", hwc_out);
-        CHECK(count(hwc_out, "vinit: fence pass patch ok\n") == (every == 1) && count(hwc_out, "vinit: fence pass patch skipped (kernel)\n") == (every == 2), "%s", hwc_out);
+        CHECK(count(hwc_out, "vinit: fence pass patch ok\n") == (every == 1) && count(hwc_out, "vinit: fence pass patch skipped (kernel)\n") == (every == 2) &&
+              count(hwc_out, "vinit: video patch ok\n") == on, "%s", hwc_out);
         char *b = slurp_bin(BIN, &m);
         int words = 0;
         for (size_t i = 0; m == n && i < n; i += 4) words += memcmp(b + i, bin + i, 4) != 0;
         CHECK(m == n && words == compose + more[every], "差了 %d 条指令", words);
-        if (every < 2) save(outdir, every ? "hwc3.every" : "hwc3.compose", b, m);
+        if (every < 2 || on) save(outdir, every == 5 ? "hwc3.video" : every ? "hwc3.every" : "hwc3.compose", b, m);
         free(b);
         umount2(BIN, 0);
         umount2(RC, 0);
         unlink(CMDLINE_PATH);
         SAME("卸掉以后");
+    }
+    {   // 视频的属性：用户自己给了就听用户的；放不下、合成服务不认得就不写
+        char pb[64] = "";
+        CMD("vm.hwc.video=1 vm.prop.debug.sf.treat_170m_as_sRGB=0 vm.hwc.compose=1");
+        CHECK(video_prop(pb, sizeof pb, 0) == 0 && !pb[0], "用户给了：%s", pb);
+        CMD("vm.hwc.video=1 vm.hwc.compose=1");
+        CHECK(video_prop(pb, sizeof PROP - 1, 0) == 0 && !pb[0], "放不下：%s", pb);
+        put_bin(BIN, bin, n - 1);
+        CHECK(video_prop(pb, sizeof pb, 0) == 0 && !pb[0], "不认得的 hwc3：%s", pb);
+        put_bin(BIN, bin, n);
+        unlink(CMDLINE_PATH);
     }
     rom_on = 0;
     free(bin); free(rc);

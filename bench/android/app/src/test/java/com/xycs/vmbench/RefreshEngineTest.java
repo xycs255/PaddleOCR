@@ -224,11 +224,12 @@ public class RefreshEngineTest {
   @Test public void thePhoneComposes() throws Exception {
     VmGfx.testTune.put("one_go", 1);
     kernel("echo 'vinit: compose patch skipped (unknown hwc3, 1234 bytes)'; echo sys.boot_completed=1");
-    assertFalse("安全模式不带", boot().contains(VmGfx.COMPOSE_ARG));
+    String b = boot();
+    assertFalse("安全模式不带", b.contains(VmGfx.COMPOSE_ARG) || b.contains(VmGfx.VIDEO_ARG));
     assertEquals(0, VmGfx.tune("one_go", -1));
     store.prefs().edit().putInt("runMode", 1).commit();
-    String b = boot();
-    assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "1"));
+    b = boot();
+    assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "1") && has(b, VmGfx.VIDEO_ARG + "1"));
     assertEquals("认不出这个系统的合成服务", 0, VmGfx.tune("one_go", -1));
     kernel("echo 'vinit: compose patch ok'; echo sys.boot_completed=1");
     boot();
@@ -238,6 +239,14 @@ public class RefreshEngineTest {
     b = boot();
     assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "0") && !b.contains(VmGfx.COMPOSE_ARG + "1"));
     assertEquals(0, VmGfx.tune("one_go", -1));
+  }
+
+  /** 视频由手机画可以单独关 */
+  @Test public void theVideoLayerAlone() throws Exception {
+    kernel("echo sys.boot_completed=1");
+    store.prefs().edit().putInt("runMode", 1).putString("extraArgs", VmGfx.VIDEO_ARG + "0").commit();
+    String b = boot();
+    assertTrue(b, has(b, VmGfx.COMPOSE_ARG + "1") && has(b, VmGfx.VIDEO_ARG + "0") && !b.contains(VmGfx.VIDEO_ARG + "1"));
   }
 
   @Test public void thePhonesVsync() throws Exception {
