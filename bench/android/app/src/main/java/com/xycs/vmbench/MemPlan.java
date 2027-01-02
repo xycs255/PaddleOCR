@@ -37,9 +37,9 @@ final class MemPlan {
   static final class Guest {
     static final String KEYS = "seq up busy ram free file mapped cache dirty zcache anon shmem slab kern backed bfree refault given dropped ms steps allgiven alldropped allms end";
     long seq, up, ram, free, file, mapped, cache, dirty, zcache, anon, shmem, slab, kern, backed, bfree, refault, given, dropped, ms, allGiven, allDropped, allMs;
-    /** um_mem_hold= 才有（{@link #SIZE_KEYS}），没有是 -1：扣着多少、收的时候手机拿回多少、压了多少、读回多少；让触摸、读回多停下、快没空闲了先放，各几次 */
-    static final String SIZE_KEYS = "hold htaken squeezed swapin yields hot valve";
-    long hold = -1, htaken = -1, squeezed = -1, swapin = -1, yields = -1, hot = -1, valve = -1;
+    /** um_mem_hold= 才有（{@link #SIZE_KEYS}），没有是 -1：扣着多少、收的时候手机拿回多少、自己压了多少、一共压出去多少、读回多少；让触摸、读回多停下、快没空闲了先放，各几次；直通要了手机多少显存 */
+    static final String SIZE_KEYS = "hold htaken squeezed swapout swapin yields hot valve gpu";
+    long hold = -1, htaken = -1, squeezed = -1, swapout = -1, swapin = -1, yields = -1, hot = -1, valve = -1, gpu = -1;
     boolean busy;
     String why = "";
 
@@ -74,10 +74,12 @@ final class MemPlan {
       g.hold = num(line, "hold");
       g.htaken = num(line, "htaken");
       g.squeezed = num(line, "squeezed");
+      g.swapout = num(line, "swapout");
       g.swapin = num(line, "swapin");
       g.yields = num(line, "yields");
       g.hot = num(line, "hot");
       g.valve = num(line, "valve");
+      g.gpu = num(line, "gpu");
       Matcher m = Pattern.compile(" why=(\\w+)").matcher(line);
       if (m.find()) g.why = m.group(1);
       return g;

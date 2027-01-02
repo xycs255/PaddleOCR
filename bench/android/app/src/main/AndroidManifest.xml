@@ -25,6 +25,10 @@
   <uses-feature android:name="android.hardware.camera.any" android:required="false" />
   <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
   <uses-feature android:name="android.hardware.camera.front" android:required="false" />
+  <!-- 内存提醒里「打开游戏助手」要认得它（MemHint.GAMES） -->
+  <queries>
+    <package android:name="com.oplus.games" />
+  </queries>
   <!-- largeHeap：导入 7z / xz 压缩的 GSI 时，解压字典要放在 Java 堆里（7z 常见 64–256 MB） -->
   <application
     android:label="@string/base_app_name"

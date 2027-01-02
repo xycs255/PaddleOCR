@@ -39,6 +39,23 @@ class MemFlow {
       return -1;
     }
 
+    /** 虚拟机在用直通：显存记在虚拟机名下 */
+    default boolean direct() {
+      return true;
+    }
+
+    /** 在单独的低优先级线程里量一次整个 App（{@link MemWeigh#weigh}）；不会量是 null */
+    default MemWeigh.Now weigh() {
+      return null;
+    }
+
+    /** 要等的活放到别的线程：这里每 2 秒要看一眼 */
+    default void later(Runnable r) {
+      Thread t = new Thread(r, "mem-later");
+      t.setDaemon(true);
+      t.start();
+    }
+
     /** 写一行进日志（这里不带时间） */
     void log(String msg);
   }
@@ -68,6 +85,8 @@ class MemFlow {
   static final long RETURN_MS = 30_000, AWAY_MS = 5_000;
   /** 内核起来后这么久还没答过：没有这个功能 */
   static final long MUTE_MS = 40_000;
+  /** 在后台请虚拟机关它自己后台的应用，至少隔这么久；「量了一次」多久写一行 */
+  static final long TRIM_GAP_MS = 300_000, WEIGH_SAY_MS = 60_000;
   /** 还过以后这么快就出错停了：不排除是它弄坏的 */
   static final long SUSPECT_MS = 60_000;
   /** 控制台里这样的行才说明可能和它有关：内核自己停了、内存页记错了、它的代码报警。手机在紧张时它几秒就还一次，光看「刚还过」会把别的毛病都算给它 */
@@ -85,6 +104,7 @@ class MemFlow {
   /** 起内核以前：文件要在，上一次的回答不能还在 */
   static void prepare(File ctl) throws IOException {
     out(ctl).delete();
+    MemBox.file(ctl).delete();
     try (RandomAccessFile f = new RandomAccessFile(ctl, "rw")) {
       f.setLength(0);
     }
@@ -130,6 +150,13 @@ class MemFlow {
     Thread t = new Thread(cur, "mem-flow");
     t.setDaemon(true);
     t.start();
+    if (cap != null) cur.weighing();
+  }
+
+  /** 手机的清理说我们占得太多（{@link PhoneWarn}）。kill = 马上要关了；pss = 它量到的 MB，没说是 -1 */
+  void warned(boolean kill, long pss, String say) {
+    Session s = cur;
+    if (s != null && s.running) io.later(() -> s.warned(kill, pss, say));  // 广播在主线程里来，不能在那里等锁
   }
 
   /** 虚拟机停了。之后 {@link #judge} 还要用 */
@@ -213,7 +240,12 @@ class MemFlow {
     /** 虚拟机该多大；null = 不管。size = 上一次告诉内核的 */
     private final MemCap.Plan cap;
     private MemCap.Size size;
-    private long capSaidAt;
+    private long capSaidAt, trimmedAt = -TRIM_GAP_MS;
+    private volatile MemWeigh.Now weighed;
+    private MemWeigh.Rest rest;
+    private final MemBox box;
+    /** 手机说的话，写进下一行黑匣子 */
+    private String told = "";
     private boolean capGood;
     /** 什么时候切到后台的、那时一共丢了多少；什么时候回来的、那时一共读回来多少、走了多少秒、其间丢了多少 */
     private long leftAt = -1, leftDropped, backAt = -1, backRead, away, awayDropped;
@@ -227,6 +259,7 @@ class MemFlow {
       this.cap = cap;
       capSaidAt = began;
       out = out(ctl);
+      box = new MemBox(MemBox.file(ctl));
     }
 
     @Override
@@ -330,7 +363,7 @@ class MemFlow {
       if (no == null && lost < MAX_LOST && !(size != null && size.hold > guest.hold + 32)) {
         MemPlan.Ask a = plan.next(h, guest, now);
         if (a != null) send(a);
-        else if (prefs.getBoolean(TRIM_PREF, false) && plan.trim(h, desktop, now)) trim();
+        else if (prefs.getBoolean(TRIM_PREF, false) && plan.trim(h, desktop, now)) io.later(() -> trim("手机很紧张，虚拟机里没什么可还的了"));
       }
       returned(h.p.back, now);
       long[] is = guest == null ? was : new long[] {guest.allGiven, guest.allDropped, guest.allMs, guest.refault};
@@ -351,20 +384,69 @@ class MemFlow {
     /** 虚拟机该多大：变了就告诉内核，正在还的那次做完再说 */
     private void size(MemGive.Phone p, long now) {
       boolean on = prefs.getBoolean(MemCap.PREF, true);
-      long held = io.held(), app = io.app();
-      MemCap.Size z = on ? cap.next(p, guest, app, held, now - began) : MemCap.Size.NONE;
+      long held = io.held(), t = now - began;
+      cap.desktop = io.desktop();
+      rest = MemWeigh.rest(weighed, io.app(), guest.gpu, io.direct());
+      MemCap.Size z = on ? cap.next(p, guest, rest, held, t) : MemCap.Size.NONE;
       if (!z.same(size) && !(pending && asking)) {
         size = z;
         send(null);
       }
       if (!capGood && booted(now)) {
         capGood = true;
-        MemCap.good(prefs);
+        MemCap.good(prefs, p.total);
       }
-      long t = now - began;
+      box.put(t, cap.box(guest, p, rest, held, swapFree(proc)) + told, cap.all, p.back, cap.lines == null ? 0 : cap.lines.of(p.back), !told.isEmpty());
+      told = "";
+      if (on && now - trimmedAt >= TRIM_GAP_MS && cap.thin(t)) {
+        trimmedAt = now;
+        io.later(() -> trim("虚拟机在后台，要给它的内存又少"));
+      }
       if (now - capSaidAt < (t < CAP_EARLY_MS + CAP_SAY_MS ? CAP_SAY_MS : t < LATER_MS ? SAY_MS : SAY_LATER_MS)) return;
       capSaidAt = now;
-      io.log(LogDigest.CAP + (on ? "" : "开关关着，都放开了；") + cap.say(guest, p, held, app));
+      io.log(LogDigest.CAP + (on ? "" : "开关关着，都放开了；") + cap.say(guest, p, rest, held));
+    }
+
+    /** 隔一阵量一次整个 App：走遍一百多个进程的页表，不能和每 2 秒那一眼放在一起 */
+    void weighing() {
+      Thread t = new Thread(() -> {
+        try {
+          android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        } catch (RuntimeException ignored) {
+          // 只是快慢
+        }
+        long said = -WEIGH_SAY_MS;
+        for (int n = 0; running; n++) {
+          long gap = MemWeigh.gap(null, 0, false);
+          try {
+            if (prefs.getBoolean(MemCap.PREF, true)) {
+              MemWeigh.Now w = io.weigh();
+              if (w == null && n > 5) return;  // 这台手机量不了：一直按估的算
+              if (w != null) weighed = w;
+              long t2 = now() - began;
+              if (w != null && t2 - said >= (t2 < LATER_MS ? WEIGH_SAY_MS : WEIGH_SAY_MS * 5)) {
+                said = t2;
+                io.log(LogDigest.WEIGH + w.line());
+              }
+              gap = MemWeigh.gap(w, t2, cap.near());
+            }
+          } catch (RuntimeException e) {
+            io.log(MemGive.LOG + "量整个 App 出错 " + e);
+            gap = MemWeigh.GAP;
+          }
+          for (long end = now() + gap; running && now() < end; ) SystemClock.sleep(500);
+        }
+      }, "mem-weigh");
+      t.setDaemon(true);
+      t.start();
+    }
+
+    /** 手机说占得太多：记下来，马上收。它过几秒再量一次才决定关不关（公开系统里是 5 秒） */
+    synchronized void warned(boolean kill, long pss, String say) {
+      long now = now(), more = cap == null ? 0 : cap.warn(pss, now - began);
+      told = "；手机：" + say;
+      io.log(LogDigest.WARN + (kill ? "马上要关掉 App" : "说 App 占得太多") + "（" + say + "）" + (cap == null || cap.all < 0 ? "" : "；这边算的合计 " + cap.all + (more > 0 ? "，少算了 " + more : "")));
+      if (cap != null && guest != null && guest.hold >= 0) size(io.phone(), now);
     }
 
     private boolean booted(long now) {
@@ -398,10 +480,10 @@ class MemFlow {
       backAt = -1;
     }
 
-    private void trim() {
+    private void trim(String why) {
       try {
         GuestShell.Res r = io.run("am kill-all");
-        io.log(MemGive.LOG + "手机很紧张，虚拟机里没什么可还的了，请它关掉后台的应用" + (r.rc == 0 ? "" : "，没做成（" + r.rc + "）"));
+        io.log(MemGive.LOG + why + "，请它关掉后台的应用" + (r.rc == 0 ? "" : "，没做成（" + r.rc + "）"));
       } catch (IOException e) {
         io.log(MemGive.LOG + "想关掉虚拟机里后台的应用，没做成：" + e.getMessage());
       }

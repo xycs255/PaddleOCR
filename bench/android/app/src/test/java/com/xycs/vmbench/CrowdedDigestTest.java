@@ -30,7 +30,9 @@ public class CrowdedDigestTest {
     for (int i = 1; i < 14; i++) l.add(SlideLog.PREFIX + SlideLogTest.line(i, 180, 20 + i, "app:3,gpu:4", 90).replace("come=16.7", "come=8.3"));
     l.add("[  31.0] bpfloader: " + fill("Kernel eBPF JIT failure", 200));
     if (fresh) {
-      l.add("[  31.0] " + LogDigest.CAP + fill("给 6144，先用 3904", 400));
+      l.add("[  31.0] " + LogDigest.CAP + fill("给 6144，先用 3904", 600));
+      for (int i = 0; i < 4; i++) l.add("[  31." + i + "] " + LogDigest.WARN + fill("说 App 占得太多", 250));
+      for (int i = 0; i < 4; i++) l.add("[  31." + i + "] " + LogDigest.WEIGH + fill("140 个进程", 250));
       l.add("[  32.0] " + GuestWifi.TAG + fill("已连上", 300));
       l.add("[  32.0] " + fill("um_wifi: ", 300));
       for (int i = 0; i < 9; i++) l.add("[  33.0] cohost: stall ms=" + (900 + i) + " cpu=3 at=" + fill("a_function_with_a_long_name", 80) + " steal=300 irqs_off=1");

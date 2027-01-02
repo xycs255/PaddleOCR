@@ -311,6 +311,9 @@
   <string name="phone_mem_hint_clean">Numen was closed by this phone’s cleanup</string>
   <string name="phone_mem_hint_sub">%1$s · VM memory %2$s of %3$s</string>
   <string name="phone_mem_hint_less">%1$s · Uses less memory at next start</string>
+  <string name="phone_mem_hint_games">Adding Numen under “Manage games” in Game Assistant raises this phone’s memory limit for it</string>
+  <string name="phone_mem_games">Open Game Assistant</string>
+  <string name="phone_mem_games_no">Game Assistant can’t be opened</string>
   <string name="phone_mem_to">Change to %1$s</string>
   <string name="phone_mem_to_auto">Change to automatic (%1$s)</string>
   <string name="phone_mem_done">Memory will be %1$s at next start</string>

@@ -5,15 +5,20 @@ package com.xycs.vmbench;
  * 只提醒，不替用户改；一次事只记一条，改了内存或者点了「知道了」就没了。
  */
 final class MemHint {
-  /** 设置名的开头，后面接这台的编号；值是「时刻 类型 那时给了多少 MB」 */
+  /** 设置名的开头，后面接这台的编号；值是「时刻 类型 那时给了多少 MB」，占得太多的末尾有 big */
   static final String PREF = "memHint.";
 
   final long at;
   final AppExit.Kind kind;
   /** 那时给了虚拟机多少 MB */
   final long mem;
+  /** 手机的清理写明是占得太多（{@link MemCap#tooBig}） */
+  final boolean big;
+  /** 一加、OPPO、realme 的游戏助手。在它的「游戏管理」里添加过的应用，清理程序按游戏算：前台不按占多少来关，后台的线也高一点（反编译公开系统查实，没在手机上试过） */
+  static final String GAMES = "com.oplus.games";
 
-  private MemHint(long at, AppExit.Kind kind, long mem) {
+  private MemHint(long at, AppExit.Kind kind, long mem, boolean big) {
+    this.big = big;
     this.at = at;
     this.kind = kind;
     this.mem = mem;
@@ -23,17 +28,17 @@ final class MemHint {
   static MemHint of(AppExit x, long mem, long total) {
     if (x.raw == null) return null;
     boolean oem = AppExit.okill(x.raw) != null && (MemCap.tooBig(x.raw) || mem > total * 0.45);
-    return x.kind == AppExit.Kind.MEMORY || oem ? new MemHint(x.raw.at, x.kind, mem) : null;
+    return x.kind == AppExit.Kind.MEMORY || oem ? new MemHint(x.raw.at, x.kind, mem, MemCap.tooBig(x.raw)) : null;
   }
 
   String toText() {
-    return at + " " + kind.name() + " " + mem;
+    return at + " " + kind.name() + " " + mem + (big ? " big" : "");
   }
 
   static MemHint parse(String s) {
     String[] p = s == null ? new String[0] : s.split(" ");
     try {
-      return p.length != 3 ? null : new MemHint(Long.parseLong(p[0]), AppExit.Kind.valueOf(p[1]), Long.parseLong(p[2]));
+      return p.length != 3 && p.length != 4 ? null : new MemHint(Long.parseLong(p[0]), AppExit.Kind.valueOf(p[1]), Long.parseLong(p[2]), p.length == 4);
     } catch (IllegalArgumentException e) {
       return null;
     }

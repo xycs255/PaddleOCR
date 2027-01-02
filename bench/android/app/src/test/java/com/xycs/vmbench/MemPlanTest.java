@@ -71,7 +71,7 @@ public class MemPlanTest {
   }
 
   /** 带 um_mem_hold= 的内核在 why= 前面多写的（memflow_test.c 里也是这一段） */
-  static final String SIZED = "hold=1792 aim=1800 htaken=900 squeezed=812 sqms=4100 swapped=700 swapin=40 yields=3 hot=1 valve=2";
+  static final String SIZED = "hold=1792 aim=1800 htaken=900 squeezed=812 sqms=4100 swapped=700 swapout=2900 swapin=40 yields=3 hot=1 valve=2 gpu=500";
 
   /** 开着丢缓存，而且已经看过两眼、没有在读回（隔 8 秒，和 MemFlow 问的间隔一样）。之后从 now = 0 开始 */
   private static MemPlan quiet(MemPlan.Guest g) {

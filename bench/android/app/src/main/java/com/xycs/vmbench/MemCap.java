@@ -15,26 +15,32 @@ import java.util.Locale;
  * 不够就收。放开的、收回的都是一直没碰过或者打了洞的内存，手机不付；少掉的由虚拟机自己把冷的匿名页压进压缩内存来补。
  * 这里只算数（{@link Plan}）和记事，跑腿的是 {@link MemFlow}。
  *
- * <p>为什么（v181 一加 13 真机，给 6144 MB）：可用从 8295 一分钟掉到 1239，第 68 秒 App 在前台被手机自带的清理关掉（o-kill 109）。
- * 那一分钟里 MemFlow 一直在看，但它只许还空闲的，空闲的只有 247；占满了再往回要也太迟：空闲的是碎的，一个洞一个洞地打又慢。
- *
- * <p>两条线，取紧的那条：
+ * <p>两条线：
  * <ul>
- * <li>手机还剩多少（哪种手机都看）：和 {@link MemGive.Gate} 同一套线。低于「紧张」就收，高过「宽松」而且虚拟机真的缺就放，中间不动。
- * <li>一个应用一共能占多少（只在一加、OPPO、realme 上）：同型号公开系统里清理程序的配置，16 GB 的手机是前台 5000、后台 4000 MB，
- *     虚拟机、App、显存算在一起，和手机还剩多少没有关系。日志里关掉的几次估下来是 5080、5480、6490，没关的多半在 4.9 GB 以下，
- *     也有过了线没关的（{@link #line}）。云端配置看不到，所以被关过一次就自己再往下让（{@link #killed}）。
+ * <li>一个应用一共能占多少（只在一加、OPPO、realme 上，{@link Lines}）：16 GB 的手机前台 5000、后台 4000 MB，整个应用所有进程的 PSS 加显存。
+ *     过了线三四十秒 App 就被关（o-kill 109），所以这条最要紧：虚拟机最多用多少 = 线 − 余量 − 别的（{@link MemWeigh} 量的）。
+ * <li>手机还剩多少（哪种手机都看）：{@link Plan#low}。这条放得很松：手机自己会压缩，v182 在还剩 1888 MB 时就收，收来的又被虚拟机读回去。
  * </ul>
- * 手机宽松、也没有第二条线时，一点也不扣，也不提前压；和 v181 的分别只是压缩内存也建好了。
+ *
+ * <p>v182 真机（一加 13）错在哪，改的时候别再犯：
+ * <ul>
+ * <li>别的只按「App + 显存 370」算，没算直接映射的系统文件和借用进程，合计推算四千多，其实过了 5000，第 77 秒在前台被关。所以现在量。
+ * <li>切到后台 20 秒就往 2700 收，那时还在开机；手机剩得少又往 2432 收。虚拟机安静时也要 3.6 GB 左右，压出去 3063、读回 1464，内核占了一半处理器。
+ * </ul>
+ * 手机宽松、也没有第一条线时，一点也不扣，也不提前压。
  */
 final class MemCap {
-  /** 设置名：开关（默认开）；让了几级；连着好好开着几次；正带着它开着 */
-  static final String PREF = "memCap", STRICT_PREF = "memCapStrict", GOOD_PREF = "memCapGood", RUN_PREF = "memCapRun";
+  /** 设置名：开关（默认开）；连着好好开着几次；正带着它开着 */
+  static final String PREF = "memCap", GOOD_PREF = "memCapGood", RUN_PREF = "memCapRun";
+  /** 因为占得太多被关过以后，前台、后台的线改成多少 MB；因为手机内存不够被关过几次。v182 的 memCapStrict 是按算错的合计记的，不接着用 */
+  static final String LINE_PREF = "memCapLine", LINE_BACK_PREF = "memCapLineBack", TIGHT_PREF = "memCapTight";
   static final String TITLE = "按手机的余量给虚拟机内存", ARG = "um_mem_hold";
-  /** 被关过一次多让多少、最多让几级；好好开着这么久算一次，连着 GOOD 次退一级 */
+  /** 手机内存不够关过一次，给手机多留多少、最多几级；好好开着这么久算一次，连着 GOOD 次退一步 */
   static final int STRICT_MB = 300, STRICT_MAX = 3, GOOD = 2;
   static final long GOOD_MS = 10 * 60_000;
-  /** o-kill 后面的数：应用占的内存太多，前台、后台 */
+  /** 占得太多被关过一次，线往下挪多少；最多挪到原来的几成 */
+  static final int LINE_STEP = 150, LINE_LEAST = 75;
+  /** o-kill 后面的数：应用占的内存太多，前台、后台（在后台也见过 109） */
   private static final List<String> TOO_BIG = Arrays.asList("109", "70");
 
   private MemCap() {}
@@ -55,10 +61,36 @@ final class MemCap {
     return total >= 13_000 ? back ? 4000 : 5000 : total >= 9_500 ? back ? 3200 : 4000 : back ? 2800 : 3500;
   }
 
-  /** 离那条线留多少：它用的是自己量的 PSS，我们是估的 */
-  static final int MARGIN = 350, MARGIN_BACK = 300;
-  /** App 自己至少算多少（刚开机时渲染器还没起来，日志里 RSS 488，折成 PSS）；显存：日志里直通 234–370，兼容图形没有单独的数 */
-  static final int APP_LEAST = 330, GPU = 370, GPU_SOFT = 250;
+  /** 离那条线留多少：还在估的时候；量过以后。手机隔一阵才量一次，又和我们不在同一刻 */
+  static final int MARGIN = 350, MARGIN_SURE = 250;
+
+  /** 这家手机按一个应用一共占多少来关的两条线，MB；没有这回事是 null */
+  static final class Lines {
+    final long front, back;
+    /** 后台也因为这个被关过 */
+    final boolean backHit;
+
+    Lines(long front, long back, boolean backHit) {
+      this.front = front;
+      this.back = back;
+      this.backHit = backHit;
+    }
+
+    long of(boolean away) {
+      return away ? back : front;
+    }
+  }
+
+  /** limits = 这家手机会这样关（{@link #limits}） */
+  static Lines lines(SharedPreferences p, boolean limits, long total) {
+    if (!limits) return null;
+    return new Lines(line(p, total, false), line(p, total, true), p.contains(LINE_BACK_PREF));
+  }
+
+  private static long line(SharedPreferences p, long total, boolean back) {
+    long l = line(total, back);
+    return Math.max(l * LINE_LEAST / 100, Math.min(l, p.getInt(back ? LINE_BACK_PREF : LINE_PREF, (int) l)));
+  }
 
   /** App 进程自己算多少 MB（PSS 的估计：独占的全算，和别的应用共用的文件算三分之一）；读不到是 -1。只读一个小文件，不走遍内存 */
   static long app(File proc) {
@@ -88,25 +120,53 @@ final class MemCap {
     if (p.contains(RUN_PREF)) p.edit().remove(RUN_PREF).apply();
   }
 
+  /** 手机内存不够关过几次 */
   static int strict(SharedPreferences p) {
-    return Math.max(0, Math.min(STRICT_MAX, p.getInt(STRICT_PREF, 0)));
+    return Math.max(0, Math.min(STRICT_MAX, p.getInt(TIGHT_PREF, 0)));
   }
 
-  /** App 刚起来，上次开着虚拟机时没了：带着它还是因为内存被关，下次就多让一级。返回让了没有 */
-  static boolean killed(SharedPreferences p, AppExit x) {
+  /**
+   * App 刚起来，上次开着虚拟机时没了。带着它还是因为内存被关，下次就多让一步，返回让了没有：
+   * 占得太多的把线往下挪（挪到被关以前量到的合计再往下 {@link #LINE_STEP}，至少也挪这么多）；手机内存不够的给手机多留一点。
+   * last = 黑匣子，没有是 null
+   */
+  static boolean killed(SharedPreferences p, AppExit x, MemBox.Last last, boolean limits, long total) {
     boolean run = p.getBoolean(RUN_PREF, false);
     ended(p);
-    if (!run || x == null || x.kind != AppExit.Kind.MEMORY && !tooBig(x.raw)) return false;
-    p.edit().putInt(STRICT_PREF, Math.min(STRICT_MAX, strict(p) + 1)).remove(GOOD_PREF).apply();
+    if (!run || x == null) return false;
+    SharedPreferences.Editor ed = p.edit().remove(GOOD_PREF);
+    if (limits && tooBig(x.raw)) {
+      boolean back = last != null ? last.back : x.raw.importance > 100;
+      long now = line(p, total, back), l = last != null && last.top > 0 ? Math.min(now, last.top) : now;
+      ed.putInt(back ? LINE_BACK_PREF : LINE_PREF, (int) Math.max(line(total, back) * LINE_LEAST / 100, l - LINE_STEP));
+    } else if (x.kind == AppExit.Kind.MEMORY || tooBig(x.raw)) {
+      ed.putInt(TIGHT_PREF, Math.min(STRICT_MAX, strict(p) + 1));
+    } else {
+      return false;
+    }
+    ed.apply();
     return true;
   }
 
   /** 这次已经好好开着 {@link #GOOD_MS} 了 */
-  static void good(SharedPreferences p) {
-    int s = strict(p), n = p.getInt(GOOD_PREF, 0) + 1;
-    if (s == 0) return;
-    if (n < GOOD) p.edit().putInt(GOOD_PREF, n).apply();
-    else p.edit().putInt(STRICT_PREF, s - 1).remove(GOOD_PREF).apply();
+  static void good(SharedPreferences p, long total) {
+    if (!p.contains(TIGHT_PREF) && !p.contains(LINE_PREF) && !p.contains(LINE_BACK_PREF)) return;
+    int n = p.getInt(GOOD_PREF, 0) + 1;
+    if (n < GOOD) {
+      p.edit().putInt(GOOD_PREF, n).apply();
+      return;
+    }
+    SharedPreferences.Editor ed = p.edit().remove(GOOD_PREF);
+    if (strict(p) > 1) ed.putInt(TIGHT_PREF, strict(p) - 1);
+    else ed.remove(TIGHT_PREF);
+    for (boolean back : new boolean[] {false, true}) {
+      String k = back ? LINE_BACK_PREF : LINE_PREF;
+      if (!p.contains(k)) continue;
+      long l = line(p, total, back) + LINE_STEP;
+      if (l >= line(total, back)) ed.remove(k);
+      else ed.putInt(k, (int) l);
+    }
+    ed.apply();
   }
 
   // ---- 算数 ----
@@ -134,69 +194,86 @@ final class MemCap {
 
   /** 一次开机 */
   static final class Plan {
-    /** 每次收、放多少 MB：前台小，打洞要占着手机内核里这块内存的锁；后台没人看 */
-    static final int STEP = 64, STEP_BACK = 256, GROW = 128, GROW_FAST = 512;
+    /** 每次收、放多少 MB。前台小：打洞要占着手机内核里这块内存的锁 */
+    static final int STEP = 64, LINE_STEP = 192, AWAY_STEP = 256, GROW = 128, GROW_WANT = 256, GROW_FAST = 512;
+    /** 手机剩得少时多久收一次，收一次看一阵；收了两次手机也没多出来，就歇这么久：要内存的不是我们 */
+    static final long LOW_MS = 20_000, URGENT_MS = 6_000, USELESS_MS = 120_000;
+    static final int LOW_LOOKS = 3, USEFUL = 32;
     /** 放过以后这么久不收，收过以后这么久不放：不来回倒 */
     static final long GREW_MS = 10_000, SHRANK_MS = 20_000;
     /** 连着几眼都宽松才放 */
     static final int CALM = 3;
-    /** 刚切到后台先不收：看一眼通知马上就回来。那条后台的线要连着超几分钟才算 */
-    static final long AWAY_MS = 20_000;
-    /** 开机头这么久：应用一个接一个起来，多留一点空闲，早一点压 */
+    /** 切到后台先不收：看一眼通知马上就回来。后台因为占得太多被关过的短一点，还没开完机的长一点；以后每隔 AWAY_GAP 收一次 */
+    static final long AWAY_MS = 30_000, AWAY_HIT_MS = 15_000, AWAY_BOOT_MS = 60_000, AWAY_GAP = 4_000;
+    /** 开机头这么久：应用一个接一个起来，多留一点空闲 */
     static final long BOOT_MS = 180_000;
-    /** 该收的这么久没动静：换小一点的洞，也许丢一点文件缓存 */
-    static final long STUCK_MS = 10_000;
-    /** 每秒读回这么多 MB 就是虚拟机真的缺：文件、压缩内存 */
-    static final int READ = 3, SWAPIN = 2;
+    /** 该收的这么久没动静：换小一点的洞，也许丢一点文件缓存；再久就先认现在这么大，歇一会儿再要。不然它为了凑数一直压，压了又读回 */
+    static final long STUCK_MS = 10_000, GIVE_UP_MS = 30_000;
+    /** 每秒读回这么多 MB 就是虚拟机真的缺：文件、压缩内存；多到 HOT 就别再压了 */
+    static final int READ = 3, SWAPIN = 2, HOT = 8;
     /** 手机 TREND_MS 里少了这么多就快一点压 */
     static final long TREND_MS = 10_000, TREND_MB = 600;
+    /** 手机说过我们占得太多：马上收多少，紧着收多久；没说多了多少时就当我们少算了这么多 */
+    static final int WARN_STEP = 384, WARN_BIAS = 150;
+    static final long WARN_MS = 60_000;
 
     final long mem, total;
     final int strict;
-    private final boolean line, gpu, swap;
+    final Lines lines;
+    private final boolean gpu, swap;
     /** 现在让虚拟机用多少 MB；开头让用多少 */
     long use;
     final long first;
-    /** 上一眼的上限，差一点点不跟着变 */
-    private long ceil;
-    private long awayAt = -1, calm, growAt, shrinkAt, front, lagAt = -1, lagHold;
-    private boolean away;
+    private long awayAt = -1, calm, growAt, shrinkAt, front, lagAt = -1, lagHold, restUntil, warnAt = -1, bias, lowNext;
+    private int lows, useless;
+    private long lowAvail = -1;
+    private boolean away, returning, warnNow;
+    /** 到桌面了（{@link MemFlow.Io#desktop}） */
+    boolean desktop;
     private MemPlan.Guest last;
     private long lastAt;
-    private boolean thirsty;
+    private boolean thirsty, hot, reading;
     private final ArrayDeque<long[]> seen = new ArrayDeque<>();
 
     /** 摘要里用：手机可用最低多少、什么时候；我们一共占到过多少、什么时候；收、放了几次；什么时候开始压、最后一次 */
-    long low = Long.MAX_VALUE, lowAt, peak, peakAt, peakLine, shrinks, grows, from = -1, to;
+    long low = Long.MAX_VALUE, lowAt, peak, peakAt, shrinks, grows, from = -1, to;
+    /** 合计现在多少（不知道是 -1）；最后一次收、放是因为什么 */
+    long all = -1;
+    String why = "";
     private long squeezed;
 
     /**
-     * mem = 设置里给的，avail = 手机现在可用（不知道是 -1），line = 这家手机按应用一共占多少来关，swap = 虚拟机有压缩内存，
+     * mem = 设置里给的，avail = 手机现在可用（不知道是 -1），lines = 这家手机按应用一共占多少来关，没有是 null，swap = 虚拟机有压缩内存，
      * own = 用户在附加内核参数里自己写了开头扣多少，没写是 -1
      */
-    Plan(long mem, long total, long avail, boolean line, boolean gpu, boolean swap, int strict, long own) {
+    Plan(long mem, long total, long avail, Lines lines, boolean gpu, boolean swap, int strict, long own) {
       this.mem = mem;
       this.total = total;
-      this.line = line;
+      this.lines = lines;
       this.gpu = gpu;
       this.swap = swap;
       this.strict = strict;
-      ceil = most(APP_LEAST, false);
       use = own >= 0 ? Math.max(mem / 4, mem - own) : start(avail);
       first = front = use;
     }
 
-    /** 一共不能超过那条线时，虚拟机最多用多少；没有那条线就是 mem */
-    private long most(long app, boolean back) {
-      if (!line) return mem;
-      long m = line(total, back) - (back ? MARGIN_BACK : MARGIN) - (long) strict * STRICT_MB - Math.max(app, APP_LEAST) - (gpu ? GPU : GPU_SOFT);
-      return Math.min(mem, Math.max(m, least(back)));
+    /** 整个应用一共不超过那条线时，虚拟机最多用多少；没有那条线就是 mem */
+    private long most(MemWeigh.Rest r, long stacks, boolean back, long now) {
+      if (lines == null) return mem;
+      // 开机头几分钟 App、显存、映射的文件都还在涨：量到的少也先按估的留着，给出去的那时收不回来（重放里见过）
+      long other = now < BOOT_MS ? Math.max(r.mb, MemWeigh.rest(null, -1, -1, gpu).mb) : r.mb;
+      long m = lines.of(back) - (r.sure ? MARGIN_SURE : MARGIN) - other - bias - stacks;
+      return Math.min(mem, Math.max(m / 32 * 32, lineLeast(back)));
     }
 
-    /** 再紧也留这么多。前台：厂商系统在用的就有三四 GB，压掉一部分还要三 GB 多 */
+    /** 为了那条线最少也留这么多：再少厂商系统就转不动了 */
+    private long lineLeast(boolean back) {
+      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, back ? 2304 : 2816));
+    }
+
+    /** 手机剩得少时，最少也留这么多。再往下收，换来的都是读回来的 */
     private long least(boolean back) {
-      long l = line ? line(total, false) * 2 / 3 : 3584;
-      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, back ? Math.min(2560, mem / 2) : Math.min(l, mem * 3 / 4)));
+      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, back ? Math.min(2816, mem * 2 / 3) : Math.min(3584, mem * 3 / 4)));
     }
 
     /**
@@ -205,13 +282,22 @@ final class MemCap {
      */
     private long start(long avail) {
       long u = mem;
-      if (avail >= 0) u = Math.max(avail - total / 8 - total / 7 - (line ? 0 : (long) strict * STRICT_MB), Math.max(3584, mem * 2 / 3));
-      u = Math.min(mem, Math.min(u, ceil)) / 64 * 64;
+      if (avail >= 0) u = Math.max(avail - total / 8 - total / 7 - (long) strict * STRICT_MB, Math.max(3584, mem * 2 / 3));
+      u = Math.min(mem, Math.min(u, most(MemWeigh.rest(null, -1, -1, gpu), 0, false, 0))) / 64 * 64;
       return mem - u < 256 ? mem : u;
     }
 
     long hold() {
       return mem - use;
+    }
+
+    /** 手机剩到这里才往回收：前台约 940 MB，后台约 1420（手机正是挑后台的杀：v160 剩 1069 时切到后台就没了），被内存不够关过的再高一点 */
+    private long low(boolean back) {
+      return (back ? total * 3 / 32 : total / 16) + (long) strict * STRICT_MB;
+    }
+
+    private boolean urgent(MemGive.Phone p) {
+      return p.low || p.avail < total / 21;
     }
 
     /** 虚拟机真的不够用：空闲的到了要压的线 */
@@ -222,8 +308,10 @@ final class MemCap {
     private void learn(MemPlan.Guest g, long now) {
       if (g == last) return;
       if (last != null && now > lastAt) {
-        long ms = now - lastAt;
-        thirsty = (g.refault - last.refault) * 1000 >= READ * ms || (g.swapin - last.swapin) * 1000 >= SWAPIN * ms;
+        long ms = now - lastAt, in = (g.swapin - last.swapin) * 1000;
+        thirsty = (g.refault - last.refault) * 1000 >= READ * ms || in >= SWAPIN * ms;
+        hot = in >= HOT * ms;
+        reading = (g.refault - last.refault) * 1000 >= READ * ms && in < SWAPIN * ms;
       }
       if (g.squeezed > squeezed) {
         if (from < 0) from = now;
@@ -243,8 +331,39 @@ final class MemCap {
       return top - p.avail;
     }
 
-    /** 看一眼手机和虚拟机。app = App 自己占多少（不知道是 -1），held = 虚拟机一共要走了多少（不知道是 -1），now = 起来以后的毫秒 */
-    Size next(MemGive.Phone p, MemPlan.Guest g, long app, long held, long now) {
+    /** 手机说我们占得太多，几秒以后再量一次，还多就关。pss = 它量到的 MB，没说是 -1。返回我们少算了多少 */
+    long warn(long pss, long now) {
+      long more = pss > 0 && all > 0 ? pss - all : WARN_BIAS;
+      if (more > 0) bias = Math.min(1500, bias + more);
+      warnAt = now;
+      warnNow = true;
+      return more;
+    }
+
+    boolean warned(long now) {
+      return warnAt >= 0 && now - warnAt < WARN_MS;
+    }
+
+    /** 离那条线不到 300 MB，或者已经过了 */
+    boolean near() {
+      return lines != null && all > lines.of(away) - 300;
+    }
+
+    private void to(long u, String because, long now) {
+      if (u == use) return;
+      if (u < use) {
+        shrinks++;
+        growAt = now + SHRANK_MS;
+      } else {
+        grows++;
+        shrinkAt = now + GREW_MS;
+      }
+      use = u;
+      why = because;
+    }
+
+    /** 看一眼手机和虚拟机。r = 虚拟机内存以外的有多少，held = 虚拟机一共要走了多少（不知道是 -1），now = 起来以后的毫秒 */
+    Size next(MemGive.Phone p, MemPlan.Guest g, MemWeigh.Rest r, long held, long now) {
       learn(g, now);
       if (p.avail < low) {
         low = p.avail;
@@ -256,43 +375,44 @@ final class MemCap {
         away = false;
       } else {
         if (awayAt < 0) awayAt = now;
-        away = now - awayAt >= AWAY_MS;
+        away = now - awayAt >= (!desktop ? AWAY_BOOT_MS : lines != null && lines.backHit ? AWAY_HIT_MS : AWAY_MS);
       }
-      if (held >= 0) {
-        long all = held + Math.max(app, 0) + (gpu ? GPU : GPU_SOFT);
-        if (all > peak) {
-          peak = all;
-          peakAt = now;
-          peakLine = line ? line(total, away) : 0;
+      all = held < 0 ? -1 : held + r.mb + bias;
+      if (all > peak) {
+        peak = all;
+        peakAt = now;
+      }
+      // 线程的栈也是虚拟机要走的，不在它的大小里
+      long stacks = held < 0 ? 0 : Math.max(0, held - (mem - g.hold)), ceil = most(r, stacks, away, now), want = want(now);
+      boolean warned = warned(now), urgent = urgent(p), fast = drop(p, now) >= TREND_MB && p.avail < total / 3;
+      // 合计真的过了要守的那条：得马上见效。只是「让它用的」比线高、它还没用到的，往下要就行，不用逼着压
+      boolean over = lines != null && (warned || all > lines.of(away) - (r.sure ? MARGIN_SURE : MARGIN) + STEP);
+      long lowLine = low(p.back);
+      lows = p.avail < lowLine || p.low ? lows + 1 : 0;
+      calm = p.avail >= lowLine * 2 + GROW ? calm + 1 : 0;
+      if (away || p.avail < lowLine || use >= Math.min(front, ceil)) returning = false;
+      else if (was) returning = true;
+      if (!away && !returning && !was) front = use;
+      if (warnNow) {
+        warnNow = false;
+        to(Math.max(Math.min(lineLeast(p.back), use), Math.min(use, mem - g.hold) - WARN_STEP), "手机说占得太多", now);
+      } else if (use > ceil) {
+        // 后台：一次多一点、隔一会儿一次，给它时间先压冷的
+        if (!away || over && warned || now >= shrinkAt) {
+          to(Math.max(ceil, use - (away ? AWAY_STEP : LINE_STEP)), away ? "后台的线" : "合计的线", now);
+          if (away) shrinkAt = now + AWAY_GAP;
         }
-      }
-      long m = most(app, away);
-      if (was != away || m >= mem || Math.abs(m - ceil) >= 96) ceil = m / 32 * 32;
-      long least = Math.min(ceil, least(away)), tight = MemGive.Gate.tight(p), want = want(now);
-      boolean urgent = MemPlan.urgent(p), fast = drop(p, now) >= TREND_MB && p.avail < p.total / 3;
-      if (!p.back && was) use = Math.max(use, Math.min(Math.min(ceil, front), use + Math.max(0, p.avail - tight)));  // 回来了：手机给得起就马上还它原来的，用到才算数
-      if (!away) front = use;
-      calm = p.avail >= tight * 3 / 2 + GROW ? calm + 1 : 0;
-      long before = use;
-      int step = away ? STEP_BACK : STEP;
-      if (use > ceil) use = Math.max(ceil, use - step * 2L);
-      else if (p.avail < tight || p.low) {
-        // 上一次要收的还没收完就先等着：一味往下调，缓过来时要多放好几次
-        if (use > least && (urgent || now >= shrinkAt) && g.hold + step >= hold()) use = Math.max(least, use - (urgent ? step * 2L : step));
-      } else if (use + STEP <= ceil && now >= growAt) {
-        if (p.avail >= p.total / 3 && full(g, want)) use += GROW_FAST;
-        else if (calm >= CALM && full(g, want)) {
-          use += GROW;
+      } else if (returning && !urgent) {  // 回来了：马上还它原来的，用到才算数
+        to(Math.min(Math.min(front, ceil), use + GROW_FAST), "回到前台", now);
+      } else if (lows >= LOW_LOOKS || urgent) {
+        low(p, g, now, urgent);
+      } else if (use + STEP <= ceil && now >= growAt && full(g, want)) {
+        long n = p.avail >= total / 3 ? GROW_FAST : hot || thirsty && p.avail >= lowLine + 600 ? GROW_WANT : calm >= CALM ? GROW : 0;
+        if (away && !hot) n = 0;  // 后台没人看：慢一点就慢一点
+        if (n > 0) {
           calm = 0;
-        } else if (p.avail >= tight + 400 && thirsty && full(g, want)) use += STEP;
-        use = Math.min(use, ceil);
-      }
-      if (use < before) {
-        shrinks++;
-        growAt = now + SHRANK_MS;
-      } else if (use > before) {
-        grows++;
-        shrinkAt = now + GREW_MS;
+          to(Math.min(ceil, use + n), n == GROW_WANT ? "读回多" : "手机有余量", now);
+        }
       }
       boolean lag = g.hold + 16 < hold();
       if (!lag || lagAt < 0 || g.hold > lagHold + 16) {
@@ -300,38 +420,77 @@ final class MemCap {
         lagHold = g.hold;
       }
       boolean stuck = lag && now - lagAt >= STUCK_MS;
-      boolean roomy = use >= mem && p.avail >= tight * 3 / 2;
-      int squeeze = !swap || roomy ? 0 : away ? 128 : urgent || fast || hold() - g.hold > 256 ? 96 : now < BOOT_MS ? 64 : 48;
-      // 前台平常一点文件缓存也不丢：v169 那一分钟读回 1.2 GB 就是这样来的
-      int floor = away ? MemPlan.base(p) : urgent && lag ? 1024 : stuck ? 1536 : MemPlan.Ask.NO_CACHE;
-      return new Size(hold(), squeeze, want, floor, away && urgent || away && stuck ? 0 : stuck || away ? 2 : 4, Math.min(MemPlan.duty(p), away ? 70 : 30));
+      if (lag && !over && now - lagAt >= GIVE_UP_MS) {
+        restUntil = now + GIVE_UP_MS;
+        lagAt = now;
+      }
+      boolean rest = lag && !over && now < restUntil;
+      boolean roomy = use >= mem && p.avail >= MemGive.Gate.tight(p) * 3 / 2;
+      // 被线卡住、又在读文件：压得不够快，只好丢文件（一页贵十倍）。压了的又读回来（hot）才是压多了。
+      // 收不动在歇的时候（rest）也照压：要留的空闲还是要的，不然全靠丢文件，重放里多读了三倍
+      boolean behind = reading || now < BOOT_MS && lines != null && use >= ceil;
+      int squeeze = !swap || roomy ? 0 : over ? 160 : hot ? 16 : away || urgent || fast || behind ? 96 : now < BOOT_MS ? 64 : 32;
+      // 前台平常一点文件缓存也不丢：丢了再读回来比压缩贵十倍
+      int floor = warned ? 512 : over && all > (lines == null ? 0 : lines.of(away)) ? 768 : over ? 1152 : away ? MemPlan.base(p) : urgent && lag ? 1024 : stuck && !rest ? 1536 : MemPlan.Ask.NO_CACHE;
+      return new Size(rest ? Math.min(hold(), g.hold) : hold(), squeeze, warned ? 96 : want, floor, warned || over && stuck || away && urgent ? 0 : over || stuck || away ? 2 : 4,
+          warned ? 90 : over ? 60 : Math.min(MemPlan.duty(p), away ? 70 : 30));
     }
 
-    /** 留多少空闲的给下一次要用：应用起来时一秒要 80–200 MB，内核一秒看四眼 */
+    /** 手机剩得少：收一点，看看有没有用 */
+    private void low(MemGive.Phone p, MemPlan.Guest g, long now, boolean urgent) {
+      int step = urgent ? LINE_STEP : GROW;
+      // 上一次要收的还没收完就先等着
+      if (use <= least(p.back) || now < Math.max(shrinkAt, lowNext) || g.hold + step < hold()) return;
+      useless = lowAvail >= 0 && p.avail < lowAvail + USEFUL ? useless + 1 : 0;
+      lowAvail = p.avail;
+      if (useless >= 2 && !urgent) {
+        useless = 0;
+        lowAvail = -1;
+        lowNext = now + USELESS_MS;
+        return;
+      }
+      to(Math.max(least(p.back), use - step), "手机剩得少", now);
+      lowNext = now + (urgent ? URGENT_MS : LOW_MS);
+    }
+
+    /** 留多少空闲的给下一次要用：应用起来时一秒要 80–200 MB，内核一秒看四眼。v182 开机时留 768，等于又少了四百 */
     private long want(long now) {
-      return Math.min(use / 5, away ? 256 : now < BOOT_MS ? 768 : 384);
+      return Math.min(use / 8, away ? 160 : now < BOOT_MS ? 384 : 256);
+    }
+
+    /** 在后台、虚拟机缺得厉害或者收不动：请它关掉自己后台的应用，比压了又读回来划算 */
+    boolean thin(long now) {
+      return away && desktop && lines != null && (hot || lagAt >= 0 && last != null && last.hold + 16 < hold() && now - lagAt >= STUCK_MS);
     }
 
     /** 日志里的一行（{@link LogDigest#CAP} 后面的），都是开机以来的 */
-    String say(MemPlan.Guest g, MemGive.Phone p, long held, long app) {
+    String say(MemPlan.Guest g, MemGive.Phone p, MemWeigh.Rest r, long held) {
       StringBuilder b = new StringBuilder();
       b.append("给 ").append(mem).append("，先用 ").append(first).append("，现在 ").append(use);
       if (g != null && g.hold >= 0 && Math.abs(g.hold - hold()) > 32) b.append("（实际 ").append(mem - g.hold).append("）");
       b.append("，放 ").append(grows).append(" 次收 ").append(shrinks).append(" 次");
+      if (!why.isEmpty()) b.append("（最近：").append(why).append("）");
+      if (all >= 0) b.append("；合计约 ").append(all).append("（虚拟机 ").append(held).append(" ").append(r.text()).append(bias > 0 ? "，少算过 " + bias : "").append("）");
+      if (peak > 0) b.append("，最高 ").append(peak).append("（第 ").append(peakAt / 1000).append(" 秒）");
+      if (lines != null) b.append("，线 ").append(lines.of(p.back)).append(lines.of(p.back) < line(total, p.back) ? "（被关过，往下挪了）" : "");
+      if (low != Long.MAX_VALUE) b.append("；手机可用最低 ").append(low).append("（第 ").append(lowAt / 1000).append(" 秒）");
       if (g != null) {
-        b.append("；压了 ").append(Math.max(0, g.squeezed));
-        if (from >= 0) b.append("（第 ").append(from / 1000).append("–").append(to / 1000).append(" 秒，读回 ").append(Math.max(0, g.swapin)).append("）");
-        b.append("，还了 ").append(Math.max(0, g.htaken) + Math.max(0, g.allGiven));
+        long out = Math.max(Math.max(0, g.squeezed), g.swapout);
+        b.append("；压出 ").append(out).append("（自己压 ").append(Math.max(0, g.squeezed));
+        if (from >= 0) b.append("，第 ").append(from / 1000).append("–").append(to / 1000).append(" 秒");
+        b.append("）读回 ").append(Math.max(0, g.swapin)).append("，还了 ").append(Math.max(0, g.htaken) + Math.max(0, g.allGiven));
         if (g.hot > 0) b.append("，读回多停 ").append(g.hot).append(" 次");
         if (g.valve > 0) b.append("，快没空闲了先放 ").append(g.valve).append(" 次");
         if (g.yields > 0) b.append("，让触摸 ").append(g.yields).append(" 次");
       }
-      if (low != Long.MAX_VALUE) b.append("；手机可用最低 ").append(low).append("（第 ").append(lowAt / 1000).append(" 秒）");
-      if (held >= 0) b.append("；合计约 ").append(held + Math.max(app, 0) + (gpu ? GPU : GPU_SOFT)).append("（虚拟机 ").append(held).append(" App ").append(app < 0 ? "?" : app).append("）");
-      if (peak > 0) b.append("，最高 ").append(peak).append("（第 ").append(peakAt / 1000).append(" 秒）");
-      if (line) b.append("，线 ").append(line(total, p.back));
-      if (strict > 0) b.append("，以前被关过让 ").append(strict * STRICT_MB);
+      if (strict > 0) b.append("；手机内存不够关过，多留 ").append(strict * STRICT_MB);
       return b.toString();
+    }
+
+    /** 黑匣子里的一行 */
+    String box(MemPlan.Guest g, MemGive.Phone p, MemWeigh.Rest r, long held, long swapFree) {
+      return (p.back ? "后台" : "前台") + " 合计 " + all + " = 虚拟机 " + held + " + " + r.text() + (bias > 0 ? "，少算过 " + bias : "") + "；线 " + (lines == null ? "没有" : lines.of(p.back)) + "；让用 " + use
+          + "（实际 " + (g == null || g.hold < 0 ? "?" : mem - g.hold) + "）" + (why.isEmpty() ? "" : "，最近：" + why) + "；手机可用 " + p.avail + " 交换区剩 " + swapFree;
     }
   }
 }

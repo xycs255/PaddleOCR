@@ -31,6 +31,7 @@ public class MemFlowTest {
   private MemFlow m;
   private MemFlow.Session s;
   private long now = 1000, avail = 8000;
+  private long held = 777, app = 300;
   private boolean back, desktop, mute;
   private String busy;
   private final List<String> logs = new ArrayList<>(), ran = new ArrayList<>();
@@ -48,7 +49,9 @@ public class MemFlowTest {
       @Override public MemGive.Phone phone() { return new MemGive.Phone(avail, 15107, 400, false, back); }
       @Override public String busy() { return busy; }
       @Override public boolean desktop() { return desktop; }
-      @Override public long held() { return 777; }
+      @Override public long held() { return held; }
+      @Override public long app() { return app; }
+      @Override public void later(Runnable r) { r.run(); }
       @Override public GuestShell.Res run(String x) {
         ran.add(x);
         return new GuestShell.Res(0, new byte[0], new byte[0]);
@@ -147,7 +150,8 @@ public class MemFlowTest {
   @Test public void sizesTheMachineFromTheFirstSecondsOn() throws Exception {
     prefs.edit().putBoolean(MemFlow.PREF, false).commit();  // 空闲的随时还关着，它照样管
     avail = 1700;
-    MemCap.Plan p = new MemCap.Plan(6144, 15107, 8295, true, true, true, 0, -1);
+    app = 900;
+    MemCap.Plan p = new MemCap.Plan(6144, 15107, 8295, new MemCap.Lines(5000, 4000, false), true, true, 0, -1);
     hold = p.hold();
     s = m.new Session(ctl, p);
     assertTrue(sized(2));
@@ -155,9 +159,9 @@ public class MemFlowTest {
     sized(2);
     assertTrue(wrote(), wrote().startsWith("v2 ") && wrote().contains(" give=0 "));
     sized(16);
-    assertTrue("手机紧，越要越少：" + hold, hold > 6144 - p.first);
+    assertTrue("整个 App 多了，越要越少：" + hold, hold > 6144 - p.first);
     String l = log(LogDigest.CAP);
-    assertTrue(l + logs, l.contains("给 6144，先用 ") && l.contains("压了 812") && l.contains("手机可用最低 1700"));
+    assertTrue(l + logs, l.contains("给 6144，先用 ") && l.contains("自己压 812") && l.contains("手机可用最低 1700"));
     sized(100);
     assertTrue("头两分钟 10 秒一行：" + logs, logs.stream().filter(x -> x.startsWith(LogDigest.CAP)).count() >= 10);
     busy = "正在测试";
@@ -167,9 +171,34 @@ public class MemFlowTest {
     assertEquals("关了开关，测试时也马上全放开", 0, hold);
   }
 
+  /** 随时记着，被关了也留得下；手机先说一声时马上收、马上记 */
+  @Test public void theBlackBoxAndTheWarning() throws Exception {
+    held = 3400;
+    desktop = true;
+    MemCap.Plan p = new MemCap.Plan(6144, 15107, 8295, new MemCap.Lines(5000, 4000, false), true, true, 0, -1);
+    hold = p.hold();
+    s = m.new Session(ctl, p);
+    sized(60);
+    MemBox.Last b = MemBox.read(MemBox.file(ctl));
+    assertFalse(b.back);
+    assertEquals(3400 + 330 + 500 + 350, b.top);
+    assertEquals(5000, b.line);
+    assertTrue("10 秒一行：" + b.rows, b.rows.size() >= 5 && b.rows.size() <= MemBox.ROWS);
+    assertTrue(b.say().toString(), b.say().get(0).startsWith("上次被关前") && b.say().get(1).contains("前台 合计 4580 = 虚拟机 3400 + App 330 显存 500"));
+    long was = hold;
+    s.warned(false, 5060, "Excessive PSS Usage");
+    assertTrue(log(LogDigest.WARN), log(LogDigest.WARN).contains("说 App 占得太多（Excessive PSS Usage）；这边算的合计 4580，少算了 480"));
+    assertTrue(MemBox.read(MemBox.file(ctl)).rows.toString(), MemBox.read(MemBox.file(ctl)).rows.toString().contains("手机：Excessive PSS Usage"));
+    assertTrue("不等下一眼就告诉内核：" + wrote(), Long.parseLong(wrote().replaceAll(".* hold=(\\d+) .*", "$1")) >= was + 300);
+    sized(8);
+    assertTrue("这一行留着，不让后面的换掉", MemBox.read(MemBox.file(ctl)).rows.toString().contains("手机：Excessive PSS Usage"));
+    MemFlow.prepare(ctl);
+    assertEquals("新开的一次从头记", null, MemBox.read(MemBox.file(ctl)));
+  }
+
   @Test public void anOlderKernelIsNotAskedToSize() throws Exception {
     avail = 2000;
-    s = m.new Session(ctl, new MemCap.Plan(6144, 15107, 8295, true, true, true, 0, -1));
+    s = m.new Session(ctl, new MemCap.Plan(6144, 15107, 8295, new MemCap.Lines(5000, 4000, false), true, true, 0, -1));
     pass(60);
     assertTrue(wrote(), wrote().startsWith("v1 "));
     assertEquals("", log(LogDigest.CAP));

@@ -3,6 +3,7 @@ package com.xycs.vmbench;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
@@ -42,28 +43,34 @@ public class MemCapTest {
     MemPlan.Guest g = new MemPlan.Guest();
     g.free = free;
     g.hold = hold;
-    g.squeezed = g.swapin = g.refault = g.htaken = g.allGiven = 0;
+    g.squeezed = g.swapout = g.swapin = g.refault = g.htaken = g.allGiven = 0;
     return g;
   }
 
+  private static final MemCap.Lines LINES = new MemCap.Lines(5000, 4000, false);
+
   private static MemCap.Plan plan(long mem, long avail, boolean line) {
-    return new MemCap.Plan(mem, TOTAL, avail, line, true, true, 0, -1);
+    return new MemCap.Plan(mem, TOTAL, avail, line ? LINES : null, true, true, 0, -1);
+  }
+
+  /** 量过的：虚拟机以外一共 mb */
+  private static MemWeigh.Rest rest(long mb) {
+    return new MemWeigh.Rest(240, 500, mb - 740, true, 140);
   }
 
   @Test public void howMuchAtFirst() {
-    long u = plan(6144, 8295, true).use;  // v181 那次
-    assertTrue("" + u, u >= 3584 && u <= 4096 && u % 64 == 0);
-    assertTrue("整个 App 离那条线还有余量", u + MemCap.APP_LEAST + MemCap.GPU <= MemCap.line(TOTAL, false) - 300);
+    long u = plan(6144, 8295, true).use;
+    assertTrue("" + u, u >= 3328 && u <= 3584 && u % 64 == 0);
+    assertTrue("整个 App 离那条线还有余量，显存、映射的文件都算上", u + MemWeigh.APP_LEAST + MemWeigh.GPU + MemWeigh.FILES <= 5000 - MemCap.MARGIN);
     assertEquals("手机很空、也没有那条线：全给，和 v181 一样", 6144, plan(6144, 11000, false).use);
     assertEquals(0, plan(6144, 11000, false).hold());
     assertEquals("不知道手机剩多少", 6144, plan(6144, -1, false).use);
     assertEquals("给得本来就不多的不动", 3072, plan(3072, 5000, true).use);
     long p = plan(6144, 6000, false).use;
     assertTrue("别家的手机只看剩多少：" + p, p >= 3584 && p < 4608);
-    assertTrue("再紧也开得了机", plan(6144, 1500, true).use >= 3584);
-    assertTrue("被关过的再让", new MemCap.Plan(6144, TOTAL, 8295, true, true, true, 2, -1).use <= u - 500);
-    assertTrue(new MemCap.Plan(6144, TOTAL, 8295, true, true, true, 3, -1).use >= 3000);
-    assertEquals("自己写的听自己的", 5144, new MemCap.Plan(6144, TOTAL, 8295, false, true, true, 0, 1000).use);
+    assertTrue("再紧也开得了机", plan(6144, 1500, true).use >= 3328);
+    assertTrue("线往下挪过的再少", new MemCap.Plan(6144, TOTAL, 8295, new MemCap.Lines(4700, 4000, false), true, true, 0, -1).use <= u - 256);
+    assertEquals("自己写的听自己的", 5144, new MemCap.Plan(6144, TOTAL, 8295, null, true, true, 0, 1000).use);
     assertEquals(4000, MemCap.line(11500, false));
     assertEquals(2800, MemCap.line(7600, true));
     assertTrue(MemCap.limits("OnePlus") && MemCap.limits("OPPO") && MemCap.limits("realme"));
@@ -73,57 +80,160 @@ public class MemCapTest {
   @Test public void noSqueezingWhileThePhoneHasRoom() {
     MemCap.Plan p = plan(4608, 11000, false);
     for (int t = 0; t < 600; t += 2) {
-      MemCap.Size z = p.next(phone(6000, false), guest(20, 0), 400, 4000, t * 1000L);
+      MemCap.Size z = p.next(phone(6000, false), guest(20, 0), rest(1000), 4000, t * 1000L);
       assertEquals(0, z.hold);
       assertEquals(0, z.squeeze);
     }
-    assertTrue("手机开始紧了才压", p.next(phone(1500, false), guest(20, 0), 400, 4000, 602_000).squeeze > 0);
-    assertEquals("没有压缩内存就不压", 0, new MemCap.Plan(4608, TOTAL, 11000, true, true, false, 0, -1).next(phone(1500, false), guest(20, 0), 400, 4000, 0).squeeze);
+    assertTrue("手机开始紧了才压", p.next(phone(1500, false), guest(20, 0), rest(1000), 4000, 602_000).squeeze > 0);
+    assertEquals("没有压缩内存就不压", 0, new MemCap.Plan(4608, TOTAL, 11000, LINES, true, false, 0, -1).next(phone(1500, false), guest(20, 0), rest(1000), 4000, 0).squeeze);
   }
 
-  @Test public void givesBackSlowlyAndOnlyWhenNeeded() {
+  /** 放得慢，收得更慢：v182 在手机还剩 1888 时就收，收来的都读了回去 */
+  @Test public void thePhoneRunningLowIsNotAPanic() {
     MemCap.Plan p = plan(6144, 6000, false);
     long u = p.use, t = 0;
-    for (; t < 60; t += 2) p.next(phone(6000, false), guest(2000, p.hold()), 400, 3000, t * 1000);
+    for (; t < 60; t += 2) p.next(phone(6000, false), guest(2000, p.hold()), rest(1000), 3000, t * 1000);
     assertEquals("空闲的还多：不放，手机少付", u, p.use);
-    for (; t < 120; t += 2) p.next(phone(6000, false), guest(100, p.hold()), 400, 3000, t * 1000);
+    for (; t < 120; t += 2) p.next(phone(6000, false), guest(100, p.hold()), rest(1000), 3000, t * 1000);
     assertEquals("真的缺、手机又给得起", 6144, p.use);
-    for (; t < 200; t += 2) p.next(phone(1000, false), guest(100, p.hold()), 400, 3000, t * 1000);
-    long low = p.use;
-    assertTrue("" + low, low < 4700 && low >= 3584);
-    int grows = (int) p.grows;
-    p.next(phone(6000, false), guest(100, p.hold()), 400, 3000, t * 1000);
-    assertEquals("刚收过不马上放", grows, p.grows);
-    // 卡在中间：不来回倒
+    for (; t < 400; t += 2) p.next(phone(1500, false), guest(100, p.hold()), rest(1000), 3000, t * 1000);
+    assertEquals("剩 1500 不收", 6144, p.use);
+    p.next(phone(800, false), guest(100, p.hold()), rest(1000), 3000, t * 1000);
+    p.next(phone(1500, false), guest(100, p.hold()), rest(1000), 3000, (t + 2) * 1000);
+    assertEquals("一眼不算", 6144, p.use);
     long shrinks = p.shrinks;
-    for (; t < 600; t += 2) p.next(phone(2300, false), guest(100, p.hold()), 400, 3000, t * 1000);
-    assertEquals(shrinks, p.shrinks);
+    // 收了手机也没多出来：要内存的不是我们，收两次就歇两分钟
+    for (t += 4; t < 540; t += 2) p.next(phone(850, false), guest(100, p.hold()), rest(1000), 3000, t * 1000);
+    assertTrue("" + (p.shrinks - shrinks), p.shrinks - shrinks >= 2 && p.shrinks - shrinks <= 5);
+    // 收了有用：一直收到够，不低过 3584
+    p = plan(6144, 11000, false);
+    for (t = 0; t < 900; t += 2) p.next(phone(600 + p.hold() / 4, false), guest(100, p.hold()), rest(1000), 3000, t * 1000);
+    assertTrue("" + p.use, p.use < 5200 && p.use >= 3584);
+  }
+
+  /** v182 被关那次：虚拟机 3904–4416，App 239，显存 500，映射的文件几百。量过以后一过线就收，收得动 */
+  @Test public void theWholeAppStaysBelowTheLine() {
+    MemCap.Plan p = plan(6144, 8295, true);
+    long t = 0;
+    for (; t < 100; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(500), p.use, t * 1000);
+    assertTrue("开机时别的还会涨，先留着：" + p.use, p.use <= 3584);
+    for (t = 200; t < 260; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(900), p.use, t * 1000);
+    assertTrue("别的少，就给虚拟机多一点：" + p.use, p.use > 3700 && p.use + 900 <= 5000 - MemCap.MARGIN_SURE);
+    long u = p.use;
+    MemCap.Size z = p.next(phone(5000, false), guest(60, p.hold()), rest(1400), u, t * 1000);
+    assertTrue("别的多了：马上收", p.use < u);
+    assertTrue("压得快，缓存也丢得起一点：" + z.squeeze + " " + z.floor, z.squeeze >= 128 && z.floor < 2000);
+    for (t += 2; t < 290; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(1400), p.use, t * 1000);
+    assertTrue("" + p.use, p.use + 1400 <= 5000 - MemCap.MARGIN_SURE);
+    assertTrue(p.near());
+    for (t = 290; t < 500; t += 2) {
+      p.next(phone(5000, false), guest(20, p.hold()), rest(1400), p.use, t * 1000);
+      assertTrue("再缺也不越过去", p.use + 1400 <= 5000 - MemCap.MARGIN_SURE);
+    }
+  }
+
+  /** 读回来得多：只要合计还没到线，就少压、多给 */
+  @Test public void readingBackMeansMoreMemoryNotMoreSqueezing() {
+    MemCap.Plan p = plan(6144, 8295, true);
+    p.next(phone(2500, false), guest(100, p.hold()), rest(1000), p.use, 200_000);
+    long u = p.use;
+    MemPlan.Guest g = guest(100, p.hold());
+    p.next(phone(2500, false), g, rest(1000), p.use, 202_000);
+    g = guest(100, p.hold());
+    g.swapin = 40;
+    MemCap.Size z = p.next(phone(2500, false), g, rest(1000), p.use, 204_000);
+    assertTrue(u + " " + p.use, p.use > u);
+    assertTrue("" + z.squeeze, z.squeeze <= 16);
   }
 
   @Test public void theBackgroundHasItsOwnLine() {
     MemCap.Plan p = plan(6144, 8295, true);
-    long front = p.use, t = 0;
-    for (; t <= 18; t += 2) p.next(phone(3000, true), guest(300, p.hold()), 400, 3500, t * 1000);
+    p.desktop = true;
+    for (long t = 0; t < 300; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(1000), p.use, t * 1000);
+    long front = p.use, t = 300;
+    assertTrue("" + front, front >= 3700);
+    for (; t < 328; t += 2) p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
     assertEquals("看一眼通知就回来的不收", front, p.use);
     MemCap.Size z = null;
-    for (; t < 80; t += 2) z = p.next(phone(3000, true), guest(300, p.hold()), 400, 3000, t * 1000);
-    assertTrue("" + p.use, p.use + 400 + MemCap.GPU <= 4000 && p.use >= 2048);
-    assertEquals(128, z.squeeze);
+    for (; t < 360; t += 2) z = p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
+    assertTrue("一分钟里到位：" + p.use, p.use + 1000 <= 4000 - MemCap.MARGIN_SURE && p.use >= 2560);
     assertNotEquals("后台丢得起缓存", MemPlan.Ask.NO_CACHE, z.floor);
-    z = p.next(phone(3000, false), guest(300, p.hold()), 400, 3000, t * 1000);
-    assertTrue("回来马上放：" + p.use, p.use >= 3500);
+    for (int i = 0; i < 3; i++, t += 2) z = p.next(phone(3000, false), guest(300, p.hold()), rest(1000), p.use, t * 1000);
+    assertEquals("回来马上还完", front, p.use);
     assertEquals(MemPlan.Ask.NO_CACHE, z.floor);
+    // 开机时切走的多等一会儿；后台被关过的少等一会儿
+    for (int k = 0; k < 2; k++) {
+      p = new MemCap.Plan(6144, TOTAL, 8295, new MemCap.Lines(5000, 3800, k == 1), true, true, 0, -1);
+      p.desktop = k == 1;
+      long u = p.use;
+      for (t = 0; p.use == u && t < 200; t += 2) p.next(phone(5000, true), guest(2000, p.hold()), rest(1180), p.use, t * 1000);
+      assertEquals(k == 1 ? 16 : 60, (t - 2 + 1) / 2 * 2, 2);
+    }
   }
 
-  /** 假虚拟机：每秒碰 grow MB 新的，一半是文件；空闲的不够，内核先丢文件，压缩的占三分之一。返回 {手机最低, 合计最高, 读回} */
+  /** 要收的收不动：别为了凑数一直压 */
+  @Test public void whatCannotBeHadIsLeftForAWhile() {
+    MemCap.Plan p = plan(6144, 8295, true);
+    MemCap.Size z = null;
+    long got = p.hold();
+    for (long t = 0; t < 10; t += 2) p.next(phone(5000, false), guest(60, got), rest(1000), 2700, t * 1000);
+    long most = 0;
+    for (long t = 10; t < 60; t += 2) {
+      z = p.next(phone(5000, false), guest(60, got), rest(1900), 2700, t * 1000);
+      most = Math.max(most, z.hold);
+    }
+    assertTrue("让用的变少了", p.hold() > got + 300 && most > got + 300);
+    assertEquals("合计没过线，三十秒没动静：先认现在这么大", got, z.hold);
+    assertTrue("要留的空闲还是靠压，不靠丢文件：" + z.squeeze, z.squeeze >= 64);
+  }
+
+  /** 手机先说一声，5 秒以后再量：这几秒里能收多少收多少，少算的也补上 */
+  @Test public void thePhoneWarnsAndHasItsWay() {
+    MemCap.Plan p = plan(6144, 8295, true);
+    for (long t = 0; t < 100; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(1000), p.use, t * 1000);
+    long u = p.use;
+    assertEquals("这边算的比它的少", 5100 - p.all, p.warn(5100, 100_000));
+    MemCap.Size z = p.next(phone(5000, false), guest(60, p.hold()), rest(1000), u, 100_000);
+    assertTrue(u + " " + p.use, p.use <= u - MemCap.Plan.WARN_STEP);
+    assertTrue(z.squeeze >= 128 && z.duty >= 90 && z.order == 0 && z.floor <= 512 && z.want < 128);
+    for (long t = 102; t < 400; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(1000), p.use, t * 1000);
+    assertTrue("以后都按补过的算：" + p.use, p.use <= u - 300);
+    assertTrue(p.say(guest(1, p.hold()), phone(5000, false), rest(1000), p.use), p.say(guest(1, p.hold()), phone(5000, false), rest(1000), p.use).contains("少算过 "));
+    p = plan(6144, 8295, true);
+    assertEquals(MemCap.Plan.WARN_BIAS, p.warn(-1, 0));
+  }
+
+  @Test public void aThinMachineInTheBackgroundClosesItsOwnApps() {
+    MemCap.Plan p = plan(6144, 8295, true);
+    p.desktop = true;
+    for (long t = 0; t < 100; t += 2) {
+      p.next(phone(5000, false), guest(60, p.hold()), rest(1000), p.use, t * 1000);
+      assertFalse("前台不动", p.thin(t * 1000));
+    }
+    long got = p.hold();
+    boolean yes = false;
+    for (long t = 100; t < 200; t += 2) {
+      p.next(phone(5000, true), guest(60, got), rest(1000), p.use, t * 1000);
+      yes |= p.thin(t * 1000);
+    }
+    assertTrue("收不动", yes);
+  }
+
+  /** 假虚拟机：每秒碰 grow MB 新的，一半是文件；空闲的不够，内核先丢文件，压缩的占三分之一。返回 {手机最低, 合计最高, 读回, 过线最久几秒} */
   private static long[] boot(MemCap.Plan p, long avail0, long grow, long need, boolean sized, StringBuilder log) {
     double anon = 300, file = 200, kernel = 400, zs = 0, held = 900, back = 0, squeezed = 0;
-    long low = Long.MAX_VALUE, peak = 0, hold = p.hold(), want = 0, rate = 0;
+    long low = Long.MAX_VALUE, peak = 0, hold = p.hold(), want = 0, rate = 0, above = 0, longest = 0;
+    MemWeigh.Rest seen = MemWeigh.rest(null, -1, -1, true);
     for (int t = 0; t < 180; t++) {
-      double app = Math.min(450, 330 + t * 3), other = Math.min(900, 250 + t * 12);
-      long avail = Math.round(avail0 - held - app - other);
+      // v182 那次：App 到 240，显存到 500，映射的文件和借用进程到 300，都是慢慢来的
+      long app = Math.min(240, 120 + t * 2), gpu = Math.min(500, t * 8), files = Math.min(300, 100 + t * 3);
+      double phone = Math.min(900, 250 + t * 12);
+      long avail = Math.round(avail0 - held - app - gpu - files - phone);
       low = Math.min(low, avail);
-      peak = Math.max(peak, Math.round(held + app + MemCap.GPU));
+      long all = Math.round(held + app + gpu + files);
+      peak = Math.max(peak, all);
+      above = all > 5000 ? above + 1 : 0;
+      longest = Math.max(longest, above);
       if (anon + file + squeezed < need) {
         anon += grow * 0.5;
         file += grow * 0.5;
@@ -142,45 +252,58 @@ public class MemCapTest {
         back += n;
         free += n;
       }
-      held = Math.min(Math.max(held, anon + file + kernel + zs + 300), p.mem - hold + 300);
+      held = Math.min(Math.max(held, anon + file + kernel + zs + 300), p.mem - hold + 100);
+      if (t % 12 == 10) seen = new MemWeigh.Rest(app, gpu, files, true, 100);
       if (sized && t % 2 == 0) {
         MemPlan.Guest g = guest(Math.round(free), hold);
         g.squeezed = Math.round(squeezed);
-        MemCap.Size z = p.next(phone(avail, false), g, Math.round(app), Math.round(held), t * 1000L);
+        g.refault = Math.round(back);
+        MemCap.Size z = p.next(phone(avail, false), g, seen, Math.round(held), t * 1000L);
         long d = z.hold - hold;
         hold += Math.max(-128, Math.min(d, Math.max(0, Math.round(free - z.want))));
         want = z.want;
         rate = z.squeeze;
-        if (t % 10 == 0) log.append(t).append(' ').append(avail).append(' ').append(p.say(g, phone(avail, false), Math.round(held), Math.round(app))).append('\n');
+        if (t % 10 == 0) log.append(t).append(' ').append(avail).append(' ').append(p.say(g, phone(avail, false), seen, Math.round(held))).append('\n');
       }
     }
-    return new long[] {low, peak, Math.round(back)};
+    return new long[] {low, peak, Math.round(back), longest};
   }
 
-  /** v181：68 秒时合计 6490、手机 1239，被关 */
+  /** v181：68 秒时合计 6490、手机 1239，被关；v182：估少了，第 77 秒被关 */
   @Test public void theBootThatWasKilled() {
     StringBuilder log = new StringBuilder();
     long[] was = boot(plan(6144, 11000, false), 8295, 80, 5200, false, log), is = boot(plan(6144, 8295, true), 8295, 80, 5200, true, log);
-    assertTrue("假虚拟机和日志里的差不多：" + was[1] + " " + was[0], was[1] > 5000 && was[0] < 2000);
-    assertTrue(is[1] + "\n" + log, is[1] <= 5000);
-    assertTrue(is[0] + "\n" + log, is[0] >= 2800);
-    assertTrue("多读回的要少：" + is[2] + "\n" + log, is[2] < 1000);
+    assertTrue("假虚拟机和日志里的差不多：" + was[1] + " " + was[0], was[1] > 5000 && was[0] < 2000 && was[3] > 60);
+    assertTrue(is[1] + "\n" + log, is[1] <= 4900);
+    assertEquals(0, is[3]);
+    assertTrue(is[0] + "\n" + log, is[0] >= 2400);
+    // 一次要用 5200 的放不下，只好多读一些：两样打架时先保住不被关。v182 同样的曲线读回 477，但是过线 120 秒
+    assertTrue("多读回的：" + is[2] + "\n" + log, is[2] < 1500);
+    // 4400 的装得下，靠压缩，不靠丢文件
+    is = boot(plan(6144, 8295, true), 8295, 80, 4400, true, log);
+    assertEquals(0, is[3]);
+    assertTrue("多读回的：" + is[2] + "\n" + log, is[2] < 300);
   }
 
   @Test public void aLineForTheDigest() {
-    MemCap.Plan p = new MemCap.Plan(6144, TOTAL, 8295, true, true, true, 1, -1);
+    MemCap.Plan p = new MemCap.Plan(6144, TOTAL, 8295, new MemCap.Lines(4850, 4000, false), true, true, 1, -1);
     MemPlan.Guest g = guest(500, p.hold());
-    p.next(phone(4000, false), g, 400, 3000, 4000);
+    p.next(phone(4000, false), g, rest(1000), 3000, 4000);
     g = guest(500, p.hold());
     g.squeezed = 812;
+    g.swapout = 3063;
     g.swapin = 40;
     g.htaken = 90;
-    g.yields = 3;
-    p.next(phone(3000, false), g, 400, 3600, 8000);
-    String s = p.say(g, phone(3000, false), 3600, 400);
+    g.yields = g.hot = g.valve = 30;
+    p.next(phone(3000, false), g, rest(1000), 3600, 8000);
+    String s = p.say(g, phone(3000, false), rest(1000), 3600);
     assertTrue(s, s.startsWith("给 6144，先用 " + p.first + "，现在 " + p.use));
-    assertTrue(s, s.contains("压了 812（第 8–8 秒，读回 40），还了 90") && s.contains("让触摸 3 次；手机可用最低 3000（第 8 秒）；合计约 4370（虚拟机 3600 App 400），最高 4370（第 8 秒），线 5000，以前被关过让 300"));
-    assertTrue(s.length() < LogDigest.Mem.CAP_EACH);
+    assertTrue(s, s.contains("合计约 4600（虚拟机 3600 App 240 显存 500 文件等 260，140 个进程），最高 4600（第 8 秒），线 4850（被关过，往下挪了）；手机可用最低 3000（第 8 秒）"));
+    assertTrue(s, s.contains("压出 3063（自己压 812，第 8–8 秒）读回 40，还了 90") && s.contains("让触摸 30 次；手机内存不够关过，多留 300"));
+    assertTrue("" + s.length(), s.length() < LogDigest.Mem.CAP_EACH);
+    String b = p.box(g, phone(3000, false), rest(1000), 3600, 5000);
+    assertTrue(b, b.startsWith("前台 合计 4600 = 虚拟机 3600 + App 240 显存 500 文件等 260，140 个进程；线 4850；让用 ") && b.contains("手机可用 3000 交换区剩 5000"));
+    assertTrue("" + b.length(), b.length() < MemBox.EACH);
   }
 
   private static AppExit killed(String desc) {
@@ -191,22 +314,58 @@ public class MemCapTest {
     return new AppExit(AppExit.kind(r), "", null, r, new ArrayList<>(), false);
   }
 
-  @Test public void killedForMemoryGoesOneStepFurther() {
+  private static MemBox.Last last(boolean back, long top) {
+    return new MemBox.Last(back, top, 5000, new ArrayList<>());
+  }
+
+  private boolean died(AppExit x, MemBox.Last l, boolean limits) {
+    MemCap.began(prefs);
+    return MemCap.killed(prefs, x, l, limits, TOTAL);
+  }
+
+  /** 占得太多被关的：线挪到被关以前的合计再往下；好好开满几次再一步一步回来 */
+  @Test public void closedForHavingTooMuchMovesTheLine() {
     AppExit x = killed("[UNKNOWN] o-kill(109)"), y = killed("[UNKNOWN] o-kill(40)");
-    assertFalse("没带着它开的不算", MemCap.killed(prefs, x));
+    assertFalse("没带着它开的不算", MemCap.killed(prefs, x, last(false, 4700), true, TOTAL));
+    assertEquals(5000, MemCap.lines(prefs, true, TOTAL).front);
+    assertTrue(died(x, last(false, 4700), true));
+    assertEquals(4700 - MemCap.LINE_STEP, MemCap.lines(prefs, true, TOTAL).front);
+    assertEquals("后台的另算", 4000, MemCap.lines(prefs, true, TOTAL).back);
+    assertEquals(0, MemCap.strict(prefs));
+    assertTrue("合计比线还高：也得往下挪", died(x, last(false, 5300), true));
+    assertEquals(4700 - 2 * MemCap.LINE_STEP, MemCap.lines(prefs, true, TOTAL).front);
+    for (int i = 0; i < 9; i++) died(x, null, true);
+    assertEquals("到底", 3750, MemCap.lines(prefs, true, TOTAL).front);
+    assertFalse(MemCap.lines(prefs, true, TOTAL).backHit);
+    assertTrue(died(x, last(true, 3900), true));
+    assertEquals(3750, MemCap.lines(prefs, true, TOTAL).back);
+    assertTrue(MemCap.lines(prefs, true, TOTAL).backHit);
+    for (int i = 0; i < 2; i++) MemCap.good(prefs, TOTAL);
+    assertEquals(3900, MemCap.lines(prefs, true, TOTAL).front);
+    for (int i = 0; i < 20; i++) MemCap.good(prefs, TOTAL);
+    assertEquals(5000, MemCap.lines(prefs, true, TOTAL).front);
+    assertEquals(0, prefs.getAll().size());
+    assertNull("别家的手机没有这条线", MemCap.lines(prefs, false, TOTAL));
+    MemCap.began(prefs);
+    assertFalse("不知道为什么关的不算", MemCap.killed(prefs, y, last(false, 4700), true, TOTAL));
+  }
+
+  @Test public void closedBecauseThePhoneRanOutKeepsMoreForIt() {
+    AppExit.Raw r = new AppExit.Raw();
+    r.reason = 3;
+    AppExit x = new AppExit(AppExit.kind(r), "", null, r, new ArrayList<>(), false);
+    assertEquals(AppExit.Kind.MEMORY, x.kind);
     for (int i = 1; i < 6; i++) {
-      MemCap.began(prefs);
-      assertTrue(MemCap.killed(prefs, x));
+      assertTrue(died(x, last(true, 4700), true));
       assertEquals(Math.min(i, MemCap.STRICT_MAX), MemCap.strict(prefs));
     }
-    MemCap.began(prefs);
-    assertFalse("不知道为什么关的不算", MemCap.killed(prefs, y));
+    assertEquals("线不动", 4000, MemCap.lines(prefs, true, TOTAL).back);
     MemCap.began(prefs);
     MemCap.ended(prefs);
-    assertFalse("好好停了", MemCap.killed(prefs, x));
-    MemCap.good(prefs);
+    assertFalse("好好停了", MemCap.killed(prefs, x, null, true, TOTAL));
+    MemCap.good(prefs, TOTAL);
     assertEquals(3, MemCap.strict(prefs));
-    MemCap.good(prefs);
+    MemCap.good(prefs, TOTAL);
     assertEquals("连着两次好好开着，退一级", 2, MemCap.strict(prefs));
   }
 
@@ -227,6 +386,9 @@ public class MemCapTest {
       assertTrue(l.toString(), l.get(0).endsWith(LogDigest.CAP + "给 6144 第4"));
       assertEquals(1, l.stream().filter(s -> s.contains(LogDigest.CAP)).count());
     }
+    m.warn(LogDigest.WARN + "说占得太多", 41, 41);
+    m.weigh(LogDigest.WEIGH + "140 个进程", 42, 42);
+    for (boolean lean : new boolean[] {true, false}) assertTrue(m.lines(lean).toString(), m.lines(lean).get(1).contains("说占得太多") && m.lines(lean).get(2).contains("140 个进程"));
     m.cap("新的", 3, 3);
     assertTrue(m.lines(true).get(0).endsWith("新的"));
   }
