@@ -20,15 +20,6 @@ struct handle { int version, numFds, numInts, data[]; };
 /* ranchu 的 cb_handle_30_t：data[] 里的位置，和 turnip/patches/0001 一样 */
 enum { W_MAGIC = 2, W_CB = 3, W_FORMAT = 4, W_WIDTH = 10, W_HEIGHT = 11, WORDS = 23 };
 
-/* 驱动来问的字段（名字是 "QTI"） */
-enum { Q_BUFFER_ID = 1, Q_USAGE = 9, Q_ALLOCATION_SIZE = 10, Q_COMPRESSION = 12, Q_PLANE_LAYOUTS = 15, Q_STRIDE = 23, Q_INTERLACED = 10002, Q_FD = 10012,
-       Q_ALIGNED_HEIGHT = 10015, Q_CUSTOM_STRIDE = 10021, Q_CUSTOM_HEIGHT = 10022, Q_RGB_ADDR = 10023, Q_BASE_ADDRESS = 10039, Q_IS_UBWC = 10040, Q_IS_TILE = 10041,
-       Q_FORMAT_ALLOCATED = 10044 };
-/* 驱动会来问、我们特意答「不支持」的。只有 YUV 或压缩的缓冲才问前两样（色彩空间），我们没有这两种；第三样是高通自己分配器才有的整块描述，
- * 答了它就只信那一块，不再问行宽，所以绝不能答 */
-enum { Q_DATASPACE = 17, Q_COLOR_SPACE = 10037, Q_GRAPHICS_METADATA = 10004 };
-enum { E_BAD_BUFFER = 2, E_UNSUPPORTED = 7 }; /* AIMapper_Error */
-
 /* 平面表：8 个平面，一个 92 字节，末尾是个数。RGB 的缓冲驱动读这几处（三个版本反汇编查实）：平面的起点、行距（都是字节）、个数。
  * 每像素位数和里面的分量表只有 YUV 才读；别的字段没有核实过，留 0 */
 struct planes {
@@ -184,8 +175,6 @@ SHIM_API int vmshim_test_new(uint32_t w, uint32_t h, struct vmshim_test *t)
 	return 0;
 }
 
-struct type { const char *name; int64_t value; };
-
 /* 回的是这一项有多长；给的地方刚好这么大才写 */
 static int32_t get_metadata(const struct handle *h, struct type t, void *out, size_t n)
 {
@@ -236,9 +225,6 @@ static int32_t get_metadata(const struct handle *h, struct type t, void *out, si
 
 static int no(void) { return E_UNSUPPORTED; }
 
-typedef int (*fn)(void);
-struct mapper { uint32_t version; fn a[7]; int32_t (*get_metadata)(const struct handle *, struct type, void *, size_t); fn b[7]; };
-_Static_assert(offsetof(struct mapper, get_metadata) == 0x40 && sizeof(struct mapper) == 0x80, "AIMapperV5");
 static struct mapper m = { 5, { no, no, no, no, no, no, no }, get_metadata, { no, no, no, no, no, no, no } };
 
 SHIM_API const uint32_t ANDROID_HAL_MAPPER_VERSION = 5;

@@ -1,6 +1,7 @@
 #!/bin/bash
 # 「手机自带驱动」那条路客户机一侧的云端自检：不开虚拟机，也不碰任何厂商文件。
-#   1) mapper.qti.so：假 /dev/vmbuf，好坏句柄、坏回答、fd 借还，每种格式的平面表
+#   1) mapper@4.0.so：用 C++ 照驱动的调法调每一项，看返回值、回调、引用
+#      mapper.qti.so：假 /dev/vmbuf，好坏句柄、坏回答、fd 借还，每种格式的平面表
 #   2) 包装驱动：假的「高通驱动」和「Turnip」，逐步注入失败，看它是不是当场换成 Turnip、把步骤说对；成功时该改的改了没有；
 #      试画画坏的几种样子（行距 0、全在第 0 行、分块、没画、没画完）认不认得出
 #   3) 故意改坏源码，上面两项必须报得出来
@@ -59,6 +60,11 @@ gcc "${CF[@]}" -I"$HERE" -shared -o "$D/mapper.qti.so" "$OUT/mapper.c"
 mapper() { # <源码目录>
   gcc "${CF[@]}" "${SAN[@]}" -o "$OUT/mapper-test" "$1/test/mapper-test.c" -lpthread && "$OUT/mapper-test" >"$OUT/mapper.txt" 2>&1
 }
+hidl() { # <源码目录>：上一代的 mapper 接口。用 C++ 照驱动的调法调；ASan 的运行库在安卓程序里用不了，越界由测试自己填记号看
+  local nb="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android34-clang" o="$OUT/hidl"
+  "$nb" -std=gnu11 -O2 -Wall -Wextra -c -o "$o.o" "$1/hidl.c" && "$nb" -std=gnu11 -O2 -Wall -Wextra -DSTUB=1 -c -o "$o-ext.o" "$1/stub.c" &&
+    "$nb++" -std=c++17 -O2 -Wall -static -o "$OUT/hidl-test" "$1/test/hidl-test.cpp" "$o.o" "$o-ext.o" && "$OUT/hidl-test" >"$OUT/hidl.txt" 2>&1
+}
 SEQ=0
 hal() { # <源码目录>：全部场景
   local bad=0
@@ -72,7 +78,7 @@ hal() { # <源码目录>：全部场景
     (export AD_FAKE="$2"; [ -n "$2" ] || unset AD_FAKE; export ASAN_OPTIONS=detect_leaks=0; exec -a "$1" "$OUT/hal-test" "$dd" "$4" "$5" "${6:-}") >>"$OUT/hal.txt" 2>&1 ||
       { echo "场景：$1 注入=$2 缺=$3" >>"$OUT/hal.txt"; bad=1; }
   }
-  local all="cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi"
+  local all="cxx,gsl,utils,glnext,qgl,stub,mapper,mapper4,adreno,hmi"
   one $SF "" "" adreno "vmadreno: $SF ok=all v=512.800.67 api=1.3 draw=ok device=Adreno (TM) 830|buf 384x384 fmt=1 stride=1472 pitch=5888/5888|shape 1440x3168 fmt=1 stride=1472 pitch=5888/5888|firstframe" "fail=|lost|badshape"
   one com.app "" "" adreno "" "ok=|buf|firstframe|lost|shape"
   one $SF lost "" adreno "lost at=QueueSubmit|vmadreno: $SF submit r=-4" "fail="
@@ -83,13 +89,16 @@ hal() { # <源码目录>：全部场景
   one $SF name "" turnip "fail=name r=0 why=Null device"
   one $SF turnip "" turnip "fail=name r=0 why=Turnip Adreno"
   one $SF create "" turnip "fail=create r=-4"
-  one $SF hmi "" turnip "qgl,stub,mapper,adreno fail=hmi"
+  one $SF hmi "" turnip "qgl,stub,mapper,mapper4,adreno fail=hmi"
   one $SF "" libvmqcxx.so turnip "ok= fail=cxx r=0 why="
   one $SF "" libgsl.so turnip "ok=cxx fail=gsl r=0 why=./libgsl.so"
-  one $SF "" vendor.qti.hardware.display.mapper@4.0.so turnip "ok=cxx,gsl,utils,glnext,qgl,stub fail=stub"
+  one $SF "" vendor.qti.hardware.display.mapper@4.0.so turnip "ok=cxx,gsl,utils,glnext,qgl,stub,mapper fail=mapper4"
   one $SF "" mapper.qti.so turnip "fail=mapper"
-  one $SF "" vulkan.adreno.so turnip "ok=cxx,gsl,utils,glnext,qgl,stub,mapper fail=adreno"
+  one $SF "" vulkan.adreno.so turnip "ok=cxx,gsl,utils,glnext,qgl,stub,mapper,mapper4 fail=adreno"
   one zygote64 "" "" turnip "" "vmadreno"
+  # 上一代的 mapper 接口：走了要写出来；几代都没有就换
+  one $SF hidl "" adreno "draw=ok map=4.0:fd device=Adreno" "fail="
+  one $SF nomapper "" turnip "ok=$all,instance fail=mapper r=0 why=only wants" "ok=all|firstframe"
   # 画得不对：还没到桌面、图形服务自己就换成 Turnip
   one $SF pitch0 "" turnip "ok=$all,instance fail=pitch r=0 why=600x400 pitch=0/2560 off=0" "ok=all|firstframe"
   one $SF huge "" turnip "fail=pitch r=0 why=600x400 pitch=99999/2560" "ok=all|firstframe"
@@ -111,10 +120,11 @@ hal() { # <源码目录>：全部场景
   return $bad
 }
 mapper "$HERE" && ok "mapper-test" || { fail mapper-test; cat "$OUT/mapper.txt" >&2; }
-hal "$HERE" && ok "hal-test：32 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
+hidl "$HERE" && ok "hidl-test" || { fail hidl-test; cat "$OUT/hidl.txt" >&2; }
+hal "$HERE" && ok "hal-test：34 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
 
 # ---------- 故意改坏 ----------
-broken() { # <mapper|hal> <说明> <sed 脚本>
+broken() { # <mapper|hidl|hal> <说明> <sed 脚本>
   SEQ=$((SEQ + 1))
   local d="$OUT/broken$SEQ" f
   mkdir -p "$d/adreno" "$d/include"
@@ -137,6 +147,9 @@ broken mapper "平面表里的行距按像素" 's/p\[0\].pitch = (int32_t)i.pitc
 broken mapper "排法不核对" 's/^	    !same_order(f, b.fourcc) ||/	   /'
 broken mapper "高通的整块描述也说成功" 's/case Q_GRAPHICS_METADATA:$/case Q_GRAPHICS_METADATA: return 756;/'
 broken mapper "试画的缓冲用完不还" 's/^		close(t->dev);/		;/'
+broken hidl "交出去的引用没先加" 's/^	inc_strong(&mapper.ref, &mapper); .*/	;/'
+broken hidl "没有回调的当成成功（全 0）" 's/{ return NO; }/{ return OK; }/'
+broken hidl "虚表错一格" 's/\[AT(0xb0)\] = V(get_fd)/[AT(0xb0)] = V(get_width)/'
 broken hal "失败了不拆高通的实例" 's|^		destroy(\*out, al);|		;|'
 broken hal "不认空设备" 's/if (!strstr(p.deviceName, "Adreno") || /if (/'
 broken hal "行宽没换成真的" 's/^		b->stride = (int)v.stride;/		;/'
@@ -156,6 +169,7 @@ broken hal "画得对也不信" 's/^		get_layout = NULL;/		good = fail("pitch", 
 broken hal "试画画错了照用" 's/if (bad_px > DRAW_W \* DRAW_H \/ 16) {/if (0) {/'
 broken hal "错几个点就整个不用" 's/if (bad_px > DRAW_W \* DRAW_H \/ 16) {/if (bad_px) {/'
 broken hal "没画完也去拆" 's/^		hung = true;/		;/'
+broken hal "一代接口都没有还用" 's/if (none_left \&\& /if (0 \&\& /'
 broken hal "试不成就怪驱动" 's/#define SKIP(what, v) do { /&good = false; /'
 broken hal "真的缓冲行距不对不报" 's/if (l.rowPitch != v->pitch || l.offset) {/if (l.offset) {/'
 broken hal "整屏那块不写" 's/ || area >= 2 \* biggest//'

@@ -8,6 +8,7 @@
 //   vmadreno: <进程> ok=all v=512.800.67 api=1.3 draw=ok device=Adreno (TM) 830
 //                                                只有 surfaceflinger 写。draw=ok（后面有 :layout: 的：画得对，但驱动报的行距不可信）、bad:<错的像素>/<一共>（不多，照用）、skip:<哪一步>:<错误号>（没试成，照用）
 //   vmadreno: <进程> ok=cxx,gsl,… fail=<步骤> r=<VkResult> why=…            这个进程改用 Turnip 了
+//                                                两种行里的 map=4.0:<cast|ext|width|fd>：驱动走的是上一代的 mapper 接口（hidl.c），做到哪一步。主力机那一代不走，没有这一段
 //                                                步骤 pitch、draw 只有 surfaceflinger 有：驱动定的行距不对、试画的一块不对。别的程序不试，所以 App 马上重启，都用 Turnip
 //   vmadreno: <进程> buf 1440x3168 fmt=1 stride=1472 pitch=5888/5888 off=0 size=18653184
 //                                                surfaceflinger 的第一块缓冲。行距：驱动问完 mapper 以后自己定的 / 缓冲真正的，字节；后两个也是驱动定的
@@ -134,8 +135,8 @@ static void submitted(VkResult r)
 static const struct lib { const char *step, *file; } libs[] = {
 	{ "cxx", "libvmqcxx.so" }, { "gsl", "libgsl.so" }, { "utils", "libadreno_utils.so" }, { "glnext", "libllvm-glnext.so" }, { "qgl", "libllvm-qgl.so" },
 	{ "stub", "libmapperutils.so" }, { "stub", "vendor.qti.hardware.display.mapperextensions@1.1.so" }, { "stub", "vendor.qti.hardware.display.mapper@2.0.so" },
-	{ "stub", "vendor.qti.hardware.display.mapper@3.0.so" }, { "stub", "vendor.qti.hardware.display.mapper@4.0.so" },
-	{ "mapper", "mapper.qti.so" }, { "adreno", "vulkan.adreno.so" },
+	{ "stub", "vendor.qti.hardware.display.mapper@3.0.so" },
+	{ "mapper", "mapper.qti.so" }, { "mapper4", "vendor.qti.hardware.display.mapper@4.0.so" }, { "adreno", "vulkan.adreno.so" },
 };
 static struct vk_hal *ad, *tu;
 static char done[128], bad[32], why[192]; /* 做完的步骤；没成的那一步和原因 */
@@ -144,6 +145,7 @@ static int (*shim_info)(const void *, struct vmshim_buf *);
 static void (*shim_end)(void);
 static int (*shim_test_new)(uint32_t, uint32_t, struct vmshim_test *);
 static void (*shim_test_free)(struct vmshim_test *);
+static const int *none_left, *hidl; /* vmstub_none、vmshim_hidl；没有就是空 */
 
 static void did(const char *step)
 {
@@ -160,6 +162,15 @@ static bool fail(const char *step, VkResult r, const char *text)
 	snprintf(why, sizeof(why), "%s", text ? text : "");
 	bad_r = r;
 	return false;
+}
+
+/* 驱动走了上一代的 mapper 接口（hidl.c）的话，走到哪一步；没走是空串，那几行就和以前一样 */
+static const char *via(void)
+{
+	static const char *const at[] = { "", " map=4.0:cast", " map=4.0:ext", " map=4.0:width", " map=4.0:fd" };
+	const int k = hidl ? __atomic_load_n(hidl, __ATOMIC_RELAXED) : 0;
+
+	return at[k < 0 || k > 4 ? 0 : k];
 }
 
 static struct vk_hal *hal_of(void *h)
@@ -182,6 +193,10 @@ static bool load_adreno(const char *dir)
 		h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
 		if (!h)
 			return fail(libs[i].step, 0, dlerror());
+		if (strstr(libs[i].file, "mapper@2.0"))
+			none_left = dlsym(h, "vmstub_none");
+		if (!strcmp(libs[i].step, "mapper4"))
+			hidl = dlsym(h, "vmshim_hidl");
 		if (!strcmp(libs[i].step, "mapper")) {
 			shim_info = (int (*)(const void *, struct vmshim_buf *))dlsym(h, "vmshim_info");
 			shim_end = (void (*)(void))dlsym(h, "vmshim_end");
@@ -902,8 +917,8 @@ static bool try_device(VkInstance in)
 	if (is_sf && !try_draw(in, pd, how, sizeof(how)))
 		return false;
 	if (is_sf)
-		say("ok=all v=%u.%u.%u api=%u.%u draw=%s device=%.64s", p.driverVersion >> 22, VK_API_VERSION_MINOR(p.driverVersion), VK_API_VERSION_PATCH(p.driverVersion),
-		    VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), how, p.deviceName);
+		say("ok=all v=%u.%u.%u api=%u.%u draw=%s%s device=%.64s", p.driverVersion >> 22, VK_API_VERSION_MINOR(p.driverVersion), VK_API_VERSION_PATCH(p.driverVersion),
+		    VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), how, via(), p.deviceName);
 	return true;
 }
 
@@ -918,7 +933,10 @@ static bool try_adreno(const VkInstanceCreateInfo *ci, const VkAllocationCallbac
 	if (r)
 		return fail("instance", r, NULL);
 	did("instance");
-	if (try_device(*out))
+	/* 几代接口都没要到 mapper，实例却建成了（客户机碰巧有 gralloc 模块）：导入第一块缓冲时它会去读空指针，趁现在换 */
+	if (none_left && __atomic_load_n(none_left, __ATOMIC_RELAXED))
+		fail("mapper", 0, "only wants HIDL 3.0 or older");
+	else if (try_device(*out))
 		return true;
 	destroy = (PFN_vkDestroyInstance)ad->gipa(*out, "vkDestroyInstance");
 	if (destroy && !hung)
@@ -944,7 +962,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
 		}
 		s = side = TURNIP;
 		atomic_store(&side_now, side);
-		say("ok=%s fail=%s r=%d why=%.160s", done, bad, bad_r, why);
+		say("ok=%s fail=%s r=%d why=%.160s%s", done, bad, bad_r, why, via());
 	}
 	pthread_mutex_unlock(&mu);
 	if (s == ADRENO)

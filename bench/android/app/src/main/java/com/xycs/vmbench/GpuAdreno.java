@@ -48,7 +48,7 @@ final class GpuAdreno {
 
   /**
    * 这颗芯片上真用过、能正常用的：打开直通时就先用它，不行再自己换回 Turnip。骁龙 8 Elite（Adreno 830）在安卓 17 和一加 OxygenOS 16 上画面正常，
-   * 一加上 Turnip 的花屏也没了（2027-01-02）。第二代骁龙 8（Adreno 740）那台进不了系统，所以别的芯片照旧先用 Turnip，想试的自己选
+   * 一加上 Turnip 的花屏也没了（2027-01-02）。第二代骁龙 8（Adreno 740）以前进不了系统，v185 补了它要的接口，还没在手机上试过，所以别的芯片照旧先用 Turnip，想试的自己选
    */
   static boolean proven() {
     String s = socForTest != null ? socForTest : android.os.Build.VERSION.SDK_INT >= 31 ? android.os.Build.SOC_MODEL : null;

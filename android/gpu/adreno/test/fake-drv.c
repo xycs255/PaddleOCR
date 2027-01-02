@@ -12,6 +12,14 @@
 #define API __attribute__((visibility("default")))
 #ifdef SHELL
 API int SHELL;
+API int vmstub_none, vmshim_hidl; /* 真的只在 mapper@2.0.so 和 mapper@4.0.so 里 */
+__attribute__((constructor)) static void shell(void)
+{
+	const char *e = getenv("AD_FAKE");
+
+	vmstub_none = e && !strcmp(e, "nomapper");
+	vmshim_hidl = e && !strcmp(e, "hidl") ? 4 : 0;
+}
 #elif defined(WINDOW) /* libnativewindow.so：说缓冲是什么格式 */
 API void AHardwareBuffer_describe(const void *b, uint32_t *o) { const uint32_t f = *(const uint32_t *)b; o[0] = f & 0x100 ? 384 : 1440, o[1] = f & 0x100 ? 384 : 3168, o[3] = f & 0xff; }
 API const void *AHardwareBuffer_getNativeHandle(const void *b) { return b; }

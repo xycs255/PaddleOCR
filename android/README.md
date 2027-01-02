@@ -2,6 +2,16 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## v185（第二代骁龙 8 也能用手机自带的驱动）
+
+**没在手机上跑过**，只在云端用 C++ 照驱动的调法调过一遍。没有改内核，也没有改主力机走的那条路。
+
+**原因**：备用机（Adreno 740）选「手机自带驱动」进不了系统，是图形服务建实例时停在我们自己的空壳里【日志】。那一代驱动没有第 5 版 mapper 的代码，只会找上一代的 HIDL 4.0【反汇编】，虚拟机里没有。
+
+**改法**：`mapper@4.0.so` 从空壳换成一层转接（`android/gpu/adreno/hidl.c`），每一项都去问现成的 `mapper.qti.so`。更老的接口说「没有」，包装驱动看到就换 Turnip，不再让图形服务反复崩。
+
+**怎么看**：`vmadreno: surfaceflinger ok=all … draw=ok map=4.0:fd device=Adreno (TM) 740` 就是通了；`fail=` 那行的 `map=4.0:` 说停在哪一步，同时看 `kgslpt: qcom refused`。这种芯片默认仍是 Turnip，要自己选，真机画面正常以后再改默认。见 `android/docs/gpu-adreno.md` 第 4 节。
+
 ## v185（画面线程不再死等一个没来的核）
 
 **没在手机上跑过。** 只编译过，接走任务的那个函数单独测过。一个内核补丁（0236），跟着「应用优先用核」走：同址模式默认带，原版、GSI、厂商系统一样；安全模式不带，命令行没变。
