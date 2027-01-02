@@ -466,19 +466,23 @@ public class AppExitTest {
     assertEquals("头一次带直通，等了 120 秒没到桌面", e.gpuFailure(c).text);
   }
 
-  /** 厂商系统用严格开着黑屏，等了一会儿把 App 划掉：和按停止一样算没开成，下次用宽容。刚开就划掉的、手机清理的不算 */
+  /** 厂商系统用严格开着黑屏，等了一会儿把 App 划掉：和按停止一样算没开成，下次用宽容。刚开就划掉的、没写 o-kill 的清理、写明占内存太多的不算；第一次开机的要等满两分钟 */
   @Test public void swipingAwayABlackStrictBootCounts() throws Exception {
     c.selinux = SelinuxMode.STRICT;
     c.save();
-    Object[][] all = {{30_000, 10, 22, false}, {90_000, 13, 24, false}, {90_000, 10, 22, true}};
+    Object[][] all = {{90_000, 10, 22, "x", false, false}, {130_000, 10, 22, "x", false, true}, {30_000, 10, 22, "x", true, false}, {90_000, 13, 24, "x", true, false},
+        {90_000, 13, 2040, "[UNKNOWN] o-kill(109)", true, false}, {90_000, 13, 2040, "[UNKNOWN] o-kill(40)", true, true}, {90_000, 10, 22, "x", true, true}};
     for (Object[] a : all) {
+      new File(c.dir, SelinuxMode.FILE).delete();
+      if ((Boolean) a[4]) StoreFixture.put(c.userdata(), new byte[2 << 20]);
+      else StoreFixture.put(c.userdata(), new byte[1 << 16]);
       long t = System.currentTimeMillis() - 400_000;
       org.robolectric.shadows.ShadowActivityManager.reset();
-      died(t + (Integer) a[0], (Integer) a[1], (Integer) a[2], 0, "x");
+      died(t + (Integer) a[0], (Integer) a[1], (Integer) a[2], 0, (String) a[3]);
       left(t);
       store.prefs().edit().putString("selBooting", c.id).commit();
       open();
-      assertEquals(a[0] + " " + a[1], a[3], e.selinuxRecord(c) != null);
+      assertEquals(java.util.Arrays.toString(a), a[5], e.selinuxRecord(c) != null);
       assertFalse(store.prefs().contains("selBooting"));
     }
     assertEquals("开了 1 分钟没到桌面，被你关掉了", e.selinuxRecord(c).why);

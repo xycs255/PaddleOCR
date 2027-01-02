@@ -442,6 +442,26 @@ public class SelinuxTest {
     assertTrue(strict(b[b.length - 1]));
   }
 
+  /** 厂商系统那段名单还没算完 vinit 就崩了，内核跟着停：也要换宽容，不能回回都用严格 */
+  @Test public void vinitCrashingWhileWorkingOutTheListCounts() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    String[] b = boot("case \"$*\" in *vm.selinux=strict*) echo '[    1.0] vinit: VMSEL begin'; " + PANIC + ";; esac; " + DESK + "exit 0");
+    assertEquals(e.exportLog(), 2, b.length);
+    assertTrue(strict(b[0]) && loose(b[1]));
+  }
+
+  /** 到了桌面，系统界面却反复崩：应用是真拦的，这也算开不成。别的应用、只崩一两次的不算，回显的命令不算 */
+  @Test public void theSystemUiCrashingOverAndOver() {
+    for (String[] s : new String[][] {{"VMSEL_UI= 4 Process: com.android.systemui", "com.android.systemui"}, {"VMSEL_UI=      3 Process: com.android.launcher", "com.android.launcher"},
+        {"VMSEL_UI= 2 Process: com.android.systemui", null}, {"VMSEL_UI=", null}, {"console:/ # " + SelinuxMode.UI_PROBE, null}}) {
+      SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, "");
+      w.line("VMSEL on labels=54");
+      w.line(s[0]);
+      assertEquals(s[0], s[1] != null, w.crashes(s[0], 80));
+      if (s[1] != null) assertEquals("到了桌面以后「" + s[1] + "」反复退出", SelinuxMode.blame(w, new BootVerdict(), true, true, 90_000));
+    }
+  }
+
   /** 到了桌面以后系统服务反复退出：这次不动它，下次用宽容 */
   @Test public void crashingOnTheDesktop() throws Exception {
     e.setSelinux(c, SelinuxMode.STRICT);

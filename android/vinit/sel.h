@@ -14,7 +14,7 @@
 // （/postinstall/labels），init 一进 early-init 就在 vm_ctl 域里跑 vmsel（vinit 自己的副本，--labels）照单子改回去。
 // 单子是从挂载表里算的，以后别处多盖一个文件不用改这里。单子里还有「overlay 到哪 来源…」，见 sel_overlays()。放 /postinstall 的道理见 bpf_maps_rc；安卓 10 没有这个目录，放 /oem（一样是空的）。
 //
-// App 要认的行：VMSEL on labels=<数>、VMSEL soft=<数>、VMSEL labels ok=<数> bad=<数>、VMSEL FAIL <原因>（随后关机，App 改用宽容）
+// App 要认的行：VMSEL begin（只有厂商系统）、VMSEL soft=<数>、VMSEL on labels=<数>、VMSEL labels ok=<数> bad=<数>、VMSEL FAIL <原因>（随后关机，App 改用宽容）
 #ifndef SEL_DIR
 #define SEL_DIR "/sel"
 #endif

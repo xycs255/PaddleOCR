@@ -11,7 +11,12 @@
 //   只记录的 = domain 里剩下的。
 // 第二条和第三条是为了不留后门：应用、shell 能自己进去的域，一个都不能不拦。算不出来就一个也不标，和以前一样整个都拦。
 //
-// App 要认的行：VMSEL soft=<只记录的域数> hard=<拦的域数>；算不出来是 VMSEL soft=0 <原因>
+// 应用照拦以后还差一样：厂商自带的系统应用（电话、系统界面、uid 1000 的）会去问厂商的服务，标签在它们的 vendor 里，到这里全成了「没有名字的服务」。
+// 宽容时问不到就是没有；严格时 servicemanager 的 isDeclared 回的是「没有权限」，Java 里是 SecurityException，电话这类常驻应用可能反复崩（推算）。
+// 所以给系统自带的应用域一条：可以查没有名字的服务。system_app（uid 1000、平台签名）另外能设没有名字的属性和 sys.lmk.*（设不成一样抛异常，
+// Flyme 的日志里有）。普通应用、隔离进程、SDK 沙盒、shell 不在里面，见 sf_outsiders()。
+//
+// App 要认的行：VMSEL begin（开始算了，往后没开成就怪严格）；VMSEL soft=<只记录的域数> hard=<拦的域数>；算不出来是 VMSEL soft=0 <原因>
 
 #include <stdint.h>
 
@@ -143,10 +148,20 @@ static const char *sf_expr(const char *p, uint64_t *out) {
 static int sf_has(const uint64_t *b, int i) { return b[i / 64] >> i % 64 & 1; }
 static int sf_meet(const uint64_t *a, const uint64_t *b) { for (int i = 0; i < sf_words; i++) if (a[i] & b[i]) return 1; return 0; }
 
+// 装的应用、隔离进程、SDK 沙盒、shell：不给任何放行。属性管厂商自己起名的，名字管老系统里还没有这个属性的
+static void sf_outsiders(uint64_t *out) {
+    static const char *const SETS[] = { "untrusted_app_all", "isolated_app_all", "sdk_sandbox_all" };
+    static const char *const NAMES[] = { "untrusted", "isolated", "ephemeral", "shell", "runas", "simpleperf" };
+    for (size_t k = 0; k < sizeof SETS / sizeof *SETS; k++) sf_eval(SETS[k], strlen(SETS[k]), out);
+    for (int i = 0; i < sf_types; i++)
+        for (size_t k = 0; k < sizeof NAMES / sizeof *NAMES; k++)
+            if (!strncmp(sf_tab[sf_type[i]].s, NAMES[k], strlen(NAMES[k])) || memmem(sf_tab[sf_type[i]].s, sf_tab[sf_type[i]].len, "sandbox", 7)) out[i / 64] |= 1ull << i % 64;   // oplus_sandbox 里跑的也是装的应用
+}
+
 // out = 要接在 vendor_sepolicy.cil 后面的几行。返回只记录的域数，0 = 算不出来
 static int sf_list(FILE *out, int *hard_n) {
     sf_words = (sf_types + 63) / 64;
-    uint64_t *dom = sf_bits(), *app = sf_bits(), *hard = sf_bits(), *skip = sf_bits(), *root = sf_bits();
+    uint64_t *dom = sf_bits(), *app = sf_bits(), *hard = sf_bits(), *skip = sf_bits(), *root = sf_bits(), *user = sf_bits();
     uint64_t *s = sf_err ? NULL : calloc(sf_rule_n * 2 + 1, sf_words * sizeof *s);
     if (!s) { if (!sf_err) sf_err = "memory"; return 0; }
     for (int i = 0; i < SF_SLOTS; i++) if (sf_tab[i].s && sf_tab[i].type >= 0) {
@@ -183,7 +198,16 @@ static int sf_list(FILE *out, int *hard_n) {
         // 包一层 optional：万一哪个类型在这里没有，只是少标一个，不会让整份策略编不过
         fprintf(out, "(optional vm_soft_%d (typepermissive %.*s))\n", soft++, sf_tab[sf_type[i]].len, sf_tab[sf_type[i]].s);
     }
-    free(dom), free(app), free(hard), free(skip), free(root), free(s);
+    sf_outsiders(user);
+    if (sf_err) return 0;
+    fputs("(typeattribute vm_sysapp)\n", out);
+    for (int i = 0, n = 0; i < sf_types; i++)
+        if (sf_has(app, i) && !sf_has(user, i)) fprintf(out, "(optional vm_sysapp_%d (typeattributeset vm_sysapp (%.*s)))\n", n++, sf_tab[sf_type[i]].len, sf_tab[sf_type[i]].s);
+    fputs("(optional vm_sysapp_find (allow vm_sysapp default_android_service (service_manager (find))))\n"
+          "(optional vm_sysapp_hwfind (allow vm_sysapp default_android_hwservice (hwservice_manager (find))))\n"
+          "(optional vm_sysapp_prop (allow system_app default_prop (property_service (set))))\n"
+          "(optional vm_sysapp_lmk (allow system_app system_lmk_prop (property_service (set))))\n", out);
+    free(dom), free(app), free(hard), free(skip), free(root), free(user), free(s);
     return soft;
 }
 
@@ -217,6 +241,7 @@ static char *sel_soft(const char *const *more) {
     int fn = 0, hard = 0, soft = 0;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    say("VMSEL begin");   // 万一下面 vinit 自己崩了（内核跟着停），App 也要知道是严格这一段，下次才会换宽容
     slurp(NEWROOT "/vendor/etc/selinux/plat_sepolicy_vers.txt", vers, sizeof vers);
     vers[strcspn(vers, " \r\n")] = 0;
     sf_tab = calloc(SF_SLOTS, sizeof *sf_tab);

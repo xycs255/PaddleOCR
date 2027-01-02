@@ -157,7 +157,17 @@ def soft_bad(out):
     plat = open(os.path.join(out, "system/etc/selinux/plat_sepolicy.cil"), errors="replace").read()
     app = re.search(r"^\(typeattributeset appdomain \(([^()]*)\)", plat, re.M)
     never = (SOFT_NEVER | set(app[1].split())) if app else SOFT_NEVER
-    return [f"{t} 不能只记录" for t in sorted(soft & never)] + [f"{t} 应该只记录" for t in sorted(SOFT_ALWAYS - soft)] if soft else []
+    if not soft:
+        return []
+    # 能查没有名字的服务的系统应用：装的应用、隔离进程、沙盒、shell 不能在里面，系统自带的几个一定要在
+    sysapp = set(re.findall(r"^\(optional vm_sysapp_\d+ \(typeattributeset vm_sysapp \(([\w.-]+)\)\)\)$", text, re.M))
+    user = {"shell", "ephemeral_app"} | {t for a in ("untrusted_app_all", "isolated_app_all", "sdk_sandbox_all") for m in re.findall(rf"^\(typeattributeset {a} \(([^()]*)\)", plat, re.M) for t in m.split()}
+    bad = [f"{t} 不能查没有名字的服务" for t in sorted(t for t in sysapp if t in user or "sandbox" in t)] + [f"{t} 应该能查没有名字的服务" for t in sorted({"system_app", "platform_app", "priv_app", "radio"} - sysapp)]
+    for s, t, c, p, want in [(s, t, c, "find", s in ("radio", "system_app")) for s in ("radio", "system_app", "untrusted_app", "isolated_app", "shell") for t, c in (("default_android_service", "service_manager"), ("default_android_hwservice", "hwservice_manager"))] + [
+            (s, t, "property_service", "set", s == "system_app") for s in ("system_app", "platform_app", "untrusted_app", "shell") for t in ("default_prop", "system_lmk_prop")]:
+        if (why.analyze(f"u:r:{s}:{ctx(s)}", f"u:object_r:{t}:s0", c, [p])[0] == why.ALLOW) != want:
+            bad.append(f"要{'放行' if want else '拒绝'}：{s} {t} {c} {p}")
+    return bad + [f"{t} 不能只记录" for t in sorted(soft & never)] + [f"{t} 应该只记录" for t in sorted(SOFT_ALWAYS - soft)]
 
 
 def ctx(t):

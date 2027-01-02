@@ -58,6 +58,15 @@ final class SelinuxMode {
    */
   static final long KNOWN_STILL_MS = 2 * 60_000L, KNOWN_WAIT_MS = 60_000L;
 
+  /**
+   * 厂商系统用严格到了桌面这么久以后，问一次系统界面和桌面崩了几次：应用是真拦的，它们反复崩的话 init 那边看不出来，人还是进不去。
+   * 到了 {@link #UI_N} 次下次用宽容。只认这两样：别的应用宽容时也有反复崩的
+   */
+  static final long UI_MS = 60_000L;
+  private static final int UI_N = 3;
+  static final String UI_PROBE = "echo VMSEL_UI$(echo =)$(logcat -d -b crash -s AndroidRuntime:E 2>/dev/null | grep -oE 'Process: [A-Za-z0-9_.]+' | sort | uniq -c | sort -rn"
+      + " | grep -m1 -E '[.]systemui$|launcher[A-Za-z0-9_.]*$')";
+
   private SelinuxMode() {}
 
   static String mode(String s) {
@@ -114,6 +123,7 @@ final class SelinuxMode {
     private static final Pattern STATUS = Pattern.compile("\\benforcing=([01]) old_enforcing=[01]\\b");
     private static final Pattern LABELS = Pattern.compile("VMSEL labels ok=(\\d+) bad=(\\d+)");
     private static final Pattern SOFT = Pattern.compile("VMSEL soft=(\\d+)(?: hard=(\\d+))?");
+    private static final Pattern UI = Pattern.compile("VMSEL_UI=\\s*(\\d+) Process: ([\\w.]+)");
     private static final int KINDS = 600;
 
     private static final class Hit {
@@ -130,8 +140,10 @@ final class SelinuxMode {
     int labels = -1, bad;
     /** 厂商系统里只记录不拦的域、真拦的域各多少个。-1 = 没有这一行（不是厂商系统，或者旧的 vinit）；0 = 没算出来，全都拦 */
     int soft = -1, hard;
-    /** 厂商系统，而且这台以前开过机：见 {@link #KNOWN_STILL_MS} */
-    boolean known;
+    /** 厂商系统；known = 而且这台以前开过机：见 {@link #KNOWN_STILL_MS} */
+    boolean maker, known;
+    /** 到了桌面还反复崩溃的系统界面或桌面（{@link #UI_PROBE}），没有是空串 */
+    private String ui = "";
     /** 在虚拟机里问到的 getenforce，没问到是空串 */
     String now = "";
     /** 内核自己记的最后一次切换：-1 没见过 */
@@ -168,10 +180,12 @@ final class SelinuxMode {
         String s = l.substring(i);
         Matcher m;
         if (s.startsWith("VMSEL FAIL ")) failed = s.substring(11).split(" ")[0];
-        else if (s.startsWith("VMSEL on ")) loaded = true;
+        else if (s.startsWith("VMSEL on ") || s.startsWith("VMSEL begin")) loaded = true;
         else if (s.startsWith(NOW)) {
           String v = s.substring(NOW.length()).trim();
           if (v.matches("Enforcing|Permissive|Disabled")) now = v;
+        } else if ((m = UI.matcher(s)).lookingAt()) {
+          if (Integer.parseInt(m.group(1)) >= UI_N) ui = m.group(2);
         } else if ((m = LABELS.matcher(s)).lookingAt()) {
           labels = Integer.parseInt(m.group(1));
           bad = Integer.parseInt(m.group(2));
@@ -209,11 +223,11 @@ final class SelinuxMode {
     synchronized boolean crashes(String l, double sec) {
       if (crashSaid || !enforcing() || l.contains("$(") || l.contains("(sys.boot_completed=1")) return false;
       after.add(l, 0, sec);
-      return crashSaid = after.looping();
+      return crashSaid = after.looping() || !ui.isEmpty();
     }
 
     synchronized String crashText() {
-      return "到了桌面以后「" + after.service() + "」反复退出";
+      return "到了桌面以后「" + (ui.isEmpty() ? after.service() : ui) + "」反复退出";
     }
 
     /** 拦得最多的几种，合并同类 */
@@ -271,7 +285,7 @@ final class SelinuxMode {
     if (reached) return w.crashSaid ? w.crashText() : null;
     if (!w.loaded) return null;  // 还没到装规则那一步就停了：和它没关系
     if (v.diskErrors()) return null;  // 盘上真的有错：换成宽容也一样，再开只会更糟
-    if (asked) return v.stuck() || v.looping() ? v.cause() : ms >= (w.known ? KNOWN_WAIT_MS : WAIT_MS) ? closedText(ms) : null;
+    if (asked) return v.stuck() || v.looping() ? v.cause() : ms >= waitMs(w.known) ? closedText(ms) : null;
     if (v.kind == BootVerdict.Kind.ASKED) return null;
     if (v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping()) return null;
     // init 说挂不上，盘上却没有出错的记录：多半是检查、挂载磁盘的程序被规则拦了。别说成数据坏了
@@ -281,6 +295,11 @@ final class SelinuxMode {
 
   /** 退回来以后说的 */
   static final String BACK = "SELinux 严格没开成，改用宽容";
+
+  /** 没到桌面就自己关掉的，等了多久才算没开成 */
+  static long waitMs(boolean known) {
+    return known ? KNOWN_WAIT_MS : WAIT_MS;
+  }
 
   static String closedText(long ms) {
     return "开了 " + ms / 60_000 + " 分钟没到桌面，被你关掉了";

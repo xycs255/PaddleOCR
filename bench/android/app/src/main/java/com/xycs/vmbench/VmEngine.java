@@ -4043,10 +4043,11 @@ public final class VmEngine {
     selMoving = false;
     selStageAt = SystemClock.elapsedRealtime();
     SelinuxMode.Watch w = new SelinuxMode.Watch(want, strict, bootExtra);
-    w.known = strict && store.isMaker(c) && !TeeKeys.fresh(c) && !TeeKeys.blank(c.userdata());
+    w.maker = strict && store.isMaker(c);
+    w.known = w.maker && selKnown(c);
     sel = w;
     selVm = c.id;
-    if (w.known && !bootTest) store.prefs().edit().putString(SEL_BOOT, c.id).commit();
+    if (w.maker && !bootTest && !doctor.measured) store.prefs().edit().putString(SEL_BOOT, c.id).commit();
     String line = SelinuxMode.bootLine(want, strict, why, bootExtra);
     writeLog(line);
     post(line);
@@ -4068,16 +4069,24 @@ public final class VmEngine {
     changed();
   }
 
-  /** 正用严格开着一台以前开过机的厂商系统，还没到桌面：那台的编号 */
+  /** 正用严格开着一台厂商系统，还没到桌面：那台的编号 */
   private static final String SEL_BOOT = "selBooting";
 
-  /** App 刚起来：上次用严格开厂商系统，还没到桌面就把 App 划掉了。等了一会儿的，和按停止一样算没开成，下一次用宽容。other = 已经怪了别的 */
+  /** 这台的 /data 以前用过 */
+  private static boolean selKnown(VmConfig c) {
+    return !TeeKeys.fresh(c) && !TeeKeys.blank(c.userdata());
+  }
+
+  /**
+   * App 刚起来：上次用严格开厂商系统，还没到桌面就把 App 划掉了。等了一会儿的，和按停止一样算没开成，下一次用宽容。一加划掉时常常只记一个
+   * o-kill，分不出是谁关的，也算；写明占内存太多的不算。other = 已经怪了别的
+   */
   private void selKilled(AppExit x, boolean other) {
     String id = store.prefs().getString(SEL_BOOT, null);
     if (id == null) return;
     store.prefs().edit().remove(SEL_BOOT).apply();
     VmConfig c = store.find(id);
-    if (other || c == null || x == null || x.kind != AppExit.Kind.USER || x.ms() < SelinuxMode.KNOWN_WAIT_MS) return;
+    if (other || c == null || x == null || x.kind != AppExit.Kind.USER && !(x.okill() && !MemCap.tooBig(x.raw)) || x.ms() < SelinuxMode.waitMs(selKnown(c))) return;
     SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, "");
     selSave(c, w, SelinuxMode.closedText(x.ms()));
   }
@@ -4099,7 +4108,13 @@ public final class VmEngine {
     SelinuxMode.Watch w = sel;
     BootDoctor d = doctor;
     if (w == null) return;
-    if (w.known) store.prefs().edit().remove(SEL_BOOT).apply();
+    if (w.maker) {
+      store.prefs().edit().remove(SEL_BOOT).apply();
+      Process p = vm;
+      if (!bootTest && !trialBoot && !bootMeasured) ui.postDelayed(() -> {
+        if (vm == p && p != null && sel == w && w.enforcing() && !stopping && !shuttingDown && rebootReqAt == 0) send(SelinuxMode.UI_PROBE);
+      }, SelinuxMode.UI_MS);
+    }
     if (w.chosen && !w.strict && d != null && d.strictWhy != null) toast("「" + c.name + "」" + SelinuxMode.BACK);
   }
 
