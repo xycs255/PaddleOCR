@@ -1293,6 +1293,26 @@ static void gpu_adreno_dir(void) {
 }
 
 // 分区和新根的 /dev 都好了以后：放设备节点、让 ueventd 别改掉权限、把驱动盖上去
+// 手机自带的驱动每一步都说成功、画面却是黑的（v182 在真机上就是），图形服务自己看不出来。开完机以后截虚拟机自己的屏幕看一眼，
+// 连着 3 次（隔 5 秒）除了最上面几行以外全是纯黑，就在 /dev/kgsl-3d0 上说一声，App 换回 Turnip 重启；看到别的颜色就说「不黑」，不再看。
+// 截图是图形服务用同一个驱动画的，所以它画不出来时截到的也是黑的。屏幕没点亮、锁屏上要输密码（那个界面不许截）的时候不算，等一会儿再看，最多看 24 次。
+// 截图每像素 4 字节，不透明的纯黑只有 A 不是 0，所以去掉 0 以后剩四分之一。最上面 200000 字节（约 35 行）不看：行距是 0 时整屏都画在那里。
+// 整段放在双引号里：init 在引号里不动反斜杠，$ 要写成 $$（tokenizer.cpp、util.cpp 的 ExpandProps）
+#define GPU_LOOK "sleep 8; n=0; b=0; while [ $$n -lt 24 ]; do n=$$((n+1));" \
+    " if ! dumpsys power | grep -q mWakefulness=Awake; then b=0; sleep 5; continue; fi;" \
+    " k=$$(dumpsys window policy | grep -E -c '^ *(showing|secure)=true');" \
+    " t=$$(screencap 2>/dev/null | wc -c);" \
+    " if [ $$k -ge 2 ] || [ $$t -lt 400000 ]; then b=0; sleep 5; continue; fi;" \
+    " c=$$(screencap 2>/dev/null | tail -c +200001 | tr -d '\\000' | wc -c);" \
+    " if [ $$c -ne 0 ] && [ $$((c*4)) -ne $$((t-200000)) ]; then echo -n 'vmadreno: screen ok' >/dev/kgsl-3d0; exit 0; fi;" \
+    " b=$$((b+1)); if [ $$b -ge 3 ]; then echo -n 'vmadreno: screen black' >/dev/kgsl-3d0; exit 0; fi; sleep 5; done"
+static void gpu_look_rc(void) {
+    char rc[1600];
+    int n = snprintf(rc, sizeof rc, "\non property:sys.boot_completed=1\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"%s\"\n",
+                     sel_on() ? "vm_ctl" : "bpfloader", GPU_LOOK);
+    append_file(init_rc(), "init-look.rc", rc, n);
+}
+
 static void gpu_install(int how) {
     // ueventd 冷启动会把每个设备重设一遍权限，没写规则的杂项设备是 0600，应用就打不开了；同名的规则以后读到的为准，vendor 的这份排在 system 后面
     static const char RULES[] = "/dev/kgsl-3d0             0666   system     graphics\n"
@@ -1310,6 +1330,7 @@ static void gpu_install(int how) {
     if (how == GPU_ADRENO) {
         gpu_adreno_dir();
         snprintf(from, sizeof from, NEWROOT "%s/vulkan.ranchu.so", adreno_dir);
+        gpu_look_rc();
     }
     chmod(from, 0644);
     if (mount(from, dst, NULL, MS_BIND, NULL) < 0) gpu_fail("install", strerror(errno));

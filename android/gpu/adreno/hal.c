@@ -1,12 +1,18 @@
 // 包装的 Vulkan 驱动：盖在 /vendor/lib64/hw/vulkan.ranchu.so 上，先用手机自带的高通驱动，不行就在这个进程里当场换成 Turnip。设计见 ../../docs/gpu-adreno.md 第 4 节。
 //
 // 打开模块时（zygote 里也会发生）只加载库，不碰显卡。第一次建 VkInstance 时才决定用谁：高通的实例、设备都建得起来，名字也对，这个进程从此就用它；
+// 图形服务还多一步：在一块和画面缓冲一样的内存里真的画一次，再用 CPU 读回来（try_draw）。画错了，到桌面以前就换成 Turnip，不用等人看到黑屏。
 // 哪一步不成就写一行原因，改用 Turnip，应用看不出来。定下以后不再换：已经在用的时候出错（device lost）只记下来，由 App 决定下次开机用谁。
 //
 // 写给 App 的行（/dev/kgsl-3d0 的 write，内核印成「kgslpt: note of pid …: …」，一次打开 4 行、总共 10 秒 8 行，所以只写要紧的；App 的 GpuAdreno.java 认它们）：
-//   vmadreno: <进程> ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830     只有 surfaceflinger 写
+//   vmadreno: <进程> ok=all v=512.800.67 api=1.3 draw=ok device=Adreno (TM) 830
+//                                                只有 surfaceflinger 写。draw=ok（后面有 :layout: 的：画得对，但驱动报的行距不可信）、bad:<错的像素>/<一共>（不多，照用）、skip:<哪一步>:<错误号>（没试成，照用）
 //   vmadreno: <进程> ok=cxx,gsl,… fail=<步骤> r=<VkResult> why=…            这个进程改用 Turnip 了
-//   vmadreno: <进程> buf 1440x3168 fmt=1 stride=1472                        surfaceflinger 的第一块缓冲
+//                                                步骤 pitch、draw 只有 surfaceflinger 有：驱动定的行距不对、试画的一块不对。别的程序不试，所以 App 马上重启，都用 Turnip
+//   vmadreno: <进程> buf 1440x3168 fmt=1 stride=1472 pitch=5888/5888 off=0 size=18653184
+//                                                surfaceflinger 的第一块缓冲。行距：驱动问完 mapper 以后自己定的 / 缓冲真正的，字节；后两个也是驱动定的
+//   vmadreno: <进程> shape …                     同上，后来格式没见过的、或者大得多的（整屏那块），加上第一块最多 6 行
+//   vmadreno: <进程> badshape …                  驱动定的和真的不一样：会画歪、画黑。每个进程最多 2 行
 //   vmadreno: <进程> firstframe                                             surfaceflinger 拿到缓冲以后第一次提交成功
 //   vmadreno: <进程> lost at=QueueSubmit                                    device lost，每个进程一次
 //   vmadreno: <进程> submit r=-3                                            提交（或交出画面时的那次）没成，每个进程最多 4 行
@@ -22,7 +28,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+#include <linux/dma-buf.h>
 
 #define VK_USE_PLATFORM_ANDROID_KHR
 #define VK_NO_PROTOTYPES
@@ -132,6 +142,8 @@ static char done[128], bad[32], why[192]; /* 做完的步骤；没成的那一�
 static VkResult bad_r;
 static int (*shim_info)(const void *, struct vmshim_buf *);
 static void (*shim_end)(void);
+static int (*shim_test_new)(uint32_t, uint32_t, struct vmshim_test *);
+static void (*shim_test_free)(struct vmshim_test *);
 
 static void did(const char *step)
 {
@@ -173,7 +185,9 @@ static bool load_adreno(const char *dir)
 		if (!strcmp(libs[i].step, "mapper")) {
 			shim_info = (int (*)(const void *, struct vmshim_buf *))dlsym(h, "vmshim_info");
 			shim_end = (void (*)(void))dlsym(h, "vmshim_end");
-			if (!shim_info || !shim_end)
+			shim_test_new = (int (*)(uint32_t, uint32_t, struct vmshim_test *))dlsym(h, "vmshim_test_new");
+			shim_test_free = (void (*)(struct vmshim_test *))dlsym(h, "vmshim_test_free");
+			if (!shim_info || !shim_end || !shim_test_new || !shim_test_free)
 				return fail("mapper", 0, "not ours");
 		}
 		did(libs[i].step);
@@ -341,19 +355,60 @@ static VkResult back(VkResult r)
 
 /* 第一块缓冲、第一帧。图形服务那边没有交换链：ANGLE 把每块缓冲当 AHardwareBuffer 导入再提交，所以两条路都要看 */
 static atomic_bool have_buf;
+/* 驱动最后把一张图摆成什么样。排列（线性、分块、压缩）没有哪个函数说得出来，所以线性是 try_draw 照线性读回来证实的 */
+static PFN_vkGetImageSubresourceLayout get_layout;
 
-/* r = 驱动的回答，e = mapper.qti.so 的。已经有能用的了、或者只是格式不认（-7），就是「ahb」：只写进摘要，不算它不行 */
-static void buffer(uint32_t w, uint32_t h, int fmt, VkResult r, int e, uint32_t stride)
+/* 这种缓冲要不要写下来：格式没见过的，或者比写过的都大一倍以上的。第一块往往是 384x384 的小图（v182 的日志），整屏那块也得写到 */
+static bool new_kind(int format, uint64_t area)
+{
+	static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+	static uint64_t formats, biggest;
+	static int lines;
+	const uint64_t bit = 1ull << (format & 63);
+	bool yes;
+
+	pthread_mutex_lock(&m);
+	yes = lines < 6 && (!(formats & bit) || area >= 2 * biggest);
+	if (yes) {
+		lines++;
+		formats |= bit;
+		if (area > biggest)
+			biggest = area;
+	}
+	pthread_mutex_unlock(&m);
+	return yes;
+}
+
+/* 缓冲绑上以后看一眼。v = 缓冲真正的样子 */
+static void shape(VkDevice d, VkImage im, uint32_t w, uint32_t h, const struct vmshim_buf *v)
+{
+	static atomic_int wrong;
+	const VkImageSubresource color = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+	VkSubresourceLayout l = { .rowPitch = 0 };
+	const char *what = NULL;
+
+	if (!get_layout)
+		return;
+	get_layout(d, im, &color, &l);
+	if (l.rowPitch != v->pitch || l.offset) {
+		if (atomic_fetch_add(&wrong, 1) < 2)
+			what = "badshape";
+	} else if (is_sf && new_kind(v->format, (uint64_t)w * h)) {
+		what = atomic_exchange(&have_buf, true) ? "shape" : "buf";
+	}
+	if (what)
+		say("%s %ux%u fmt=%d stride=%u pitch=%llu/%u off=%llu size=%llu", what, w, h, v->format, v->stride, (unsigned long long)l.rowPitch, v->pitch,
+		    (unsigned long long)l.offset, (unsigned long long)l.size);
+}
+
+/* 缓冲用不了。r = 驱动的回答，e = mapper.qti.so 的。已经有能用的了、或者只是格式不认（-7），就是「ahb」：只写进摘要，不算它不行 */
+static void unusable(uint32_t w, uint32_t h, int fmt, VkResult r, int e)
 {
 	static atomic_flag said_odd = ATOMIC_FLAG_INIT, said_bad = ATOMIC_FLAG_INIT;
 	const bool odd = atomic_load(&have_buf) || e == -7;
 
-	if (!r && !e) {
-		if (is_sf && !atomic_exchange(&have_buf, true))
-			say("buf %ux%u fmt=%d stride=%u", w, h, fmt, stride);
-	} else if (!atomic_flag_test_and_set(odd ? &said_odd : &said_bad)) {
+	if (!atomic_flag_test_and_set(odd ? &said_odd : &said_bad))
 		say("%s %ux%u r=%d mapper=%d fmt=%d", odd ? "ahb" : "image", w, h, r, e, fmt);
-	}
 }
 
 static void frame(void)
@@ -390,13 +445,59 @@ static struct ahb ahb_desc(const struct AHardwareBuffer *b)
 	return d;
 }
 
-static void ahb_said(const struct AHardwareBuffer *b, const struct ahb *d, VkResult r)
-{
-	const void *h = ahb_handle ? ahb_handle(b) : NULL;
-	struct vmshim_buf v = { .stride = d->stride };
-	int e = h ? shim_info(h, &v) : 0;
+/* 导入了、还没绑上的图：绑上以后才看得到驱动定的行距。键是图，满了就盖掉最早的 */
+static struct waiting { VkImage im; uint32_t w, h; struct vmshim_buf v; } waiting[32];
+static pthread_mutex_t waiting_mu = PTHREAD_MUTEX_INITIALIZER;
 
-	buffer(d->width, d->height, (int)d->format, r, e, v.stride);
+/* 一块 AHardwareBuffer，r = 驱动导入它的回答，im = 给哪张图用的（可以不知道） */
+static void ahb_said(const struct AHardwareBuffer *b, VkImage im, VkResult r)
+{
+	static unsigned next;
+	const struct ahb a = ahb_desc(b);
+	const void *h = ahb_handle ? ahb_handle(b) : NULL;
+	struct waiting w = { .im = im, .w = a.width, .h = a.height };
+	int e = h ? shim_info(h, &w.v) : 0;
+	unsigned k = 0;
+
+	if (r || e) {
+		unusable(a.width, a.height, (int)a.format, r, e);
+		return;
+	}
+	if (!h)
+		return;
+	if (!im) { /* 不知道给哪张图用，就问不出驱动定的 */
+		if (is_sf && !atomic_exchange(&have_buf, true))
+			say("buf %ux%u fmt=%d stride=%u pitch=?/%u", w.w, w.h, w.v.format, w.v.stride, w.v.pitch);
+		return;
+	}
+	pthread_mutex_lock(&waiting_mu);
+	while (k < 32 && waiting[k].im != im)
+		k++;
+	waiting[k < 32 ? k : next++ % 32] = w;
+	pthread_mutex_unlock(&waiting_mu);
+}
+
+/* 记着的取出来、划掉。没有的 im 是空的 */
+static struct waiting take(VkImage im)
+{
+	struct waiting w = { .im = VK_NULL_HANDLE };
+
+	pthread_mutex_lock(&waiting_mu);
+	for (int k = 0; im && k < 32; k++)
+		if (waiting[k].im == im) {
+			w = waiting[k];
+			waiting[k].im = VK_NULL_HANDLE;
+		}
+	pthread_mutex_unlock(&waiting_mu);
+	return w;
+}
+
+static void bound(VkDevice d, VkImage im)
+{
+	const struct waiting w = take(im);
+
+	if (w.im)
+		shape(d, im, w.w, w.h, &w.v);
 }
 
 /*
@@ -413,45 +514,71 @@ HOOK(VkResult, CreateImage)(VkDevice d, const VkImageCreateInfo *ci, const VkAll
 	for (const VkBaseInStructure *s = ci->pNext; s && !b; s = s->pNext)
 		if (s->sType == ST_NATIVE_BUFFER)
 			b = (struct native_buffer *)(uintptr_t)s;
-	if (!b || !b->handle) /* handle 是空的：只是先问问，真的那块绑定时才来 */
-		return back(REAL(CreateImage)(d, ci, al, out));
+	if (!b || !b->handle) { /* handle 是空的：只是先问问，真的那块绑定时才来 */
+		r = back(REAL(CreateImage)(d, ci, al, out));
+		if (!r)
+			take(*out); /* 没绑就扔掉的图，编号可能又给了这张新的 */
+		return r;
+	}
 	e = shim_info(b->handle, &v);
 	was = b->stride;
 	if (!e)
 		b->stride = (int)v.stride;
 	r = REAL(CreateImage)(d, ci, al, out);
 	b->stride = was;
-	buffer(ci->extent.width, ci->extent.height, b->format, r, e, e ? 0 : v.stride);
+	if (r || e)
+		unusable(ci->extent.width, ci->extent.height, b->format, r, e);
+	else
+		shape(d, *out, ci->extent.width, ci->extent.height, &v); /* 这一条路建图的时候就绑上了 */
 	return back(r);
 }
 
 HOOK(VkResult, AllocateMemory)(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *al, VkDeviceMemory *o)
 {
 	VkResult r = back(REAL(AllocateMemory)(d, i, al, o));
+	const struct AHardwareBuffer *b = NULL;
+	VkImage im = VK_NULL_HANDLE;
 
-	for (const VkBaseInStructure *s = i->pNext; s; s = s->pNext)
-		if (s->sType == VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID && (r || (is_sf && !atomic_load(&have_buf)))) {
-			const struct AHardwareBuffer *b = ((const VkImportAndroidHardwareBufferInfoANDROID *)s)->buffer;
-			const struct ahb desc = ahb_desc(b);
-
-			ahb_said(b, &desc, r);
-		}
+	for (const VkBaseInStructure *s = i->pNext; s; s = s->pNext) {
+		if (s->sType == VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID)
+			b = ((const VkImportAndroidHardwareBufferInfoANDROID *)s)->buffer;
+		if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+			im = ((const VkMemoryDedicatedAllocateInfo *)s)->image;
+	}
+	if (b)
+		ahb_said(b, im, r);
 	return r;
 }
-HOOK(VkResult, BindImageMemory)(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o) { return back(REAL(BindImageMemory)(d, i, m, o)); }
-HOOK(VkResult, BindImageMemory2)(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *i) { return back(REAL(BindImageMemory2)(d, n, i)); }
+
+HOOK(VkResult, BindImageMemory)(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o)
+{
+	VkResult r = back(REAL(BindImageMemory)(d, i, m, o));
+
+	if (!r)
+		bound(d, i);
+	return r;
+}
+
+HOOK(VkResult, BindImageMemory2)(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *i)
+{
+	VkResult r = back(REAL(BindImageMemory2)(d, n, i));
+
+	for (uint32_t k = 0; !r && k < n; k++)
+		bound(d, i[k].image);
+	return r;
+}
+
 HOOK(VkResult, GetMemoryAndroidHardwareBufferANDROID)(VkDevice d, const VkMemoryGetAndroidHardwareBufferInfoANDROID *i, struct AHardwareBuffer **o) { return back(REAL(GetMemoryAndroidHardwareBufferANDROID)(d, i, o)); }
 
 HOOK(VkResult, GetAndroidHardwareBufferPropertiesANDROID)(VkDevice d, const struct AHardwareBuffer *b, VkAndroidHardwareBufferPropertiesANDROID *o)
 {
-	const struct ahb desc = ahb_desc(b);
 	VkResult r;
 
-	if (desc.format == 0x21) /* BLOB */
+	if (ahb_desc(b).format == 0x21) /* BLOB */
 		return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 	r = back(REAL(GetAndroidHardwareBufferPropertiesANDROID)(d, b, o));
 	if (r)
-		ahb_said(b, &desc, r);
+		ahb_said(b, VK_NULL_HANDLE, r);
 	return r;
 }
 
@@ -552,6 +679,193 @@ static bool zygote(void)
 	return strstr(proc, "zygote") != NULL;
 }
 
+/*
+ * 真的画一次：一块和画面缓冲同样来路的内存，走交换链的那条路变成图，清成一种颜色，中间再画一个不对齐任何边界的方块，等显卡画完，照线性、照真正的行距读回来。
+ * 行距、排列、位置有一样不对，这里就看得出来（v182 在真机上整屏画进了第 0 行，前面每一步却都说成功）。只有图形服务做，几毫秒。
+ * 画错了才返回 false；试不成（缺哪样、分不到）不怪驱动，写进 how，照用。
+ */
+enum { DRAW_W = 600, DRAW_H = 400, BOX_X = 37, BOX_Y = 21, BOX_W = 401, BOX_H = 299 };
+#define DRAW_BACK 0xffff00ffu /* 内存里 R、G、B、A = ff 00 ff ff */
+#define DRAW_BOX 0xff00ff00u
+#ifndef DRAW_WAIT
+#define DRAW_WAIT 3000000000ull
+#endif
+
+static uint32_t draw_wrong(const uint8_t *m, uint32_t pitch)
+{
+	uint32_t bad = 0;
+
+	for (uint32_t y = 0; y < DRAW_H; y++)
+		for (uint32_t x = 0; x < DRAW_W; x++)
+			bad += ((const uint32_t *)(const void *)(m + (size_t)y * pitch))[x] !=
+			       (x - BOX_X < BOX_W && y - BOX_Y < BOX_H ? DRAW_BOX : DRAW_BACK);
+	return bad;
+}
+
+static int cpu_access(int fd, uint64_t flags)
+{
+	const struct dma_buf_sync s = { flags };
+	int r;
+
+	do
+		r = ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+	while (r < 0 && errno == EINTR);
+	return r < 0 ? errno : 0;
+}
+
+static bool hung; /* 试画的没等到画完 */
+static bool try_draw(VkInstance in, VkPhysicalDevice pd, char *how, size_t n)
+{
+	static const char *const ext[] = { "VK_ANDROID_native_buffer" };
+	const float one = 1;
+	const VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one };
+	const VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+		.enabledExtensionCount = 1, .ppEnabledExtensionNames = ext };
+	const VkImageSubresource color = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+	struct vmshim_test t = { .fd = -1, .dev = -1 };
+	struct native_buffer nb = { .sType = ST_NATIVE_BUFFER, .handle = t.handle, .format = 1, .usage = 0x300, .usage2 = { 0x300, 0x300 }, .usage3 = 0x300 };
+	const VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &nb, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+		.extent = { DRAW_W, DRAW_H, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+	const VkAttachmentDescription ad0 = { .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		.storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.finalLayout = VK_IMAGE_LAYOUT_GENERAL };
+	const VkAttachmentReference ar = { .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	const VkSubpassDescription sp = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ar };
+	const VkRenderPassCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ad0, .subpassCount = 1, .pSubpasses = &sp };
+	VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+		.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	VkFramebufferCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .attachmentCount = 1, .width = DRAW_W, .height = DRAW_H, .layers = 1 };
+	const VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+	VkCommandBufferAllocateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandBufferCount = 1 };
+	const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+	const VkFenceCreateInfo ei = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	const VkClearValue back_color = { .color.float32 = { 1, 0, 1, 1 } };
+	const VkClearAttachment box = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = { 0, 1, 0, 1 } };
+	const VkClearRect rect = { { { BOX_X, BOX_Y }, { BOX_W, BOX_H } }, 0, 1 };
+	VkRenderPassBeginInfo rb = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderArea.extent = { DRAW_W, DRAW_H }, .clearValueCount = 1, .pClearValues = &back_color };
+	/* 交给设备外面的人读：显卡的缓存该写回的写回 */
+	VkImageMemoryBarrier out = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+		.newLayout = VK_IMAGE_LAYOUT_GENERAL, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .subresourceRange = vi.subresourceRange };
+	VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1 };
+	VkDevice d = VK_NULL_HANDLE;
+	VkQueue q = VK_NULL_HANDLE;
+	VkImage im = VK_NULL_HANDLE;
+	VkImageView view = VK_NULL_HANDLE;
+	VkRenderPass rp = VK_NULL_HANDLE;
+	VkFramebuffer fb = VK_NULL_HANDLE;
+	VkCommandPool pool = VK_NULL_HANDLE;
+	VkCommandBuffer cb = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkSubresourceLayout l = { .rowPitch = 0 };
+	VkResult r = VK_SUCCESS;
+	uint8_t *m = MAP_FAILED;
+	bool good = true, odd;
+	uint32_t bad_px;
+	char text[96];
+
+#define DRAW_FNS(X) \
+	X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue) X(CreateImage) X(DestroyImage) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) X(DestroyRenderPass) \
+	X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
+	X(CmdBeginRenderPass) X(CmdClearAttachments) X(CmdEndRenderPass) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
+#define X(f) PFN_vk##f f = (PFN_vk##f)ad->gipa(in, "vk" #f);
+	DRAW_FNS(X)
+#undef X
+#define SKIP(what, v) do { snprintf(how, n, "skip:%s:%d", what, v); goto done; } while (0)
+#define TRY(f, ...) do { r = f(__VA_ARGS__); if (r) SKIP(#f, r); } while (0)
+#define X(f) if (!f) { snprintf(how, n, "skip:no-%s:0", #f); return true; }
+	DRAW_FNS(X)
+#undef X
+	if (!get_layout) {
+		snprintf(how, n, "skip:no-layout:0");
+		return true;
+	}
+	r = shim_test_new(DRAW_W, DRAW_H, &t);
+	if (r)
+		SKIP("buffer", r);
+	m = mmap(NULL, t.size, PROT_READ | PROT_WRITE, MAP_SHARED, t.fd, 0);
+	if (m == MAP_FAILED)
+		SKIP("map", errno);
+	/* 缓存要是同步不了，读到的可能是旧的，就不能怪驱动 */
+	r = cpu_access(t.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+	if (!r) {
+		memset(m, 0x5a, t.size); /* 先写满别的：后面看到的只能是显卡画的 */
+		r = cpu_access(t.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+	}
+	if (r)
+		SKIP("sync", r);
+	TRY(CreateDevice, pd, &di, NULL, &d);
+	GetDeviceQueue(d, 0, 0, &q);
+	nb.stride = (int)(t.pitch / 4);
+	TRY(CreateImage, d, &ii, NULL, &im);
+	get_layout(d, im, &color, &l);
+	odd = l.rowPitch != t.pitch || l.offset;
+	snprintf(text, sizeof(text), "%dx%d pitch=%llu/%u off=%llu", DRAW_W, DRAW_H, (unsigned long long)l.rowPitch, t.pitch, (unsigned long long)l.offset);
+	if (odd && l.offset + l.rowPitch * DRAW_H > t.size) { /* 照这样画会画到外面去 */
+		good = fail("pitch", 0, text);
+		goto done;
+	}
+	vi.image = im;
+	TRY(CreateImageView, d, &vi, NULL, &view);
+	TRY(CreateRenderPass, d, &ri, NULL, &rp);
+	fi.renderPass = rp, fi.pAttachments = &view;
+	TRY(CreateFramebuffer, d, &fi, NULL, &fb);
+	TRY(CreateCommandPool, d, &pi, NULL, &pool);
+	ci.commandPool = pool;
+	TRY(AllocateCommandBuffers, d, &ci, &cb);
+	TRY(CreateFence, d, &ei, NULL, &fence);
+	TRY(BeginCommandBuffer, cb, &bi);
+	rb.renderPass = rp, rb.framebuffer = fb;
+	CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+	CmdClearAttachments(cb, 1, &box, 1, &rect);
+	CmdEndRenderPass(cb);
+	out.image = im;
+	CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &out);
+	TRY(EndCommandBuffer, cb);
+	si.pCommandBuffers = &cb;
+	r = QueueSubmit(q, 1, &si, fence);
+	if (!r)
+		r = WaitForFences(d, 1, &fence, VK_TRUE, DRAW_WAIT);
+	if (r) {
+		/* 显卡可能还在用：一样也不拆，实例也留着，反正这个进程这就不用它了 */
+		hung = true;
+		munmap(m, t.size);
+		shim_end();
+		return fail("draw", r, r == VK_TIMEOUT ? "timeout" : "submit");
+	}
+	r = cpu_access(t.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+	if (r)
+		SKIP("sync", r);
+	bad_px = draw_wrong(m, t.pitch);
+	cpu_access(t.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+	snprintf(how, n, bad_px ? "bad:%u/%u" : "ok", bad_px, DRAW_W * DRAW_H);
+	if (bad_px > DRAW_W * DRAW_H / 16) { /* 错几个点不值得整个不用；行距、排列错了，错的是一大半 */
+		if (!odd)
+			snprintf(text, sizeof(text), "%u of %u pixels wrong, pitch=%u", bad_px, DRAW_W * DRAW_H, t.pitch);
+		good = fail(odd ? "pitch" : "draw", 0, text);
+	} else if (odd) { /* 画得对：是它报的数不可信，以后也不拿来核对 */
+		snprintf(how + strlen(how), n - strlen(how), ":layout:%llu", (unsigned long long)l.rowPitch);
+		get_layout = NULL;
+	}
+done:
+	shim_end();
+	if (d) {
+		DestroyFence(d, fence, NULL);
+		DestroyCommandPool(d, pool, NULL);
+		DestroyFramebuffer(d, fb, NULL);
+		DestroyRenderPass(d, rp, NULL);
+		DestroyImageView(d, view, NULL);
+		DestroyImage(d, im, NULL);
+		DestroyDevice(d, NULL);
+	}
+	if (m != MAP_FAILED)
+		munmap(m, t.size);
+	shim_test_free(&t);
+	return good;
+#undef TRY
+#undef SKIP
+#undef DRAW_FNS
+}
+
 /* 高通的实例建好了：认一认设备，再建一个设备试试 */
 static bool try_device(VkInstance in)
 {
@@ -566,6 +880,7 @@ static bool try_device(VkInstance in)
 	VkDevice d = VK_NULL_HANDLE;
 	uint32_t n = 1;
 	const float one = 1;
+	char how[64] = "";
 	const VkDeviceQueueCreateInfo q = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one };
 	const VkDeviceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q };
 	VkResult r;
@@ -583,9 +898,12 @@ static bool try_device(VkInstance in)
 	if (r || !d)
 		return fail("create", r, NULL);
 	DestroyDevice(d, NULL);
+	get_layout = (PFN_vkGetImageSubresourceLayout)ad->gipa(in, "vkGetImageSubresourceLayout");
+	if (is_sf && !try_draw(in, pd, how, sizeof(how)))
+		return false;
 	if (is_sf)
-		say("ok=all v=%u.%u.%u api=%u.%u device=%.64s", p.driverVersion >> 22, VK_API_VERSION_MINOR(p.driverVersion), VK_API_VERSION_PATCH(p.driverVersion),
-		    VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), p.deviceName);
+		say("ok=all v=%u.%u.%u api=%u.%u draw=%s device=%.64s", p.driverVersion >> 22, VK_API_VERSION_MINOR(p.driverVersion), VK_API_VERSION_PATCH(p.driverVersion),
+		    VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), how, p.deviceName);
 	return true;
 }
 
@@ -603,7 +921,7 @@ static bool try_adreno(const VkInstanceCreateInfo *ci, const VkAllocationCallbac
 	if (try_device(*out))
 		return true;
 	destroy = (PFN_vkDestroyInstance)ad->gipa(*out, "vkDestroyInstance");
-	if (destroy)
+	if (destroy && !hung)
 		destroy(*out, al);
 	*out = VK_NULL_HANDLE;
 	return false;

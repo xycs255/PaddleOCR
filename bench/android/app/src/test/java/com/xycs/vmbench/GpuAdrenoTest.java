@@ -207,6 +207,72 @@ public class GpuAdrenoTest {
     assertNotNull(p.line(said("surfaceflinger image 1080x2376 r=-3 mapper=0 fmt=1"), 2));
   }
 
+  /** 试画画错了：图形服务自己换了，别的程序没换，要马上重启；错几个点、没试成只写下来 */
+  @Test public void triedToDraw() {
+    String all = "surfaceflinger ok=cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi,instance fail=";
+    for (String s : new String[] {"pitch r=0 why=600x400 pitch=0/2560 off=0", "draw r=2 why=timeout"}) {
+      GpuGuard g = new GpuGuard(true);
+      assertEquals(GpuGuard.FAIL, g.line(said(all + s), 7, false));
+      assertTrue(g.why(), g.dead());
+      assertTrue(g.why(), g.why().contains(s.startsWith("pitch") ? "行距弄错了（pitch 600x400 pitch=0/2560 off=0）" : "画出来不对（draw r=2 timeout）"));
+    }
+    GpuAdreno.Progress p = new GpuAdreno.Progress();
+    assertNull(p.line(said("surfaceflinger ok=all v=512.800.67 api=1.3 draw=ok device=Adreno (TM) 830"), 7));
+    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 7.0s 缓冲…；Adreno (TM) 830，驱动 512.800.67", p.summary(null));
+    p = new GpuAdreno.Progress();
+    assertNull(p.line(said("surfaceflinger ok=all v=512.800.67 api=1.3 draw=skip:sync:13 device=Adreno (TM) 830"), 7));
+    assertTrue(p.summary(null), p.summary(null).endsWith("，驱动 512.800.67；试画：skip:sync:13"));
+  }
+
+  /** 每种缓冲的形状写进摘要；和真的不一样的：图形服务的要重启，别的程序的只记下 */
+  @Test public void shapes() {
+    GpuAdreno.Progress p = new GpuAdreno.Progress();
+    p.line(said("surfaceflinger ok=all v=1 api=1.3 draw=ok device=Adreno"), 7);
+    assertNull(p.line(said("surfaceflinger buf 1440x3168 fmt=1 stride=1472 pitch=5888/5888 off=0 size=18653184"), 7));
+    assertNull(p.line(said("surfaceflinger shape 64x64 fmt=22 stride=64 pitch=512/512 off=0 size=32768"), 8));
+    assertEquals("\n画面缓冲（行距是 驱动定的/真正的）：1440x3168 fmt=1 stride=1472 pitch=5888/5888 off=0 size=18653184；64x64 fmt=22 stride=64 pitch=512/512 off=0 size=32768", p.details());
+    String bad = "badshape 1440x3168 fmt=1 stride=1472 pitch=0/5888 off=0 size=0";
+    assertNull(p.line(said("com.a " + bad), 9));
+    assertTrue(p.details(), p.details().endsWith("\n  com.a：" + bad));
+    assertNull(p.dead());
+    String why = p.line(said("surfaceflinger " + bad), 10);
+    assertTrue(why, why.contains("行距和真的不一样") && why.contains("pitch=0/5888"));
+    assertEquals(why, p.dead());
+  }
+
+  /** 到了桌面可是全黑（v182 的真机）：换回 Turnip 重启一次。不黑的只写进摘要；图形服务早就是 Turnip 在画的不怪它 */
+  @Test public void blackScreen() {
+    String ready = said("surfaceflinger ok=all v=512.800.67 api=1.3 draw=ok device=Adreno (TM) 830");
+    String black = "[   40.1] kgslpt: note of pid 2100 (sh) of 2100: vmadreno: screen black", ok = black.replace("black", "ok");
+    GpuGuard g = new GpuGuard(true);
+    g.line(ready, 7, false);
+    g.booted();
+    assertEquals(GpuGuard.FAIL, g.line(black, 40, false));
+    assertTrue(g.retry());
+    assertEquals("到了桌面，可是画面一直是全黑的", g.why());
+    assertTrue(g.adreno.summary(g.why()), g.adreno.summary(g.why()).contains("40.0s（到了桌面，可是画面一直是全黑的）"));
+    assertEquals(GpuGuard.NONE, g.line(black, 41, false));
+    // 先有一次提交没成、没重启，后来看到是黑的：还是要重启
+    g = new GpuGuard(true);
+    g.line(ready, 7, false);
+    g.booted();
+    g.line(said("surfaceflinger submit r=-3"), 20, false);
+    assertFalse(g.retry());
+    assertEquals(GpuGuard.FAIL, g.line(black, 40, false));
+    assertTrue(g.retry());
+    g = new GpuGuard(true);
+    g.line(ready, 7, false);
+    g.booted();
+    assertEquals(GpuGuard.NONE, g.line(ok, 30, false));
+    assertFalse(g.failed());
+    assertTrue(g.adreno.summary(null), g.adreno.summary(null).endsWith("；到桌面后看过，不是全黑"));
+    g = new GpuGuard(true);
+    g.line(said("surfaceflinger ok=cxx fail=gsl r=0 why=x"), 7, false);
+    g.booted();
+    assertEquals(GpuGuard.NONE, g.line(black, 40, false));
+    assertFalse(g.retry());
+  }
+
   @Test public void whoDrewTheDesktop() {
     assertEquals("桌面是手机自带的驱动画的\n", GpuAdreno.drawnBy("x\n GLES: Google (Qualcomm), ANGLE (Qualcomm, Vulkan 1.1.0 (Adreno (TM) 830), 1.1)"));
     assertEquals("桌面不是手机自带的驱动画的\n", GpuAdreno.drawnBy("GLES: Google, ANGLE (Vulkan 1.3 (Turnip Adreno (TM) 830))"));
