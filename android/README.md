@@ -2,7 +2,7 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
-## v185（一加系统：正在用的应用先用核）
+## v184（一加系统：正在用的应用先用核）
 
 **没在手机上跑过。** 只改 vinit 一处判断，没有新内核补丁。
 
