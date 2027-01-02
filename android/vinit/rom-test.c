@@ -447,7 +447,7 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(!strcmp(ls("/product/priv-app"), "p") && !at(mounts, "/product/priv-app", m) && !strcmp(ls("/product/framework"), "p") && !at(mounts, "/product/framework", m), "不用挂的挂了");
         CHECK(!strcmp(ls("/product/lib64"), "m") && at(mounts, "/product/lib64", m) == 1 && strstr(m, "- erofs "), "剩一层：%s %s", ls("/product/lib64"), m);
         CHECK(access("/product/nowhere", F_OK), "不该有");
-        CHECK(!strcmp(ls("/system_ext"), "apex bin etc r"), "整个分区：%s", ls("/system_ext"));
+        CHECK(!strcmp(ls("/system_ext"), "apex bin etc priv-app r"), "整个分区：%s", ls("/system_ext"));
         check_added();   // 叠好以后再添 apex
         CHECK(!strcmp(ls("/product/media"), "audio p r") && !strcmp(ls("/product/media/audio/ui"), "p u") && same("/product/media/audio/ui/u", "my\n"), "外面套里面");
         CHECK(!strcmp(ls("/product/etc/permissions"), "a.xml p.xml") && same("/product/etc/permissions/a.xml", "region\n") && at(mounts, "/product/etc/permissions", m) == 2, "后来的在上面：%s", m);
