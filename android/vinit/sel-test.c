@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
     // 后面 setup_root() 里 id.h 还会在同一个 build.prop 上再绑一层，这里先自己绑一次代替
     static const char SP[] = "/product/etc/build.prop", SA[] = "/product/etc/sysconfig/com.vm.a.xml", SB[] = "/product/etc/sysconfig/com.vm.b.xml";
     if (std) {
-        rom_std = 1;
+        rom_std = 1, rom_hidl_on = 1;   // 顺便当作补上了 hwservicemanager：多一条规则
         static const char T1[] = "ro.vm.std=1\n", T2[] = "ro.vm.std=2\n";
         rom_props_std(T1, sizeof T1 - 1, "1 条");
         rom_do_file_std(SA, "<config>a</config>");

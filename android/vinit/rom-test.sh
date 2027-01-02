@@ -49,6 +49,7 @@ mkdir -p "$T/r" "$I"/sys/{vendor,product,system_ext,metadata,dev,proc,sys,mnt,de
 ln -s /dev/r/canary "$I/sys/my_evil"
 put "$I/sys/system/build.prop" 'ro.build.version.sdk=36\n'
 put "$I/sys/system/bin/init" 'x'
+put "$I/sys/system/bin/hwservicemanager" 'theirs\n'   # 系统自己有：别的用例里一个字都不该多
 put "$I/sys/system/apex/com.sys.apex" 'S\n'
 put "$I/sys/system/etc/init/hw/init.rc" 'on init\n    setprop sys.use_memfd false\n\non init && property:ro.debuggable=1\n    start console\n'
 put "$I/vendor/build.prop" 'ro.vendor.build.version.sdk=34\n'
@@ -79,6 +80,9 @@ put "$I/company/keep" 'K\n'
 put "$I/company0/keep" 'K\n'
 mkdir -p "$I/vndksrc/system/apex"
 head -c 300000 /dev/urandom > "$I/vndksrc/system/apex/com.android.vndk.current.apex"
+put "$I/vndksrc/system/bin/hwservicemanager" '14\n'; chmod 755 "$I/vndksrc/system/bin/hwservicemanager"
+put "$I/vndksrc/system/lib64/libvintf.so" 'vintf 14\n'; ln -s /apex/com.android.runtime/lib64/bionic/libc.so "$I/vndksrc/system/lib64/libc.so"
+put "$I/vndksrc/system/etc/selinux/plat_hwservice_contexts" 'ctx 14\n'
 ln -s /dev/r/want.apex "$I/vndksrc/system/apex/evil.apex"         # 外面真有这个文件
 # 不怀好意的：绝对链接指着新根外面真有的东西；管道，打开会一直等
 mkdir -p "$I/extevil/etc/vintf"; ln -s /dev/r/canary "$I/extevil/apex"; ln -s /dev/r/secret.xml "$I/extevil/etc/vintf/manifest.xml"
@@ -523,6 +527,39 @@ rom done ok=3 warn=3 fail=0
 rom fingerprint 标准布局：功能声明留着（没有录入）
 $BT_LINE
 L
+# 系统里没有 hwservicemanager：从 14 原版里补上，只在真没有的时候
+cp "$T/plan" "$T/plan.std"
+printf 'vmrom 1\nlayout standard\nend\n' > "$T/plan"
+cp -a "$I/sys" "$I/syslack"; rm "$I/syslack/system/bin/hwservicemanager"; put "$I/syslack/system/etc/selinux/x" 'x\n'; img syslack ext4
+cp -a "$I/syslack" "$I/sysctx"; put "$I/sysctx/system/etc/selinux/plat_hwservice_contexts" 'theirs\n'; img sysctx ext4
+mkdir "$I/vndkold"; put "$I/vndkold/system/x" 'x'; img vndkold ext4
+cp -a "$I/ext" "$I/extsm"; ln -s /vendor/none "$I/extsm/bin/hwservicemanager"; img extsm ext4   # 链接断了也算有同名的，不盖
+HW=/system_ext/bin/hwservicemanager; GOT="ok hidl $HW 系统里没有，用安卓 14 原版的"; EXT0="system_ext=ext vndksrc=vndksrc"
+hidl() {  # 哪一种 启动参数 盘 日志里说的
+    ARGS="$2" expect "$1" 0 "${3%% *} vendor=vendor product=product ${3#* }"
+    if [ "$(sed -n 's/^vinit: rom \(\(ok\|warn\) hidl .*\|lack .*\)/\1/p' "$T/log")" = "$4" ]; then ok "[$1] 日志"; else no "[$1] 日志：$(grep 'rom' "$T/log")"; fi
+}
+hidl hidl "" "system=syslack $EXT0" "$GOT"
+hidl hidl-ctx "" "system=sysctx $EXT0" "$GOT"
+hidl hidl-none-have "" "system=sys $EXT0" ""
+hidl hidl-none-off vm.rom.lack=0 "system=syslack $EXT0" "lack off"
+hidl hidl-none-disk "" "system=syslack system_ext=ext" "warn hidl $HW vm.disks 里没有这块盘"
+hidl hidl-none-old "" "system=syslack system_ext=ext vndksrc=vndkold" "warn hidl $HW 盘里没有要的文件（No such file or directory）"
+hidl hidl-none-dir "" "system=syslack system_ext=ext0 vndksrc=vndksrc" "warn hidl $HW 添不进去（No such file or directory）"
+hidl hidl-none-name "" "system=syslack system_ext=extsm vndksrc=vndksrc" "warn hidl $HW 添不进去（File exists）"
+# 反复 SIGILL 的服务：那段脚本换成假的 dmesg、setprop 真跑
+ARGS="" expect hidl-none-have 0 "system=sys vendor=vendor product=product $EXT0"
+mkdir -p "$T/ill"/{ext,prod}; printf 'service edge.tpu /a\nservice  odd /b\n' > "$T/ill/ext/a.rc"; printf 'service prod@1.0 /a\n' > "$T/ill/prod/b.rc"
+S() { echo "[    5.123456] init: Service '$1' (pid $2) received SIG$3"; }
+{ S edge.tpu 1 ILL; S zygote 2 ILL; S prod@1.0 3 "ILL oneshot service took 0.1 seconds"; S other 4 ABRT; S zygote 5 ILL; S other 6 ABRT; echo "[ 6.0] x \$HOME * 'a' received SIGILL"
+  S edge.tpu 7 ILL; S edge 8 ILL; S edge 9 ILL; S prod@1.0 10 ILL; S edge.tpu 11 ILL; } > "$T/ill/dmesg"
+printf '#!/bin/sh\n[ "$*" = -w ] && cat "$F/dmesg"\n' > "$T/ill/dm"; printf '#!/bin/sh\necho "$*" >> "$F/args"\n' > "$T/ill/sp"; chmod 755 "$T/ill"/{dm,sp}
+sed -n 's/^ILLSH //p' "$T/log" | sed "s/\\$\\$/\$/g; s#dmesg#$T/ill/dm#; s#setprop#$T/ill/sp#; s#/system_ext/etc/init#$T/ill/ext#; s#/product/etc/init#$T/ill/prod#; s#/dev/kmsg#\$F/kmsg#; s#> \$F#>> \$F#" > "$T/ill/play"
+for sh in sh bash; do
+    : > "$T/ill/args"; : > "$T/ill/kmsg"; F="$T/ill" $sh "$T/ill/play" || true
+    if diff <(printf 'ctl.stop %s\n' edge.tpu prod@1.0 edge.tpu) "$T/ill/args" && [ "$(grep -c '^vinit: rom ok svc [a-z.@0-9]* 一直崩' "$T/ill/kmsg")" = 3 ]; then ok "[ill] $sh：第二次才停，只停厂商写的"; else no "[ill] $sh"; cat "$T/ill/play" "$T/ill/kmsg"; fi
+done
+mv "$T/plan.std" "$T/plan"
 # 厂商自己读波形文件的触感：放一个目录，里面每个名字都是空目录
 cp "$T/plan" "$T/plan.std"
 sed -i '$i hapfiles /vendor/etc/awa .he 10_back,A_simple_password,D_click,D_click' "$T/plan"

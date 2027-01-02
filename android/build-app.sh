@@ -109,7 +109,7 @@ mkdir -p "$R/bpf"
 # 安卓 17 放视频：改媒体模块里的 libui（见 vinit/swcodecui.c），由 vinit.c 的 swcodec_ui_rc() 接进 init.rc，离线测试 vinit/swcodecui-test.sh
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/swcodecui" "$HERE/vinit/swcodecui.c"
 # SELinux 严格模式的规则和标签（见 vinit/sel.h）：用户选了「严格」才用，离线测试 vinit/sel-test.sh
-mkdir -p "$R/sel" && cp "$HERE"/vinit/sel/{vm.cil,vm29.cil,vm_contexts,vm_service_contexts} "$R/sel/"
+mkdir -p "$R/sel" && cp "$HERE"/vinit/sel/{vm.cil,vm29.cil,hidl.cil,vm_contexts,vm_service_contexts} "$R/sel/"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"

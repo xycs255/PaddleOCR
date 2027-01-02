@@ -38,7 +38,7 @@
 //
 // 计划有一点不对就停机，那时什么都还没挂。disk、must 的 part 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
-// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf （ok、off、skipped；undone 是 zygote 起不来，init 把它撤了）、rom ok|warn <动词> <到哪> …、rom fail disk|part <名字> <原因>、rom done ok= warn= fail=
+// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf （ok、off、skipped；undone 是 zygote 起不来，init 把它撤了）、rom ok|warn <动词> <到哪> …（hidl、svc 不是计划里的，见 rom_lack()）、rom fail disk|part <名字> <原因>、rom done ok= warn= fail=
 //
 // 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
 // 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
@@ -354,8 +354,9 @@ static void rom_load(void) {
 
 static int rom_is(int i, const char *verb) { return !strcmp(rom[i].verb, verb); }
 
-// 这块盘归计划管，main() 的循环不要挂
+// 这块盘归计划管，main() 的循环不要挂。vndksrc 计划里可以没有提到：只为了 rom_hidl() 挂的时候
 static int rom_takes(const char *name) {
+    if (rom_on && !strcmp(name, "vndksrc")) return 1;
     for (int i = 0; i < rom_n; i++)
         if ((rom_is(i, "disk") || rom_is(i, "part") || rom_is(i, "apex")) && !strcmp(rom[i].w[0], name)) return 1;
     return 0;
@@ -443,9 +444,10 @@ static int rom_write(const char *to, int from, const char *text, size_t n) {
     return bad ? -1 : 0;
 }
 
-// 往只读的目录里添一个文件（file 是目录就添一个目录）：换成 tmpfs，原来的每一项各绑回去，再绑上新的。文件还是原来文件系统里的那个，
+// 往只读的目录里添几样（是目录就添一个目录）：换成 tmpfs，原来的每一项各绑回去，再绑上新的。文件还是原来文件系统里的那个，
 // apexd 照样能在它上面开循环设备，也不占内存。全做好了才挪过去盖住，中间出错（包括本来就有同名的）时原来的目录没有动过
-static int rom_add(const char *dir, const char *name, int file) {
+struct rom_new { const char *name; int file; };
+static int rom_adds(const char *dir, const struct rom_new *add, int n_add) {
     char q[32], link[256];
     struct stat st;
     int d = rom_open(dir, O_RDONLY | O_DIRECTORY);
@@ -474,8 +476,10 @@ static int rom_add(const char *dir, const char *name, int file) {
         if (f >= 0) close(f);
         errno = err;
     }
-    bad = bad || fstat(file, &st) < 0 || (S_ISDIR(st.st_mode) ? mkdirat(t, name, 0755) : mknodat(t, name, S_IFREG | 0644, 0)) < 0 || rom_mount(file, openat(t, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
-          mount(NULL, ROM_DIR, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) < 0 ||
+    for (int i = 0; i < n_add && !bad; i++)
+        bad = fstat(add[i].file, &st) < 0 || (S_ISDIR(st.st_mode) ? mkdirat(t, add[i].name, 0755) : mknodat(t, add[i].name, S_IFREG | 0644, 0)) < 0 ||
+              rom_mount(add[i].file, openat(t, add[i].name, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0;
+    bad = bad || mount(NULL, ROM_DIR, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) < 0 ||
           mount(ROM_DIR, rom_fd(d, q), NULL, MS_MOVE, NULL) < 0;
     int e = errno;
     if (bad) umount2(ROM_DIR, MNT_DETACH);
@@ -484,6 +488,8 @@ static int rom_add(const char *dir, const char *name, int file) {
     errno = e;
     return bad ? -1 : 0;
 }
+
+static int rom_add(const char *dir, const char *name, int file) { return rom_adds(dir, &(struct rom_new){ name, file }, 1); }
 
 // disk 和 part。要去的地方里有链接的不挂：镜像里一个链接就能挂到别处去
 static int rom_do_disk(const struct rom_line *l, char *const names[], int nnames) {
@@ -967,6 +973,82 @@ static void rom_back(void) {
     append_file(init_rc(), "init-back.rc", rc, n);
 }
 
+// ---- 系统里没有、而我们这套底座离不开的 ----
+// 附加内核参数 vm.rom.lack=0：下面两样都不做，和 v187 一样。
+
+// 硬件服务管理器 hwservicemanager（v188）。安卓 16 的新机型可以整个不带它（硬件接口全换成 AIDL 的了），我们的底座是安卓 14 模拟器的 vendor，
+// 显存、声音、温度这些都还是老接口（HIDL）。没有它，系统的 libhidlbase（isHidlSupported()）就当这台机器没有老接口，登记一律失败：
+// 显存服务退出 → 合成器「Failed to load matching allocator for mapper version 3」中止 → SurfaceFlinger 起不来，到不了桌面。
+// 有没有只看文件，就是 isHidlSupported() 看的那三处；有一处就什么也不做，一个字也不多打。所以以前导入的不用重新导入。
+//
+// 程序从用户手机上安卓 14 原版的 system 里取（vndksrc 那块盘，补 VNDK 本来就要挂），我们不带。它得用自己那版的库（系统的 libvintf、
+// libhidlbase 版本不同，混用不了）：整个 lib64 目录绑到它旁边，用 LD_LIBRARY_PATH 指过去，只有它看得到。
+// 放在 /system_ext/bin：系统认这一处，15 起原版也在这里，链接器对这个目录里的程序用的是系统那一段配置。那个 lib64 里的 libc 这几个是
+// 指到 /apex/com.android.runtime 的链接，所以 bionic 还是系统自己的。
+// 服务照 14 原版的写，只少一个 critical：它要是起不来，宁可没有画面也别让 init 反复重启整台机器。
+// 严格模式另外要一条规则（sel/hidl.cil，用上了才加），不然换域时链接器不认 LD_LIBRARY_PATH。
+#define HIDL_DIR "/system_ext/bin"
+#define HIDL_CTX "/system/etc/selinux/plat_hwservice_contexts"
+static int rom_hidl_on;   // 补上了。sel.h 要看
+static void rom_hidl(char *const names[], int nnames) {
+    static const char *const AT[] = { HIDL_DIR "/hwservicemanager", "/system/system_ext/bin/hwservicemanager", "/system/bin/hwservicemanager" };
+    static const char RC[] = "\nservice hwservicemanager " HIDL_DIR "/hwservicemanager\n    class animation\n    user system\n    group system readproc\n    disabled\n"
+        "    seclabel u:r:hwservicemanager:s0\n    setenv LD_LIBRARY_PATH " HIDL_DIR "/vmhidl\n"
+        "    onrestart setprop hwservicemanager.ready false\n    onrestart class_restart --only-enabled main\n"
+        "    onrestart class_restart --only-enabled hal\n    onrestart class_restart --only-enabled early_hal\n"
+        "    task_profiles ServiceCapacityLow HighPerformance\n    shutdown critical\n"
+        "\non init\n    start hwservicemanager\n";   // 系统的 init.rc 里多半也有这一句，已经在跑就没有影响
+    for (size_t i = 0; i < 3; i++) {
+        int f = rom_open(AT[i], O_PATH);
+        if (f >= 0) { close(f); return; }
+    }
+    char why[300];
+    const char *type = rom_attach("vndksrc", names, nnames, why, sizeof why);
+    if (!type) { rom_bad("hidl", AT[0], why, 0); return; }
+    int base = open(ROM_DISK, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    struct rom_new add[] = { { "hwservicemanager", base < 0 ? -1 : rom_file(base, "/system/bin/hwservicemanager") },
+                             { "vmhidl", base < 0 ? -1 : rom_openat(base, "/system/lib64", O_PATH | O_DIRECTORY) } };
+    if (add[0].file < 0 || add[1].file < 0) rom_bad("hidl", AT[0], "盘里没有要的文件", errno);
+    else if (rom_adds(HIDL_DIR, add, 2) < 0) rom_bad("hidl", AT[0], "添不进去", errno);
+    else {
+        // 哪个服务是什么标签的表，没有它谁都登记不了（宽容也一样）。系统自己的优先，连这个也删了的才添 14 的
+        int c = rom_open(HIDL_CTX, O_PATH), b = c < 0 ? rom_file(base, HIDL_CTX) : -1;
+        if (c < 0 && (b < 0 || rom_add("/system/etc/selinux", strrchr(HIDL_CTX, '/') + 1, b) < 0)) rom_bad("hidl", HIDL_CTX, "没有，也添不进去", errno);
+        if (c >= 0) close(c);
+        if (b >= 0) close(b);
+        append_file(init_rc(), "init-hidl.rc", RC, sizeof RC - 1);
+        rom_hidl_on = 1;
+        rom_good("hidl", AT[0], "系统里没有，用安卓 14 原版的");
+    }
+    for (int i = 0; i < 2; i++) if (add[i].file >= 0) close(add[i].file);
+    if (base >= 0) close(base);
+    if (umount2(ROM_DISK, MNT_DETACH) < 0) rom_bad("hidl", AT[0], "用完的盘卸不掉", errno);
+}
+
+// 厂商自己的服务里有照它那颗处理器编的，用了这部手机的处理器没有的指令，一起来就 SIGILL，init 每 5 秒再起一次，没完没了（比如 TPU 的服务）。
+// 换多少次都一样，所以同一个服务第二次这样死就停掉它。不按名字：看内核日志里 init 自己写的那一行，并且它得是写在 /system_ext、/product 的
+// 开机脚本里的，安卓自己的和底座的一概不碰。别的死法（SIGABRT、空指针）可能再起就好了，不管。
+// 每次开机重新看，不记盘；zygote 起来以后看 5 分钟（开头从已有的日志看起），停了又被别人叫起来的，再死就再停。只有标准布局做：
+// 一加的有自己的办法（App 的 RomSlot）。$$ 是 init 的写法，就是一个 $
+#define ROM_ILL "s=; timeout 300 dmesg -w | while read -r l; do case $$l in *init:\\ Service*received\\ SIGILL*) n=$${l#*Service ?}; n=$${n%%? (pid*}; " \
+    "case $$s in *\\ $$n\\ *) grep -qsF 'service '$$n' ' /system_ext/etc/init/*.rc /product/etc/init/*.rc && setprop ctl.stop $$n && " \
+    "echo 'vinit: rom ok svc '$$n' 一直崩（SIGILL，这颗处理器没有它要的指令），停掉了' > /dev/kmsg;; *) s=$$s\\ $$n\\ ;; esac;; esac; done"
+static void rom_ill(void) {
+    char rc[1200];
+    int n = snprintf(rc, sizeof rc, "\nservice vm-sigill /system/bin/sh -c \"%s\"\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+                     "\non property:init.svc.zygote=running\n    start vm-sigill\n", ROM_ILL, sel_on() ? "vm_ctl" : "shell");
+    if (n < 0 || (size_t)n >= sizeof rc) die("rom svc rc 太长");
+    append_file(init_rc(), "init-ill.rc", rc, n);
+}
+
+static void rom_lack(char *const names[], int nnames) {
+    char v[8] = "";
+    cmdline_get("vm.rom.lack", v, sizeof v);
+    if (!strcmp(v, "0")) { say("rom lack off"); return; }
+    rom_hidl(names, nnames);
+    if (rom_std) rom_ill();
+}
+
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调
 static void rom_run(char *const names[], int nnames) {
     if (!rom_on) return;
@@ -991,7 +1073,7 @@ static void rom_run(char *const names[], int nnames) {
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
     // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
     // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
-    if (!rom_fail) rom_rc(!rom_std && rom_qperf()), rom_back();
+    if (!rom_fail) rom_rc(!rom_std && rom_qperf()), rom_lack(names, nnames), rom_back();
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;

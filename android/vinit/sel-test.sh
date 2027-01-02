@@ -66,6 +66,8 @@ one() {   # 目录 vendor
     if [ -f "$1/product.img" ]; then
         run "$1" "$2" std "$T/std" > "$T/std.log" 2>&1 && ok 0 "标准布局的厂商系统：$(grep -a 'VMSEL labels' "$T/std.log" | sed 's/.*VMSEL/VMSEL/')" ||
             { ok 1 "标准布局的厂商系统"; grep -a 'FAIL\|漏了\|errno\|rror' "$T/std.log" | head -20; }
+        grep -q 'vm_hidl' "$T/std/vendor/etc/selinux/vendor_sepolicy.cil" && ! grep -q 'vm_hidl' "$o/vendor/etc/selinux/vendor_sepolicy.cil" &&
+            compile "$T/std" "$T/pol2" -N > "$T/c.log" 2>&1 && "$PY" -I "$HERE/sel-check.py" "$T/pol2" "$T/std" hidl; ok $? "补上 hwservicemanager 的：多的那一条有用，没补的没有"
         rm -rf "$T/std"
     fi
     local t0=$(date +%s%N)

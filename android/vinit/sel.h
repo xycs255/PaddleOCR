@@ -330,7 +330,10 @@ static void sel_setup(char *const *names, int n) {
                 snprintf(disks + strlen(disks), sizeof disks - strlen(disks), "/dev/block/ubd%c u:object_r:%s:s0\n", 'a' + i, DISK[k].type);
     parts_contexts(disks, sizeof disks);
 
-    const char *const cil[] = { SEL_DIR "/vm.cil", old_api == 29 ? SEL_DIR "/vm29.cil" : NULL, NULL };
+    const char *cil[4] = { SEL_DIR "/vm.cil" };
+    int more = 1;
+    if (old_api == 29) cil[more++] = SEL_DIR "/vm29.cil";
+    if (rom_hidl_on) cil[more++] = SEL_DIR "/hidl.cil";   // 见 rom.h 的 rom_hidl()
     const char *const ctx[] = { SEL_DIR "/vm_contexts", NULL }, *const svc[] = { SEL_DIR "/vm_service_contexts", NULL };
     sel_extend("/vendor/etc/selinux/vendor_sepolicy.cil", "sel-vendor.cil", cil, NULL);
     sel_extend("/vendor/etc/selinux/vendor_file_contexts", "sel-file_contexts", ctx, disks);

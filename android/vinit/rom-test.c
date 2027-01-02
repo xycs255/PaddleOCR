@@ -341,6 +341,23 @@ static int t_exec(const char *path, char *const argv[]) {
             // 起不来时 init 照退路揭掉的两处还在原来的路径上，揭得掉
             CHECK(!umount("/vendor/bin/hw/android.hardware.vibrator-service.example") && !umount("/vendor/etc/init/vibrator-default.rc") && same("/vendor/bin/hw/android.hardware.vibrator-service.example", "SAMPLE\n"), "退路");
         } else CHECK(access("/vendor/etc/awa", F_OK) == (there ? 0 : -1) && (!there || same("/vendor/etc/awa/10_back.he", "maker\n")), "不该动");
+    } else if (!strncmp(which, "hidl", 4)) {   // 补上 hwservicemanager
+        const char *HW = "/system_ext/bin/hwservicemanager", *CTX = "/system/etc/selinux/plat_hwservice_contexts", *rc = cat("/system/etc/init/hw/init.rc");
+        int on = strncmp(which, "hidl-none", 9) != 0, own = !strcmp(which, "hidl-ctx");
+        char to[200] = "";
+        CHECK(!strstr(rc, "\nservice hwservicemanager ") == !on && !strstr(rc, "\n    start hwservicemanager\n") == !on, "%s", rc);
+        const char *ill = strstr(rc, "\nservice vm-sigill /system/bin/sh -c \"");
+        CHECK(!ill == !strcmp(which, "hidl-none-off"), "停掉一直崩的");
+        if (ill) printf("ILLSH %.*s\n", (int)strcspn(ill + 38, "\""), ill + 38);
+        if (on) {
+            CHECK(strstr(rc, "\n    setenv LD_LIBRARY_PATH /system_ext/bin/vmhidl\n") && !strstr(rc, "\n    critical\n"), "%s", rc);
+            CHECK(same(HW, "14\n") && !stat(HW, &st) && (st.st_mode & 07777) == 0755 && at(mounts, HW, m) == 1 && !strstr(m, "nosuid"), "%o %s", st.st_mode, m);
+            CHECK(same("/system_ext/bin/vmhidl/libvintf.so", "vintf 14\n") && readlink("/system_ext/bin/vmhidl/libc.so", to, sizeof to - 1) > 0 && !strcmp(to, "/apex/com.android.runtime/lib64/bionic/libc.so"), "%s", to);
+            CHECK(!strcmp(ls("/system_ext/bin"), "hwservicemanager minidumpreader minidumpreader2 vmhidl") && same("/system_ext/bin/minidumpreader", "elf\n") && ro("/system_ext/bin"), "%s", ls("/system_ext/bin"));
+            CHECK(same(CTX, own ? "theirs\n" : "ctx 14\n") && at(mounts, CTX, m) == !own && same("/system/etc/selinux/x", "x\n"), "%s", m);
+        } else {
+            CHECK(!at(mounts, "/system_ext/bin", m) && !at(mounts, HW, m) && !at(mounts, "/system/etc/selinux", m), "不该动：%s", m);
+        }
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
         CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);

@@ -1,0 +1,4 @@
+; 虚拟安卓：严格模式下，系统里没有 hwservicemanager、由我们补上时才加的一条（见 rom.h 的 rom_hidl()）。
+; 它要用自己那份库（LD_LIBRARY_PATH）。init 换域起服务时内核会让链接器不认这个变量，除非有这一条。
+; 系统的策略写着 init 对谁都不许有它（neverallow，出厂时查、开机时不查），所以单独放：别的系统的策略一个字不变。
+(optional vm_hidl (allow init hwservicemanager (process (noatsecure))))

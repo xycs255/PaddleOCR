@@ -131,6 +131,18 @@ DENY = [
     (UNTRUSTED + ["shell"], "ram_device", "blk_file", "open read write", "压缩内存的 zram0"),
 ]
 
+# 补上 hwservicemanager 的系统才多查的（第三个参数 hidl）：标签都是 14 原版镜像里带来的，域的规则是这个系统自己的
+HIDL = [
+    ("init", "hwservicemanager", "process", "transition noatsecure", "起它，并且认 LD_LIBRARY_PATH"),
+    ("hwservicemanager", "hwservicemanager_exec", "file", "entrypoint read map execute", "它的程序"),
+    ("hwservicemanager", "system_lib_file", "dir", "search", "它自己那份库的目录"),
+    ("hwservicemanager", "system_lib_file", "file", "open read map execute getattr", "它自己那份库"),
+    ("hwservicemanager", "system_lib_file", "lnk_file", "read", "里面指到 bionic 的链接"),
+    ("hwservicemanager", "system_file", "dir", "search", "/system_ext/bin"),
+    ("hwservicemanager", "hwservice_contexts_file", "file", "open read map getattr", "服务和标签的表"),
+    ("hwservicemanager", "hwbinder_device", "chr_file", "open read write map ioctl", "/dev/hwbinder"),
+]
+
 
 def ctx(t):
     level = APP if t.startswith("untrusted") or t == "ephemeral_app" or t.startswith("isolated") else PRIV if t in ("priv_app", "platform_app") else "s0"
@@ -145,14 +157,14 @@ def main():
     why.init(pol)
     procs = {"process", "binder", "fd", "fifo_file", "unix_stream_socket", "capability"}
     fails, counts = [], {}
-    for want, rows in (("放行", ALLOW), ("拒绝", DENY)):
+    for want, rows in (("放行", ALLOW + (HIDL if sys.argv[3:] == ["hidl"] else [])), ("拒绝", DENY)):
         n = skipped = 0
         for srcs, tgts, classes, perms, note in rows:
             hit = 0
             for s in srcs.split() if isinstance(srcs, str) else srcs:
                 for t in tgts.split():
                     sc = f"u:{'object_r' if s in ('vm_hostfs', 'vendor_configs_file') else 'r'}:{s}:{ctx(s)}"
-                    subj = t in ("vm_ctl", "shell", "kernel", "hal_vibrator_default", "hal_keymint_default", "hal_gatekeeper_default")
+                    subj = t in ("vm_ctl", "shell", "kernel", "hal_vibrator_default", "hal_keymint_default", "hal_gatekeeper_default", "hwservicemanager")
                     tc = f"u:{'r' if subj else 'object_r'}:{t}:{APP if t == 'appdomain_tmpfs' else 's0'}"
                     if s == t and classes in procs:
                         tc = sc
