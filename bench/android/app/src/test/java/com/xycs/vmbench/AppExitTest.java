@@ -565,6 +565,7 @@ public class AppExitTest {
 
   /** 带着它连着两次没开到桌面整个 App 就没了，又不是因为内存：自动关掉，用户再打开就从头数 */
   @Test public void sizingIsTurnedOffWhenItKeepsFailing() throws Exception {
+    store.prefs().edit().putBoolean("undo184", true).commit(); // 升上来那一次会清计数，这里测的是之后
     long t = System.currentTimeMillis() - 300_000;
     died(t + 40_000, 5, 0, 11, "crash");
     for (int i = 0; i < 2; i++) {
