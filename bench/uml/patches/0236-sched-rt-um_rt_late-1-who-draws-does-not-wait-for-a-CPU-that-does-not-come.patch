@@ -15,14 +15,16 @@ even look.
 
 So the next CPU that picks a task takes it over, at once if it has nothing else to run,
 or else when the task has waited for 100 us; and when no CPU has anything to pick, a
-tick sees to it. Only run queues with a real-time task that waits are looked at, there
+tick of a busy one sees to it (an idle CPU has no tick, and is not woken for this). Only run
+queues with a real-time task that waits are looked at, there
 is a mask of them already, and their lock is only tried: who has it may be off the
 host's CPU as well.
 
 For that the task has to be in a run queue. On its way to an idle CPU it is on a list
 that only that CPU looks at (TTWU_QUEUE), and an idle CPU is one more thread that the
 host has yet to run. With um_rt_late real-time tasks go straight to the run queue, as
-they do on PREEMPT_RT. "the same, real-time" in "cohost: profile sched" did not count
+they do on PREEMPT_RT, but for one that is woken while it is still leaving its CPU: that
+list is left as it is. "the same, real-time" in "cohost: profile sched" did not count
 the time on that list; now it does.
 
 What stays: the host thread of the task itself may have to wait for the phone, and
