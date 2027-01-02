@@ -56,7 +56,7 @@ build() { # build <dir> <options...>: <dir>/t
 			-include "$S/include/linux/kern_levels.h" -include user.h -c -o "${f%.c}.o" "$f"
 	done
 	gcc "${o[@]}" '-DIS_ENABLED(x)=0' -I"$d/kern" -I"$d/kern/inc" -I"$OUT/gen" -I"$SH" -I"$SH/skas" -I"$C" -c -o "$d/test.o" "$HERE/ubdq_test.c"
-	for f in pwrite pwritev fdatasync sync_file_range; do w+=("-Wl,--wrap=$f"); done
+	for f in pwrite pwritev fdatasync syscall; do w+=("-Wl,--wrap=$f"); done
 	gcc "$@" "${w[@]}" '-Wl,--defsym=__real_pread=pread' -pthread -o "$d/t" "$d"/user/*.o "$d/test.o" "$OUT/rest.c"
 }
 build "$OUT/src" -O1 -fsanitize=address,undefined -fno-sanitize-recover=all

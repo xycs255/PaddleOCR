@@ -27,6 +27,12 @@
 
 **怎么退**：附加内核参数写 `um_rt_late=0`，只退这一样；关「应用优先用核」连实时线程一起退。测试：`bench/uml/tests/rtlate/check-rtlate.sh`。
 
+## v184.1（184 写满 16 MB 就崩）
+
+184 在手机上开机后十几秒就没了（内核退出码 139，日志 `the disk flush thread … sync_file_range+0x3c … called from ubd_start_writeback`）。补丁 0235 每写 16 MB 让手机先动手写盘，调的是 C 库的 `sync_file_range()`；
+内核自己在 `fs/sync.c` 里有同名函数，静态链接接到了那个。离线测试连的是真 C 库，看不出来。改成 `syscall()`；同类的重名由 `android/tools/check-host-names.sh` 在编包时查，拿 184 的编译试过，抓得到。
+数据没事：停掉时和突然断电一样，日志文件系统自己恢复。184 崩溃时被当成原因自动关掉的加速，升上来时放回原来那一档（`Undo184`）。
+
 ## v184（骁龙 8 Elite 默认用本机驱动）
 
 主力机（Adreno 830）上，手机自带的高通驱动在安卓 17 和一加 OxygenOS 16 上都正常，一加上 Turnip 的花屏也没了（用户确认，v183.1）。所以这种芯片上打开直通就先用它，不行自动换回 Turnip；已经选了 Turnip 的虚拟机升级时换一次，想用 Turnip 再选回去就行。别的芯片不变：Adreno 740 那台用它进不了系统，等日志。见 `android/docs/gpu-adreno.md`。

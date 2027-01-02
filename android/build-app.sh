@@ -31,6 +31,8 @@ KSU=lkm "$HERE/kernel/build.sh" bionic
 # 手机上内核是 App 的子进程，带着 App 的 seccomp 过滤器：白名单外的宿主系统调用一发就是 SIGSYS（v90 的 kcmp）。
 # 编完先查一遍，不过就不打包（Kfix，见 tools/check-host-syscalls.sh）
 "$HERE/tools/check-host-syscalls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX"
+# 宿主侧调的 C 库函数不能接到内核自己的同名函数（v184 因此写满 16 MB 就崩）
+"$HERE/tools/check-host-names.sh" "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX"
 # 同址模式的入口不能把内核的变量写进客户机（v146 因此开不了机，见 tools/check-entry-tls.sh）：看编出来的机器码
 "$HERE/tools/check-entry-tls.sh" --self-test
 "$HERE/tools/check-entry-tls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX"
