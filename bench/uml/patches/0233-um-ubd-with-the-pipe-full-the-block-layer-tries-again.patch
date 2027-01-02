@@ -1,0 +1,38 @@
+Subject: [PATCH] um: ubd: with the pipe full the block layer tries again by itself
+
+All disks share one pipe to the io thread. When it was full ubd_queue_rq() said
+BLK_STS_DEV_RESOURCE: a promise that a request of the same queue is on its way, whose end will run
+the queue again. With the pipe full of other disks' requests there may be none, and the request
+waited until somebody else used that disk. BLK_STS_RESOURCE makes no such promise: the block layer
+runs the queue again after 3 ms.
+
+The pipe has room for some 277 requests [estimate] and a disk sends at most 64, so it takes five
+busy disks. Seen in the source, not in a log. No switch, nothing else changes.
+
+bench/uml/tests/ubdqueue fills the pipe with one disk and asks another. Only built, no phone has
+run it yet.
+
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 291cfb6..3caf222 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -1377,12 +1377,13 @@ static blk_status_t ubd_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 
+ 	spin_unlock_irq(&ubd_dev->lock);
+ 
+-	if (ret < 0) {
+-		if (ret == -ENOMEM)
+-			res = BLK_STS_RESOURCE;
+-		else
+-			res = BLK_STS_DEV_RESOURCE;
+-	}
++	/*
++	 * No memory, or the pipe to the io thread is full. All disks share that pipe: this one may
++	 * have nothing on its way whose end would run its queue again, which BLK_STS_DEV_RESOURCE
++	 * promises. With this the block layer tries again by itself, after 3 ms.
++	 */
++	if (ret < 0)
++		res = BLK_STS_RESOURCE;
+ 
+ 	return res;
+ }

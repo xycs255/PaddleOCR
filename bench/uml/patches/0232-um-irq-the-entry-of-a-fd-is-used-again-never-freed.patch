@@ -1,0 +1,193 @@
+Subject: [PATCH] um: irq: the entry of a fd is used again, never freed
+
+_sigio_handler() takes a batch of events from epoll, each with a pointer to the irq_entry of its
+fd, and goes through them without a lock. Meanwhile another CPU may close a device: um_free_irq(),
+deactivate_fd() and free_irq_by_fd() took the fd out of epoll and the entry off the list, and
+kfree()d it. The pointer in the batch was then read from freed memory, and its irq called.
+
+Entries go to a list of free ones now, and activate_fd() looks there first. Their events are
+cleared, so a late look does nothing. If the entry has a new user by then, the worst is one
+interrupt for nothing, and handlers put up with that: they share interrupts, and epoll's events are
+only hints. There are never more entries than there were fds at the same time.
+
+Not RCU: an idle CPU that takes the SIGIO is not watched by it before irq_enter().
+
+Closing the network device or a lost Wi-Fi is what gets here after boot. Seen in the source, not in
+a log. No switch, nothing else changes.
+
+bench/uml/tests/sigio has fds that are taken away in the middle of a batch, in all three ways, with
+and without a new user, and for real on two threads. Only built, no phone has run it yet.
+
+diff --git a/arch/um/kernel/irq.c b/arch/um/kernel/irq.c
+index 2880c01..25b07c3 100644
+--- a/arch/um/kernel/irq.c
++++ b/arch/um/kernel/irq.c
+@@ -57,6 +57,14 @@ struct irq_entry {
+ 
+ static DEFINE_RAW_SPINLOCK(irq_lock);
+ static LIST_HEAD(active_fds);
++/*
++ * Entries that are not in use. They are never given back to the allocator: CPU 0 goes through
++ * the events of one epoll_wait() without a lock, each with a pointer to its entry, while another
++ * CPU takes the fd away. A late look finds no events there, or those of the next user, whose
++ * handler gets one interrupt for nothing. (RCU would not do: it does not see an idle CPU here,
++ * before its irq_enter().) As many as there ever were at the same time.
++ */
++static LIST_HEAD(free_entries);
+ static DECLARE_BITMAP(irqs_allocated, UM_LAST_SIGNAL_IRQ);
+ static bool irqs_suspended;
+ #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
+@@ -167,11 +175,13 @@ static void sigio_reg_handler(int idx, struct irq_entry *entry, enum um_irq_type
+ 			      bool timetravel_handlers_only)
+ {
+ 	struct irq_reg *reg = &entry->reg[t];
++	/* pairs with activate_fd(): the irq is that of these events */
++	int events = smp_load_acquire(&reg->events);
+ 
+-	if (!reg->events)
++	if (!events)
+ 		return;
+ 
+-	if (os_epoll_triggered(idx, reg->events) <= 0)
++	if (os_epoll_triggered(idx, events) <= 0)
+ 		return;
+ 
+ 	if (irq_do_timetravel_handler(entry, t))
+@@ -275,14 +285,14 @@ static struct irq_entry *get_irq_entry_by_fd(int fd)
+ 	return NULL;
+ }
+ 
+-static void remove_irq_entry(struct irq_entry *to_free, bool remove)
++static void remove_irq_entry(struct irq_entry *entry)
+ {
+-	if (!to_free)
+-		return;
++	enum um_irq_type i;
+ 
+-	if (remove)
+-		os_del_epoll_fd(to_free->fd);
+-	list_del(&to_free->list);
++	/* whoever still has it from epoll has nothing to do */
++	for (i = 0; i < NUM_IRQ_TYPES; i++)
++		WRITE_ONCE(entry->reg[i].events, 0);
++	list_move(&entry->list, &free_entries);
+ }
+ 
+ static bool update_irq_entry(struct irq_entry *entry)
+@@ -303,12 +313,10 @@ static bool update_irq_entry(struct irq_entry *entry)
+ 	return false;
+ }
+ 
+-static struct irq_entry *update_or_remove_irq_entry(struct irq_entry *entry)
++static void update_or_remove_irq_entry(struct irq_entry *entry)
+ {
+-	if (update_irq_entry(entry))
+-		return NULL;
+-	remove_irq_entry(entry, false);
+-	return entry;
++	if (!update_irq_entry(entry))
++		remove_irq_entry(entry);
+ }
+ 
+ static int activate_fd(int irq, int fd, enum um_irq_type type, void *dev_id,
+@@ -338,18 +346,24 @@ static int activate_fd(int irq, int fd, enum um_irq_type type, void *dev_id,
+ 	} else {
+ 		struct irq_entry *new;
+ 
+-		/* don't restore interrupts */
+-		raw_spin_unlock(&irq_lock);
+-		new = kzalloc_obj(*irq_entry, GFP_ATOMIC);
+-		if (!new) {
+-			local_irq_restore(flags);
+-			return -ENOMEM;
+-		}
+-		raw_spin_lock(&irq_lock);
+-		irq_entry = get_irq_entry_by_fd(fd);
+-		if (irq_entry) {
+-			to_free = new;
+-			goto already;
++		new = list_first_entry_or_null(&free_entries, struct irq_entry, list);
++		if (new) {
++			list_del(&new->list);
++			memset(new, 0, sizeof(*new));
++		} else {
++			/* don't restore interrupts */
++			raw_spin_unlock(&irq_lock);
++			new = kzalloc_obj(*irq_entry, GFP_ATOMIC);
++			if (!new) {
++				local_irq_restore(flags);
++				return -ENOMEM;
++			}
++			raw_spin_lock(&irq_lock);
++			irq_entry = get_irq_entry_by_fd(fd);
++			if (irq_entry) {
++				to_free = new;
++				goto already;
++			}
+ 		}
+ 		irq_entry = new;
+ 		irq_entry->fd = fd;
+@@ -360,7 +374,7 @@ static int activate_fd(int irq, int fd, enum um_irq_type type, void *dev_id,
+ 	irq_entry->reg[type].id = dev_id;
+ 	irq_entry->reg[type].irq = irq;
+ 	irq_entry->reg[type].active = true;
+-	irq_entry->reg[type].events = events;
++	smp_store_release(&irq_entry->reg[type].events, events);
+ 
+ #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
+ 	if (um_irq_timetravel_handler_used()) {
+@@ -385,20 +399,22 @@ static int activate_fd(int irq, int fd, enum um_irq_type type, void *dev_id,
+  */
+ void free_irq_by_fd(int fd)
+ {
+-	struct irq_entry *to_free;
++	struct irq_entry *entry;
+ 	unsigned long flags;
+ 
+ 	raw_spin_lock_irqsave(&irq_lock, flags);
+-	to_free = get_irq_entry_by_fd(fd);
+-	remove_irq_entry(to_free, true);
++	entry = get_irq_entry_by_fd(fd);
++	if (entry) {
++		os_del_epoll_fd(fd);
++		remove_irq_entry(entry);
++	}
+ 	raw_spin_unlock_irqrestore(&irq_lock, flags);
+-	kfree(to_free);
+ }
+ EXPORT_SYMBOL(free_irq_by_fd);
+ 
+ static void free_irq_by_irq_and_dev(unsigned int irq, void *dev)
+ {
+-	struct irq_entry *entry, *to_free = NULL;
++	struct irq_entry *entry;
+ 	unsigned long flags;
+ 
+ 	raw_spin_lock_irqsave(&irq_lock, flags);
+@@ -417,13 +433,12 @@ static void free_irq_by_irq_and_dev(unsigned int irq, void *dev)
+ 
+ 			os_del_epoll_fd(entry->fd);
+ 			reg->events = 0;
+-			to_free = update_or_remove_irq_entry(entry);
++			update_or_remove_irq_entry(entry);
+ 			goto out;
+ 		}
+ 	}
+ out:
+ 	raw_spin_unlock_irqrestore(&irq_lock, flags);
+-	kfree(to_free);
+ }
+ 
+ void deactivate_fd(int fd, int irqnum)
+@@ -446,10 +461,9 @@ void deactivate_fd(int fd, int irqnum)
+ 			entry->reg[i].events = 0;
+ 	}
+ 
+-	entry = update_or_remove_irq_entry(entry);
++	update_or_remove_irq_entry(entry);
+ out:
+ 	raw_spin_unlock_irqrestore(&irq_lock, flags);
+-	kfree(entry);
+ 
+ 	ignore_sigio_fd(fd);
+ }
