@@ -769,42 +769,57 @@ static void old_seccomp_dir(const char *more, size_t n) {
 // 它除了自带的策略还会读 /vendor/etc/seccomp_policy/mediaextractor.policy（厂商追加用），镜像里没有这个文件。
 // 目录在只读镜像里不能新建文件，所以把整个目录拷到 tmpfs、加上这一份，再绑定回去。
 // 别的媒体沙箱（mediaswcodec、vendor 的 c2）自带的策略已经放行 memfd_create 和 ftruncate。
-// 补不上只是媒体解析照旧崩，不停机。
-static void allow_extractor_memfd(void) {
-    static const char DIR_[] = "/vendor/etc/seccomp_policy", NAME[] = "mediaextractor.policy";
-    static const char MORE[] = "# vinit: shared memory is memfd here, there is no /dev/ashmem\n"
-        "memfd_create: 1\nftruncate: 1\nfcntl: 1\n";
+//
+// 解码服务（vendor 的 c2）缺的是另一样：崩了以后写崩溃记录要的调用。它的沙箱设了 no_new_privs，debuggerd 不再另起 crash_dump，
+// 而是在进程自己里面写记录，要 sysinfo（进程开了多久）、recvfrom 和 setsockopt（找 logd 要最近的日志）；system 自己的
+// crash_dump.arm64.policy 里有，安卓 14 到 17 的 c2 策略都没有。结果不管因为什么崩，都变成「received signal 31」、没有崩溃记录，
+// 原因永远看不到（安卓 14 GSI 的日志）。这里只让记录写得出来，不会让它不崩。追加用的文件名是 codec2.vendor.ext.policy（服务自己在日志里说的）。
+// 补不上只是照旧，不停机。
+static const struct more_policy { const char *name, *text; } MORE_POLICY[] = {
+    { "mediaextractor.policy", "# vinit: shared memory is memfd here, there is no /dev/ashmem\n"
+        "memfd_create: 1\nftruncate: 1\nfcntl: 1\n" },
+    { "codec2.vendor.ext.policy", "# vinit: lets debuggerd write a tombstone from inside this sandbox\n"
+        "sysinfo: 1\nrecvfrom: 1\nsetsockopt: 1\n" },
+};
+#define MORE_N (sizeof MORE_POLICY / sizeof MORE_POLICY[0])
+
+static void allow_media_policy(void) {
+    static const char DIR_[] = "/vendor/etc/seccomp_policy";
     const char *from = NEWROOT "/vendor/etc/seccomp_policy", *to = NEWROOT "/debug_ramdisk/seccomp_policy";
     static char buf[64 * 1024];
     char a[512], b[512];
     DIR *d = opendir(from);
-    if (!d && old_api) { old_seccomp_dir(MORE, sizeof MORE - 1); return; }
-    if (!d) { say("没有 %s，media.extractor 的沙箱没法放行 memfd", DIR_); return; }
+    if (!d && old_api) { old_seccomp_dir(MORE_POLICY[0].text, strlen(MORE_POLICY[0].text)); return; }
+    if (!d) { say("没有 %s，媒体服务的沙箱没改", DIR_); return; }
     if (mkdir(to, 0755) < 0 && errno != EEXIST) { say("建 %s 失败（errno %d）", to, errno); closedir(d); return; }
     chmod(to, 0755);
-    int bad = 0, seen = 0;
+    int bad = 0, seen[MORE_N] = { 0 };
     for (struct dirent *e; !bad && (e = readdir(d));) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         snprintf(a, sizeof a, "%s/%s", from, e->d_name);
         snprintf(b, sizeof b, "%s/%s", to, e->d_name);
-        ssize_t n = slurp(a, buf, sizeof buf - sizeof MORE - 2);
+        ssize_t n = slurp(a, buf, sizeof buf - 512);
         if (n < 0) { bad = 1; break; }
-        if (!strcmp(e->d_name, NAME)) {  // 别家的 vendor 自己带了一份：接在后面
-            seen = 1;
+        for (size_t i = 0; i < MORE_N; i++) {
+            if (strcmp(e->d_name, MORE_POLICY[i].name)) continue;  // vendor 自己带了一份（安卓 17 的 c2）：接在后面
+            size_t k = strlen(MORE_POLICY[i].text);
+            seen[i] = 1;
             if (n && buf[n - 1] != '\n') buf[n++] = '\n';
-            memcpy(buf + n, MORE, sizeof MORE - 1);
-            n += sizeof MORE - 1;
+            memcpy(buf + n, MORE_POLICY[i].text, k);
+            n += k;
         }
         bad = write_policy(b, buf, n) < 0;
     }
     closedir(d);
-    if (!bad && !seen) {
-        snprintf(b, sizeof b, "%s/%s", to, NAME);
-        bad = write_policy(b, MORE, sizeof MORE - 1) < 0;
+    for (size_t i = 0; !bad && i < MORE_N; i++) {
+        if (seen[i]) continue;
+        snprintf(b, sizeof b, "%s/%s", to, MORE_POLICY[i].name);
+        bad = write_policy(b, MORE_POLICY[i].text, strlen(MORE_POLICY[i].text)) < 0;
     }
-    if (bad) { say("拷 %s 失败（errno %d），media.extractor 的沙箱没改", DIR_, errno); return; }
+    if (bad) { say("拷 %s 失败（errno %d），媒体服务的沙箱没改", DIR_, errno); return; }
     if (mount(to, from, NULL, MS_BIND, NULL) < 0) { say("绑定 %s 失败（errno %d）", DIR_, errno); return; }
-    say("media.extractor 的沙箱放行 memfd_create、ftruncate、fcntl（%s）", seen ? "接在 vendor 自带的后面" : "新加一份");
+    say("media.extractor 的沙箱放行 memfd_create、ftruncate、fcntl（%s）；解码服务崩了写得出崩溃记录（%s）",
+        seen[0] ? "接在 vendor 自带的后面" : "新加一份", seen[1] ? "接在 vendor 自带的后面" : "新加一份");
 }
 
 // ---- USB 服务 ----
@@ -1339,7 +1354,10 @@ static void gpu_adreno_dir(void) {
 // 连着 3 次（隔 5 秒）除了最上面几行以外全是纯黑，就在 /dev/kgsl-3d0 上说一声，App 换回 Turnip 重启；看到别的颜色就说「不黑」，不再看。
 // 截图是图形服务用同一个驱动画的，所以它画不出来时截到的也是黑的。屏幕没点亮、锁屏上要输密码（那个界面不许截）的时候不算，等一会儿再看，最多看 24 次。
 // 截图每像素 4 字节，不透明的纯黑只有 A 不是 0，所以去掉 0 以后剩四分之一。最上面 200000 字节（约 35 行）不看：行距是 0 时整屏都画在那里。
-// 整段放在双引号里：init 在引号里不动反斜杠，$ 要写成 $$（tokenizer.cpp、util.cpp 的 ExpandProps）
+// 整段放在双引号里：init 在引号里不动反斜杠，$ 要写成 $$（tokenizer.cpp、util.cpp 的 ExpandProps）。
+// 要写成 service，不能用 exec_background：那个的参数 init 展开两遍（执行这条命令时一遍，起进程时又一遍），$$ 到第二遍只剩 $，子进程当场
+// abort（v185、v184、v187 的真机日志各一回：cannot expand arguments，堆栈是 do_exec_background → Service::Start → RunService），这一眼就从来没看成过。
+// service 那几行读进来时不展开，只在起进程时展开一遍。
 #define GPU_LOOK "sleep 8; n=0; b=0; while [ $$n -lt 24 ]; do n=$$((n+1));" \
     " if ! dumpsys power | grep -q mWakefulness=Awake; then b=0; sleep 5; continue; fi;" \
     " k=$$(dumpsys window policy | grep -E -c '^ *(showing|secure)=true');" \
@@ -1350,9 +1368,12 @@ static void gpu_adreno_dir(void) {
     " b=$$((b+1)); if [ $$b -ge 3 ]; then echo -n 'vmadreno: screen black' >/dev/kgsl-3d0; exit 0; fi; sleep 5; done"
 static void gpu_look_rc(void) {
     const char *dom = "bpfloader";
-    char rc[1600];
+    char rc[1700], v[8];
+    if (cmdline_get("vm.base", v, sizeof v) && !strcmp(v, "0")) return;   // v188 的退路：和 v187 一样没有这一眼，也不会替用户重启
     if (sel_on()) dom = "vm_ctl";   // 自成一行：rom-test.sh 拼对照版时按行去掉 sel_
-    int n = snprintf(rc, sizeof rc, "\non property:sys.boot_completed=1\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"%s\"\n", dom, GPU_LOOK);
+    int n = snprintf(rc, sizeof rc, "\nservice vm-gpulook /system/bin/sh -c \"%s\"\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:%s:s0\n"
+        "\non property:sys.boot_completed=1\n    start vm-gpulook\n", GPU_LOOK, dom);
+    if (n < 0 || (size_t)n >= sizeof rc) die("gpu look rc 太长");
     append_file(init_rc(), "init-look.rc", rc, n);
 }
 
@@ -2229,7 +2250,7 @@ static void setup_root(int gpu) {
     if (old_api) old_dev();
     old_ion();   // 要在 prop_overrides 之前：old_codec 看有没有这个设备
     int late_policy = !old_api || exists("/vendor/etc/seccomp_policy");
-    if (!late_policy) allow_extractor_memfd();   // 会盖住整个 /vendor/etc，要在绑别的文件之前做
+    if (!late_policy) allow_media_policy();   // 会盖住整个 /vendor/etc，要在绑别的文件之前做
 
     // 3. 替换 fstab：写到 /debug_ramdisk（tmpfs）再绑定到 vendor 的 fstab 上
     char hw[64] = "ranchu";
@@ -2288,7 +2309,7 @@ static void setup_root(int gpu) {
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc(init_rc(), "init.rc", "setprop sys.use_memfd false",
                   "setprop sys.use_memfd true");
-    if (late_policy) allow_extractor_memfd();
+    if (late_policy) allow_media_policy();
     if (!old_api) bpf_maps_rc();
     // GSI 应急（默认关）：vm.bpf_skip=1 时不跑 bpfloader，见 bpf_skip_on 上面的说明
     bpf_skip_rc();

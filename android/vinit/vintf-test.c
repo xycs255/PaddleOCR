@@ -606,29 +606,38 @@ static void test_bpf_skip(void) {
     unlink(CMDLINE_PATH);
 }
 
-// 媒体解析服务的沙箱（allow_extractor_memfd）：目录里原有的文件要原样在，多出一份追加策略；vendor 自带时接在后面；没有目录不停机
+// 媒体解析服务的沙箱（allow_media_policy）：目录里原有的文件要原样在，多出一份追加策略；vendor 自带时接在后面；没有目录不停机
 static void test_extractor_policy(void) {
-    static const char D[] = NEWROOT "/vendor/etc/seccomp_policy", ADD[] = "memfd_create: 1\nftruncate: 1\nfcntl: 1\n";
+    static const char D[] = NEWROOT "/vendor/etc/seccomp_policy", ADD[] = "memfd_create: 1\nftruncate: 1\nfcntl: 1\n", ADD2[] = "sysinfo: 1\nrecvfrom: 1\nsetsockopt: 1\n";
     static char a[64 * 1024], b[64 * 1024];
-    char p[256], c2[256];
+    char p[256], c2[256], ext[256];
     puts("== media.extractor 的沙箱");
     snprintf(p, sizeof p, "%s/mediaextractor.policy", D);
     snprintf(c2, sizeof c2, "%s/android.hardware.media.c2@1.2-default-seccomp_policy", D);
+    snprintf(ext, sizeof ext, "%s/codec2.vendor.ext.policy", D);
     ssize_t n = slurp(c2, a, sizeof a);
     CHECK(n > 0 && access(p, F_OK) < 0, "起点：真实的 vendor 里只有 c2 的策略（%zd 字节）", n);
-    allow_extractor_memfd();
+    allow_media_policy();
     CHECK(slurp(c2, b, sizeof b) == n && !memcmp(a, b, n), "c2 的策略原样还在");
     struct stat st;
     CHECK(slurp(p, b, sizeof b) > 0 && strstr(b, ADD) && !stat(p, &st) && (st.st_mode & 0777) == 0644, "多了一份，别的用户读得到");
-    CHECK(!umount2(D, MNT_DETACH) && access(p, F_OK) < 0, "镜像本身没改");
+    CHECK(slurp(ext, b, sizeof b) > 0 && strstr(b, ADD2) && !stat(ext, &st) && (st.st_mode & 0777) == 0644, "解码服务的追加策略也有");
+    for (const char *s = ADD2; *s; s = strchr(s, '\n') + 1) {
+        char name[32];
+        snprintf(name, sizeof name, "\n%.*s", (int)(strchr(s, ':') + 1 - s), s);
+        CHECK(!strstr(a, name), "自带的策略里没有 %s", name + 1);
+    }
+    CHECK(!umount2(D, MNT_DETACH) && access(p, F_OK) < 0 && access(ext, F_OK) < 0, "镜像本身没改");
     CHECK(!write_policy(p, "ioctl: 1", 8), "造一份 vendor 自带的（末尾没有换行）");
-    allow_extractor_memfd();
-    CHECK(slurp(p, b, sizeof b) > 0 && !strncmp(b, "ioctl: 1\n", 9) && strstr(b, ADD), "接在自带的后面");
+    CHECK(!write_policy(ext, "socket: 1\n", 10), "解码服务的也造一份自带的");
+    allow_media_policy();
+    CHECK(slurp(p, b, sizeof b) > 0 && !strncmp(b, "ioctl: 1\n", 9) && strstr(b, ADD) && !strstr(b, ADD2), "接在自带的后面");
+    CHECK(slurp(ext, b, sizeof b) > 0 && !strncmp(b, "socket: 1\n", 10) && strstr(b, ADD2) && !strstr(b, ADD), "解码服务的也是");
     umount2(D, MNT_DETACH);
     CHECK(!rename(D, NEWROOT "/vendor/etc/seccomp_gone"), "把目录挪开");
-    allow_extractor_memfd();
+    allow_media_policy();
     CHECK(access(D, F_OK) < 0, "没有这个目录：不停机，也不新建");
-    CHECK(!rename(NEWROOT "/vendor/etc/seccomp_gone", D) && !unlink(p), "放回原样，同一个目录能再跑一遍");
+    CHECK(!rename(NEWROOT "/vendor/etc/seccomp_gone", D) && !unlink(p) && !unlink(ext), "放回原样，同一个目录能再跑一遍");
 }
 
 // ---- GPU 直通 ----
@@ -688,6 +697,7 @@ static int gpu_run(void (*fn)(void), char *out, size_t cap) {
 static void do_check(void) { printf("ret=%d\n", gpu_check()); }
 static void do_install(void) { gpu_install(GPU_TURNIP); }
 static void do_adreno(void) { gpu_install(GPU_ADRENO); }
+static void do_look(void) { gpu_look_rc(); }
 static void do_selftest(void) { gpu_selftest(); printf("继续\n"); }
 static void do_kcheck(void) { kernel_check(); printf("继续\n"); }
 
@@ -736,18 +746,24 @@ static void look(const char *cmd, const char *name, const char *shots, const cha
 }
 
 static void test_look(void) {
-    static const char HEAD[] = "\non property:sys.boot_completed=1\n    exec_background u:r:bpfloader:s0 root root -- /system/bin/sh -c \"";
+    static const char HEAD[] = "\nservice vm-gpulook /system/bin/sh -c \"";
+    static const char TAIL[] = "\"\n    user root\n    group root\n    disabled\n    oneshot\n    seclabel u:r:bpfloader:s0\n\non property:sys.boot_completed=1\n    start vm-gpulook\n";
     char *rc = slurp_root("/system/etc/init/hw/init.rc"), *p = strstr(rc, HEAD), cmd[2000];
     size_t n = 0;
     CHECK(p && count(rc, "vmadreno: screen black") == 1, "没接在 init.rc 后面：%s", rc);
     if (!p) return;
+    // 执行命令时展开一遍，exec 一类的起进程时再展开一遍，所以那里面写 $$ 一定起不来（v183 到 v187 就是这样）；service 只展开一遍
+    for (char *l = rc, *e; (e = strchr(l, '\n')); l = e + 1) {
+        char *d = strstr(l, "$$");
+        CHECK(strncmp(l, "    exec", 8) || !d || d > e, "展开两遍就不对了：%.*s", (int)(e - l < 90 ? e - l : 90), l);
+    }
     for (p += sizeof HEAD - 1; *p && *p != '"' && n < sizeof cmd - 1; cmd[n++] = *p++) {  // 引号里的反斜杠不动；$$ 是 $，别的 $ 是错的
         if (*p != '$') continue;
         CHECK(p[1] == '$', "init 不认：%.20s", p);
         p++;
     }
     cmd[n] = 0;
-    CHECK(!strncmp(p, "\"\n", 2), "引号没收好：%.20s", p);
+    CHECK(!strcmp(p, TAIL), "后面几行不对：%s", p);
     free(rc);
     mkdir(FAKE, 0755);
     mknod("/dev/zero", S_IFCHR | 0666, makedev(1, 5));   // 这里的 /dev 是空的
@@ -868,6 +884,13 @@ static void test_gpu(void) {
     CHECK(gpu_run(do_adreno, out, sizeof out) == 0 && strstr(out, "放在 /vendor/lib64/mediadrm（6 个文件）") && strstr(out, "包装驱动盖到 /vendor/lib64/hw/vulkan.ranchu.so"), "%s", out);
     test_look();
     umount2(RCF, MNT_DETACH);
+    for (int on = 0; on < 2; on++) {   // vm.base=0：不看，init.rc 一个字不多
+        put(CMDLINE_PATH, on ? "vm.gpu=adreno vm.base=1" : "vm.gpu=adreno vm.base=0");
+        CHECK(gpu_run(do_look, out, sizeof out) == 0 && (w = slurp_root("/system/etc/init/hw/init.rc")) && !!strstr(w, "vm-gpulook") == on, "vm.base=%d：%s", on, out);
+        free(w);
+    }
+    umount2(RCF, MNT_DETACH);
+    put(CMDLINE_PATH, "vm.gpu=adreno");
     d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
     CHECK(!strcmp(d, "vulkan.ranchu.so"), "%s", d);
     free(d);

@@ -126,7 +126,8 @@ public class RomStandardTest {
     String off = "file /product/etc/sysconfig/com.vm.components.xml <config><component-override package=\"com.meizu.earphone\"><component class=\"com.meizu.earphone.biz.devicecontrol.TWSControlService\" enabled=\"false\"/></component-override>"
         + "<component-override package=\"com.meizu.smarthome\"><component class=\"com.meizu.smarthome.AndroidDevicesService\" enabled=\"false\"/></component-override>"
         + "<component-override package=\"com.flyme.auto.launcherflow\"><component class=\"com.flyme.auto.launcherflow.LauncherFlowService\" enabled=\"false\"/></component-override></config>\n";
-    assertEquals("vmrom 1\nlayout standard\n" + props + off + "end\n", s.plan(false));
+    assertEquals("vmrom 1\nlayout standard\n" + props + "prop ro.radio.noril=true\n" + off + "end\n", s.plan(false));
+    assertEquals("vm.base=0：和 v187 一样", "vmrom 1\nlayout standard\n" + props + off + "end\n", s.plan(false, false, Collections.singleton(RomSlot.NO_TRUTH)));
     String boot = s.plan(true).substring(("vmrom 1\nlayout standard\n" + props).length());
     assertTrue(boot, boot.startsWith("prop ro.radio.noril=true\nprop log.tag.CompositionEngine=W\n" + off));
     boot = boot.substring(boot.indexOf(off) + off.length());

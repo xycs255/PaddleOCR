@@ -189,7 +189,7 @@ final class RomKnow {
       // 原版安卓 16 没有碰到过的记录，不说
       new Gap(Col.SELF, "连着写 BPF 表", f -> f.maker() != null && f.sdk >= 36, "网络服务写到一半出错，系统服务跟着死", "内核里改好了（补丁 0144）", "真机日志"),
       hal(Col.SELF, "vendor.oplus.hardware.displaycolorfeature", "画面合成会一直等它，五分钟后整机重启", "已知会去等它的几个显示功能关掉了", "照代码看的"),
-      hal(Col.SELF, "vendor.oplus.hardware.cryptoeng", "系统服务重来时主线程等它 5 秒", "「厂商系统减负」去掉了这次等待，关掉减负就还会等", "真机日志"),
+      hal(Col.SELF, "vendor.oplus.hardware.cryptoeng", "系统服务重来时主线程等它 5 秒", "开机时断掉了这次等待", "真机日志"),
       hal(Col.BOOT, "vendor.oplus.hardware.performance", "多半查不到就走，声音服务有个后台线程等它 5 秒", "没有处理", "真机日志"),
       hal(Col.NONE, "vendor.samsung.hardware.keymint", "没有它，密钥服务 keystore2 会退出", "密钥认证不做替身", "公开的移植记录"),
   };

@@ -51,6 +51,8 @@ final class HwVideo {
   /** 渲染器的名字、给人看的名字、手机的类型。0–2 依次是上面三位；VP8 跟着 VP9 走，不单独给 */
   private static final String[] KEYS = {"avc", "hevc", "vp9", "vp8"}, NAMES = {"H.264", "HEVC", "VP9", "VP8"},
       MIMES = {"video/avc", "video/hevc", "video/x-vnd.on2.vp9", "video/x-vnd.on2.vp8"}, PROPS = {"avcdec", "hevcdec", "vpxdec"}, STORED = {"avc", "hevc", "vpx"};
+  /** 内核日志一行前面的时间 */
+  private static final java.util.regex.Pattern AT = java.util.regex.Pattern.compile("^\\W*(\\d+\\.\\d)\\d*\\]");
   private static final String PROP = "androidboot.qemu.hwcodec.";
   /** 接连几段一张不出、解码服务崩几次、放着视频时 App 崩几次就退回 */
   static final int FAILS = 3, SERVICE_DEATHS = 3, APP_DEATHS = 2;
@@ -297,6 +299,8 @@ final class HwVideo {
   private volatile String planned = "";
   private volatile boolean ready, started;
   private int deaths, logged;
+  /** 解码服务最近一次怎么没的，照 init 的原话：前面带开机后的秒数 */
+  private String death = "";
   private final boolean leftLive;
 
   HwVideo(SharedPreferences prefs, String appVersion, File live) {
@@ -386,6 +390,7 @@ final class HwVideo {
     mine = now & ~typed(extra);
     ready = started = false;
     deaths = logged = 0;
+    death = "";
     String left = offWhy();
     planned = now == 0 ? "没带（" + Carried.first(why, !on() ? Say.OFF : null, typed(extra) != 0 ? Say.TYPED : null, hardware(l) == 0 ? Say.NO_DECODER : null, left, "启动参数太长") + "）"
         : "带了 " + with(l) + (left == null ? "" : "。" + left);
@@ -423,6 +428,8 @@ final class HwVideo {
     if (!m.find() || !m.group(1).contains("media") || !m.group(1).contains("c2")) return null;  // android.hardware.media.c2@1.0-service-goldfish 和它在 init 里的名字
     String status = m.group(3), signal = m.group(4);
     if ("0".equals(status) || signal != null && signal.matches("(SIG)?(KILL|TERM)|9|15")) return null;  // 被停掉的不算崩
+    java.util.regex.Matcher t = AT.matcher(line);
+    death = (t.find() ? "开机后 " + t.group(1) + " 秒 " : "") + m.group().substring(m.group().indexOf(") ") + 2);
     return ++deaths < SERVICE_DEATHS ? null : giveUp(ALL, String.format(Locale.ROOT, Say.SERVICE, deaths));
   }
 
@@ -467,7 +474,8 @@ final class HwVideo {
     StringBuilder b = new StringBuilder("==" + SECTION + "==\n这次").append(planned).append('\n');
     if (now != 0) {
       if (!ready) b.append("虚拟机的内核还没说接上了\n");
-      if (deaths > 0) b.append("虚拟机的解码服务崩过 ").append(deaths).append(" 次\n");
+      if (deaths > 0) b.append("虚拟机的解码服务崩过 ").append(deaths).append(" 次，最近一次：").append(death)
+          .append(death.matches(".*(signal 31|SIGSYS)") ? "（沙箱不让它用某个系统调用；没有崩溃记录就是写记录的时候又被拦下了）" : "").append('\n');
       if (s == null) b.append("渲染器没有账\n");
       else {
         List<String> l = s.lines();

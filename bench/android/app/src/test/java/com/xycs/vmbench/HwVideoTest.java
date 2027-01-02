@@ -139,6 +139,9 @@ public class HwVideoTest {
     assertNull("关机时不算", v.line(die + "received signal 6", true));
     assertNull(v.line(die + "exited with status 1", false));
     assertNotNull(v.line(die + "received SIGABRT", false));
+    assertTrue(v.section(null, NONE), v.section(null, NONE).contains("崩过 3 次，最近一次：received SIGABRT\n"));
+    assertNull("早就记着了", v.line("[   30.812345] " + die + "received signal 31", false));
+    assertTrue(v.section(null, NONE), v.section(null, NONE).contains("崩过 4 次，最近一次：开机后 30.8 秒 received signal 31（沙箱"));
     assertEquals(HwVideo.ALL, v.offMask());
     assertEquals(String.format(HwVideo.Say.WHY_ALL, "虚拟机的解码服务一次开机里崩了 3 次"), v.offWhy());
     boot(v, true);
