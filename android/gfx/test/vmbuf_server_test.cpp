@@ -62,6 +62,11 @@ struct FakeBuf : VmbufBuffer {
 struct FakeProvider : VmbufProvider {
     std::map<uint32_t, std::shared_ptr<FakeBuf>> cbs;
     std::shared_ptr<FakeBuf> lastTest;
+    std::vector<int> fences;
+    int fence(int fd) override {
+        if (fences.size() >= 2) return -EOPNOTSUPP;
+        return fences.push_back(fd), 0;
+    }
     int find(uint32_t cb, std::shared_ptr<VmbufBuffer>* out) override {
         if (cb == 50) return -EOPNOTSUPP;
         if (cb == 51) return -ENOMEM;  // 协议里没有的错误码
@@ -329,6 +334,40 @@ int main() {
                 }
             });
         for (auto& x : t) x.join();
+    }
+    // FENCE：正好一个 fd 才收；不收的、多的、别的请求夹带的都关掉
+    {
+        auto count = [&](const char* k) { return atoi(strstr(s->stats().c_str(), k) + strlen(k)); };
+        const int before = fdCount(), no = count(" fence_no=");
+        Cli c(path);
+        int p[2];
+        CHECK(pipe(p) == 0);
+        auto give = [&](uint32_t op, int n) {
+            VmbufReq q{kVmbufMagic, op, 9, 7, 0, 0, 0, 0};
+            alignas(cmsghdr) char ctl[CMSG_SPACE(8 * sizeof(int))] = {};
+            iovec iov = {&q, sizeof(q)};
+            msghdr mh{};
+            mh.msg_iov = &iov, mh.msg_iovlen = 1;
+            if (n) {
+                mh.msg_control = ctl, mh.msg_controllen = CMSG_SPACE(n * sizeof(int));
+                cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+                cm->cmsg_level = SOL_SOCKET, cm->cmsg_type = SCM_RIGHTS, cm->cmsg_len = CMSG_LEN(n * sizeof(int));
+                for (int i = 0; i < n; i++) memcpy(CMSG_DATA(cm) + i * sizeof(int), &p[0], sizeof(int));
+            }
+            VmbufRep r{};
+            CHECK(sendmsg(c.fd, &mh, 0) == sizeof(q) && recv(c.fd, &r, sizeof(r), 0) == sizeof(r) && r.seq == 9);
+            return r.err;
+        };
+        CHECK(give(kVmbufFence, 0) == -EINVAL && give(kVmbufFence, 2) == -EINVAL && give(kVmbufFence, 8) == -EINVAL);
+        CHECK(give(kVmbufFence, 1) == 0 && give(kVmbufFence, 1) == 0 && give(kVmbufFence, 1) == -EOPNOTSUPP);
+        CHECK(give(kVmbufGet, 1) == 0 && give(kVmbufTestCheck, 3) == -ENOENT);
+        CHECK(prov.fences.size() == 2);
+        for (int f : prov.fences) { CHECK(fcntl(f, F_GETFD) == FD_CLOEXEC); close(f); }
+        prov.fences.clear();
+        CHECK(count(" fence=") == 2 && count(" fence_no=") - no == 4);
+        close(p[0]), close(p[1]), close(c.fd), c.fd = -1;
+        for (int i = 0; i < 200 && fdCount() > before; i++) usleep(1000);
+        CHECK(fdCount() == before);
     }
     // 有连接、有测试缓冲时重来和停
     {

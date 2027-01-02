@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
-"""hwc3 的主机合成补丁（vinit.c 的 HWC_COMPOSE）：把打好的副本反汇编，用一个只认得这几条指令的小解释器真的跑一遍改过的函数，
+"""hwc3 的主机合成、交栅栏补丁（vinit.c 的 HWC_COMPOSE、HWC_PASS）：把打好的副本反汇编，用一个只认得这几条指令的小解释器真的跑一遍改过的函数，
 和直接写的答案比。写错一个字开机时 hwc3 就反复崩，所以不只看字节。不需要虚拟机。由 vintf-test.sh 调。
 
-用法：hwc-compose-check.py <llvm-objdump> <原来的 hwc3> <打好的 hwc3>
+用法：hwc-compose-check.py <llvm-objdump> <原来的 hwc3> <打好的 hwc3> [这一份里另外打了哪几样：every pass]
 """
-import itertools, random, re, struct, subprocess, sys
+import itertools, random, re, struct, subprocess, sys, tempfile
+
+HOLE, PAGE = 0x4A360, 0x4B000  # 代码段的结尾，和它那一页的结尾：中间的零会一起映射成可执行，新函数放在这里
 
 
 def dis(f):
-    o = subprocess.run([sys.argv[1], "-d", "--no-show-raw-insn", f], capture_output=True, text=True, check=True).stdout
+    d = bytearray(open(f, "rb").read())
+    off, n = struct.unpack_from("<Q", d, 40)[0], struct.unpack_from("<H", d, 60)[0]
+    ph = [struct.unpack_from("<2I6Q", d, 64 + 56 * i) for i in range(struct.unpack_from("<H", d, 56)[0])]
+    assert [(p[1], p[2], p[2] + p[5], p[2] + p[6]) for p in ph if p[0] == 1 and p[3] == 0x20000] == [(5, 0x20000, HOLE, HOLE)], "代码段"
+    assert not any(p[0] == 1 and HOLE <= p[2] < PAGE for p in ph)
+    for i in range(n):  # 让最后一节（.plt）盖住那一页的剩余，好一起反汇编
+        at = off + 64 * i
+        a, _, size = struct.unpack_from("<3Q", d, at + 16)
+        if a + size == HOLE: struct.pack_into("<Q", d, at + 32, PAGE - a)
+    with tempfile.NamedTemporaryFile() as t:
+        t.write(d), t.flush()
+        o = subprocess.run([sys.argv[1], "-d", "-z", "--no-show-raw-insn", t.name], capture_output=True, text=True, check=True).stdout
     return {int(m[1], 16): re.sub(r"\s+", " ", re.sub(r"\s*(//|<).*", "", m[2])).strip()
             for l in o.splitlines() if (m := re.match(r"\s*([0-9a-f]+):\s+(.*)", l))}
 
 
 old, new = dis(sys.argv[2]), dis(sys.argv[3])
+WITH = set(sys.argv[4:])
+assert max(old) == PAGE - 4 and all(old[k] == "udf #0x0" for k in old if k >= HOLE), "那一页的剩余不是零"
 M32, M64 = 0xFFFFFFFF, (1 << 64) - 1
-LOCK, UNLOCK, DUP = 0x49B30, 0x49B40, 0x495E0
+LOCK, UNLOCK, DUP, SYNC_WAIT = 0x49B30, 0x49B40, 0x495E0, 0x49C30
 CANARY = 0x1122334455667788
 
 
@@ -88,6 +103,8 @@ class Cpu:
             elif op == "ccmp":
                 if cond()[a[3]]: x, y = self.val(a[0]), self.val(a[1]); self.z, self.c = x == y, x >= y
                 else: f = self.imm(a[2]); self.z, self.c = bool(f & 4), bool(f & 2)
+            elif op in ("cbz", "cbnz"): nxt = self.imm(a[1]) if (self.r(a[0]) == 0) == (op == "cbz") else nxt
+            elif op == "svc": self.log.append(("svc", self.x[8] & M32, self.x[0] & M32, self.x[1] & M32)); self.x[0] = self.answer & M64
             elif op == "csinc": self.w(a[0], self.r(a[1]) if cond()[a[3]] else self.r(a[2]) + 1)
             elif op == "fmov" and a[0][0] == "s": self.v[int(a[0][1:])] = struct.pack("<f", float(a[1][1:])) + bytes(12)
             elif op == "fmov": self.w(a[0], int.from_bytes(self.v[int(a[1][1:])][:4], "little"))
@@ -97,6 +114,7 @@ class Cpu:
                 self.v[int(re.match(r"v(\d+)", a[0])[1])] = b"".join(b"\xff" * 4 if p == q else bytes(4) for p, q in zip(lanes(a[1]), lanes(a[2])))
             elif op == "and": self.v[int(re.match(r"v(\d+)", a[0])[1])] = bytes(p & q for p, q in zip(vec(a[1]), vec(a[2])))
             elif op == "uminv": self.v[int(a[0][1:])] = min(struct.unpack("<4I", vec(a[1]))).to_bytes(4, "little") + bytes(12)
+            elif op == "b" and self.imm(a[0]) == SYNC_WAIT: self.log.append(("sync_wait", self.x[0] & M32, self.x[1] & M32)); self.x[0], nxt = 77, self.x[30]
             elif op == "b": nxt = self.imm(a[0])
             elif op.startswith("b."): nxt = self.imm(a[0]) if cond()[op[2:]] else nxt
             elif op == "bl":
@@ -166,13 +184,25 @@ for t, (ds, ok), bright, own in itertools.product(range(9), SPACES.items(), (1.0
     c = Cpu(new, {0: OBJ}); c.wr(OBJ + 0x34, struct.pack("<I", t)); c.run(0x42270)
     assert c.x[0] == t, "getCompositionType"
 assert old[0x401D8] == "bl 0x42270" and new[0x401DC] == "mov w5, w0"
+# 等栅栏的两处：先问内核，0 就当等到了；别的照旧 sync_wait，原来的 fd 和 3 秒
+assert old[0x40C1C] == new[0x40C1C] == "mov w1, #0xbb8" and old[0x40C20] == "bl %#x" % SYNC_WAIT and new[0x40C24] == old[0x40C24] == "tbz w0, #0x1f, 0x40c68"
+if "pass" in WITH:
+    assert new[0x40674] == "mov w1, #0xbb8"
+    for at, fd, answer in itertools.product((0x40678, 0x40C20), (0, 5, 1023, 0xFFFFFFFF), (0, -95 + (1 << 64), -22 + (1 << 64), -1 + (1 << 64))):
+        c = Cpu(new, {0: fd, 1: 3000, **{k: CANARY + k for k in range(19, 30)}})
+        c.answer = answer
+        c.run(at, at + 4)
+        assert c.log == [("svc", 167, 0x7648, fd)] + ([("sync_wait", fd, 3000)] if answer else []) and c.x[0] & M32 == (77 if answer else 0)
+        assert c.sp == 0x7FFF0000 and not c.mem and all(c.x[k] == CANARY + k for k in range(19, 30))
+else:
+    assert new[0x40C20] == old[0x40C20]
 # 送显栅栏：原来是 dup；后面照旧把 w0 交出去
 assert old[0x4102C] == "bl %#x" % DUP and new[0x4102C] == "mov w0, #-0x1" and new[0x41034] == "mov w1, w0"
 
 # 改到的只有这几段，也没有别处跳进腾出来的地方
 AREAS = ((0x2E584, 0x2E5B4), (0x401D8, 0x401DC), (0x4102C, 0x41030), (0x42270, 0x422E8), (0x42CD4, 0x42D04))
 diff = [k for k in old if old[k] != new.get(k)]
-if len(sys.argv) < 5: assert all(any(a <= k < b for a, b in AREAS) for k in diff), [hex(k) for k in diff]
+if "every" not in WITH: assert all(any(a <= k < b for a, b in AREAS) for k in diff), [hex(k) for k in diff]
 free = range(0x42274, 0x422F4)
 jump = {k: int(m[1], 16) for k, v in old.items() if (m := re.match(r"(?:b|bl|b\.\w+|cbn?z \w+,|tbn?z \w+, #\w+,) (0x[0-9a-f]+)$", v))}
 assert not [hex(k) for k, t in jump.items() if t in free and k not in free], "有别处跳进腾出来的地方"

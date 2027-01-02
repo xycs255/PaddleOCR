@@ -3429,8 +3429,11 @@ public final class VmEngine {
     // 不去远程领认证密钥：虚拟机领不到，不带的话系统每次都要等它失败。规矩和上面的一样
     if (store.prefs().getBoolean(RKP_PREF, true) && everyday && !retry && (rom == null || extras.allowed()) && (gsi == null || !gsi.ownVendor()) && "all".equals(RunMode.finalPolicy(cmd, ex))) opt.add(RKP_ARG + "=0");
     // 图层直接在手机上合成：默认开，带不带也是那样的规矩。看进程起来时的开关，渲染器那一半也是那时定的
-    if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)))
+    if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex))) {
       opt.add(VmGfx.COMPOSE_ARG + "1");
+      // 合成不干等显卡：GPU 直通才有这种栅栏；上面那个没带上的话，vinit 也不打它
+      if (gpu) opt.add(VmGfx.FENCE_ARG + "1");
+    }
     // 视频硬件解码：默认开，带不带还是那样的规矩，另外要手机和这个系统都有解码的那一头
     videoNo = Carried.first(!video.on() ? HwVideo.Say.OFF : null, gpuSelftest ? "GPU 自检那次不带" : !everyday ? "测速、对比、自己试的那几次不带" : null,
         !"all".equals(RunMode.finalPolicy(cmd, ex)) ? HwVideo.Say.SAFE : null, rom != null && !extras.allowed() ? "上次带着没开好，厂商系统先不带" : null, retry ? "这次在自动恢复" : null,

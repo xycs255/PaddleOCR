@@ -1572,13 +1572,19 @@ static void bpf_maps_rc(void) {
 // 主机合成的帧也不还送显栅栏（和 HWC_FENCE 一样）：它响的时刻是显卡画完，不是屏幕刷新，SurfaceFlinger 拿去算 vsync 会算歪。
 // 只在 App 传了 vm.hwc.compose=1 时做；安全模式、自动恢复不带。
 //
+// 栅栏跟着帧走（HWC_PASS，内核补丁 0226，android/README.md 的 v185）：送整屏、主机合成两条路都要等虚拟机的 GPU 画完，hwc3 的主线程才往下走。
+// 有模糊的时候整屏是 SurfaceFlinger 用 GPU 画的，这一等就是那一帧里最长的一段。直通时画的和送显的是同一块显卡，所以把栅栏交给渲染器，
+// 让显卡自己等，hwc3 接着送显。Turnip 和手机自带的驱动都走内核的 kgsl 直通，栅栏是同一种，不分。
+// 只在直通、主机合成也打、App 传了 vm.hwc.fence=1、内核答得出来时打。内核或渲染器不收的那一个，照旧当场等它画完。
+//
 // 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
 // 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
 // 不加 nosuid：init 启动服务时要换 SELinux 域，nosuid 的挂载点上可能不让换。
 // 标签：策略还没加载，这时写进 tmpfs 的标签不算数，加载后它是 tmpfs，init 会以「没有域转换」拒绝启动服务。
 // 所以 rc 里写明 seclabel（原本就是从文件标签推出这个域），再在 early-init 把文件的标签恢复成原来的。
 //
-// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch、compose patch 也是这两种。
+// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch、vsync patch、brightness patch、compose patch、fence pass patch 也是这两种。
+//
 // 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器；调亮度照旧回「不支持」；整屏照旧由虚拟机自己画。
 #define HWC_BIN "/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
 #define HWC_RC "/vendor/etc/init/hwc3.rc"
@@ -1681,6 +1687,22 @@ static const struct hwc_fix HWC_FPS[] = {
     {0x42cf8, 0xf9400029, 0x39031168},  // strb w8, [x11, #0xc4]
     {0x42cfc, 0xad410121, 0x2a1f03e0},  // mov w0, wzr
     {0x42d00, 0xad400923, 0xd65f0180},  // ret x12
+}, HWC_PASS[] = {
+    // 代码段最后一页剩下的零（0x4a360–0x4b000，和代码一起映射成可执行）里放一个小函数
+    // 代替 sync_wait(w0 栅栏, w1 毫秒)：prctl(0x7648, 栅栏)，内核说 0 = 响过了或者已经交给渲染器的显卡去等；别的照旧自己等
+    {0x4a380, 0x00000000, 0x2a0003e9},  // mov w9, w0
+    {0x4a384, 0x00000000, 0x2a0103ea},  // mov w10, w1
+    {0x4a388, 0x00000000, 0x2a0003e1},  // mov w1, w0
+    {0x4a38c, 0x00000000, 0x528ec900},  // mov w0, #0x7648
+    {0x4a390, 0x00000000, 0x528014e8},  // mov w8, #0xa7
+    {0x4a394, 0x00000000, 0xd4000001},  // svc #0
+    {0x4a398, 0x00000000, 0xb4000080},  // cbz x0, 0x4a3a8
+    {0x4a39c, 0x00000000, 0x2a0903e0},  // mov w0, w9
+    {0x4a3a0, 0x00000000, 0x2a0a03e1},  // mov w1, w10
+    {0x4a3a4, 0x00000000, 0x17fffe23},  // b 0x49c30
+    {0x4a3a8, 0x00000000, 0xd65f03c0},  // ret
+    {0x40678, 0x9400256e, 0x94002742},  // bl 0x4a380   整屏送显以前等 client target（HWC_FENCE 刚把它改成 bl sync_wait）
+    {0x40c20, 0x94002404, 0x940025d8},  // bl 0x4a380   主机合成以前等每个图层
 };
 
 static void sha256(const unsigned char *p, size_t n, unsigned char out[32]) {
@@ -1730,8 +1752,8 @@ static int write_file(const char *path, const void *data, size_t n) {
     return close(fd) < 0 || at < n ? -1 : 0;
 }
 
-enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8, HWC_WANT_COMPOSE = 16 };
-static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness", "compose"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
+enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4, HWC_WANT_BRIGHT = 8, HWC_WANT_COMPOSE = 16, HWC_WANT_PASS = 32 };
+static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync", "brightness", "compose", "fence pass"};  // 和上面的位、hwc_patch() 里的 SETS 一个次序
 enum { HWC_KINDS = sizeof HWC_NAME / sizeof HWC_NAME[0] };
 
 // 说一声没打上；要了哪几样就说哪几样
@@ -1749,6 +1771,10 @@ static int hwc_skip(int want, const char *fmt, ...) {
 // 内核会不会算「下一次 vsync」（PR_GFVSYNC_NEXT）。不走 prctl()：它的返回值只有 32 位
 #ifndef HWC_ASK_KERNEL
 #define HWC_ASK_KERNEL(last, period) syscall(SYS_prctl, 0x7647, (unsigned long)(last), (unsigned long)(period), 0UL, 0UL)
+#endif
+// 内核能不能把虚拟机的栅栏交给渲染器（PR_VMBUF_FENCE，补丁 0226；没有直通的 /dev/vmbuf 也答不能）
+#ifndef HWC_ASK_FENCE
+#define HWC_ASK_FENCE() syscall(SYS_prctl, 0x7648, -1L, 0UL, 0UL, 0UL)
 #endif
 static int kernel_knows_vsync(void) {
     struct timespec ts;
@@ -1774,6 +1800,11 @@ static int hwc_patch(int gpu) {
     }
     if (rom_on && !rom_std && !(cmdline_get("vm.hwc.bright", v, sizeof v) && !strcmp(v, "0"))) want |= HWC_WANT_BRIGHT;
     if (cmdline_get("vm.hwc.compose", v, sizeof v) && !strcmp(v, "1")) want |= HWC_WANT_COMPOSE;
+    // 叠在上面两样上：没有直通就没有这种栅栏，渲染器也只在主机合成开着时收
+    if (gpu && want & HWC_WANT_COMPOSE && cmdline_get("vm.hwc.fence", v, sizeof v) && !strcmp(v, "1")) {
+        if (HWC_ASK_FENCE() == 0) want |= HWC_WANT_PASS;
+        else hwc_skip(HWC_WANT_PASS, "kernel");
+    }
     if (!want) return 0;
 
     const char *why = "write";
@@ -1786,7 +1817,7 @@ static int hwc_patch(int gpu) {
     const struct { const struct hwc_fix *fix; size_t n; } SETS[] = {
         {HWC_FPS, sizeof HWC_FPS / sizeof HWC_FPS[0]}, {HWC_FENCE, sizeof HWC_FENCE / sizeof HWC_FENCE[0]},
         {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}, {HWC_BRIGHT, sizeof HWC_BRIGHT / sizeof HWC_BRIGHT[0]},
-        {HWC_COMPOSE, sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0]}};
+        {HWC_COMPOSE, sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0]}, {HWC_PASS, sizeof HWC_PASS / sizeof HWC_PASS[0]}};
     _Static_assert(sizeof SETS / sizeof SETS[0] == HWC_KINDS, "HWC_NAME");
     for (size_t k = 0; k < HWC_KINDS; k++)
         for (const struct hwc_fix *f = SETS[k].fix; (want >> k & 1) && f < SETS[k].fix + SETS[k].n; f++) {

@@ -156,14 +156,27 @@ void VmbufServer::acceptOne(int listenFd, std::vector<Client>& clients) {
 
 // 收一条、回一条。返回 false = 关掉这条连接
 bool VmbufServer::serveOne(Client& c, std::vector<Client>& all) {
-    // 比请求大一点的缓冲：过长的报文要认得出来。对方若夹带 fd，没给控制缓冲，内核会替我们丢掉
+    // 比请求大一点的缓冲：过长的报文要认得出来。fd 只有 FENCE 带，正好一个；多出来的内核会替我们丢掉（MSG_CTRUNC）
     alignas(8) char buf[64] = {};
+    alignas(cmsghdr) char got[CMSG_SPACE(2 * sizeof(int))] = {};
     iovec iov = {buf, sizeof(buf)};
     msghdr mh{};
     mh.msg_iov = &iov;
     mh.msg_iovlen = 1;
-    ssize_t n = recvmsg(c.fd, &mh, MSG_DONTWAIT);
+    mh.msg_control = got;
+    mh.msg_controllen = sizeof(got);
+    ssize_t n = recvmsg(c.fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     if (n < 0) return errno == EINTR || errno == EAGAIN;
+    int sent = -1, nsent = 0;
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+        if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+        for (size_t i = 0; i + sizeof(int) <= cm->cmsg_len - CMSG_LEN(0); i += sizeof(int)) {
+            int f;
+            memcpy(&f, CMSG_DATA(cm) + i, sizeof(f));
+            if (nsent++) close(f);
+            else sent = f;
+        }
+    }
     if (n == 0) return false;
 
     VmbufReq q{};
@@ -175,10 +188,15 @@ bool VmbufServer::serveOne(Client& c, std::vector<Client>& all) {
     int fd = -1;
     if (n != (ssize_t)sizeof(q) || (mh.msg_flags & MSG_TRUNC) || q.magic != kVmbufMagic) {
         r.err = -EINVAL;
+    } else if (q.op == kVmbufFence) {
+        r.err = nsent != 1 || (mh.msg_flags & MSG_CTRUNC) ? -EINVAL : mProvider->fence(sent);
+        if (!r.err) sent = -1;
+        (r.err ? mFenceNo : mFence)++;
     } else {
         r.err = handle(c, all, q, &r, &fd);
     }
-    switch (r.err) {
+    if (sent >= 0) close(sent);
+    switch (q.op == kVmbufFence && r.err != -EINVAL ? 0 : r.err) {  // 不收栅栏不是出错
         case 0: break;
         case -ENOENT: mNoEnt++; break;
         case -EOPNOTSUPP: mNotAhb++; break;
@@ -186,7 +204,7 @@ bool VmbufServer::serveOne(Client& c, std::vector<Client>& all) {
         case -ENOSPC: mNoSpace++; break;
         default: mIo++; break;
     }
-    if (r.err) {
+    if (r.err && (q.op != kVmbufFence || r.err == -EINVAL)) {
         // 前几次和之后每 1000 次记一条，免得被打爆
         uint64_t total = mNoEnt + mNotAhb + mInval + mNoSpace + mIo;
         if (total <= 8 || total % 1000 == 0) {
@@ -312,11 +330,12 @@ std::string VmbufServer::stats() const {
     char b[512];
     snprintf(b, sizeof(b),
              "listen=%d conn=%u conns=%u get=%llu enoent=%llu notahb=%llu einval=%llu eio=%llu enospc=%llu "
-             "test_alloc=%llu test_check=%llu test_free=%llu test_live=%u",
+             "test_alloc=%llu test_check=%llu test_free=%llu test_live=%u fence=%llu fence_no=%llu",
              mListening.load() ? 1 : 0, mConnected.load(), mAccepted.load(), (unsigned long long)mGet.load(),
              (unsigned long long)mNoEnt.load(), (unsigned long long)mNotAhb.load(),
              (unsigned long long)mInval.load(), (unsigned long long)mIo.load(),
              (unsigned long long)mNoSpace.load(), (unsigned long long)mTestAlloc.load(),
-             (unsigned long long)mTestCheck.load(), (unsigned long long)mTestFree.load(), mTests.load());
+             (unsigned long long)mTestCheck.load(), (unsigned long long)mTestFree.load(), mTests.load(), (unsigned long long)mFence.load(),
+             (unsigned long long)mFenceNo.load());
     return b;
 }

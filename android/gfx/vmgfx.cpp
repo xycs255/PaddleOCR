@@ -1756,6 +1756,7 @@ void serve(int fd) {
     }
     gSlides.reset();
     gfxstream::host::gl::postAsync().restart();
+    gfxstream::host::gl::guestFences().clear();
     logPostAsync();
     g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
     std::map<uint32_t, PendingPipe> pipes;

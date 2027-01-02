@@ -7,6 +7,7 @@
 #include <atomic>
 
 #include "ahb_storage.h"
+#include "post_async.h"
 #include "vmbuf_server.h"
 #include "vmgfx.h"
 
@@ -78,6 +79,7 @@ class AhbProvider : public VmbufProvider {
         *out = std::make_shared<AhbBuffer>(std::move(s));
         return 0;
     }
+    int fence(int fd) override { return gfxstream::host::gl::guestFences().push(fd) ? 0 : -EOPNOTSUPP; }
 };
 
 VmbufServer& server() {
@@ -101,7 +103,8 @@ extern "C" int vmgfx_vmbuf_stats(char* out, int size) {
                      "AHB 缓冲：feature=%s made=%u live=%u live_mb=%.1f fallback=%u unsupported=%u converted=%u bgra=%u "
                      "compose_wait=%llu compose_wait_avg_ms=%.2f swap=%llu swap_avg_ms=%.2f swap_max_ms=%.1f"
                      " post_async=%llu post_finish=%llu post_finish_avg_ms=%.2f post_wait=%llu post_wait_avg_ms=%.2f post_wait_max_ms=%.1f "
-                     "post_timeout=%u present_stuck=%llu present_stuck_ms=%llu present_fourth=%d present_direct=%llu present_at=%llu%s；vmbuf：%s",
+                     "post_timeout=%u present_stuck=%llu present_stuck_ms=%llu present_fourth=%d present_direct=%llu present_at=%llu%s；vmbuf：%s "
+                     "frames_host=%llu frames_guest=%llu fence_wait=%llu",
                      feature < 0 ? "?" : feature ? "1" : "0", a.made.load(), a.live.load(),
                      a.liveBytes.load() / 1048576.0, a.fallback.load(), a.unsupported.load(), a.converted.load(), a.bgra.load(),
                      (unsigned long long)waits, waits ? a.composeWaitNs.load() / 1e6 / waits : 0.0,
@@ -111,6 +114,7 @@ extern "C" int vmgfx_vmbuf_stats(char* out, int size) {
                      postWaits ? a.postWaitNs.load() / 1e6 / postWaits : 0.0, a.postWaitMaxNs.load() / 1e6, a.postTimeouts.load(),
                      (unsigned long long)a.presentStuck.load(), (unsigned long long)(a.presentStuckNs.load() / 1000000), (int)a.presentFourth.load(),
                      (unsigned long long)a.presentDirect.load(), (unsigned long long)a.presentAt.load(),
-                     a.describe().c_str(), server().stats().c_str());
+                     a.describe().c_str(), server().stats().c_str(), (unsigned long long)a.framesComposed.load(),
+                     (unsigned long long)a.framesClient.load(), (unsigned long long)a.fencesWaited.load());
     return n < 0 ? 0 : n >= size ? size - 1 : n;
 }

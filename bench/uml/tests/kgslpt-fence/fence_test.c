@@ -855,6 +855,27 @@ static void t_get(void)
 	dma_fence_put(b);
 	dma_fence_put(c);
 	idle("three");
+
+	/* for the renderer: what is not the host's is not waited for here, unless it is done */
+	hfd = 5;
+	T(kgslpt_fence_get_ours(99, &hfd, &tok) == -EINVAL, "no sync file");
+	a = ours_new(&ka);
+	o = other_new();
+	struct dma_fence *l4[] = { a, o };
+	fd = guest_file(box(2, l4));
+	t = ktime_get_ns();
+	T(kgslpt_fence_get_ours(fd, &hfd, &tok) == -EOPNOTSUPP && ms_since(t) < 20, "somebody else's");
+	dma_fence_signal(o);
+	T(!kgslpt_fence_get_ours(fd, &hfd, &tok) && fdidx[hfd] == ka && tok.merged < 0, "his is done");
+	T(!fd_done(hfd), "not yet");
+	hsync_signal(ka);
+	T(fd_done(hfd), "now");
+	kgslpt_fence_put(&tok);
+	T(!kgslpt_fence_get_ours(fd, &hfd, &tok) && hfd == -1, "all done");
+	guest_close(fd);
+	dma_fence_put(a);
+	dma_fence_put(o);
+	idle("ours only");
 }
 
 static long wt(int c, u32 ts, u32 ms)
