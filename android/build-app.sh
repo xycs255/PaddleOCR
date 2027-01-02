@@ -125,3 +125,5 @@ mkdir -p "$R/cohost" && cp "${BUSYBOX:-$HERE/../bench/uml/.work/busybox}" "$R/co
 "$HERE/vinit/mkstock.sh" "$APP/assets/init_boot.img"
 ls -l "$APP/jniLibs/arm64-v8a/libumlandroid.so" "$APP/jniLibs/arm64-v8a/libvmgfx.so" "$APP/jniLibs/arm64-v8a/libvmnet.so" \
   "$APP/jniLibs/arm64-v8a/libvulkan_vm.so" "$APP/jniLibs/arm64-v8a/libgpuhello.so" "$APP/assets/vinit.cpio" "$APP/assets/init_boot.img" "$APP/assets/ksu/"*
+# 退路：上一版内核（见 tools/prev-kernel.sh）。PREV_APK=<旧 APK> 就现在取；没给就看放着的对不对，没有也照样打包，只是说一声
+if [ -n "${PREV_APK:-}" ]; then "$HERE/tools/prev-kernel.sh" "$PREV_APK" || [ $? = 3 ]; else "$HERE/tools/prev-kernel.sh" --check || [ $? = 3 ]; fi

@@ -71,7 +71,7 @@ private val WAYS = mapOf(
 )
 
 /** engine.recoveryWay（「不带 KernelSU、安全模式」）→ 界面的字 */
-internal fun wayText(way: String): String = way.split('、').map { w -> WAYS.entries.firstOrNull { it.key.title == w }?.let { Words.get(it.value) } ?: w }.joinToString(if (Words.zh()) "、" else ", ")
+internal fun wayText(way: String): String = way.split('、').map { w -> if (w == KernelTrust.TITLE) Words.get(R.string.phone_way_kernel) else WAYS.entries.firstOrNull { it.key.title == w }?.let { Words.get(it.value) } ?: w }.joinToString(if (Words.zh()) "、" else ", ")
 
 private val TRANSFER = listOf(
   Rule("^正在拷贝", R.string.phone_tr_copy), Rule("^正在从虚拟机读", R.string.phone_tr_read), Rule("^正在写进虚拟机", R.string.phone_tr_write), Rule("^正在存到手机", R.string.phone_tr_save),

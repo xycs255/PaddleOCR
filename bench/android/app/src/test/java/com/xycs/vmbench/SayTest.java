@@ -87,6 +87,13 @@ public class SayTest {
     allEnglish(l);
   }
 
+  /** 换上一版内核再开：提示里的几句都译得出来 */
+  @Test
+  @Config(qualifiers = "+en")
+  public void previousKernelInEnglish() {
+    allEnglish(Arrays.asList("没到桌面就停了，日志里没看出原因（内核退出码 139）。这就再开一次：" + KernelTrust.TITLE, "虚拟机的内核停了。这就重启一次：" + KernelTrust.TITLE, "开了很久没到桌面，下次开机用上一版内核"));
+  }
+
   /** 认不得的那句原样，别的句子照样译；没有中文的、空的不动 */
   @Test
   @Config(qualifiers = "+en")

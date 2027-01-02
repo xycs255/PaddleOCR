@@ -242,6 +242,8 @@
   <string name="engine_other_start_settings_wouldnt_help">更换开机方式无效，未重试</string>
   <string name="engine_no_other_start_settings_try">无其他开机方式</string>
   <string name="engine_next_start_uses_original_settings">再次开机先用原方式，失败后尝试：%1$s</string>
+  <string name="engine_previous_kernel">上一版内核</string>
+  <string name="engine_next_start_previous_kernel">%1$s，下次开机使用上一版内核</string>
   <string name="engine_restarting_4">正在重启：%1$s</string>
   <string name="engine_next_start_may_try_other_settings">再次开机时会尝试其他方式</string>
   <string name="engine_not_related_graphics">与图形无关</string>

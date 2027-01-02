@@ -44,6 +44,8 @@ final class BootDoctor {
     final boolean again;
     final Remedy remedy;
     final String text;
+    /** 换的是上次能开以后改过的那几样（{@link #changed}）：直通那次就带着，这次不怪它 */
+    boolean whole;
 
     Plan(boolean again, Remedy remedy, String text) {
       this.again = again;
@@ -88,6 +90,8 @@ final class BootDoctor {
   private boolean plain = true;
   /** 上次没试完的：这一次先按平时的方式开，不行才从那里接着试（不然碰巧连着失败几次，就把好好的 KernelSU 去掉了） */
   private Memory later;
+  /** 上次能开的整套里带着的每一样和它的值（{@link KernelTrust.Record#goodOf}），没有过是 null；这次带着的 */
+  java.util.Map<Remedy, String> good, now = new java.util.EnumMap<>(Remedy.class);
   /** 换上最近这一样之前的 off、tried */
   private Set<Remedy> offWas, triedWas;
 
@@ -132,6 +136,23 @@ final class BootDoctor {
     if (later == null) return;
     later.off.remove(r);
     later.tried.remove(r);
+  }
+
+  /**
+   * 上次能开以后才带上、或者改过值的，还没退回去过的：没开成最先怪它们，一次全退，就回到上次能开的整套。图形不在里面：{@link GpuGuard} 自己先退、自己记；
+   * 底层分区也不在：不带的那次会把它删掉，里面有东西。
+   */
+  private Set<Remedy> changed(Set<Remedy> on) {
+    Set<Remedy> l = EnumSet.noneOf(Remedy.class);
+    if (good != null && !measured) for (Remedy r : on)
+      if (!gfx(r) && r != Remedy.PARTS && !tried.contains(r) && !off.contains(r) && (later == null || !later.tried.contains(r)) && !java.util.Objects.equals(good.get(r), now.get(r))) l.add(r);
+    return l;
+  }
+
+  /** 不带附加内核参数的那次实际带什么：用户改过它才开不成的，退回上次能开的那几个，不是一个都不带 */
+  String keptArgs() {
+    String g = good == null ? null : good.get(Remedy.ARGS);
+    return g == null || g.equals(args) ? "" : g;
   }
 
   /** 定了要换一样再开，却没开得起来：那一样不算试过 */
@@ -194,6 +215,14 @@ final class BootDoctor {
     v.again = crash && v.blame().key.equals(crashed);
     crashed = crash ? v.blame().key : "";
     note(v, at);
+    Set<Remedy> ch = boots >= MAX || v.stuck() || v.gpuNew && !v.notGpu() ? EnumSet.noneOf(Remedy.class) : changed(on);
+    if (!ch.isEmpty()) {
+      use(ch);
+      boots++;
+      Plan p = new Plan(true, ch.iterator().next(), v.cause() + "。这就再开一次：" + String.join("、", names(ch)));
+      p.whole = true;
+      return p;
+    }
     if (v.systemFault()) {
       Remedy r = noRetry() ? gpuOnce(v, on) : faultRemedy(v, on, boots < MAX);
       if (v.blame().memory) resume();
@@ -256,6 +285,8 @@ final class BootDoctor {
 
   /** 还开着，但已经看得出开不成了：马上说，虚拟机留着（停不停用户定）。on = 这次带着哪些能不带的 */
   String loopText(BootVerdict v, Set<Remedy> on) {
+    Set<Remedy> ch = v.gpuNew && !v.notGpu() ? EnumSet.noneOf(Remedy.class) : changed(on);
+    if (!ch.isEmpty()) return v.cause() + "。再等也开不到桌面，可以关机了。关掉再开机时会先用：" + String.join("、", names(ch)) + "。" + ASK;
     Remedy r = !v.systemFault() || noRetry() ? null : faultRemedy(v, on, false);
     // 带着直通、还不知道崩在哪儿：查出来是图形的，App 会马上自己换兼容图形重启，先别说没救了
     boolean looking = !v.blame().known() && (on.contains(Remedy.GPU) || on.contains(Remedy.ADRENO)) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
@@ -271,6 +302,11 @@ final class BootDoctor {
   Remedy stalled(BootVerdict v, Set<Remedy> on, String at) {
     boolean data = v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST;
     note(v, at);
+    Set<Remedy> ch = data || v.stuck() || v.gpuNew && !v.notGpu() ? EnumSet.noneOf(Remedy.class) : changed(on);
+    if (!ch.isEmpty()) {
+      use(ch);
+      return ch.iterator().next();
+    }
     Remedy r = data ? null : trial ? gpuOnce(v, on) : v.systemFault() ? faultRemedy(v, on, false) : pick(v, on, at);
     if (v.systemFault() && v.blame().memory) resume();
     if (r != null) use(r);
@@ -298,6 +334,12 @@ final class BootDoctor {
     for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED || v.kind == BootVerdict.Kind.LOOP && v.ours ? SLOW : early ? EARLY : USUAL)
       if (!tried.contains(r) && !(gfx(r) && v.notGpu()) && !(r == Remedy.ACCEL && onlyTune && v.selfTest()) && !(r == Remedy.PARTS && v.selfTest() && !String.valueOf(v.service).matches("vold|apexd.*")) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
     return null;
+  }
+
+  private void use(Set<Remedy> rs) {
+    for (Remedy r : rs) use(r);
+    offWas.removeAll(rs);
+    triedWas.removeAll(rs);
   }
 
   private void use(Remedy r) {

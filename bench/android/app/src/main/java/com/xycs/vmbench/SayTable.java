@@ -291,6 +291,8 @@ final class SayTable {
     add("不带虚拟基带", R.string.engine_no_virtual_modem);
     add("不带底层分区", R.string.engine_no_device_partitions);
     add("原样再开", R.string.engine_retry_as);
+    add("上一版内核", R.string.engine_previous_kernel);
+    add("{s}，下次开机用上一版内核", R.string.engine_next_start_previous_kernel);
     add("安全模式", R.string.engine_safe_mode);
     add("快速模式", R.string.engine_fast_mode);
     add("同址模式", R.string.engine_fast_mode);
