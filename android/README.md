@@ -12,7 +12,7 @@
 
 **能期待什么**【推断，没量过】：一加这类系统开机、开应用时忙碌时间少约 1.5%–3.5%，Flyme 少约 0.3%–1.5%；平稳使用和 ext4 的系统基本没变化。
 
-**怎么看**：日志 `cohost: profile kvm logged … pages N` 的 N 应该大幅变小，`cohost: profile locks` 里 `init_mm … held_ms` 跟着变小。虚拟机里 `cat /sys/module/erofs/parameters/bounced`，`used` 在涨就是用上了。N 降得不多，说明来源主要不是 EROFS。
+**怎么看**：日志 `cohost: profile kvm logged … pages N` 的 N 应该大幅变小，`cohost: profile locks` 里 `init_mm … held_ms` 跟着变小。虚拟机里 `cat /sys/module/erofs/parameters/bounced`，`used` 在涨就是用上了，`nobuf` 是拿不到缓冲、走了老路的次数。`used` 涨得多而 N 降得不多，才说明来源主要不是 EROFS；`used` 本来就少，是这条路没走上（簇超过 32 页、不是 LZ4，或者拿不到缓冲；前两种不计数）。
 
 **怎么关**：附加内核参数写 `erofs.bounce=0`，或者运行中往 `/sys/module/erofs/parameters/bounce` 写 0。测试：`bench/uml/tests/erofsbounce`（两条路逐字节比对，3000 个簇，含故意损坏的）。
 
