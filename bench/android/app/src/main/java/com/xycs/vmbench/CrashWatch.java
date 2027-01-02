@@ -86,6 +86,11 @@ final class CrashWatch {
   private final Map<String, List<String>> open = new LinkedHashMap<>();
   private static final int ERRORS = 32, BLOCK = 24, EACH = 6;
   private static final Pattern ERROR = Pattern.compile("\\S+ +\\S+ +(\\d+) +\\d+ E AndroidRuntime *: (.*)"), OF = Pattern.compile("Process: ([\\w.:]{1,150}), PID: \\d+.*");
+  /** 进程名 → 它是不是只带了 32 位的程序库；asked32 = 什么时候问的，过五分钟又崩了再问：用户可能照提示更新过了。命令没跑起来的不记 */
+  private final Map<String, Boolean> only32 = new LinkedHashMap<>();
+  private final Map<String, Long> asked32 = new LinkedHashMap<>();
+  static final String ONLY32 = "它只带了 32 位的程序库，虚拟机只能跑 64 位的，所以打不开。要换成 64 位版：先在虚拟机的应用商店里更新它试试";
+  private static final Pattern LIB = Pattern.compile("\\s*(\\d{1,18})\\s.*\\slib/(arm64-v8a|armeabi[\\w-]*)/[^/]+");
   /** 停整个包的命令没等到回音：可能没做，也可能做完了。下一眼起问虚拟机它还在不在；unsureAsks = 问过几回；sent = 发命令前日志到哪了 */
   private final List<RomAdapt.Item> unsure = new ArrayList<>();
   private static final int UNSURE = 6;
@@ -170,13 +175,50 @@ final class CrashWatch {
     List<String> say = new ArrayList<>();
     for (Map.Entry<String, String> e : RomGuard.hints(log, b, known, adapt).entrySet()) {
       if (unsure.stream().anyMatch(i -> i.act.name.equals(e.getKey()))) continue;  // 还没问清楚，先不说
-      hints.put(e.getKey(), e.getValue());
-      if (!e.getValue().endsWith(RomGuard.KNOWN) && io.first(e.getKey())) say.add(e.getKey() + "：" + e.getValue());
+      boolean no64 = no64(e.getKey());
+      String v = e.getValue() + (no64 ? "。" + ONLY32 : "");
+      hints.put(e.getKey(), v);
+      // 以前只说过它崩、没说过为什么的，再说一次
+      if (!e.getValue().endsWith(RomGuard.KNOWN) && io.first(e.getKey() + (no64 ? " 32" : ""))) say.add(e.getKey() + "：" + v);
     }
     if (say.isEmpty()) return;
     String text = String.join("\n", say.subList(0, Math.min(3, say.size()))) + (say.size() > 3 ? "\n一共 " + say.size() + " 个" : "") + (adapt == null ? "。App 没有动它" : "");
     io.note("反复崩：" + text.replace("\n", "；"));
     io.tell("」里有程序反复崩溃", text);
+  }
+
+  /**
+   * 报错是找不到程序库的，看一眼它的安装包：程序库只有 32 位的，那就怎么开都打不开，和虚拟机的别处无关。
+   * 安卓 14 谷歌版 GSI 自带的 Chrome 就是这样：arm64 目录里只有 0 字节的占位，真的都在 armeabi-v7a 里。
+   */
+  private boolean no64(String proc) {
+    List<String> e = errors.get(proc);
+    if (e == null || e.stream().noneMatch(s -> s.contains("UnsatisfiedLinkError"))) return false;
+    Boolean b = only32.get(proc);
+    if (b != null && io.now() - asked32.get(proc) < RomGuard.WINDOW_MS) return b;
+    try {
+      // 安卓 10 的 unzip 不认通配，所以全列出来再挑
+      GuestShell.Res r = io.run("P=$(pm path --user 0 " + GuestShell.sq(proc.split(":")[0]) + ") || exit 1\n"
+          + "echo \"$P\" | sed -n 's/^package://p' | while read -r f; do L=$(unzip -l \"$f\" </dev/null) || exit 1; echo \"$L\" | grep ' lib/' || :; done");
+      boolean v = r.rc == 0 ? no64Libs(r.outText()) : b != null && b;
+      only32.put(proc, v);
+      asked32.put(proc, io.now());
+      return v;
+    } catch (IOException x) {
+      return b != null && b;
+    }
+  }
+
+  /** unzip -l 列出来的：有 32 位的程序库，没有一个不是空的 64 位的 */
+  static boolean no64Libs(String list) {
+    boolean arm32 = false;
+    for (String l : list.split("\n")) {
+      Matcher m = LIB.matcher(l);
+      if (!m.matches() || Long.parseLong(m.group(1)) == 0) continue;
+      if (m.group(2).equals("arm64-v8a")) return false;
+      arm32 = true;
+    }
+    return arm32;
   }
 
   private boolean loops() {

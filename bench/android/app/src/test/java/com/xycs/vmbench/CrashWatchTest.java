@@ -39,13 +39,13 @@ public class CrashWatchTest {
   private boolean asked, busy, full;
   private CrashWatch w;
   private int asks;
-  private String guide;
+  private String guide, libs;
 
   private final CrashWatch.Io io = new CrashWatch.Io() {
     @Override public GuestShell.Res run(String s) throws IOException {
       ran.add(s);
       if (busy) throw new IOException("忙");
-      String o = s.contains("default-state") ? "D0\n" : "T 12-27 11:" + two(sec / 60) + ":" + two(sec % 60) + "\n";
+      String o = s.contains("pm path") ? libs : s.contains("default-state") ? "D0\n" : "T 12-27 11:" + two(sec / 60) + ":" + two(sec % 60) + "\n";
       return new GuestShell.Res(0, o.getBytes(StandardCharsets.UTF_8), new byte[0]);
     }
 
@@ -284,6 +284,48 @@ public class CrashWatchTest {
     assertTrue(t, t.contains("Caused by: java.lang.IllegalStateException: no renderer\n  at org.chromium.Foo.bar(Foo.java:7)"));
     assertTrue(t, t.contains("com.only.event 最近一次的报错：\nNative crash"));
     assertTrue(t, !t.contains("secret.example"));
+  }
+
+  /** 安卓 14 谷歌版 GSI 自带的 Chrome（v187 的日志）：arm64 里只有占位，说清楚为什么打不开，以前只说过它崩的再说一次，五分钟里只问一回 */
+  @Test public void only32BitLibraries() {
+    String c = "com.android.chrome", zero = "        0  2009-01-01 00:00   lib/arm64-v8a/libdummy.so\n", arm = "    11100  2009-01-01 00:00   lib/armeabi-v7a/libchromium_android_linker.so\n";
+    libs = "Archive:  base.apk\n  Length      Date    Time    Name\n---------  ---------- -----   ----\n" + zero + arm + "---------                     -------\n    11100                     2 files\n";
+    seen.add(c);
+    open(null);
+    busy = true;
+    link(c, 4);
+    tick();
+    assertEquals("没问成：照旧", 0, told.size());
+    busy = false;
+    link(c, 1);
+    tick();
+    assertEquals(2, ran.size());
+    assertEquals(1, told.size());
+    assertTrue(told.get(0), told.get(0).contains(c + "：5 分钟里崩了 5 回。" + CrashWatch.ONLY32));
+    assertTrue(w.line(), w.line().contains(CrashWatch.ONLY32) && w.line().contains("Failed at System.loadLibrary()"));
+    link(c, 2);
+    tick();
+    assertEquals(2, ran.size());
+    assertEquals(1, told.size());
+    libs += "  4096  2009-01-01 00:00   lib/arm64-v8a/libmonochrome.so\n";
+    now += 5 * 60_000;
+    link(c, 1);
+    tick();
+    assertEquals("隔了五分钟又崩：再问，可能更新过了", 3, ran.size());
+    assertFalse(w.line(), w.line().contains(CrashWatch.ONLY32));
+    libs = zero + arm;
+    assertFalse("有 64 位的", CrashWatch.no64Libs(libs + "  4096  2009-01-01 00:00   lib/arm64-v8a/libmonochrome.so\n"));
+    assertFalse("没有程序库", CrashWatch.no64Libs(zero));
+    assertFalse(CrashWatch.no64Libs(""));
+  }
+
+  private void link(String pkg, int n) {
+    for (int i = 0; i < n; i++) {
+      int p = pid;
+      String[] x = crash(pkg, pkg + ".S", "x").split("\n");
+      x[3] = l(sec, p, "E AndroidRuntime: rs2: errorCode=2") + "\n" + l(sec, p, "E AndroidRuntime: Caused by: java.lang.UnsatisfiedLinkError: Failed at System.loadLibrary()");
+      put(String.join("\n", x) + "\n");
+    }
   }
 
   @Test public void threeAtMost() {
