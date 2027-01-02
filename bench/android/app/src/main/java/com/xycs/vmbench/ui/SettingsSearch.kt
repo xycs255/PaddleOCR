@@ -129,6 +129,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
   top(R.string.setting_mode, "运行方式 快速模式 安全模式 同址 引擎 性能 fast safe engine performance", RUN_AT)
   l += Hit(R.string.base_lang, "英文 english language 中文 简体 chinese", set, Route.Language)
   top(R.string.setting_at_look, "浅色 夜间 颜色 外观 dark light night mode theme color appearance", "look/look")
+  top(R.string.setting_icon_follow, "桌面 应用图标 颜色 launcher home screen color", "look/look")
   top(R.string.setting_awake, "息屏 熄屏 sleep", "on/keepOn")
   top(R.string.setting_keep, "留在后台 被杀 被关掉 常驻 保活 background killed", "on/fgService")
   top(R.string.setting_limit, "后台 被杀 被关掉 phantom background killed", "on/limit")

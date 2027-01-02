@@ -1,6 +1,6 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,19 +42,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathFillType
-import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -208,25 +204,9 @@ internal fun TabBar(title: String, actions: @Composable RowScope.() -> Unit = {}
   }
 }
 
-private val MARK = PathParser().parsePathString(
-  "M46 24h16a10 10 0 0 1 10 10v40a10 10 0 0 1-10 10H46a10 10 0 0 1-10-10V34a10 10 0 0 1 10-10z" +
-    "M54 40.5a7.5 7.5 0 0 0-4 13.8L47.6 68h12.8L58 54.3a7.5 7.5 0 0 0-4-13.8z",
-).toPath().apply { fillType = PathFillType.EvenOdd }
-
-/** App 图标（和桌面上的一样，不跟主题色）。只在欢迎页、关于页、空的首页出现 */
+/** App 图标，跟主题色。和桌面上的是同一个图形（res/values/ic_launcher.xml）。只在欢迎页、关于页出现 */
 @Composable
-fun AppMark(size: Dp) {
-  Canvas(Modifier.size(size)) {
-    drawRoundRect(Brush.linearGradient(listOf(Color(0xFF5B9BFF), Color(0xFF2F6BF0)), Offset(size.toPx() * 0.25f, 0f), Offset(size.toPx() * 0.75f, size.toPx())), cornerRadius = CornerRadius(this.size.width * 0.283f))
-    // 图标画布 108，显示中间的 72，图形缩到八成
-    val k = this.size.width / 72f
-    withTransform({
-      scale(k, k, Offset.Zero)
-      translate(10.8f - 18f, 10.8f - 18f)
-      scale(0.8f, 0.8f, Offset.Zero)
-    }) { drawPath(MARK, Color.White) }
-  }
-}
+fun AppMark(size: Dp) = Image(painterResource(ACCENTS[AccentState.index].mark), null, Modifier.size(size))
 
 // ---------------- 底栏 ----------------
 

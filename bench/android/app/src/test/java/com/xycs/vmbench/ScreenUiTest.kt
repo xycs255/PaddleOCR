@@ -331,8 +331,8 @@ class ScreenUiTest {
   @Test fun manifestAllowsPipForTheMainPageOnly() {
     val pi = a.packageManager.getPackageInfo(a.packageName, android.content.pm.PackageManager.GET_ACTIVITIES)
     val flag = 0x400000  // ActivityInfo.FLAG_SUPPORTS_PICTURE_IN_PICTURE（隐藏常量）
-    val on = pi.activities!!.filter { it.flags and flag != 0 }.map { it.name.substringAfterLast('.') }
-    assertEquals(listOf("VmActivity"), on)
+    val on = pi.activities!!.filter { it.flags and flag != 0 }.map { (it.targetActivity ?: it.name).substringAfterLast('.') }  // 桌面入口（alias）跟着它指的那个
+    assertEquals(setOf("VmActivity"), on.toSet())
   }
 
   // ---- 横屏 ----

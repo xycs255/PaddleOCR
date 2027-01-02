@@ -33,7 +33,7 @@
   <application
     android:label="@string/base_app_name"
     android:localeConfig="@xml/locales_config"
-    android:icon="@mipmap/ic_launcher"
+    android:icon="@mipmap/ic_launcher_blue"
     android:extractNativeLibs="true"
     android:largeHeap="true"
     android:enableOnBackInvokedCallback="true"
@@ -45,12 +45,37 @@
     <activity android:name=".VmActivity" android:exported="true" android:launchMode="singleTask"
       android:supportsPictureInPicture="true"
       android:windowSoftInputMode="adjustResize"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density|fontScale|locale|layoutDirection|colorMode|navigation">
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density|fontScale|locale|layoutDirection|colorMode|navigation" />
+    <!-- 桌面入口：每个主题色一个，只开一个，由 LauncherIcon 换。哪个开着是系统按名字记的，所以名字不能改、不能删，
+         也只有蓝的默认开；App 里要打开主界面一律写 VmActivity，不写这几个（可能关着） -->
+    <activity-alias android:name=".IconBlue" android:targetActivity=".VmActivity" android:enabled="true" android:exported="true"
+      android:icon="@mipmap/ic_launcher_blue">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
-    </activity>
+    </activity-alias>
+    <activity-alias android:name=".IconPurple" android:targetActivity=".VmActivity" android:enabled="false" android:exported="true"
+      android:icon="@mipmap/ic_launcher_purple">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
+    <activity-alias android:name=".IconTeal" android:targetActivity=".VmActivity" android:enabled="false" android:exported="true"
+      android:icon="@mipmap/ic_launcher_teal">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
+    <activity-alias android:name=".IconRose" android:targetActivity=".VmActivity" android:enabled="false" android:exported="true"
+      android:icon="@mipmap/ic_launcher_rose">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
     <!-- 「重开 App」的跳板：单独的进程，结束主进程、等虚拟机进程退干净，再打开 VmActivity（主进程自己退了没人能拉它起来） -->
     <activity android:name=".RelaunchActivity" android:process=":relaunch" android:exported="false"
       android:excludeFromRecents="true" android:noHistory="true"

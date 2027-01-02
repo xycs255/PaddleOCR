@@ -9,6 +9,7 @@
   <string name="setting_theme_dark">Dark</string>
   <string name="setting_theme_label">Appearance</string>
   <string name="setting_accent">Accent color</string>
+  <string name="setting_icon_follow">App icon follows accent color</string>
   <string name="setting_mode">Run mode</string>
   <string name="setting_mode_sub">Faster, less isolated · Restart to apply</string>
   <string name="setting_mode_sub_safe">Slower, more isolated · Restart to apply</string>

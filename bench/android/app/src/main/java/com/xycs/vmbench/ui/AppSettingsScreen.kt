@@ -84,6 +84,11 @@ private fun Look(modifier: Modifier) {
       name(Modifier.weight(1f))
       Swatches(Modifier.offset(x = 5.dp))
     }
+    val follow = remember { mutableStateOf(LauncherIcon.follows(store.prefs())) }
+    SwitchRow(stringResource(R.string.setting_icon_follow), follow.value, {
+      follow.value = it
+      store.prefs().edit().putBoolean(LauncherIcon.PREF, it).apply()  // 离开 App 以后才换
+    }, Modifier.padding(start = 4.dp))
   }
 }
 

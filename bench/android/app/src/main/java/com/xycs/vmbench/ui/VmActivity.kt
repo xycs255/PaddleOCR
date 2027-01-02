@@ -195,6 +195,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   override fun onChange() {
     AppState.refresh()
+    LauncherIcon.look()
     applyKeepOn()
     askCameraIfNeeded()
   }
@@ -219,6 +220,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun onStart() {
     super.onStart()
     VmService.visible = true
+    LauncherIcon.back()
     engine.dev.visible(true)
     engine.cam.visible(true)
   }
@@ -228,6 +230,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     engine.dev.visible(false)
     engine.cam.visible(false)
     engine.vib.look()
+    LauncherIcon.left()
     super.onStop()
   }
 

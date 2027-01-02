@@ -31,15 +31,15 @@ import top.yukonga.miuix.kmp.theme.lightColorScheme
 // ---------------- 配色（玻璃样稿，浅色、深色各一套；零件怎么用见 android/docs/ui.md） ----------------
 // 橙色（orange）只表示「正在使用位置 / 相机 / 传感器」，红字只用于删除和全部关闭。
 
-/** 主题色：name 是名字（资源 id）、swatch 是设置里的色块；深浅两套各四个颜色（按钮、开关 / 压在它上面的字 / 淡底 / 选中的字）。对比度由 JourneyTest.everyAccentIsReadable 盯着 */
-class AccentColors(val name: Int, val swatch: Long, val dark: LongArray, val light: LongArray)
+/** 主题色：name 是名字（资源 id）、swatch 是设置里的色块、mark 是这个颜色的图标（[AppMark]）、entry 是清单里的桌面入口（[LauncherIcon]，不能改名）；深浅两套各四个颜色（按钮、开关 / 压在它上面的字 / 淡底 / 选中的字）。对比度由 JourneyTest.everyAccentIsReadable 盯着 */
+class AccentColors(val name: Int, val swatch: Long, val mark: Int, val entry: String, val dark: LongArray, val light: LongArray)
 
 /** 下标存在 prefs 里，次序不能变；设置页按 [ACCENT_ORDER] 摆 */
 val ACCENTS = listOf(
-  AccentColors(R.string.base_accent_purple, 0xFF7B61F0, longArrayOf(0xFF7B61F0, 0xFFFFFFFF, 0xFF2C2752, 0xFFB7A9FF), longArrayOf(0xFF7B61F0, 0xFFFFFFFF, 0xFFE6E0FD, 0xFF5A41D6)),
-  AccentColors(R.string.base_accent_blue, 0xFF3482FF, longArrayOf(0xFF3482FF, 0xFFFFFFFF, 0xFF1D3460, 0xFF8DB8FF), longArrayOf(0xFF3482FF, 0xFFFFFFFF, 0xFFDCE9FF, 0xFF195DCC)),
-  AccentColors(R.string.base_accent_teal, 0xFF158F89, longArrayOf(0xFF158F89, 0xFFFFFFFF, 0xFF11383A, 0xFF74D9D2), longArrayOf(0xFF158F89, 0xFFFFFFFF, 0xFFD5F0EE, 0xFF0B6A65)),
-  AccentColors(R.string.base_accent_rose, 0xFFD9487F, longArrayOf(0xFFD9487F, 0xFFFFFFFF, 0xFF46203A, 0xFFFF9FC3), longArrayOf(0xFFD9487F, 0xFFFFFFFF, 0xFFFBE0EA, 0xFFB02A60)),
+  AccentColors(R.string.base_accent_purple, 0xFF7B61F0, R.drawable.ic_mark_purple, "IconPurple", longArrayOf(0xFF7B61F0, 0xFFFFFFFF, 0xFF2C2752, 0xFFB7A9FF), longArrayOf(0xFF7B61F0, 0xFFFFFFFF, 0xFFE6E0FD, 0xFF5A41D6)),
+  AccentColors(R.string.base_accent_blue, 0xFF3482FF, R.drawable.ic_mark_blue, "IconBlue", longArrayOf(0xFF3482FF, 0xFFFFFFFF, 0xFF1D3460, 0xFF8DB8FF), longArrayOf(0xFF3482FF, 0xFFFFFFFF, 0xFFDCE9FF, 0xFF195DCC)),
+  AccentColors(R.string.base_accent_teal, 0xFF158F89, R.drawable.ic_mark_teal, "IconTeal", longArrayOf(0xFF158F89, 0xFFFFFFFF, 0xFF11383A, 0xFF74D9D2), longArrayOf(0xFF158F89, 0xFFFFFFFF, 0xFFD5F0EE, 0xFF0B6A65)),
+  AccentColors(R.string.base_accent_rose, 0xFFD9487F, R.drawable.ic_mark_rose, "IconRose", longArrayOf(0xFFD9487F, 0xFFFFFFFF, 0xFF46203A, 0xFFFF9FC3), longArrayOf(0xFFD9487F, 0xFFFFFFFF, 0xFFFBE0EA, 0xFFB02A60)),
 )
 const val ACCENT_BLUE = 1
 val ACCENT_ORDER = listOf(1, 0, 2, 3)

@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 安卓 7 没有自适应图标：用自带圆角的整张 -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/ic_mark_purple" android:inset="2dp" />

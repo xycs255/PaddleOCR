@@ -56,8 +56,8 @@ public final class LabNotifier {
     }
 
     private PendingIntent openApp() {
-        Intent i = app.getPackageManager().getLaunchIntentForPackage(app.getPackageName());
-        if (i == null) return null;
+        // 不用 getLaunchIntentForPackage：它给的是桌面入口，换了图标颜色就关掉了，通知会点不动
+        Intent i = new Intent().setClassName(app, app.getPackageName() + ".VmActivity");
         return PendingIntent.getActivity(app, REQ_OPEN, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
@@ -99,8 +99,7 @@ public final class LabNotifier {
                 .setShowWhen(false)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, Words.get(R.string.engine_lab_off), stopIntent());
         if (Build.VERSION.SDK_INT >= 21) b.setCategory(Notification.CATEGORY_SERVICE);
-        PendingIntent open = openApp();
-        if (open != null) b.setContentIntent(open);
+        b.setContentIntent(openApp());
         if (s.tiers.contains(ActionRegistry.TR)) b.setStyle(new Notification.BigTextStyle().bigText(body(s)));
         return b.build();
     }
@@ -115,8 +114,7 @@ public final class LabNotifier {
                 .setOngoing(false)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setAutoCancel(true);
-        PendingIntent open = openApp();
-        if (open != null) b.setContentIntent(open);
+        b.setContentIntent(openApp());
         return b.build();
     }
 

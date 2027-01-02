@@ -9,6 +9,7 @@
   <string name="setting_theme_dark">深色</string>
   <string name="setting_theme_label">外观</string>
   <string name="setting_accent">主题色</string>
+  <string name="setting_icon_follow">图标跟随主题色</string>
   <string name="setting_mode">运行模式</string>
   <string name="setting_mode_sub">性能更高，隔离性较低 · 重启后生效</string>
   <string name="setting_mode_sub_safe">隔离性更高，性能较低 · 重启后生效</string>

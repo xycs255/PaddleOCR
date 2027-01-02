@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- App 图标（青）：左边那台、右边那台、重叠处 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+  android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <path android:pathData="@string/icon_left">
+    <aapt:attr name="android:fillColor">
+      <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#4ADEB0" android:endColor="#12A594" />
+    </aapt:attr>
+  </path>
+  <path android:pathData="@string/icon_right">
+    <aapt:attr name="android:fillColor">
+      <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#43C3F4" android:endColor="#2F78E8" />
+    </aapt:attr>
+  </path>
+  <path android:pathData="@string/icon_both">
+    <aapt:attr name="android:fillColor">
+      <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#0B6E8A" android:endColor="#0E4FA0" />
+    </aapt:attr>
+  </path>
+</vector>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 整张的图标（青），自带圆角：App 里的标志（AppMark），安卓 7 的桌面图标 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+  android:width="44dp" android:height="44dp" android:viewportWidth="72" android:viewportHeight="72">
+  <group android:translateX="-18" android:translateY="-18">
+    <path android:pathData="M37.4,18h33.2a19.4,19.4 0,0 1,19.4 19.4v33.2a19.4,19.4 0,0 1,-19.4 19.4h-33.2a19.4,19.4 0,0 1,-19.4 -19.4v-33.2a19.4,19.4 0,0 1,19.4 -19.4z">
+      <aapt:attr name="android:fillColor">
+        <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#FBFFFE" android:endColor="#DFF5F1" />
+      </aapt:attr>
+    </path>
+    <path android:pathData="@string/icon_left">
+      <aapt:attr name="android:fillColor">
+        <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#4ADEB0" android:endColor="#12A594" />
+      </aapt:attr>
+    </path>
+    <path android:pathData="@string/icon_right">
+      <aapt:attr name="android:fillColor">
+        <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#43C3F4" android:endColor="#2F78E8" />
+      </aapt:attr>
+    </path>
+    <path android:pathData="@string/icon_both">
+      <aapt:attr name="android:fillColor">
+        <gradient android:startX="54" android:startY="31" android:endX="54" android:endY="77" android:startColor="#0B6E8A" android:endColor="#0E4FA0" />
+      </aapt:attr>
+    </path>
+  </group>
+</vector>

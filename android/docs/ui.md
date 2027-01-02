@@ -116,7 +116,23 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 
 语言设置：安卓 13 起交给系统（`LocaleManager`，清单里有 `localeConfig`，所以系统设置里也能换），12 及以下存 prefs 的 `lang`，在 `attachBaseContext` 里换并重建窗口。引擎和页面栈都不动。
 
-## 6. 验收一页
+## 6. App 图标
+
+「叠影」：两台手机斜叠。图形只有一份，在 `res/values/ic_launcher.xml`（三条路径，108 的画布），下面几处都引用它：
+
+| 用在哪 | 文件 |
+| --- | --- |
+| 桌面（安卓 8 起） | `mipmap-anydpi-v26/ic_launcher_<色>.xml`：底 `ic_launcher_bg_<色>`、图形 `ic_launcher_fg_<色>`、单色版 `ic_launcher_mono`（左右两台半透明，重叠处是实的） |
+| 桌面（安卓 7）、App 里的 `AppMark(size)` | `drawable/ic_mark_<色>.xml`，自带圆角 |
+| 状态栏 | `drawable/ic_stat_vm.xml`：同一个图形，两台和重叠处之间空一道缝。是算出来的，改了图形要重算 |
+
+- 颜色每个主题色一套，渐变都是竖的（y 从 31 到 77）。加一个主题色：上面几个文件各加一份，`ACCENTS` 里填 `mark` 和 `entry`，清单里加一个 `activity-alias`（默认关）。
+- 桌面入口的名字（`IconBlue` 这些）**不能改、不能删**：哪个开着是手机按名字记的，改了名，选过颜色的人桌面上就没有图标了。默认开的永远是蓝的。
+- 打开主界面一律写 `VmActivity`，不写那几个入口，也不用 `getLaunchIntentForPackage`（它给的就是入口，可能过一会儿就关了）。
+- 换图标在 `LauncherIcon.kt`：离开 App 1 秒后，没有虚拟机、没有别的活才换。图标要几秒才变、有的桌面会挪位置，这些不写进界面；各种桌面会怎样见 `android/README.md` 的 v184。
+- `IconTest` 查图形、颜色、安全圆，`LauncherIconTest` 查什么时候换、换的先后。总览图是 `app/build/ui-shots/icon-all.png`。
+
+## 7. 验收一页
 
 - 截图测试（照 `PrivacyTest.look*`）：浅色、深色、320 宽加 1.5 倍字、横屏、英文，自己看图，和样稿对着看。
 - 能点的不小于 44（`KitShotTest` 有现成的量法），图标按钮有读屏说明。字没截断、没叠在一起、英文界面里没有中文，`SettingPagesTest.check` 有现成的量法。
@@ -124,11 +140,11 @@ fun SomethingScreen(c: VmConfig) = SubPage(
 - 测试里等时间用 `pass(毫秒)`（`ComposeFix.kt`），不要直接 `idleFor`：Robolectric 不画，里面的列表不补排一次就一直是空的。
 - 截图是软件画的：没有模糊，底栏是实底，中文字体没有粗体。这几样只能在手机上看。
 
-## 7. 哪个文件归哪一块
+## 8. 哪个文件归哪一块
 
 | 谁 | 文件（`ui/`） | 样稿 |
 | --- | --- | --- |
-| 打底 | `Theme` `Glass` `Kit` `Components` `Controls` `Shell` `Sheets` `PageMove` `PhonePicture` `Charts` `Icons`、`HomeScreen` `PrivacyScreen` `UsageScreen` `UsageLog` `LanguageScreen` `Readings`、`Words.java` | NHome、NGive、GMore、GLang |
+| 打底 | `Theme` `Glass` `Kit` `Components` `Controls` `Shell` `Sheets` `PageMove` `PhonePicture` `Charts` `Icons` `LauncherIcon`、`HomeScreen` `PrivacyScreen` `UsageScreen` `UsageLog` `LanguageScreen` `Readings`、`Words.java` | NHome、NGive、GMore、GLang |
 | 手机 | `DetailScreen` `DetailBooting` `DetailFailed` `VmSettingsScreen` `VmFacts` `SnapshotsScreen` `SnapshotActions` `GuestFilesScreen` `TransferScreen` `TransferParts` `ClipboardCard` `DeviceInfoScreen` `TroubleScreen` `RootScreen` `WifiRows` `PendingBar` `PowerSheet` `SwitchVm` `SafeBoot`、`ScreenPage` `ScreenRail` `ScreenTools` `ToolsSheet` | GMachine、GVmSet、GSnap、GFiles、GInfo、GTrouble、GRoot、GPanel、GBoot、GFail |
 | 系统 | `LibraryScreen` `GetSystem` `DownloadSystemScreen` `ImportScreen` `ImportBackupScreen` `NewVmScreen` `CreatingScreen` `Setup` `JobCard` `RomCheckScreen` `RomTrialUi` | GSys、GSysIn、GLib、GDown、GImport、GCheck、GNew、GMake |
 | 设置 | `AppSettingsScreen` `SettingsSearch` `StorageScreen` `HelpScreen` `WelcomeScreen` `QuickStartUi` `RunModeCards`、关于页（新） | GSet、GStore、GHelp、GHello、GAbout |
