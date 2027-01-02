@@ -11,9 +11,9 @@ public final class RomReport {
   public enum Result {
     /** 没查到明显缺的。不等于能开机 */
     GREEN("绿"),
-    /** 有要处理的，有办法试；或者有补不了、又不单为它拦导入的（{@link RomSlot#told}） */
+    /** 有要处理的，有办法试；或者有 {@link RomSlot#told} 的 */
     YELLOW("黄"),
-    /** 有现在补不了的（包括要等另一个底座的） */
+    /** 有现在补不了的（包括要等另一个底座的）。多半开不了机，能不能导入另外看 {@link RomSlot#why} */
     RED("红"),
     /** 关键的地方没读出来或者没找到，不下结论 */
     UNKNOWN("没有结论");
@@ -47,7 +47,7 @@ public final class RomReport {
     SELF("App 会自己处理"),
     /** 不拦着导入，会怎样要开机看 */
     BOOT("开机才知道"),
-    /** 有一条就不能导入，只有 {@link RomSlot#told} 的不拦 */
+    /** 多半开不了机。只有 {@link RomSlot#hard} 的那几条不让导入 */
     NO("处理不了");
 
     public final String label;
@@ -126,7 +126,7 @@ public final class RomReport {
 
   /** 页面上必须一直看得到的几句 */
   public static final String NOT_PROMISE = "这里只读了包，没有开过机。能导入不等于一定能开机。";
-  public static final String ONLY_CHECK = "导入厂商的系统还在试验：只收 OTA 完整包，能不能导入看上面那一句。没试过的机型和版本很可能到不了桌面。";
+  public static final String ONLY_CHECK = "导入厂商的系统还在试验，能不能导入看上面那一句。没试过的机型和版本很可能到不了桌面。";
   public static final String DONT_FLASH = "不要把这个包刷进真手机：版本不对可能刷坏，资料也会丢。";
   public static final List<String> NOTICES =
       Collections.unmodifiableList(Arrays.asList(NOT_PROMISE, ONLY_CHECK, DONT_FLASH));
@@ -190,6 +190,8 @@ public final class RomReport {
 
   /** 开到过桌面的才说开到过，别的照实说不保证。{@link RomKnow#BOOTED} 里的都是一加的布局，标准布局的先说：同一个机型也可能刷了别的系统 */
   String promise() {
+    if (result == Result.RED) return "很可能开不了机。";
+    if (slot != null && slot.why == null && !slot.more().isEmpty()) return "带着 " + slot.more() + " 的布局还没在手机上试过，不保证能到桌面。";
     if (slot != null && slot.why == null && !slot.oplus()) return "这种布局（" + RomSlot.STANDARD + "）" + RomSlot.SEEN + "，不保证能到桌面。";
     for (String[] b : RomKnow.BOOTED) {
       if (!(" " + model + " ").contains(" " + b[0] + " ")) continue;

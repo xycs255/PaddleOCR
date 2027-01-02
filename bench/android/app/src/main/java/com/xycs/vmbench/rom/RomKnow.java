@@ -56,13 +56,26 @@ final class RomKnow {
   static final Set<String> BLANK_OK = set("my_company my_preload");
 
   /**
-   * 开机后要挂上去的系统这一边的分区：谷歌的三个（只有这三个的是标准布局，{@link RomSlot}）；小米 mi_ext；OPLUS my_*；三星 prism、optics；传音 tr_*。
-   * 魅族 22 的 Flyme（安卓 16）见过一份，就是谷歌的那三个，在手机上能到桌面；别的机型没见过。三星、vivo、荣耀现在的包有哪些分区，没有可靠的资料。不在名单里又装着文件的，不能当成「用不到」，见 RomFacts.unknown。
+   * 开机后要挂上去的系统这一边的分区：谷歌的三个；小米 mi_ext；OPLUS my_*；三星 prism、optics；传音 tr_*。挂在哪看挂载表，见 {@link RomMounts#place}。
+   * 魅族 22 的 Flyme（安卓 16）见过一份，就是谷歌的那三个，在手机上能到桌面；别的机型没见过。三星、vivo、荣耀现在的包有哪些分区，没有可靠的资料。不在名单里又装着文件的，照挂载表和根目录决定挂不挂，见 RomFacts.extra。
    */
   static boolean isSystemPart(String n) {
     return n.equals("system") || n.equals("system_ext") || n.equals("product") || n.equals("mi_ext") || n.startsWith("my_")
         || n.startsWith("tr_") || n.equals("cust") || n.equals("prism") || n.equals("optics");
   }
+
+  /** 缺了、坏了也能往下走的：谷歌的三个和 OPLUS 的 my_* 里有系统自己的程序，别的（小米 mi_ext、三星 prism……）是另外叠上去的 */
+  static boolean optional(String n) {
+    return !n.matches("system|system_ext|product|my_.*");
+  }
+
+  /**
+   * 根目录下系统自己要用的名字：认不出的分区不往这上面挂。和 android/vinit/rom.h 的 rom_spot() 里那张表一样，改了两边一起改。
+   */
+  static final Set<String> ROOT_KEEP = set("system vendor product system_ext odm vendor_dlkm odm_dlkm system_dlkm data data_mirror metadata dev proc sys config apex"
+      + " bootstrap_apex linkerconfig mnt storage sdcard etc bin lib lib64 init cache tmp d acct debug_ramdisk postinstall second_stage_resources rom"
+      // 这几个是我们自己的盘的名字
+      + " parts misc boot init_boot userdata vndksrc");
 
   /** 芯片和内核那一边的：只读里面的文本，不用它们开机 */
   static boolean isVendorPart(String n) {

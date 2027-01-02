@@ -60,21 +60,17 @@ private val SAID = listOf(
   Said(".*(加密的|有密码).*", R.string.system_f_locked),
   Said("认不出「.*|是老格式的 lz4.*|是 zstd 压缩的.*|是 rar 压缩包.*|.*套在别的压缩包里的 7z.*|压缩套了太多层", R.string.system_f_format),
   Said("这是 super.*", R.string.system_f_super),
-  Said(".*没有 system\\.img.*|.*里没有 system 分区.*|这里面没有找到手机系统.*|解出来的镜像不是.*", R.string.system_f_none),
+  Said(".*没有 system\\.img.*|.*里没有 system 分区.*|system 分区里没有安卓系统.*|这里面没有找到手机系统.*|解出来的镜像不是.*", R.string.system_f_none),
   Said(".*(只带|增量|差分|更新包).*", R.string.system_f_part),
   Said("稀疏镜像.*", R.string.system_f_cut),
   Said("手机给 App 的内存不够", R.string.system_f_mem),
   Said("用的时间太长.*", R.string.system_f_slow),
   Said("已取消", R.string.system_cancelled),
   // 厂商包不能导入的原因
-  Said("现在只能导入 OTA 完整包.*", R.string.system_no_ota),
-  Said("有补不了的东西.*", R.string.system_no_fix),
-  Said("有不认识的分区.*|系统这边另有分区.*|分区太多.*", R.string.system_no_part),
-  Said("要紧的地方没读出来.*|分区 .+ 读不出来|包里没写分区.*", R.string.system_no_read),
-  Said("包里没有 (.+) 分区", R.string.system_no_lack),
-  Said("包里缺分区：(.+)", R.string.system_no_lack),
-  Said("没有读到挂载表.*|挂载表里有一处.*|product 里没有 etc.*", R.string.system_no_mount),
-  Said("有要处理的地方.*", R.string.system_no_todo),
+  Said("这个包是给 16 KB 内核做的.*", R.string.system_no_16k),
+  Said("这是 x86 处理器用的系统.*|这个系统不是 64 位的.*", R.string.system_no_abi),
+  Said("这是安卓 9 或更早的系统.*", R.string.system_no_old),
+  Said("分区 .+ 读不出来.*|包里没写分区.*", R.string.system_no_read),
   Said("(?:这个文件和刚才检查的不是同一个|请重新检查|分区 .+ 和刚才检查的对不上).*", R.string.system_no_again),
   // 开机、设置
   Said("还没下载系统", R.string.system_need_stock),
@@ -117,7 +113,7 @@ private val JOBS = mapOf(
 internal fun checkTitle(id: String, title: String): String = CHECKS[id]?.let { Words.get(it) } ?: title
 
 private val CHECKS = mapOf(
-  "pkg.android" to R.string.system_c_android, "pkg.parts" to R.string.system_c_parts, "pkg.blank" to R.string.system_c_blank, "pkg.away" to R.string.system_c_away, "pkg.block" to R.string.system_c_block,
+  "pkg.android" to R.string.system_c_android, "pkg.parts" to R.string.system_c_parts, "pkg.odd" to R.string.system_c_odd, "pkg.blank" to R.string.system_c_blank, "pkg.away" to R.string.system_c_away, "pkg.block" to R.string.system_c_block,
   "pkg.abi" to R.string.system_c_abi, "pkg.space" to R.string.system_c_space, "pkg.mem" to R.string.system_c_mem, "pkg.disks" to R.string.system_c_disks, "pkg.mounts" to R.string.system_c_mounts,
   "pkg.unmounted" to R.string.system_c_unmounted, "pkg.sources" to R.string.system_c_sources, "pkg.vendor" to R.string.system_c_vendor,
   "sel.map" to R.string.system_c_sel_map, "sel.refs" to R.string.system_c_sel_refs, "sel.props" to R.string.system_c_sel_props,
@@ -127,7 +123,7 @@ private val CHECKS = mapOf(
   "core.libs" to R.string.system_c_core_libs, "sf.hals" to R.string.system_c_sf_hals,
   "vintf.level" to R.string.system_c_level, "vintf.maker" to R.string.system_c_matrix, "hal.known" to R.string.system_c_hal_known, "hal.refs" to R.string.system_c_hal_refs,
   "gap.self" to R.string.system_c_gap_self, "gap.boot" to R.string.system_c_gap_boot, "gap.none" to R.string.system_c_gap_none,
-  "dev.props" to R.string.system_c_props, "prop.path" to R.string.system_c_prop_path, "prop.left" to R.string.system_c_prop_left, "dev.chip" to R.string.system_c_chip, "dev.nodes" to R.string.system_c_nodes,
+  "dev.props" to R.string.system_c_props, "prop.path" to R.string.system_c_prop_path, "prop.place" to R.string.system_c_prop_place, "prop.left" to R.string.system_c_prop_left, "dev.chip" to R.string.system_c_chip, "dev.nodes" to R.string.system_c_nodes,
   "dev.modules" to R.string.system_c_modules, "dev.known" to R.string.system_c_known,
 )
 

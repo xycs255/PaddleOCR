@@ -13,31 +13,35 @@ import java.util.TreeMap;
  * 一个厂商包导入后要记住的事。写成系统目录里的 ROM 文件，只记从包里读到的事实（分区、校验、包里有没有某样东西），
  * 不记做法：开机时要怎么挂、写哪些属性，由 {@link #plan} 每次开机现拼，以后改了做法不用重新导入。
  *
- * <p>认的是分区怎么摆，不看牌子。现在会两种：
+ * <p>认的是分区怎么摆，不看牌子。做法有两套：
  * <br>一加、OPPO、realme 的：system、system_ext、product 和一组 my_*，my_* 先挂到 /mnt/vendor 再绑定到根目录（{@link #oplus}）；
- * <br>标准布局：系统这边只有 system、system_ext、product 三个，挂载表里没有做不到的叠加。
- * 别的样子（小米的 mi_ext、三星的 prism、传音的 tr_*……）在 {@link #refuse} 里说清楚差在哪。
+ * <br>标准布局：别的都是。系统这边除了那三个，还有别的分区（小米的 mi_ext、三星的 prism、传音的 tr_*、不认识的）就照包里的挂载表
+ * 挂上、叠上（{@link RomMounts#place}，ROM 文件里记成 part-at 和 link）。
+ *
+ * <p>能导入和能开机是两回事：只有真的用不了的才不让导入（{@link #refuse}），别的做不到的写在检查结果里，由用户自己决定要不要试。
  */
 public final class RomSlot {
   private static final String HEAD = "vmrom-facts 1";
   /** 原版安卓 14 的 system.img 作为拿 VNDK 的来源时，这块盘的名字。不能叫 system，vinit 会把它挂到 /system 上 */
   public static final String VNDK_DISK = "vndksrc";
-  /** 除了包里的分区还要几块盘：vendor、拿 VNDK 的原版 system、userdata、init_boot */
-  private static final int OUR_DISKS = 4;
   /** 「要处理」里导入和开机时会处理的。改这几张名单，报告的三栏和能不能导入跟着一起变，见 {@link #fate} */
   private static final List<String> HANDLED = java.util.Arrays.asList("vndk", "vndk.list", "init.abi32", "prop.path");
-  /** 「要处理」里没有动它，先开机看看的。不在这两张名单里的，导入了也肯定开不了 */
+  /** 「要处理」里没有动它，先开机看看的。不在这两张名单里的归「处理不了」，多半开不了机，不拦导入 */
   private static final List<String> TRY = java.util.Arrays.asList("pkg.android", "hal.known", "init.critical", "init.reboot");
   /** 「要适配」里开机时会照着做的；别的「要适配」开机才知道 */
   private static final List<String> ADAPTED = java.util.Arrays.asList("pkg.parts", "pkg.blank", "pkg.mounts", "data.crypt", "gap.self");
   /** 「要适配」里现在做不到的 */
-  private static final List<String> LACKING = java.util.Arrays.asList("pkg.disks", "gap.none");
-  /** 上面这些里不单为它拦导入的。结果至少是黄 */
-  private static final List<String> TOLD = java.util.Arrays.asList("gap.none");
+  private static final List<String> LACKING = java.util.Arrays.asList("pkg.disks", "gap.none", "prop.place");
+  /** 上面这些里结果至少是黄的 */
+  private static final List<String> TOLD = java.util.Arrays.asList("gap.none", "pkg.odd", "prop.place");
+  /** 有一条「现在补不了」就可能不能导入的：处理器不对、块太大，怎么处理都用不了。见 {@link #refuse} */
+  private static final List<String> HARD = java.util.Arrays.asList("pkg.abi", "pkg.block");
 
   static final class Part {
-    final String name, sha;
+    final String name;
     final long size;
+    /** 包里写的校验；没写的是空的，导入时算出来再填，见 {@link RomUnpack}。没填上的在 ROM 文件里记成一个减号 */
+    volatile String sha;
 
     Part(String name, long size, String sha) {
       this.name = name;
@@ -105,8 +109,8 @@ public final class RomSlot {
     }
     Map<String, Part> my = new TreeMap<>();
     for (RomPackage.Part p : f.pkg.parts.values())
-      if (RomKnow.isSystemPart(p.name)) my.put(p.name, new Part(p.name, p.size, RomExtract.hex(p.sha)));
-    for (String n : new String[] {"system", "system_ext", "product"}) s.parts.add(my.remove(n));
+      if (f.used(p)) my.put(p.name, new Part(p.name, p.size, p.sha == null ? "" : RomExtract.hex(p.sha)));
+    for (String n : new String[] {"system", "system_ext", "product"}) if (my.containsKey(n)) s.parts.add(my.remove(n));
     s.parts.addAll(my.values());
     s.blank.addAll(f.blank);
     s.put("id", f.pkg.id);
@@ -132,13 +136,20 @@ public final class RomSlot {
     if (f.tree.find("/my_product/special/build.prop") != null) s.put("special", "1");
     if (!f.overlays.isEmpty()) s.put("product-overlay", String.join(",", f.overlays));
     RomMounts m = f.layers();
+    StringBuilder cant = new StringBuilder();
+    for (RomReport.Item i : r.items) if (i.state == RomReport.State.CANNOT) cant.append(cant.length() == 0 ? "" : ",").append(i.id);
+    if (cant.length() > 0) s.put("cannot", cant.toString());
+    for (String l : m.place) s.put("part-at", l);
+    for (String l : m.link) s.put("link", l);
     for (String l : m.at) s.put("mount", l);
     for (String l : m.over) s.put("overlay", l);
     for (String l : f.initOverlays) s.put("init-overlay", l);
     if (f.props.containsKey("ro.oplus.pipeline.region")) s.put("region", f.props.get("ro.oplus.pipeline.region"));
     for (String l : m.left) s.put("unmounted", l);
+    for (String l : m.cant) s.put("unmounted", l);
     if (!s.oplus()) {
       for (String l : m.plain) s.put("unmounted", l);
+      for (String l : m.holes) s.put("unmounted", l);
       for (String d : SYSCONFIG) if (!s.facts.containsKey("sysconfig") && !f.tree.list(d).isEmpty()) s.put("sysconfig", d);
     }
     for (String l : f.stop32) s.put("stop32", l);
@@ -146,16 +157,29 @@ public final class RomSlot {
     s.ids("group", f.tree.text("/vendor/etc/group"), 3);
     s.ids("passwd", f.tree.text("/vendor/etc/passwd"), 4);
     String p = s.plan(true, true);  // 最多能有多长
-    if (p.split("\n").length > 256 || p.length() > 64 << 10) {  // rom.h 的 ROM_LINES、ROM_BYTES
+    for (String k : new String[] {"overlay", "stop32"}) {  // 放不下的从后面丢，写进没有照做的里
+      List<String> l = s.facts.get(k), out = new ArrayList<>();
+      while (long_(p) && l != null && !l.isEmpty()) {
+        out.add(0, l.remove(l.size() - 1).split(" ")[k.equals("overlay") ? 0 : 1]);
+        p = s.plan(true, true);
+      }
+      if (l != null && l.isEmpty()) s.facts.remove(k);
+      for (String x : out) s.put("unmounted", x + "（挂载清单放不下）");
+    }
+    if (long_(p)) {
       s = new RomSlot("要挂的东西太多：挂载清单 " + p.split("\n").length + " 行、" + p.length() / 1024 + " KB，最多 256 行、64 KB");
       s.table = f.tableText.toString();
     }
     return s;
   }
 
+  /** rom.h 的 ROM_LINES、ROM_BYTES */
+  private static boolean long_(String plan) {
+    return plan.split("\n").length > 256 || plan.length() > 64 << 10;
+  }
+
   /**
-   * 查出来的一条归哪一栏；和导入没关系的（没问题、说明）是 null。报告的三栏和 {@link #refuse} 用的都是它：
-   * 有一条「处理不了」就不能导入，除非它只是先告诉用户的（{@link #told}）。
+   * 查出来的一条归哪一栏；和导入没关系的（没问题、说明）是 null。「处理不了」的多半开不了机，但只有 {@link #hard} 的那几条不让导入。
    */
   static RomReport.Fate fate(RomReport.Item i) {
     switch (i.state) {
@@ -166,69 +190,39 @@ public final class RomSlot {
       case ADAPT:
         return ADAPTED.contains(i.id) ? RomReport.Fate.SELF : LACKING.contains(i.id) ? RomReport.Fate.NO : RomReport.Fate.BOOT;
       case UNSURE:
-        return RomRules.must(i.id) ? RomReport.Fate.NO : RomReport.Fate.BOOT;  // 要紧的没读出来：不敢导入
+        return i.id.equals("pkg.parts") ? RomReport.Fate.NO : RomReport.Fate.BOOT;  // 少了分区，App 补不出来
       default:
         return null;
     }
   }
 
-  /** 归「处理不了」，但不单为它拦导入。文字里也别写「不拦」：能不能导入还看别的，只由最上面那一句说 */
+  /** 状态只是「要适配」、结论却不能是绿的 */
   static boolean told(RomReport.Item i) {
     return i.state == RomReport.State.ADAPT && TOLD.contains(i.id);
   }
 
-  private static String blocked(List<RomReport.Item> items, RomReport.State... states) {
-    List<String> l = new ArrayList<>();
-    for (RomReport.Item i : items) if (java.util.Arrays.asList(states).contains(i.state) && fate(i) == RomReport.Fate.NO && !told(i)) l.add(i.title);
-    return l.isEmpty() ? null : RomFacts.some(l, 6);
+  /** 有这一条就不能导入 */
+  static boolean hard(RomReport.Item i) {
+    return i.state == RomReport.State.CANNOT && HARD.contains(i.id);
   }
 
-  private static String refuse(RomFacts f, RomReport r) throws IOException {
-    if (!f.pkg.ota) return "现在只能导入 OTA 完整包（里面有 payload.bin）";
-    String no = other(f);
-    if (no != null) return no;
-    no = blocked(r.items, RomReport.State.CANNOT);
-    if (no != null) return "有补不了的东西，导入了也开不了机：" + no;
-    if (!f.unknown.isEmpty() && !f.oplus()) return "有不认识的分区 " + RomFacts.some(f.unknown, 6) + "，不知道开机要不要用，不敢导入";
-    no = blocked(r.items, RomReport.State.UNSURE);
-    if (no != null) return "要紧的地方没读出来或者没找到，不敢导入：" + no;
-    int n = 0;
+  /** 真的用不了的才写在这里：一句话说清是什么包、要换成什么。会不会开不了机不是理由 */
+  private static String refuse(RomFacts f, RomReport r) {
+    for (RomReport.Item i : r.items) {
+      if (!hard(i)) continue;
+      if (i.id.equals("pkg.block")) return "这个包是给 16 KB 内核做的，虚拟机挂不上，请换成 4 KB 的包";
+      if (!f.badAbi.isEmpty() && Collections.disjoint(f.badAbi, RomKnow.MUST64)) continue;  // 混进来一个别的程序，不等于整个系统都是
+      return f.x86 || String.join(" ", i.evidence).contains("x86") ? "这是 x86 处理器用的系统，请换成 arm64 的包" : "这个系统不是 64 位的（arm64），请换成 arm64 的包";
+    }
+    if (f.hollow()) return "system 分区里没有安卓系统，请重新下载";
+    if (f.sdk > 0 && f.sdk < 29) return "这是安卓 9 或更早的系统，太旧了，请换成安卓 10 或更新的包";
     for (RomPackage.Part p : f.pkg.parts.values()) {
-      if (!RomKnow.isSystemPart(p.name)) continue;
-      n++;
-      if (p.fs == null || p.src == null || p.size == 0) return "分区 " + p.name + " 读不出来";
-      if (p.sha == null) return "包里没写分区 " + p.name + " 的校验，解出来对不对没法核对";
+      if (!f.used(p)) continue;
+      if (RomFacts.cut(p)) return "分区 " + p.name + " 的镜像不完整，请重新下载";
+      if (p.fs == null || p.src == null) return "分区 " + p.name + " 读不出来" + (p.why == null ? "" : "：" + RomReport.plain(p.why));
     }
-    for (String x : new String[] {"system_ext", "product"}) if (!f.pkg.parts.containsKey(x)) return "包里没有 " + x + " 分区";
-    if (!f.lack.isEmpty() || !f.away.isEmpty()) return "包里缺分区：" + RomFacts.some(f.lack.isEmpty() ? f.away : f.lack, 6);
-    if (!f.tableRead() || f.fstabs.isEmpty()) return "没有读到挂载表，不知道要怎么挂";
-    RomMounts m = f.layers();
-    if (m.why != null) return "挂载表里有一处现在做不到（" + m.why + "）";
-    if (!f.oplus()) {
-      if (!m.holes.isEmpty()) return "挂载表里有一处现在做不到（" + RomReport.plain(m.holes.get(0)) + "）";
-      if (f.tree.list("/product/etc").isEmpty()) return "product 里没有 etc 目录，要改的属性没有地方写";
-    }
-    if (n + OUR_DISKS > RomKnow.DISKS) return "分区太多：要 " + (n + OUR_DISKS) + " 块盘，现在最多 " + RomKnow.DISKS + " 块";
-    no = blocked(r.items, RomReport.State.values());
-    return no == null ? null : "有要处理的地方，App 还不会：" + no;
-  }
-
-  /** {分区名字的样子, 谁的, 差在哪}。只按分区认，不看牌子 */
-  private static final String[][] LAYOUTS = {
-      {"mi_ext", "小米", "它的东西要叠到 product、system_ext 上"},
-      {"prism|optics", "三星", "里面是运营商和地区的那部分"},
-      {"tr_.*", "传音", "它的东西要叠到系统上"},
-  };
-
-  /** 系统这边多出我们不会摆的分区：哪几个、像谁的、差在哪；都会摆是 null。没见过的名字不在这里，见 RomRules.parts */
-  private static String other(RomFacts f) {
-    List<String> odd = new ArrayList<>();
-    for (RomPackage.Part p : f.pkg.parts.values())
-      if (RomKnow.isSystemPart(p.name) && !p.name.matches("system|system_ext|product|my_[a-z0-9_]{1,37}")) odd.add(p.name);
-    if (odd.isEmpty()) return null;
-    String who = "";
-    for (String[] k : LAYOUTS) if (who.isEmpty()) for (String n : odd) if (n.matches(k[0])) who = "（像是" + k[1] + "的布局，" + k[2] + "）";
-    return "系统这边另有分区 " + RomFacts.some(odd, 6) + who + "，怎么挂、怎么叠还没有做";
+    if (f.pkg.partial && !f.lack.isEmpty()) return "这个包只带要更新的分区，缺 " + RomFacts.some(f.lack, 6) + "，请换成完整的包";
+    return null;
   }
 
   /**
@@ -255,7 +249,7 @@ public final class RomSlot {
 
   public String text() {
     StringBuilder b = new StringBuilder(HEAD).append('\n');
-    for (Part p : parts) b.append("part ").append(p.name).append(' ').append(p.size).append(' ').append(p.sha).append('\n');
+    for (Part p : parts) b.append("part ").append(p.name).append(' ').append(p.size).append(' ').append(p.sha.isEmpty() ? "-" : p.sha).append('\n');
     for (String n : blank) b.append("blank ").append(n).append('\n');
     for (Map.Entry<String, List<String>> e : facts.entrySet()) for (String v : e.getValue()) b.append(e.getKey()).append(' ').append(v).append('\n');
     return b.append("end\n").toString();
@@ -271,8 +265,8 @@ public final class RomSlot {
       if (w.length < 2) return null;
       if (w[0].equals("part")) {
         String[] p = w[1].split(" ");
-        if (p.length != 3 || !p[0].matches("[a-z0-9_]{1,40}") || !p[1].matches("\\d{1,15}") || !p[2].matches("[0-9a-f]{64}")) return null;
-        s.parts.add(new Part(p[0], Long.parseLong(p[1]), p[2]));
+        if (p.length != 3 || !p[0].matches("[a-z0-9_]{1,40}") || !p[1].matches("\\d{1,15}") || !p[2].matches("[0-9a-f]{64}|-")) return null;
+        s.parts.add(new Part(p[0], Long.parseLong(p[1]), p[2].equals("-") ? "" : p[2]));
       } else if (w[0].equals("blank")) {
         if (!w[1].matches("my_[a-z0-9_]{1,37}")) return null;
         s.blank.add(w[1]);
@@ -293,8 +287,38 @@ public final class RomSlot {
   }
 
   List<String> overlays(List<String> left) {
-    if (!oplus()) return RomMounts.asWritten(all("overlay"));
-    return RomMounts.todo(all("overlay"), all("init-overlay"), fact("region"), left);
+    List<String> homes = homes(places(), links());
+    if (!oplus()) return RomMounts.asWritten(all("overlay"), homes);
+    return RomMounts.todo(all("overlay"), all("init-overlay"), fact("region"), left, homes);
+  }
+
+  /**
+   * 另外要挂的分区，「名字 挂在哪 must|may」。每一块盘都要有去处：main() 会把清单没提到的挂到根目录下同名的地方，没有那个目录就停机。
+   * 所以记录里没有写、写得不合规矩的，都放到 /mnt/vendor 下面
+   */
+  List<String> places() {
+    List<String> l = new ArrayList<>();
+    for (Part p : parts) {
+      if (!RomKnow.optional(p.name)) continue;
+      String at = p.name + " /mnt/vendor/" + p.name + " may";
+      for (String x : all("part-at")) if (x.startsWith(p.name + " ") && RomMounts.placed(x)) at = x;
+      l.add(at);
+    }
+    return l;
+  }
+
+  private List<String> links() {
+    List<String> l = new ArrayList<>(), at = homes(places(), Collections.emptyList());
+    for (String x : all("link")) if (RomMounts.linked(x, at)) l.add(x);
+    return l;
+  }
+
+  /** 这些分区的内容在哪几处看得到 */
+  static List<String> homes(List<String> places, List<String> links) {
+    List<String> l = new ArrayList<>();
+    for (String x : places) l.add(x.split(" ")[1]);
+    for (String x : links) l.add(x.split(" ")[1]);
+    return l;
   }
 
   // ---- 给别处用的 ----
@@ -338,13 +362,20 @@ public final class RomSlot {
   /** 开机日志里写的一行，看日志时知道是什么包 */
   public String note() {
     List<String> left = new ArrayList<>(all("unmounted")), todo = overlays(left);
-    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (oplus() ? "" : "，标准布局（" + SEEN + "）") + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
+    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (places().isEmpty() ? oplus() ? "" : "，标准布局（" + SEEN + "）" : "，另外挂上 " + more() + "（这种布局没在手机上试过）") + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
         + "，检查结果 " + fact("result").toLowerCase(Locale.ROOT) + "（" + fact("fix") + "），包里的 VNDK " + fact("vndk")
-        + (facts.containsKey("special") ? "，有 my_product/special（我们写的属性可能被它盖掉）" : "")
+        + (facts.containsKey("cannot") ? "，补不了的 " + fact("cannot") : "") + (facts.containsKey("special") ? "，有 my_product/special（我们写的属性可能被它盖掉）" : "")
         + (facts.containsKey("product-overlay") ? "，有 " + fact("product-overlay") + "（由它自己的 init 叠）" : "")
         + (facts.containsKey("init-overlay") ? "，它自己的 init 会叠 " + facts.get("init-overlay").size() + " 处" : "")
         + (todo.isEmpty() ? "" : "，照挂载表由 vinit 叠 " + todo.size() + " 处") + (left.isEmpty() ? "" : "，挂载表里没有照做的 " + RomFacts.some(left, 6))
         + (facts.containsKey("stop32") ? "，停掉 32 位的 " + RomFacts.some(facts.get("stop32"), 6) : "") + gapNote();
+  }
+
+  /** 谷歌的三个和 my_* 以外还挂了哪几个 */
+  String more() {
+    List<String> l = new ArrayList<>();
+    for (String x : places()) l.add(x.split(" ")[0]);
+    return RomFacts.some(l, 6);
   }
 
   private String gapNote() {
@@ -440,8 +471,10 @@ public final class RomSlot {
     return b.append("end\n").toString();
   }
 
-  /** 两种布局都一样的：叠加、停掉 32 位的服务、补 VNDK */
+  /** 两种布局都一样的：另外要挂的分区、叠加、停掉 32 位的服务、补 VNDK */
   private void common(StringBuilder b) {
+    for (String l : places()) b.append("part ").append(l).append('\n');
+    for (String l : links()) b.append("link ").append(l).append('\n');
     for (String l : overlays(new ArrayList<>())) b.append("overlay ").append(l).append('\n');
     for (String l : all("stop32")) if (RomMounts.script(l)) b.append("disable ").append(l).append('\n');
     if (facts.containsKey("need-vndk"))

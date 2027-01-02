@@ -104,7 +104,7 @@ public final class RomCheck {
 
   static RomReport report(RomFacts f, List<RomReport.Item> items, RomReport.Result r, long ms) {
     List<RomReport.Part> parts = new ArrayList<>();
-    for (RomPackage.Part p : f.pkg.parts.values()) parts.add(new RomReport.Part(p.name, p.size, p.kind, RomKnow.isSystemPart(p.name), !f.unknown.contains(p.name)));
+    for (RomPackage.Part p : f.pkg.parts.values()) parts.add(new RomReport.Part(p.name, p.size, p.kind, f.used(p), !f.unknown.contains(p.name)));
     String rel = f.prop("ro.build.version.release");
     if (rel.isEmpty()) rel = f.prop("ro.system.build.version.release");
     String android = f.sdk == 0 ? "不确定" : "安卓 " + (rel.isEmpty() ? "?" : clean(rel)) + "（API " + f.sdk + "）";

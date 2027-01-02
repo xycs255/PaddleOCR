@@ -1,7 +1,12 @@
 package com.xycs.vmbench.rom;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -12,12 +17,13 @@ import java.util.regex.Pattern;
  * 连挂载表里没有的 /product/overlay 也没人叠了。{@link #todo} 挑出剩下的给 vinit。
  *
  * <p>一行做不到不等于整个包不能导入：芯片那边的、挂到别处的只是不挂，记在 {@link #left} 里，开机日志会说。
- * 只有少了它系统就不完整、又没有办法照做的，才写进 {@link #why}。
+ * 做不到的写在 {@link #cant} 里：少了它像不像样要开机才知道，不拿它拦导入。
  */
 final class RomMounts {
   /** 和 android/vinit/rom.h 的 ROM_LAYERS、rom_path()、rom_do_overlay() 里 opt 的大小一样；ROOM 里去掉了前面那几个选项 */
   private static final int LAYERS = 32, LONG = 200, ROOM = 4000, NEWROOT = 8;
   private static final Pattern PATH = Pattern.compile("(/(?!\\.\\.?(/|$))[A-Za-z0-9_.@+-]+)+");
+  private static final Pattern NAME = Pattern.compile("[a-z0-9_]{1,40}");
   private static final String MY = "/my_[A-Za-z0-9_.@+-]+(/.*)?", PART = "/(product|system_ext)(/.*)?|/system/.*|" + MY;
 
   /** 「到哪 来源:来源…」，先写的在上层，照表里的先后 */
@@ -26,23 +32,40 @@ final class RomMounts {
   final List<String> at = new ArrayList<>();
   /** 没有照做的，写给人看 */
   final List<String> left = new ArrayList<>();
-  /**
-   * 要叠到系统上、来源或者去处我们却没有的：「到哪：为什么」。一加的包里这种是给特别版手机留的，少了照样进桌面，只记在 left 里；
-   * 标准布局没有别的例子可以照，叠不全就是系统不全，有一处就不导入（{@link RomSlot#refuse}）。
-   */
+  /** 绑定的来源我们没有：「到哪：为什么」。一加的包里这种是给特别版手机留的，少了照样进桌面，所以只有标准布局写出来 */
   final List<String> holes = new ArrayList<>();
+  /** 整处都做不到的：「到哪：为什么」 */
+  final List<String> cant = new ArrayList<>();
   /** 系统这边另外挂着、我们没有也不挂的普通分区挂在哪（固件、日志、保护虚拟机的数据）。只给标准布局用 */
   final List<String> plain = new ArrayList<>();
-  /** 做不到的第一处；null = 没有 */
-  String why;
+  /** 「分区 挂在哪 must|may」：谷歌的三个和 my_* 以外、也要挂上的。may = 挂载表里写着 nofail，或者表里没写、是我们挑的地方 */
+  final List<String> place = new ArrayList<>();
+  /** 「从哪 到哪」：挂好以后再绑到根目录的一处 */
+  final List<String> link = new ArrayList<>();
+  /** 挂载表里的路径 → 我们挂在哪；值是空的：包里没有这个分区，从它那里来的都不用叠 */
+  private final Map<String, String> homes = new LinkedHashMap<>();
 
-  RomMounts(List<RomText.Mount> table) {
+  /**
+   * @param parts 要挂的分区里，谷歌的三个和 my_* 以外的
+   * @param none 系统会用、包里却没有（或者读不了）的
+   * @param dirs 根目录下本来就有的目录：vinit 只能往已经有的地方挂
+   * @param inside system 里套着 product、system_ext 的：根目录下那个是链接，叠加要写真的路径
+   */
+  RomMounts(List<RomText.Mount> table, Collection<String> parts, Collection<String> none, Set<String> dirs, Set<String> inside) {
+    this.inside = inside;
+    for (String n : parts) places(n, table, dirs);
+    for (String n : none) {
+      homes.put("/" + n, "");
+      for (RomText.Mount m : table) if (of(m, n) && RomRoots.clean(m.to) != null) homes.putIfAbsent(RomRoots.clean(m.to), "");
+    }
     for (RomText.Mount m : table) {
       String to = RomRoots.clean(m.to), from = m.from.get(0), n = from.substring(from.lastIndexOf('/') + 1);
       if (to == null) {  // 交换分区写的是 none
         if (m.overlay) stop(m.to, "不是绝对路径");
         continue;
       }
+      if (homes.containsKey(to) && !m.layers()) continue;  // 分区自己那一行，上面看过了
+      if (m.bind && !m.overlay && bound(to, m.from.get(0), dirs)) continue;
       String top = to.split("/", 3).length < 2 ? "" : to.split("/", 3)[1];
       if (RomKnow.isVendorPart(top) || from.contains("/data/") && !m.overlay) continue;
       boolean my = RomPackage.bare(n).startsWith("my_") && !m.overlay;
@@ -59,7 +82,61 @@ final class RomMounts {
   private static final Pattern USUAL = Pattern.compile("/|/(system|system_ext|product|system_root)|/(data|metadata|cache|persist|efs|storage|sdcard|dev|sys|proc|tmp|boot|recovery|misc|firmware)(/.*)?|/mnt/(vendor|media_rw|runtime|user)(/.*)?");
 
   private void plain(String to, String top) {
+    if (RomKnow.FIRMWARE.contains(top)) return;  // init_boot、dtbo 这些固件也写在表里，不是要挂的目录
     if (!to.equals("/" + top) && RomKnow.isSystemPart(top) || !USUAL.matcher(to).matches() && !RomKnow.isSystemPart(top)) add(plain, to.length() > 100 ? to.substring(0, 100) + "…" : to);
+  }
+
+  /** 是不是分区 n 自己那一行 */
+  private static boolean of(RomText.Mount m, String n) {
+    String f = m.from.get(0);
+    return !m.layers() && !f.contains("/data/") && RomPackage.bare(f.substring(f.lastIndexOf('/') + 1)).equals(n);
+  }
+
+  /** 分区 n 挂在哪：表里写的地方能挂就用它；表里没写、写的地方没有的，根目录下留着同名的目录就挂那里，再没有就放 /mnt/vendor 里 */
+  private void places(String n, List<RomText.Mount> table, Set<String> dirs) {
+    String at = null, def = dirs.contains(n) && spot("/" + n, dirs) ? "/" + n : "/mnt/vendor/" + n;
+    boolean must = false;
+    List<String> said = new ArrayList<>();
+    for (RomText.Mount m : table) {
+      String to = of(m, n) ? RomRoots.clean(m.to) : null;
+      if (to == null) continue;
+      said.add(to);
+      if (at != null || !spot(to, dirs)) continue;
+      at = to;
+      must = !m.optional;
+    }
+    if (at == null) at = def;
+    for (String s : said) homes.put(s, at);
+    homes.put("/" + n, at);
+    homes.put(at, at);
+    place.add(n + " " + at + (must ? " must" : " may"));
+  }
+
+  /** vinit 能往那里挂分区：/mnt/vendor 下面、根目录下本来就有的目录、系统那三个里面。和 rom.h 的 rom_spot() 一样 */
+  private static boolean spot(String to, Set<String> dirs) {
+    if (!good(to)) return false;
+    String n = to.substring(to.lastIndexOf('/') + 1);
+    if (to.equals("/mnt/vendor/" + n)) return NAME.matcher(n).matches();
+    if (to.lastIndexOf('/') == 0) return NAME.matcher(n).matches() && !RomKnow.ROOT_KEEP.contains(n) && (dirs == null || dirs.contains(n));
+    return to.matches("/(system|system_ext|product)/.+");
+  }
+
+  /** 从挂好的分区再绑到根目录的（小米：/mnt/vendor/mi_ext → /mi_ext）。归它管的返回 true */
+  private boolean bound(String to, String from, Set<String> dirs) {
+    String f = RomRoots.clean(from);
+    f = f == null ? null : home(f);
+    if (f == null || to.lastIndexOf('/') != 0 || !spot(to, null)) return false;
+    if (f.isEmpty() || f.equals(to)) return true;
+    if (!good(f) || !dirs.contains(to.substring(1))) add(left, to);
+    else add(link, f + " " + to);
+    return true;
+  }
+
+  /** 表里的路径在我们这里的哪里。不在那几个分区里是 null，那个分区没有是空串 */
+  private String home(String p) {
+    for (Map.Entry<String, String> e : homes.entrySet())
+      if (p.equals(e.getKey()) || p.startsWith(e.getKey() + "/")) return e.getValue().isEmpty() ? "" : e.getValue() + p.substring(e.getKey().length());
+    return null;
   }
 
   private void layers(String to, RomText.Mount m, List<String> from) {
@@ -74,17 +151,18 @@ final class RomMounts {
     }
     if (!to.matches(PART) || (to + "/").startsWith("/my_company/")) {  // 我们的属性和小文件都写在 my_company 里
       add(left, to);
-      if (!to.startsWith("/my_")) add(holes, to + "：不知道这个分区怎么挂");
       return;
     }
     List<String> l = new ArrayList<>();
     for (String f : from) {
       String s = RomRoots.clean(f);
       s = s == null ? f : real(s);
-      String in = s.startsWith("/mnt/vendor/my_") ? s.substring(11) : s;
-      if (!in.matches(PART)) {  // 芯片那边的、/data 里的：我们没有
+      String in = s.startsWith("/mnt/vendor/my_") ? s.substring(11) : s, home = home(s);
+      if (home != null && home.isEmpty()) continue;  // 那个分区就没有，里面当然没有东西要叠
+      if (home != null) s = home;
+      else if (!in.matches(PART)) {  // 芯片那边的、/data 里的：我们没有
         if (m.overlay) add(left, to + " 里的 " + s);
-        add(holes, to + "：要叠的 " + s + " 我们没有");
+        else add(holes, to + "：要叠的 " + s + " 我们没有");
         continue;
       }
       if (!good(s)) {
@@ -99,13 +177,17 @@ final class RomMounts {
     else if (!l.isEmpty()) add(over, to + " " + String.join(":", l));
   }
 
-  /** /system/product、/system/system_ext 是指到根目录下那两个的链接 */
-  private static String real(String p) {
-    return p.matches("/system/(product|system_ext)(/.*)?") ? p.substring(7) : p;
+  private final Set<String> inside;
+
+  /** /system/product、/system/system_ext 是指到根目录下那两个的链接；没有单独分区的反过来，根目录下的是链接 */
+  private String real(String p) {
+    if (p.matches("/system/(product|system_ext)(/.*)?")) p = p.substring(7);
+    for (String n : inside) if (p.equals("/" + n) || p.startsWith("/" + n + "/")) return "/system" + p;
+    return p;
   }
 
   private void stop(String at, String say) {
-    if (why == null) why = RomReport.plain(at.length() > 100 ? at.substring(0, 100) + "…" : at) + "：" + say;
+    add(cant, RomReport.plain(at.length() > 100 ? at.substring(0, 100) + "…" : at) + "：" + say);
   }
 
   private static void add(List<String> l, String s) {
@@ -163,9 +245,13 @@ final class RomMounts {
 
   /** 要由 vinit 叠的。over、init 是 ROM 文件里记的，不合规矩的不要；region 是销售地区，没有是空串；不能叠的写进 left */
   static List<String> todo(List<String> over, List<String> init, String region, List<String> left) {
+    return todo(over, init, region, left, Collections.emptyList());
+  }
+
+  static List<String> todo(List<String> over, List<String> init, String region, List<String> left, List<String> homes) {
     List<String> l = new ArrayList<>();
     for (String s : over) {
-      if (!fits(s) || byInit(s, init)) continue;
+      if (!fits(s, homes) || byInit(s, init)) continue;
       if (s.startsWith("/product/lib64 ") && has(init, "/product/lib64")) left.add("/product/lib64（只有它自己的 init 叠的那几层）");  // 挂了它，init 就整组不叠
       else l.add(s);
     }
@@ -175,16 +261,33 @@ final class RomMounts {
       if (!s.startsWith("/product/app ") || !s.endsWith(":/product/app") || has(over, "/product/overlay") || has(init, "/product/overlay")) continue;
       String all = s.substring(13).replaceAll("/app(?=:|$)", "/overlay");
       if (region.matches("[A-Za-z0-9_-]{1,20}")) all = "/my_product/cust/" + region + "/overlay:" + all;
-      if (fits("/product/overlay " + all)) l.add(++i, "/product/overlay " + all);
+      if (fits("/product/overlay " + all, homes)) l.add(++i, "/product/overlay " + all);
     }
     return l;
   }
 
   /** 标准布局要由 vinit 叠的：表里写了什么就是什么。上面替 /product/overlay 补一条、让给它自己的 init，都是照 OPLUS 的样子来的 */
-  static List<String> asWritten(List<String> over) {
+  static List<String> asWritten(List<String> over, List<String> homes) {
     List<String> l = new ArrayList<>();
-    for (String s : over) if (fits(s)) l.add(s);
+    for (String s : over) if (fits(s, homes)) l.add(s);
     return l;
+  }
+
+  /** {@link #place} 的一条，还能不能放进挂载清单 */
+  static boolean placed(String line) {
+    String[] w = line.split(" ", -1);
+    return w.length == 3 && NAME.matcher(w[0]).matches() && RomKnow.optional(w[0]) && !RomKnow.ROOT_KEEP.contains(w[0]) && spot(w[1], null) && w[2].matches("must|may");
+  }
+
+  /** {@link #link} 的一条，还能不能放进挂载清单：来源要在前面挂好的分区里 */
+  static boolean linked(String line, List<String> homes) {
+    String[] w = line.split(" ", -1);
+    return w.length == 2 && good(w[0]) && under(w[0], homes) && w[1].lastIndexOf('/') == 0 && spot(w[1], null);
+  }
+
+  private static boolean under(String p, List<String> homes) {
+    for (String h : homes) if (p.equals(h) || p.startsWith(h + "/")) return true;
+    return false;
   }
 
   /** 「脚本 服务」能不能写进 disable 那一行 */
@@ -193,13 +296,13 @@ final class RomMounts {
     return w.length == 2 && good(w[0]) && w[0].matches("/(system|system_ext|product|my_[A-Za-z0-9_]+)/etc/init/.+\\.rc") && w[1].matches("[A-Za-z0-9_.-]{1,100}");
   }
 
-  /** ROM 文件里的一条，还能不能放进挂载清单。文件是导入时写的，规矩以后可能会变 */
-  static boolean fits(String line) {
+  /** ROM 文件里的一条，还能不能放进挂载清单。文件是导入时写的，规矩以后可能会变。homes：另外挂好的分区都在哪 */
+  static boolean fits(String line, List<String> homes) {
     String[] w = line.split(" ", -1);
     if (w.length != 2 || !good(w[0]) || !w[0].matches(PART) || (w[0] + "/").startsWith("/my_company/")) return false;
     String[] l = w[1].split(":", -1);
     if (l.length > LAYERS) return false;
-    for (String s : l) if (!good(s) || !(s.startsWith("/mnt/vendor/my_") ? s.substring(11) : s).matches(PART)) return false;
+    for (String s : l) if (!good(s) || !(s.startsWith("/mnt/vendor/my_") ? s.substring(11) : s).matches(PART) && !under(s, homes)) return false;
     return true;
   }
 }

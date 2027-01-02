@@ -1,0 +1,80 @@
+vmrom 1
+disk my_bigball /mnt/vendor/my_bigball
+disk my_manifest /mnt/vendor/my_manifest
+disk my_product /mnt/vendor/my_product
+disk my_region /mnt/vendor/my_region
+disk my_stock /mnt/vendor/my_stock
+empty /mnt/vendor/my_company
+empty /mnt/vendor/my_preload
+bind /mnt/vendor/my_bigball /my_bigball
+bind /mnt/vendor/my_company /my_company
+bind /mnt/vendor/my_manifest /my_manifest
+bind /mnt/vendor/my_preload /my_preload
+bind /mnt/vendor/my_product /my_product
+bind /mnt/vendor/my_region /my_region
+bind /mnt/vendor/my_stock /my_stock
+overlay /product/app /my_region/app:/my_preload/app:/my_product/app:/my_stock/app:/product/app
+overlay /product/overlay /my_region/overlay:/my_preload/overlay:/my_product/overlay:/my_stock/overlay:/product/overlay
+overlay /product/priv-app /my_region/priv-app:/my_preload/priv-app:/my_product/priv-app:/my_stock/priv-app:/product/priv-app
+overlay /product/lib64 /my_region/lib64:/my_preload/lib64:/my_product/lib64:/my_stock/lib64:/product/lib64
+overlay /product/lib /my_region/lib:/my_preload/lib:/my_product/lib:/my_stock/lib:/product/lib
+overlay /product/etc/permissions /my_product/product_overlay/etc/permissions:/product/etc/permissions
+overlay /product/framework /my_product/product_overlay/framework:/product/framework
+overlay /product/media/audio/ui /my_product/product_overlay/media/audio/ui:/product/media/audio/ui
+overlay /system_ext/media/audio/ringtones /my_product/product_overlay/media/audio/ringtones:/system_ext/media/audio/ringtones
+overlay /system_ext/media/audio/notifications /my_product/product_overlay/media/audio/notifications:/system_ext/media/audio/notifications
+disable /system_ext/etc/init/wfd.rc sigmahal
+disable /system_ext/etc/init/wfd.rc wfdservice
+apex vndksrc /system/apex/com.android.vndk.current.apex /system_ext/apex com.android.vndk.v34.apex
+vendor-ndk 34
+prop ro.soc.model=vsoc_arm64
+prop ro.product.first_api_level=34
+prop ro.mediaserver.64b.enable=true
+prop media.settings.xml=
+prop persist.sys.disable_rescue=true
+prop pm.dexopt.boot-after-ota=skip
+prop pm.dexopt.boot-after-mainline-update=skip
+prop dalvik.vm.heapstartsize=16m
+prop dalvik.vm.heapgrowthlimit=256m
+prop dalvik.vm.heaptargetutilization=0.5
+prop dalvik.vm.heapminfree=8m
+prop dalvik.vm.heapmaxfree=16m
+prop ro.config.wallpaper_component=com.android.systemui/com.android.systemui.wallpapers.ImageWallpaper
+prop persist.sys.assert.panic=false
+prop persist.sys.saupwk_test=true
+prop ro.kernel.watermark_scale_factor=100
+prop ro.setupwizard.mode=DISABLED
+prop ro.oplus.display.enable_skiavk=false
+prop ro.hwui.use_vulkan=false
+prop debug.renderengine.backend=skiaglthreaded
+prop debug.sf.enable_hwc_vds=false
+prop ro.logd.flowctrl.on=0
+prop persist.logd.flowctrl.on=0
+prop ro.logd.log.load.on=0
+prop persist.logd.log.load.on=0
+prop ro.logd.size=4M
+prop persist.sys.oplus.anim_level=4
+prop ro.radio.noril=true
+prop persist.sys.ocenter.enable=false
+prop log.tag.CompositionEngine=W
+prop log.tag.PerformanceManager=S
+file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml <oplus-config><unavailable-oplus-feature name="oplus.software.display.color_space_support"/><unavailable-oplus-feature name="oplus.software.display.truecolor_eyes_protection_2.0_enable"/><unavailable-oplus-feature name="oplus.software.display.game_color_space_support"/><unavailable-oplus-feature name="oplus.software.radio.networkless_support"/><unavailable-oplus-feature name="oplus.software.radio.networkless_sms_support"/><unavailable-oplus-feature name="oplus.software.radio.virtualmodem_support"/></oplus-config>
+feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness
+haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type
+file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml <config><component-override package="com.oplus.battery"><component class="com.oplus.battery.OplusBatteryService" enabled="false"/></component-override><component-override package="com.oplus.battery"><component class="com.oplus.performance.EapConfigReceiver" enabled="false"/></component-override><component-override package="com.oplus.gesture"><component class="com.oplus.gesture.server.ScreenOffGestureService" enabled="false"/></component-override></config>
+file /mnt/vendor/my_company/etc/config/com.vm.apps.xml <app><disable pkg="org.codeaurora.ims" priority="1"/><disable pkg="com.qualcomm.qti.telephonyservice" priority="1"/><disable pkg="com.qualcomm.qcrilmsgtunnel" priority="1"/><disable pkg="com.qti.qcc" priority="1"/><disable pkg="vendor.qti.frameworks.utils" priority="1"/><disable pkg="vendor.qti.data.ntnsatapp" priority="1"/><disable pkg="vendor.qti.imsdatachannel" priority="1"/><disable pkg="com.qti.dpmserviceapp" priority="1"/><disable pkg="com.qualcomm.location" priority="1"/><disable pkg="com.oplus.nhs" priority="1"/><disable pkg="com.oplus.nas" priority="1"/><disable pkg="com.oplus.obrain" priority="1"/><disable pkg="com.oplus.olc" priority="1"/><disable pkg="com.oplus.cosa" priority="1"/><disable pkg="com.heytap.accessory" priority="1"/><disable pkg="com.qualcomm.qti.workloadclassifier" priority="1"/></app>
+file /mnt/vendor/my_company/etc/config/com.vm.net.xml <app><disable pkg="com.google.android.networkstack.overlay" priority="1"/></app>
+file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1
+blank /system_ext/etc/criticallog_config.xml
+blank /system/lib64/lib_oplus_security.so
+blank /system_ext/bin/minidumpreader
+group vendor_launcher::2988:
+group vendor_pay::5123:
+group vendor_x::5001:
+group vendor_saures::2989:
+passwd vendor_launcher::2988:2988::/:/bin/sh
+passwd vendor_saures::2989:2989::/:/bin/sh
+prop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2
+prop persist.sys.activity_manager_native_boot.bcast_extra_running_urgent_process_queues=3
+file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config><component-override package="com.mediatek.omacp"><component class="com.mediatek.omacp.message.OmacpReceiver" enabled="false"/></component-override><component-override package="com.qualcomm.atfwd"><component class="com.qualcomm.atfwd.AtFwdAutoboot" enabled="false"/></component-override><component-override package="com.qti.qualcomm.datastatusnotification"><component class="com.qti.qualcomm.datastatusnotification.BootReceiver" enabled="false"/></component-override><component-override package="com.oplus.powermonitor"><component class="com.oplus.powermonitor.BootCompletedRecevier" enabled="false"/></component-override><component-override package="com.android.dynsystem"><component class="com.android.dynsystem.BootCompletedReceiver" enabled="false"/></component-override><component-override package="com.android.devicediagnostics"><component class="com.android.devicediagnostics.BootCompleteReceiver" enabled="false"/></component-override></config>
+end
