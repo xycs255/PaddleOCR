@@ -367,6 +367,7 @@
   <string name="phone_fail_more">其他操作</string>
   <string name="phone_fail_gpu">GPU 直通未成功</string>
   <string name="phone_fail_gpu_sub">下次使用兼容图形</string>
+  <string name="phone_fail_own_sub">下次使用 Turnip</string>
   <string name="phone_fail_sel">SELinux 严格模式未成功</string>
   <string name="phone_fail_sel_sub">下次使用宽容模式</string>
   <string name="phone_fail_guard">开机方式已更改</string>

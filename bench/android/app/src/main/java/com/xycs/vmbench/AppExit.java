@@ -297,7 +297,12 @@ final class AppExit {
 
   /** 还没开到桌面就没了，能不能说和怎么开的没有关系。o-kill 没写原因，可能就是这样开吃光了内存：不能，下次照样换稳妥的开法 */
   boolean innocentBoot() {
-    return kind.innocent() && (raw == null || okill(raw) == null);
+    return kind.innocent() && !okill();
+  }
+
+  /** 手机厂商自己的清理关的（{@link #O_KILL}） */
+  boolean okill() {
+    return raw != null && okill(raw) != null;
   }
 
   /** 虚拟机起来以后多久没的，毫秒；不知道是 -1 */

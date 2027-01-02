@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,7 +32,7 @@ final class GpuAdreno {
 
   /** 手机上的哪几个文件，相对 /vendor/lib64 */
   static final List<String> FILES = Arrays.asList("hw/vulkan.adreno.so", "libgsl.so", "libadreno_utils.so", "libllvm-glnext.so", "libllvm-qgl.so");
-  /** 它们要的别的库里，虚拟机能给的：系统自带的，和我们的小库。多出来一个没见过的，就是还没适配的驱动版本 */
+  /** 它们要的别的库里，虚拟机能给的：系统自带的，和我们的小库。没见过的不挡（{@link Check#odd}）：虚拟机里多半也有，真没有的话包装驱动加载时会说 */
   private static final Set<String> KNOWN = new HashSet<>(Arrays.asList(
       "libc.so", "libm.so", "libdl.so", "libc++.so", "liblog.so", "libz.so", "libcutils.so", "libsync.so", "libdmabufheap.so", "libnativewindow.so", "libhardware.so", "libbase.so",
       "libhidlbase.so", "libutils.so", "libbinder_ndk.so", "libvndksupport.so", "android.hardware.graphics.mapper@2.0.so", "android.hardware.graphics.mapper@3.0.so",
@@ -51,10 +52,17 @@ final class GpuAdreno {
     final String build;
     /** 虚拟机里的路径 → 手机上的文件 */
     final Map<String, File> files = new LinkedHashMap<>();
+    /** 它们要的库里没见过的（「库名（哪个文件要的）」），全列出来，一趟就看得全 */
+    final List<String> odd = new ArrayList<>();
 
     private Check(String why, String build) {
       this.why = why;
       this.build = build;
+    }
+
+    /** 接在「用手机自带的驱动」「… 开机」后面；都见过是空串 */
+    String oddText() {
+      return odd.isEmpty() ? "" : "（要的库里没见过：" + String.join("、", odd) + "）";
     }
   }
 
@@ -63,6 +71,7 @@ final class GpuAdreno {
     if (!shims) return new Check("这个安装包里没有这种驱动要的小库", "");
     StringBuilder build = new StringBuilder();
     Map<String, File> files = new LinkedHashMap<>();
+    Map<String, List<String>> odd = new LinkedHashMap<>();
     for (String path : FILES) {
       File f = new File(lib, path);
       String name = f.getName();
@@ -70,7 +79,7 @@ final class GpuAdreno {
       try {
         Elf e = Elf.read(f);
         if (!name.equals(e.soname)) return new Check(name + " 的名字对不上（" + GpuPass.clean(e.soname) + "）", "");
-        for (String n : e.needed) if (!KNOWN.contains(n)) return new Check("这个版本的驱动还要 " + GpuPass.clean(n) + "，还没适配", "");
+        for (String n : e.needed) if (!KNOWN.contains(n)) odd.computeIfAbsent(GpuPass.clean(n), k -> new ArrayList<>()).add(name);
         build.append(build.length() > 0 ? "," : "").append(e.buildId);
       } catch (IOException | RuntimeException e) {
         return new Check(name + " 读不了（" + GpuPass.clean(String.valueOf(e.getMessage())) + "）", "");
@@ -79,6 +88,7 @@ final class GpuAdreno {
     }
     Check c = new Check(null, build.toString());
     c.files.putAll(files);
+    for (Map.Entry<String, List<String>> o : odd.entrySet()) c.odd.add(o.getKey() + "（" + String.join("、", o.getValue()) + "）");
     return c;
   }
 
@@ -171,7 +181,17 @@ final class GpuAdreno {
   static final int LOST = 3;
   static final long LOST_MS = 300_000;
   private static final Pattern SAID = Pattern.compile("kgslpt: note of pid \\d+ \\(.{0,32}?\\) of \\d+: vmadreno: (\\S+) (.*)$");
-  private static final Pattern REFUSED = Pattern.compile("kgslpt: qcom refused (cmd=\\S+ \\S+ why=\\S+.*)$");
+  private static final Pattern REFUSED = Pattern.compile("kgslpt: qcom refused (cmd=\\S+ (\\S+) why=\\S+)(.*)$");
+  /** 每条都一样的、是 0 的不抄：摘要里地方不多 */
+  private static final Pattern DULL = Pattern.compile(" (?:err|pid)=\\S+| (?:arg|list|aux)=0x0(?= |$)");
+  /** 内核一次开机最多说这么多种（补丁 0230 的 KGSLPT_REFUSALS） */
+  private static final int REFUSALS = 64;
+  /** 摘要里最多给这么多字 */
+  private static final int DETAILS = 2400;
+  /** 别的程序出错的原因留几种 */
+  private static final int REASONS = 3;
+  /** 这几种被拒，驱动多半就用不了：说原因时先说它们，摘要里也排前面 */
+  private static final List<String> VITAL = Arrays.asList("GPU_COMMAND", "DRAWCTXT_CREATE", "GPUOBJ_ALLOC", "GPUOBJ_IMPORT");
   private static final Pattern FAIL = Pattern.compile("^ok=(\\S*) fail=(\\S+) r=(-?\\d+) why=(.*)$");
   private static final String SF = "surfaceflinger";
 
@@ -179,16 +199,24 @@ final class GpuAdreno {
   static final class Progress {
     private String device = "", driver = "", step, why;
     private boolean loaded, ready, buffer, frame;
-    private int apps, lost;
-    /** 内核按规则没放行的第一种命令：驱动说不清为什么时，多半就是它 */
-    private String refused = "", odd = "";
+    private int apps, lost, refusals;
+    /** 驱动接手、第一块缓冲、第一帧、出错各在虚拟机开机第几秒 */
+    private double readyAt, bufferAt, frameAt, whyAt;
+    private String odd = "";
+    /** 内核按规则没放行的命令：哪种、为什么 → 带的是什么。一种不落，一趟真机就看得全 */
+    private final Map<String, Set<String>> refused = new LinkedHashMap<>();
+    /** 最近一条没放行的，和 {@link #VITAL} 里最近的一条：驱动说不清为什么时，多半就是它 */
+    private String last = "", vital = "";
+    /** 图形服务以外的程序：原因 → 头一个碰到的 */
+    private final Map<String, String> others = new LinkedHashMap<>();
+    private boolean news;
     private final java.util.ArrayDeque<Double> when = new java.util.ArrayDeque<>();
 
     /** 控制台的一行。返回不行的原因；没事、或者已经说过是 null */
     synchronized String line(String raw, double sec) {
-      if (refused.isEmpty() && raw.contains("kgslpt: qcom refused ")) {
+      if (raw.contains("kgslpt: qcom refused ")) {
         Matcher m = REFUSED.matcher(raw);
-        if (m.find()) refused = GpuPass.clean(m.group(1));
+        if (m.find()) refuse(GpuPass.clean(m.group(1)), m.group(2), cut(GpuPass.clean(DULL.matcher(m.group(3)).replaceAll(""))));
         return null;
       }
       if (!raw.contains("vmadreno: ")) return null;
@@ -199,31 +227,75 @@ final class GpuAdreno {
       if (s.startsWith("lost at=")) {
         String at = GpuPass.clean(s.substring(8));
         lost++;
-        if (sf) return fail("lost", "图形服务用着的时候显卡出错了（" + at + "）" + also());
+        news = true;
+        if (sf) return fail(sec, "lost", "图形服务用着的时候显卡出错了（" + at + "）" + also());
         when.addLast(sec);
         while (sec - when.peekFirst() > LOST_MS / 1000.0) when.removeFirst();
-        return when.size() < LOST ? null : fail("lost", who + " 这些程序在 " + LOST_MS / 60_000 + " 分钟里有 " + LOST + " 次显卡出错（" + at + "）" + also());
+        return when.size() < LOST ? null : fail(sec, "lost", who + " 这些程序在 " + LOST_MS / 60_000 + " 分钟里有 " + LOST + " 次显卡出错（" + at + "）" + also());
+      }
+      // 接手以后建设备、提交没成：命令没到显卡，画面出不来。别的程序的只记下
+      if (s.startsWith("submit r=") || s.startsWith("device r=") && !s.equals("device r=0")) {
+        if (!sf) return other(who, s);
+        boolean submit = s.startsWith("submit");
+        return fail(sec, submit ? "submit" : "open", (submit ? "图形服务交给显卡的画面没被收下" : "驱动打不开显卡") + "（" + GpuPass.clean(s) + "）" + also());
       }
       Matcher f = FAIL.matcher(s);
       if (f.matches()) {
         if (!sf) {
           apps++;
-          return null;
+          return other(who, f.group(2) + " r=" + f.group(3) + " " + f.group(4));
         }
         loaded = Arrays.asList(f.group(1).split(",")).contains("hmi");
-        return fail(f.group(2), stepText(f.group(2)) + "（" + GpuPass.clean(f.group(2) + (f.group(3).equals("0") ? "" : " r=" + f.group(3)) + (f.group(4).isEmpty() ? "" : " " + f.group(4))) + "）" + also());
+        return fail(sec, f.group(2), stepText(f.group(2)) + "（" + GpuPass.clean(f.group(2) + (f.group(3).equals("0") ? "" : " r=" + f.group(3)) + (f.group(4).isEmpty() ? "" : " " + f.group(4))) + "）" + also());
       }
       if (!sf) return null;
       if (s.startsWith("ok=all ")) {
-        loaded = ready = true;
+        loaded = ready = news = true;
+        readyAt = sec;
         int v = s.indexOf(" v="), d = s.indexOf(" device=");
         if (v > 0) driver = GpuPass.clean(s.substring(v + 3).split(" ", 2)[0]);
         if (d > 0) device = GpuPass.clean(s.substring(d + 8));
-      } else if (s.startsWith("buf ")) buffer = true;
-      else if (s.startsWith("image ") && !s.contains(" r=0 ")) return fail("buffer", "图形服务的画面缓冲用不了（" + GpuPass.clean(s) + "）" + also());
-      else if (s.startsWith("image ") || s.startsWith("ahb ")) odd = GpuPass.clean(s);  // 个别格式的缓冲它不认，不一定碍事：只写进摘要
-      else if (s.equals("firstframe")) frame = true;
+      } else if (s.startsWith("buf ")) {
+        buffer = news = true;
+        bufferAt = sec;
+      } else if (s.startsWith("image ") && !s.contains(" r=0 ")) {
+        return fail(sec, "buffer", "图形服务的画面缓冲用不了（" + GpuPass.clean(s) + "）" + also());
+      } else if (s.startsWith("image ") || s.startsWith("ahb ")) {
+        odd = GpuPass.clean(s);  // 个别格式的缓冲它不认，不一定碍事：只写进摘要
+        news = true;
+      } else if (s.equals("firstframe")) {
+        frame = news = true;
+        frameAt = sec;
+      }
       return null;
+    }
+
+    private void refuse(String what, String cmd, String with) {
+      Set<String> l = refused.get(what);
+      if (l != null && l.contains(with) || refusals == REFUSALS) return;
+      if (l == null) refused.put(what, l = new LinkedHashSet<>());
+      l.add(with);
+      refusals++;
+      last = what + " " + with;
+      if (VITAL.contains(cmd)) vital = last;
+      news = true;
+    }
+
+    private String other(String who, String why) {
+      if (others.size() < REASONS) others.putIfAbsent(cut(GpuPass.clean(why)), who);
+      news = true;
+      return null;
+    }
+
+    private static String cut(String s) {
+      return LogDigest.cut(s, 120);
+    }
+
+    /** 从上次问到现在，{@link #summary} 或 {@link #details} 有没有变 */
+    synchronized boolean takeNews() {
+      boolean n = news;
+      news = false;
+      return n;
     }
 
     /** 是用着用着出错的，不是一开始就没用上 */
@@ -231,39 +303,70 @@ final class GpuAdreno {
       return "lost".equals(step);
     }
 
-    /** 驱动接手以后才坏的（缓冲、显卡出错）：那句原因；没有是 null */
+    /** 驱动接手以后才坏的（缓冲、提交、建设备、显卡出错）：那句原因；没有是 null */
     synchronized String dead() {
-      return "buffer".equals(step) || lost() ? why : null;
+      return "buffer".equals(step) || "submit".equals(step) || "open".equals(step) || lost() ? why : null;
     }
 
     private String also() {
-      return refused.isEmpty() ? "" : "；内核没放行 " + refused;
+      return last.isEmpty() ? "" : "；内核没放行 " + (vital.isEmpty() ? last : vital);
     }
 
-    private String fail(String step, String why) {
-      if (this.why != null) return null;
+    private String fail(double sec, String step, String why) {
+      news = true;
+      // 提交、缓冲有一次没成，后来真丢了显卡：说后面这个更要紧的
+      if (this.why != null && !(step.equals("lost") && dead() != null && !lost())) return null;
+      whyAt = sec;
       this.step = step;
       this.why = why;
       return why;
     }
 
-    /** 给人看的一句，也进诊断摘要。ended = 已经因为别的没成（图形服务反复退出之类） */
+    /** 一句话，进诊断摘要；每一步后面是虚拟机开机第几秒。ended = 已经因为别的没成（图形服务反复退出之类） */
     synchronized String summary(String ended) {
       boolean[] ok = {loaded, ready, ready, buffer, frame};
       String[] names = {"加载", "实例", "设备", "缓冲", "第一帧"};
+      double[] at = {0, 0, readyAt, bufferAt, frameAt};  // 前三步是一行说的
       if (!ready && step != null && !step.equals("instance") && loaded) ok[1] = true;
       StringBuilder b = new StringBuilder("手机自带驱动：");
       int i = 0;
-      while (i < ok.length && ok[i]) b.append(i > 0 ? " " : "").append(names[i++]).append('✓');
+      while (i < ok.length && ok[i]) b.append(i > 0 ? " " : "").append(names[i]).append('✓').append(at(at[i++]));
       String w = why != null ? why : ended;
-      if (i < ok.length) b.append(i > 0 ? " " : "").append(names[i]).append(w == null ? "…" : "✗");
+      if (i < ok.length) b.append(i > 0 ? " " : "").append(names[i]).append(w == null ? "…" : "✗").append(w == null ? "" : at(whyAt));
+      else if (why != null) b.append(" 后来✗").append(at(whyAt));
       if (w != null) b.append("（").append(w).append("）");
       if (why != null && !ready) b.append("，已改用 Turnip");  // 包装驱动自己换的，不用等重启
       if (!device.isEmpty()) b.append("；").append(device).append("，驱动 ").append(driver);
       if (apps > 0) b.append("；").append(apps).append(" 个程序自己换成了 Turnip");
       if (lost > 0 && !"lost".equals(step)) b.append("；有 ").append(lost).append(" 次显卡出错");
       if (!odd.isEmpty()) b.append("；有的缓冲不认：").append(odd);
-      if (why == null && !refused.isEmpty()) b.append(also());
+      if (why == null) b.append(also());
+      return b.toString();
+    }
+
+    private static String at(double sec) {
+      return sec <= 0 ? "" : String.format(java.util.Locale.ROOT, " %.1fs", sec);
+    }
+
+    /** 摘要里接在那一句后面的几行，每行前面带换行：内核没放行的全部，别的程序出错的原因。都没有是空串 */
+    synchronized String details() {
+      StringBuilder b = new StringBuilder();
+      if (refusals > 0) b.append("\n内核没放行的 ").append(refusals).append(" 种：");
+      int left = refusals;
+      for (boolean first : new boolean[] {true, false})
+        for (Map.Entry<String, Set<String>> r : refused.entrySet()) {
+          if (VITAL.contains(r.getKey().split(" ")[1]) != first) continue;
+          String sep = "\n  " + r.getKey() + "：";
+          for (String with : r.getValue()) {
+            if (b.length() > DETAILS) break;
+            b.append(sep).append(with);
+            sep = "；";
+            left--;
+          }
+        }
+      if (left > 0) b.append("\n  还有 ").append(left).append(" 种没列");
+      if (!others.isEmpty()) b.append("\n别的程序出的错（前 ").append(REASONS).append(" 种）：");
+      for (Map.Entry<String, String> o : others.entrySet()) b.append("\n  ").append(o.getValue()).append("：").append(o.getKey());
       return b.toString();
     }
   }

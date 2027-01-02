@@ -1267,6 +1267,7 @@
   <string name="engine_ad_lost">图形服务使用显卡时出错</string>
   <string name="engine_ad_lost_apps">%1$s 等应用在 %2$s 分钟内出现 %3$s 次显卡错误</string>
   <string name="engine_ad_buffer">画面缓冲不可用</string>
+  <string name="engine_ad_submit">画面提交失败</string>
   <string name="engine_ad_refused">内核拒绝 %1$s</string>
   <string name="engine_ad_title">本机驱动（试验）</string>
   <string name="engine_ad_back">改用 Turnip 驱动</string>

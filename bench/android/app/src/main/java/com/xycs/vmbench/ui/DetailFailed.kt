@@ -48,11 +48,14 @@ private fun loadFail(c: VmConfig): FailFacts {
   else m?.takeIf { it.state != BootDoctor.Memory.WORKS && it.state != BootDoctor.Memory.TRYING && it.time >= c.lastRun }?.text
   val way = e.recoveryWay(c)
   val gpu = e.gpuFailure(c)?.takeIf { c.gpuPass() && it.time >= c.lastRun }
+  // 直通还在，只是驱动换成 Turnip；手机换过驱动的下次还会试，不说
+  val own = e.gpuAdrenoFailure(c)?.takeIf { gpu == null && c.gpuAdreno() && it.time >= c.lastRun && e.gpuAdrenoWhy(c) != null }
   val causes = ArrayList<FailedCause>()
   fun add(icon: ImageVector, color: Color, title: Int, body: String) = causes.add(FailedCause(Tile(icon, color), Words.get(title), body))
   val mem = store.memGiven(c)  // 失败那次给的：「自动」现在会给多少可能已经变了
   // 这次是 GPU 直通没成：最要紧的一条，放最前面
   if (gpu != null) add(Ic.Chip, TileColor.Purple, R.string.phone_fail_gpu, Words.get(R.string.phone_fail_gpu_sub))
+  if (own != null) add(Ic.Chip, TileColor.Purple, R.string.system_gpu_own_failed, Words.get(R.string.phone_fail_own_sub))
   if (c.selinux == SelinuxMode.STRICT) e.selinuxRecord(c)?.let { if (it.time >= c.lastRun) add(Ic.ShieldCheck, TileColor.Blue, R.string.phone_fail_sel, Words.get(R.string.phone_fail_sel_sub)) }
   e.guardNote()?.let { if (it.vm == c.id && it.time >= c.lastRun) add(Ic.Bolt, TileColor.Indigo, R.string.phone_fail_guard, Words.get(R.string.phone_fail_guard_sub)) }
   if (c.isGsi() && store.needsStock(c.system) && mem < 4096) add(Ic.MemoryBars, TileColor.Grey, R.string.phone_fail_mem, Words.get(R.string.phone_fail_mem_sub, VmStore.memText(mem)))
@@ -60,8 +63,8 @@ private fun loadFail(c: VmConfig): FailFacts {
   if (avail in 1L until mem) add(Ic.MemoryBars, TileColor.Grey, R.string.phone_fail_ram, Words.get(R.string.phone_fail_ram_sub, VmStore.memText(mem), VmStore.memText(avail / 512 * 512)))
   if (e.runMode() == 1 && phantomLimitOff() == false) add(Ic.ShieldCheck, TileColor.Teal, R.string.phone_fail_limit, Words.get(R.string.phone_fail_limit_sub))
   return FailFacts(
-    // 只有下次真的和刚才那次不一样才写「更换方式」：上次停掉后定了换一样，或者直通刚刚没成
-    hist, stage, reason, e.trialView(c)?.takeIf { it.state == RomAdapt.Run.FAILED && it.result == reason }, way, way != null && (m?.state == BootDoctor.Memory.NEXT || gpu != null), m?.log, causes, SnapshotStore.list(c).size,
+    // 只有下次真的和刚才那次不一样才写「更换方式」：上次停掉后定了换一样，或者直通、本机驱动刚刚没成
+    hist, stage, reason, e.trialView(c)?.takeIf { it.state == RomAdapt.Run.FAILED && it.result == reason }, way, way != null && (m?.state == BootDoctor.Memory.NEXT || gpu != null || own != null), m?.log, causes, SnapshotStore.list(c).size,
   )
 }
 

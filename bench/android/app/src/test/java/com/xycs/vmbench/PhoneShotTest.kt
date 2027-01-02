@@ -307,6 +307,22 @@ class PhoneShotTest {
     has(t, "用安全模式开机", "按原方式重试", "原因不明")
     tap("按原方式重试")
     hasNot(page(), "用安全模式开机")
+    // 这次是本机驱动没成：说清楚下次换成什么
+    engine.setGpuMode(c, GpuPass.ADRENO)
+    val own = "gpuFailAdreno." + c.id
+    val was = c.lastRun
+    store.prefs().edit().putString(own, CohostGuard.Note(System.currentTimeMillis(), c.id, "x").toText()).commit()
+    c.lastRun = 1
+    AppState.refresh()
+    t = page()
+    draw("$tag-failed-own", 1500)
+    has(t, "使用本机驱动失败", "下次使用 Turnip")
+    c.lastRun = System.currentTimeMillis() + 60_000
+    AppState.refresh()
+    hasNot(page(), "使用本机驱动失败")
+    store.prefs().edit().remove(own).commit()
+    engine.setGpuMode(c, GpuPass.STD)
+    c.lastRun = was
     engine.setRunMode(0)
     off()
     c.root = VmConfig.ROOT_NONE

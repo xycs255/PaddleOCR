@@ -626,7 +626,10 @@ public final class VmEngine {
     gpuLeft(gone);
     accelKilled(gone);
     quickOpen();
-    for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
+    for (VmConfig v : store.list()) {  // 换了 App 版本：以前换过开机方式的，按原来的再试
+      recoveryExpire(v);
+      adrenoExpire(v);
+    }
     perfTable = compareText();
     dlDone = store.image.downloaded();
     dlTotal = AndroidImage.ZIP_SIZE;
@@ -3232,7 +3235,7 @@ public final class VmEngine {
     post(modeLine);
     gpuNow = gpu;
     gpuVm = c.id;
-    bootGpuNote = gpu ? (gpuAdreno != null ? "，用手机自带的驱动" : gpuAdrenoNo != null ? "，驱动用 Turnip（选了手机自带的，但" + gpuAdrenoNo + "）" : "") + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (c.gpuTileOff && !GpuPass.saysTiling(gpuDebug()) ? "，分块画 关" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + GpuPass.debugShown(gpuDebug()))
+    bootGpuNote = gpu ? (gpuAdreno != null ? "，用手机自带的驱动" + gpuAdreno.oddText() : gpuAdrenoNo != null ? "，驱动用 Turnip（选了手机自带的，但" + gpuAdrenoNo + "）" : "") + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (c.gpuTileOff && !GpuPass.saysTiling(gpuDebug()) ? "，分块画 关" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + GpuPass.debugShown(gpuDebug()))
         : gpuWhy != null ? "（选了 GPU 直通，但" + gpuWhy + "）" : "";
     String gpuLine = "图形方式：" + (gpu ? "GPU 直通" : "兼容图形") + bootGpuNote;
     if (c.gpuPass()) {
@@ -3599,9 +3602,11 @@ public final class VmEngine {
     gpuGuard = gg;
     if (gg != null) gpuStepsVm = c.id;
     gpuSteps = gg == null ? null : gg.adreno;
+    gpuStepsAt = System.currentTimeMillis();
     // 手机可能跟着 GPU 一起重启，apply 的那一点点延迟也不留
     if (gg != null) store.prefs().edit().putString(GPU_BOOT, c.id).putBoolean(GPU_BOOT_ADRENO, adreno).commit();
-    if (gg != null && adreno) store.prefs().edit().putString(ADRENO_BUILD + c.id, gpuAdreno.build).commit();
+    // 做到哪一步也从头记：这次一步没走就被关掉的，摘要里不能是上一次的话
+    if (gg != null && adreno) store.prefs().edit().putString(ADRENO_BUILD + c.id, adrenoKey(gpuAdreno)).putString(ADRENO_STEPS + c.id, adrenoText(gg.adreno, null)).commit();
     gpuArmedAt = SystemClock.elapsedRealtime();
     java.util.EnumSet<BootDoctor.Remedy> on = java.util.EnumSet.noneOf(BootDoctor.Remedy.class);
     if (gg != null) on.add(adreno ? BootDoctor.Remedy.ADRENO : BootDoctor.Remedy.GPU);
@@ -3657,7 +3662,12 @@ public final class VmEngine {
       }
     }
     GpuGuard gg = gpuGuard;
-    if (gg != null) gpuSeen(c, gg, gg.line(line, sec, stopping || shuttingDown || rebootReqAt != 0));
+    if (gg != null) {
+      int act = gg.line(line, sec, stopping || shuttingDown || rebootReqAt != 0);
+      // 每走一步就存：开机途中 App 被关掉的，最要紧的就是走到了哪
+      if (gg.adreno != null && gg.adreno.takeNews()) store.prefs().edit().putString(ADRENO_STEPS + c.id, adrenoText(gg.adreno, gg.why())).apply();
+      gpuSeen(c, gg, act);
+    }
     CohostGuard g = guard;
     if (g != null) guardAct(c, g, g.line(line, stopping || shuttingDown || rebootReqAt != 0));
   }
@@ -4057,10 +4067,11 @@ public final class VmEngine {
     if (gg == null) return;
     if (!asked && se == null && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && BootDoctor.gfx(pl.remedy));
     boolean plainAgain = pl != null && pl.again && pl.remedy == BootDoctor.Remedy.AGAIN;  // 还要带着它原样再开：这次先不怪
-    gpuAct(c, gg, gg.ended(asked || se != null || plainAgain || v.notGpu(), at), pl != null && pl.again && BootDoctor.gfx(pl.remedy));
+    boolean spared = gg.adreno != null && !asked && se == null && !gg.reached() && !gg.failed() && !bootMeasured && v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping() && adrenoSpare(c.id);
+    gpuAct(c, gg, gg.ended(asked || se != null || plainAgain || v.notGpu() || spared, at), pl != null && pl.again && BootDoctor.gfx(pl.remedy));
     gpuBlamed = !reached && se == null && v.gpuNew && gg.failed();
     android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
-    if (gg.adreno != null) ed.putString(ADRENO_STEPS + c.id, gg.adreno.summary(gg.why()));
+    if (gg.adreno != null) ed.putString(ADRENO_STEPS + c.id, adrenoText(gg.adreno, gg.why()));
     gpuSteps = null;  // 开完了：看存着的那句
     if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
     else if (se == null && !bootMeasured && !v.stuck() && !v.systemFault() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
@@ -5174,10 +5185,12 @@ public final class VmEngine {
   private static final String GPU_RUN = "gpuRunning";
   /** 说不准是不是直通的错：只提一句，不改下次怎么开 */
   private static final String GPU_SOFT = "gpuSoft.";
-  /** 手机自带的驱动（{@link GpuAdreno}）没成：和上面那个分开记，之后还是直通，只是驱动用 Turnip。旁边记着那时驱动的 build-id，手机升级换了驱动就不算了 */
+  /** 手机自带的驱动（{@link GpuAdreno}）没成：和上面那个分开记，之后还是直通，只是驱动用 Turnip。旁边记着那时是哪个驱动、哪版 App（{@link #adrenoKey}），换了就不算了 */
   private static final String ADRENO_FAIL = "gpuFailAdreno.", ADRENO_BUILD = "gpuFailAdrenoBuild.", ADRENO_STEPS = "gpuAdrenoSteps.";
   /** {@link #GPU_BOOT} 那次用的是手机自带的驱动 */
   private static final String GPU_BOOT_ADRENO = "gpuBootingAdreno";
+  /** 用手机自带的驱动开机途中被手机关掉过一次：那时的 {@link #ADRENO_BUILD}。到了桌面就清掉 */
+  private static final String ADRENO_KILLED = "gpuAdrenoKilled.";
   private static final String GPU_STALE = "渲染器是按兼容图形起的，要重开 App";
   /** 试的是系统里的程序：图形换来换去，就分不清是谁弄崩的了 */
   private static final String GPU_TRIAL = "正在自己试，试的时候用兼容图形";
@@ -5190,6 +5203,7 @@ public final class VmEngine {
   /** 最近一次直通开机，包装驱动做到了哪一步（用的是 Turnip 就是 null），和是哪台 */
   private volatile GpuAdreno.Progress gpuSteps;
   private volatile String gpuStepsVm;
+  private volatile long gpuStepsAt;
   private volatile long gpuArmedAt;
   /** 上次开着直通时 App 没了的那台：这次打开 App 不自动开它（用掉就清） */
   private volatile String gpuHold;
@@ -5308,7 +5322,7 @@ public final class VmEngine {
 
   /** 清掉「上次没成」，下次开机再试直通；手机自带的驱动没成的也清掉 */
   void gpuTryAgain(VmConfig c) {
-    store.prefs().edit().remove(GPU_FAIL + c.id).remove(GPU_SOFT + c.id).remove(ADRENO_FAIL + c.id).remove(ADRENO_BUILD + c.id).apply();
+    store.prefs().edit().remove(GPU_FAIL + c.id).remove(GPU_SOFT + c.id).remove(ADRENO_FAIL + c.id).remove(ADRENO_KILLED + c.id).apply();  // ADRENO_BUILD 留着：可能正开着，没成的时候还要靠它认是哪版
     changed();
   }
 
@@ -5339,10 +5353,29 @@ public final class VmEngine {
     return k.why != null ? k.why : adrenoFailed(c, k);
   }
 
+  /** 「没成」是哪个驱动、哪版 App 的事：两样都可能是它没成的原因 */
+  private String adrenoKey(GpuAdreno.Check k) {
+    return k.build + "|" + appCode();
+  }
+
+  /** App 换了版本：以前记的「没成」不算 */
+  private void adrenoExpire(VmConfig c) {
+    String k = store.prefs().getString(ADRENO_BUILD + c.id, null);
+    if (k != null && !k.endsWith("|" + appCode())) store.prefs().edit().remove(ADRENO_FAIL + c.id).remove(ADRENO_BUILD + c.id).apply();
+  }
+
+  /** 开机途中被手机关掉：头一次不怪驱动（换 Turnip 省不下多少内存），连着第二次才算没成，免得一直这样关下去。true = 这次不算 */
+  private boolean adrenoSpare(String id) {
+    String k = store.prefs().getString(ADRENO_BUILD + id, "");
+    if (k.equals(store.prefs().getString(ADRENO_KILLED + id, null))) return false;
+    store.prefs().edit().putString(ADRENO_KILLED + id, k).commit();
+    return true;
+  }
+
   /** 上次没成、而且手机的驱动没换过 */
   private String adrenoFailed(VmConfig c, GpuAdreno.Check k) {
     CohostGuard.Note n = gpuAdrenoFailure(c);
-    return n == null || !store.prefs().getString(ADRENO_BUILD + c.id, k.build).equals(k.build) ? null : "上次没成：" + n.text;
+    return n == null || !store.prefs().getString(ADRENO_BUILD + c.id, adrenoKey(k)).equals(adrenoKey(k)) ? null : "上次没成：" + n.text;
   }
 
   /** 手机升级换了驱动：以前记的「没成」不算，自动恢复也别再记着不带它 */
@@ -5352,12 +5385,18 @@ public final class VmEngine {
     if (k.why == null && adrenoFailed(c, k) == null) store.prefs().edit().remove(ADRENO_FAIL + c.id).remove(ADRENO_BUILD + c.id).apply();
   }
 
-  /** 最近一次用手机自带的驱动开机做到了哪一步，一句话；没用过是 null */
+  /** 没见过的库也写在这里：换成 Turnip 再开以后、App 重开以后还看得到 */
+  private String adrenoText(GpuAdreno.Progress p, String ended) {
+    GpuAdreno.Check k = gpuAdreno;
+    return stamp(gpuStepsAt) + " 开机" + (k == null ? "" : k.oddText()) + "，" + p.summary(ended) + p.details();
+  }
+
+  /** 最近一次用手机自带的驱动是什么时候开的机、做到了哪一步，后面几行是没放行的命令；没用过是 null。给摘要的 */
   String gpuAdrenoSteps(VmConfig c) {
     GpuAdreno.Progress p = gpuSteps;
     if (p == null || !c.id.equals(gpuStepsVm)) return store.prefs().getString(ADRENO_STEPS + c.id, null);
     GpuGuard g = gpuGuard;
-    return p.summary(g == null || g.adreno != p ? null : g.why());
+    return adrenoText(p, g == null || g.adreno != p ? null : g.why());
   }
 
   void setGpuMode(VmConfig c, String mode) {
@@ -5454,7 +5493,7 @@ public final class VmEngine {
     store.prefs().edit().putString((adreno ? ADRENO_FAIL : GPU_FAIL) + id, new CohostGuard.Note(System.currentTimeMillis(), id, why).toText()).remove(GPU_BOOT).commit();
   }
 
-  /** App 刚起来：上次直通开机还没开完整个 App 就没了，多半是手机跟着重启了 */
+  /** App 刚起来：上次直通开机还没开完整个 App 就没了，多半是手机跟着重启了。true = 别的都不用怪了 */
   private boolean gpuKilled(AppExit x) {
     String id = store.prefs().getString(GPU_BOOT, null);
     ramdisk().delete();  // 上次没来得及删的：里面可能有手机厂商的文件
@@ -5471,6 +5510,11 @@ public final class VmEngine {
       ed.commit();
       gpuHold = id;  // 没开完就被划掉的可能是画面卡住了：这次打开 App 先不自动开
       return false;
+    }
+    if (adreno && x != null && (x.kind == AppExit.Kind.MEMORY || x.okill()) && adrenoSpare(id)) {
+      store.prefs().edit().remove(GPU_BOOT).putString(GPU_SOFT + id, new CohostGuard.Note(System.currentTimeMillis(), id, GpuGuard.closedText(x.ms(), x.words)).toText()).commit();
+      gpuHold = id;
+      return true;
     }
     gpuFail(id, GpuGuard.killedText(x), adreno);
     return true;
@@ -5915,7 +5959,7 @@ public final class VmEngine {
         if (v != null) v.booted();
         if (gg != null) {
           gg.booted();
-          store.prefs().edit().remove(GPU_BOOT).putString(GPU_RUN, c.id + " " + System.currentTimeMillis()).commit();
+          store.prefs().edit().remove(GPU_BOOT).remove(ADRENO_KILLED + c.id).putString(GPU_RUN, c.id + " " + System.currentTimeMillis()).commit();
         }
         CohostGuard g = guard;
         if (g != null) {
