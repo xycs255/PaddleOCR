@@ -1084,7 +1084,10 @@ static void rom_back(void) {
 // 所以给一份自己的，只有它去读。没有写 max-level：有它的系统里，这几样对我们这份底座（target-level 7）也都是开着的（对过安卓 16 QPR2 的 GSI）。
 // 列了而没人登记的，来找的人会一直等，所以只列真会来登记的：manager、token 是它自己；解码（media.swcodec，不登记就没有软件解码）和
 // 企业 Wi-Fi 的证书（wificond）是系统自己的程序。memory 是直接加载的库，不用等。
-// 没有列：netd、相机、传感器的老接口，系统会来登记，不成只打一行字，这份底座也没人用；stats、displayservice、suspend，GSI 上也不给；
+// 没有列的一律答「没有」，来找的人马上拿到空的，不等。真机没有这个程序时，libhidlbase 的替身（NoHwServiceManager::getTransport）除了管理器自己
+// 也一律这样答，所以这种系统自己的代码走的是真机走过的路；管理器自己它答「有」，这就是 manager 非列不可的原因（Wi-Fi、USB、收音机那几处都不接这个异常）。
+// netd、相机的老接口登记不成只打一行字，接着起；传感器的先问再登记，没列就跳过，列了却登记不成反而让 system_server 中止（LOG_ALWAYS_FATAL）。
+// 这份底座也没人用这三样。stats、displayservice、suspend，GSI 上也不给；
 // allocator（音效的内存，系统里没有这个程序，音效用不了，声音不受影响）。
 #define HIDL_XML "/system_ext/bin/.xml"
 #define HIDL_ONE(name, transport, fq) "    <hal format=\"hidl\">\n        <name>" name "</name>\n        " transport "\n        <fqname>" fq "</fqname>\n    </hal>\n"
@@ -1158,9 +1161,9 @@ static void rom_hidl(char *const names[], int nnames) {
         append_file(init_rc(), "init-hidl.rc", RC, sizeof RC - 1);
         rom_hidl_on = 1;
         // 改不了的（不是我们认识的那份 14），清单就放在它本来要找的老位置。只有它读：系统自己的新位置读得到，不会去看那里
-        int lib = rom_hidl_lib();
-        if (lib < 0 && rom_add("/system", "manifest.xml", add[2].file) < 0) rom_bad("hidl", "/system/manifest.xml", "清单放不进去", errno);
-        rom_good("hidl", AT[0], lib < 0 ? "系统里没有，用安卓 14 原版的，清单在 /system" : "系统里没有，用安卓 14 原版的，带了清单");
+        int lib = rom_hidl_lib(), none = lib < 0 && rom_add("/system", "manifest.xml", add[2].file) < 0;
+        if (none) rom_bad("hidl", "/system/manifest.xml", "清单放不进去", errno);
+        rom_good("hidl", AT[0], none ? "系统里没有，用安卓 14 原版的，没有清单" : lib < 0 ? "系统里没有，用安卓 14 原版的，清单在 /system" : "系统里没有，用安卓 14 原版的，带了清单");
     }
     for (int i = 0; i < 3; i++) if (add[i].file >= 0) close(add[i].file);
     if (base >= 0) close(base);

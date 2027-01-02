@@ -20,10 +20,18 @@
 
 **怎么看**：内核日志 `rom ok hidl … 带了清单`（退路是 `清单在 /system`）；系统日志 `hwservicemanager: getFrameworkHalManifest: Successfully processed VINTF information`，不再有 `Device is missing framework manifest`。还是没读成的话，摘要「系统缺的」会写「但它没读成系统清单」。摘要里「它自己退出过」不再把关机时停掉的那次算进去。
 
-**后面的路在电脑上对过**（安卓 16 QPR2 的清单、源码，和这次的日志）：清单好了以后，这个系统和普通安卓 16 的 GSI 配同一份底座相比，老接口这边只差 allocator、netd、相机、传感器这几样，都不拦开机。这几处还不能确定：
+**后面的路在电脑上对过**（安卓 16 QPR2 的清单、源码，和这次的日志）：清单好了以后，这个系统和普通安卓 16 的 GSI 配同一份底座相比，老接口这边只差 allocator、netd、相机、传感器这几样，都不拦开机。依据：
 
-- `Manager wrapper not available: ax_sandbox` 是这个系统自己的毛病，和老接口无关。它的沙盒服务还没起来时，系统服务每报一次错又去找它，又报一次，于是一个线程空转。第一次开机要先编译 198 个应用（约 36 秒），所以刷了 32 秒。应该等那个服务起来就停；它起来之前系统服务就退出了，日志里没看到停。
-- `WifiService` 后面的系统服务、桌面，这个系统还一次都没走到过。
+- **没列的和真机上的回答一样**：真机没有这个程序，系统的 libhidlbase 用一个替身（`NoHwServiceManager`），除了管理器自己，问什么都答「没有」，马上返回。所以 WifiService 后面的系统代码碰到没列的老接口，走的是真机走过的路；替身对管理器自己答「有」，所以这次只有它崩【源码】。后面还有两处也是直接找管理器、不接这个异常的：USB（`UsbPortHidl`）和收音机（`BroadcastRadioService`），列了 `manager` 就一起好了。
+- netd：登记不成只打一行字，接着跑新接口的那条线程【`netd` 的 `main()`；日志里进程一直在】。相机：`Did not register`，cameraserver 照跑【日志】。传感器：先问清单，没列就跳过；列了却登记不成才会中止 system_server，所以不列【`com_android_server_SystemServer.cpp`】。
+- allocator：只有音效的缓冲用它，拿不到就返回出错，不等也不崩【`EffectBufferHalHidl::init()`】。
+- 这个系统是 AxionAOSP，对过它公开的 `SystemServer.java`（行号和日志差 35 行，不是同一天的）：WifiService 后面它自己一定会加的只有一个振动服务，不用老接口。但它的沙盒服务在日志里还没见到起，这个版本多半也排在后面，那个文件没有公开，看不到。
+
+这几处还不能确定：
+
+- `Manager wrapper not available: ax_sandbox` 是这个系统自己的毛病，和老接口无关。它的沙盒服务还没起来时，系统服务每报一次错又去找它，又报一次，于是一个线程空转。第一次开机要先编译 198 个应用（约 36 秒），所以刷了 32 秒。应该等那个服务起来就停；它起来之前系统服务就退出了，日志里没看到停（它公开的新代码把那个服务挪到了最前面）。
+- `WifiService` 后面的系统服务、桌面，这个系统还一次都没走到过。它改过的别的系统服务、锁屏和桌面没有逐个看。
+- 每次开机它要在「InitVBMetaDigest」那里等 5 秒（找一个还没起来的证书服务，等不到就往下走【日志】），不是卡住。
 - TPU 服务（SIGILL，已经停掉）、`vendor.dlkm_loader`、`gs_watchdogd`、`misctrl` 是找 Pixel 自己的硬件，退了不影响开机。
 
 **怎么关**：附加内核参数 `vm.rom.lack=0`，和 v188 一样。
