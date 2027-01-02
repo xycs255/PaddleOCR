@@ -357,6 +357,16 @@ final class MemCap {
       return lines != null && all > lines.of(away) - 300;
     }
 
+    /**
+     * 里面再用 need MB（编译），合计会不会过要守的那条（16 GB 的手机前台 4750）。虚拟机已经拿着的内存在它自己里面倒腾，合计不变；
+     * 只有它还没要过的、又让它用的那一截（use − held）会让合计变大。already = 已经在用了：宽一点，用掉一半的余量才算，不在线上一停一开
+     */
+    boolean fits(long need, long held, boolean already) {
+      if (lines == null || all < 0 || held < 0) return true;
+      long more = Math.min(need, Math.max(0, use - held));
+      return all + more <= lines.of(away) - (already ? MARGIN_SURE / 2 : more > 0 ? MARGIN_SURE : MARGIN_SURE - STEP);
+    }
+
     private void to(long u, String because, long now) {
       if (u == use) return;
       if (u < use) {

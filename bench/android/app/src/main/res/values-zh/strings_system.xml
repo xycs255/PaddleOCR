@@ -629,35 +629,26 @@
   <string name="system_adb_here">在本机 Termux 中</string>
   <string name="system_adb_pc">从电脑连接时，先通过 USB 执行</string>
   <string name="system_opt">应用优化</string>
-  <string name="system_opt_auto">充电时自动优化</string>
-  <string name="system_opt_auto_sub">适用于所有虚拟机，需要 Android 14 以上</string>
-  <string name="system_opt_failed">优化失败的应用</string>
-  <string name="system_opt_go">开始优化</string>
-  <string name="system_opt_later">开机完成后再试</string>
-  <string name="system_pause">暂停</string>
-  <string name="system_continue">继续</string>
+  <string name="system_opt_auto">空闲时自动优化</string>
   <string name="system_op_level">电量低于 %1$s%%</string>
   <string name="system_op_done">全部应用已优化</string>
   <string name="system_op_done_but">优化完成，部分应用失败</string>
-  <string name="system_op_run">正在优化 %1$s</string>
+  <plurals name="system_op_made">
+    <item quantity="other">已优化 %1$d 个应用</item>
+  </plurals>
+  <string name="system_op_run">正在优化 %1$s / %2$s</string>
+  <string name="system_op_left">%1$s，剩余 %2$s 个</string>
   <string name="system_op_look">正在检查应用</string>
   <string name="system_op_plug">等待充电</string>
   <string name="system_op_saver">本机已开启省电模式</string>
   <string name="system_op_hot">等待本机降温</string>
   <string name="system_op_ram">本机内存不足</string>
-  <string name="system_op_used">虚拟机使用中，稍后继续</string>
-  <string name="system_op_off">虚拟机已关机</string>
-  <string name="system_op_manual">当前系统仅支持手动优化</string>
-  <string name="system_op_auto_off">充电时自动优化已关闭</string>
-  <string name="system_op_last">%1$s 完成后停止</string>
+  <string name="system_op_used">空闲时继续</string>
+  <string name="system_op_away">后台已暂停</string>
+  <string name="system_op_old">需要 Android 14 以上</string>
   <string name="system_op_vm_mem">虚拟机内存不足</string>
   <string name="system_op_vm_disk">虚拟机存储空间不足</string>
-  <string name="system_op_soon">进入桌面 %1$s 分钟后开始</string>
   <string name="system_op_gave_up">已停止，下次开机后继续</string>
-  <string name="system_op_f">%1$s：%2$s</string>
-  <string name="system_op_f_unused">系统未采用结果</string>
-  <string name="system_op_f_stop">被系统取消</string>
-  <string name="system_op_f_no">系统未能完成</string>
   <string name="system_op_wait">等待中</string>
 
   <!-- Wi-Fi -->

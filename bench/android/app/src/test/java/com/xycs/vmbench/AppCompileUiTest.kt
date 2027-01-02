@@ -5,7 +5,6 @@ import android.graphics.Canvas
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.ui.node.RootForTest
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -13,8 +12,6 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.state.ToggleableState
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -26,9 +23,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
-import java.util.function.BooleanSupplier
+import java.util.function.IntSupplier
 
-/** 这台的设置 → 性能 →「优化应用」：每种状态画什么，点了当场变（中间不调 AppState.refresh()），搜得到。引擎那边的线程不起，状态直接摆。图是 app/build/ui-shots/opt-* */
+/** 虚拟机设置 → 高级 →「应用优化」：一个开关，下面一行进度。每种状态写什么，点了当场变（中间不调 AppState.refresh()），搜得到。引擎那边的线程不起，状态直接摆。图是 app/build/ui-shots/opt-* */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "+w390dp-h844dp-xhdpi")
@@ -40,7 +37,10 @@ class AppCompileUiTest {
   /** 只回答「还开着」和开关；changed 不接，证明界面是自己重取的 */
   private class FakeIo : AppCompile.Io {
     var on = true
-    override fun run(script: String, ms: Long, stop: BooleanSupplier) = throw java.io.IOException("用不到")
+    override fun run(script: String, ms: Long, want: IntSupplier) = throw java.io.IOException("用不到")
+    override fun lag() = -1L
+    override fun crowded(need: Int, running: Boolean): String? = null
+    override fun pace() = AppCompile.Pace.FAST
     override fun alive() = on
     override fun now() = 10_000_000L
     override fun wall() = 1_800_000_000_000L
@@ -128,20 +128,8 @@ class AppCompileUiTest {
 
   private fun words(n: SemanticsNode): List<String> = (n.config.getOrNull(SemanticsProperties.Text)?.map { it.text } ?: emptyList()) + n.children.flatMap(::words)
   private fun texts() = nodes().flatMap { n -> n.config.getOrNull(SemanticsProperties.Text)?.map { it.text } ?: emptyList() }
-  private fun buttons() = nodes().filter { it.config.contains(SemanticsActions.OnClick) }.map(::words).filter { it.size == 1 && it[0] in listOf("开始优化", "暂停", "取消", "继续") }.map { it[0] }
-  private fun bar(): ProgressBarRangeInfo? =
-    nodes().firstOrNull { OPT_TITLE in (it.config.getOrNull(SemanticsProperties.ContentDescription) ?: emptyList()) }?.config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
   private val autoName get() = Words.get(R.string.system_opt_auto)
-  private val later get() = Words.get(R.string.system_opt_later)
   private fun auto() = nodes().first { it.config.contains(SemanticsProperties.ToggleableState) && autoName in words(it) }
-
-  private fun tap(title: String) {
-    val n = nodes().filter { it.config.contains(SemanticsActions.OnClick) && title in words(it) }.minByOrNull { words(it).size }
-    assertNotNull("没有「$title」：${texts()}", n)
-    n!!.config[SemanticsActions.OnClick].action!!()
-    idle()
-    lay()
-  }
 
   private fun f(o: Any, n: String) = AppCompile::class.java.getDeclaredField(n).apply { isAccessible = true }.get(o)
   private fun put(o: Any, n: String, v: Any?) = AppCompile::class.java.getDeclaredField(n).apply { isAccessible = true }.set(o, v)
@@ -149,92 +137,71 @@ class AppCompileUiTest {
   private fun live(): AppCompile = AppCompile(c.id, c.dir, FakeIo()).also { engine.apps = it }
 
   /** 摆成一种状态 */
-  private fun AppCompile.at(s: AppCompile.State, line: String, done: Int = 0, total: Int = 0, manual: Boolean = false, left: Int = 0) {
+  private fun AppCompile.at(s: AppCompile.State, w: AppCompile.Why = AppCompile.Why.NONE, done: Int = 0, total: Int = 0) {
     put(this, "state", s)
-    put(this, "line", line)
+    put(this, "why", w)
+    put(this, "line", "引擎自己的话不给人看")
     put(this, "done", done)
     put(this, "total", total)
-    put(this, "manual", manual)
-    put(this, "paused", s == AppCompile.State.PAUSED)
-    put(this, "looked", s != AppCompile.State.LOOK)
-    put(this, "queue", ArrayList(List(left) { AppCompile.App().apply { name = "com.a.n$it" } }))
   }
 
-  private fun AppCompile.bad(vararg s: Pair<String, String>) {
+  private fun AppCompile.rec(k: String, f: String, vararg names: String) {
     val apps = (f(this, "book") as AppCompile.Book).apps
-    for ((n, why) in s) apps[n] = AppCompile.Rec().apply { kind = AppCompile.Rec.FAIL; ver = "1"; filter = ""; this.why = why }
+    for (n in names) apps[n] = AppCompile.Rec().apply { kind = k; ver = "1"; filter = f }
   }
 
-  private fun see(line: String, bar: Float?, vararg want: String) {
+  /** 这一段里除了标题、开关名，只有这一行 */
+  private fun see(line: String?) {
     AppState.refresh()  // 引擎叫 changed() 时就是它
     idle()
     lay()
-    val t = texts()
-    assertTrue("没有「$line」：$t", line in t)
-    assertEquals(line, want.toList(), buttons())
-    assertEquals(line, bar, bar()?.current)
+    assertEquals(listOfNotNull(autoName, line), words(auto()))
+    assertTrue(texts().none { "引擎自己的话" in it })
   }
 
   @Test fun everyState() {
     page()
-    assertTrue(texts().toString(), OPT_TITLE in texts() && autoName in texts())
-    see("开机后可用", null, "开始优化")
+    assertTrue(texts().toString(), OPT_TITLE in texts())
+    see("开机后可用")
     val x = live()
-    see("进入桌面 3 分钟后开始", null, "开始优化")
-    x.at(AppCompile.State.OFF, "「充电时自动优化」关着")
-    see("充电时自动优化已关闭", null, "开始优化")
-    x.at(AppCompile.State.LOOK, "正在看哪些应用没编过")
-    see("正在检查应用", null, "取消", "暂停")
-    x.at(AppCompile.State.WAIT, "等手机充电", 0, 12, left = 12)
-    see("等待充电", 0f, "开始优化")
-    x.at(AppCompile.State.WAIT, "你在用虚拟机，停手几秒后接着编", 3, 12, true, 9)
-    see("虚拟机使用中，稍后继续", 0.25f, "取消", "暂停")
-    x.at(AppCompile.State.RUN, "正在编译 com.android.settings", 3, 12, true, 9)
-    see("正在检查应用", 0.25f, "取消", "暂停")
-    x.at(AppCompile.State.PAUSED, "已暂停", 6, 12, true, 6)
-    see("已暂停", 0.5f, "取消", "继续")
-    x.at(AppCompile.State.STOPPED, "你取消了，这次开机不再编", 6, 12)
-    see("已取消", null, "开始优化")
-    x.at(AppCompile.State.DONE, "应用都编好了", 12, 12)
-    see("全部应用已优化", null, "开始优化")
-    assertTrue(texts().none { it.startsWith("优化失败的") })
+    see("等待中")
+    x.at(AppCompile.State.LOOK)
+    see("正在检查应用")
+    for ((w, s) in mapOf(AppCompile.Why.USED to "空闲时继续", AppCompile.Why.BATTERY to "电量低于 30%", AppCompile.Why.HOT to "等待本机降温", AppCompile.Why.RAM to "本机内存不足",
+      AppCompile.Why.AWAY to "后台已暂停", AppCompile.Why.VM_RAM to "虚拟机内存不足", AppCompile.Why.CHARGE to "等待充电", AppCompile.Why.SYSTEM to "等待中")) {
+      x.at(AppCompile.State.WAIT, w, 3, 12)
+      see("$s，剩余 9 个")
+    }
+    x.at(AppCompile.State.WAIT, AppCompile.Why.OLD)
+    see("需要 Android 14 以上")
+    x.at(AppCompile.State.RUN, done = 3, total = 12)
+    see("正在优化 4 / 12")
+    x.at(AppCompile.State.STOPPED, AppCompile.Why.TROUBLE, 6, 12)
+    see("已停止，下次开机后继续")
+    x.at(AppCompile.State.DONE, done = 12, total = 12)
+    see("全部应用已优化")
+    x.rec(AppCompile.Rec.FAIL, "", "com.a.one")
+    see("优化完成，部分应用失败")
+    x.rec(AppCompile.Rec.OK, "speed", "com.a.two", "com.a.three")
+    x.rec(AppCompile.Rec.OK, "verify", "com.a.four")
+    x.at(AppCompile.State.OFF, AppCompile.Why.VM)
+    see("已优化 2 个应用")
+    x.at(AppCompile.State.WAIT, AppCompile.Why.USED, 3, 12)
+    AppCompile.setAuto(engine, false)
+    see("已优化 2 个应用")
   }
 
-  @Test fun buttonsMoveAtOnce() {
-    val x = live()
-    x.at(AppCompile.State.WAIT, "等手机充电", 0, 12, left = 12)
+  @Test @Config(qualifiers = "+en") fun everyStateInEnglish() {
     page()
-    tap("开始优化")
-    assertEquals(listOf("取消", "暂停"), buttons())
-    assertTrue(texts().toString(), "正在检查应用" in texts())
-    // 编着的时候点：那句话也当场换，不留着「正在编译」
-    x.at(AppCompile.State.RUN, "正在编译 com.a.n0", 3, 12, true, 9)
-    put(x, "now", "com.a.n0")
-    see("正在优化 com.a.n0", 0.25f, "取消", "暂停")
-    tap("暂停")
-    assertEquals(listOf("取消", "继续"), buttons())
-    assertTrue(texts().toString(), "已暂停" in texts() && "3 / 12" in texts())
-    tap("继续")
-    assertEquals(listOf("取消", "暂停"), buttons())
-    assertTrue(texts().toString(), "正在优化 com.a.n0" in texts())
-    put(x, "now", null)
-    tap("暂停")
-    tap("继续")
-    assertTrue(texts().toString(), "正在检查应用" in texts() || "等待中" in texts())
-    // 安卓 13 停不下来，要说
-    put(x, "now", "com.a.n0")
-    put(x, "sdk", 33)
-    tap("暂停")
-    assertTrue(texts().toString(), "com.a.n0 完成后停止" in texts())
-    tap("取消")
-    assertTrue(texts().toString(), "com.a.n0 完成后停止" in texts())
-    put(x, "now", null)
-    x.at(AppCompile.State.WAIT, "等手机充电", 0, 12, true, 12)
-    put(x, "stopped", false)
-    see("等待充电", 0f, "取消", "暂停")
-    tap("取消")
-    assertEquals(listOf("开始优化"), buttons())
-    assertTrue("已取消" in texts())
+    val x = live()
+    for (w in AppCompile.Why.values()) for (s in AppCompile.State.values()) {
+      x.at(s, w, 3, 12)
+      AppState.refresh()
+      idle()
+      lay()
+      val t = words(auto())
+      assertTrue("$s $w $t", t.size == 2 && t.none { it.any { c -> c in '\u4e00'..'\u9fff' } })
+    }
   }
 
   @Test fun theSwitchMovesAtOnceAndIsShared() {
@@ -250,48 +217,12 @@ class AppCompileUiTest {
     }
   }
 
-  /** 没开机、开着的是另一台：点了说一声，别的不变 */
-  @Test fun startingTooEarlySaysSo() {
-    val said = java.util.Collections.synchronizedList(ArrayList<String>())
-    val h = AppState.host
-    AppState.host = object : Host by h {
-      override fun toast(msg: String) { said += msg }
-    }
-    try {
-      page()
-      tap("开始优化")
-      assertEquals(listOf(later), said.toList())
-      engine.apps = AppCompile("另一台", c.dir, FakeIo())
-      tap("开始优化")
-      assertEquals(listOf(later, later), said.toList())
-      assertEquals(listOf("开始优化"), buttons())
-      live()
-      tap("开始优化")
-      assertEquals(2, said.size)
-    } finally {
-      AppState.host = h
-    }
-  }
-
-  @Test fun failedOnesOpen() {
-    val x = live()
-    x.at(AppCompile.State.DONE, "编好了，有 2 个没编成，跳过了", 12, 12)
-    x.bad("com.a.one" to "编完了，系统仍说没编过", "com.a.two" to "虚拟机内存不够，两次都编到一半停下")
-    page()
-    val one = "com.a.one：系统未采用结果"
-    assertFalse(texts().any { one in it })
-    tap("优化失败的应用")
-    assertTrue(texts().toString(), texts().any { one in it && "com.a.two：虚拟机内存不足" in it })
-    tap("优化失败的应用")
-    assertFalse(texts().any { one in it })
-  }
-
-  /** 搜「优化应用」「编译」「启动慢」都有，点了那一段在眼前；字调大了也一样 */
+  /** 搜「应用优化」「编译」「启动慢」都有，点了那一段在眼前；字调大了也一样 */
   @Test fun searchLandsHere() {
     for (q in listOf(OPT_TITLE, "编译", "启动慢")) {
       jump(settingsIndex(c).find(q).first { it.at == VmAt.APPS })
       assertEquals(Route.VmAdvanced(c.id), AppState.top)
-      for (w in listOf(OPT_TITLE, "开始优化"))
+      for (w in listOf(OPT_TITLE, autoName))
         assertTrue("搜「$q」跳过去看不见「$w」", nodes().any { w in words(it) && it.children.isEmpty() && it.boundsInRoot.let { b -> b.height > 0 && b.top >= 0 && b.bottom < 1688 } })
     }
   }
@@ -306,24 +237,18 @@ class AppCompileUiTest {
       AppState.refresh()
       idle()
       lay(1688)
-      if (n == "failed") nodes().first { it.config.contains(SemanticsActions.OnClick) && words(it).any { w -> w.startsWith("优化失败的") } }.config[SemanticsActions.OnClick].action!!()
-      idle()
-      lay(1688)
       val b = Bitmap.createBitmap(780, 1688, Bitmap.Config.ARGB_8888)
       root.draw(Canvas(b))
       FileOutputStream(File(out, "opt-$tag-$n.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
     shot("off")
     val x = live()
-    x.at(AppCompile.State.WAIT, "等手机充电", 0, 31, left = 31)
+    x.at(AppCompile.State.WAIT, AppCompile.Why.USED, 3, 31)
     shot("wait")
-    x.at(AppCompile.State.RUN, "正在编译 com.heytap.quicksearchbox", 11, 31, true, 20)
+    x.at(AppCompile.State.RUN, done = 11, total = 31)
     shot("run")
-    x.at(AppCompile.State.PAUSED, "已暂停", 11, 31, true, 20)
-    shot("paused")
-    x.at(AppCompile.State.DONE, "编好了，有 2 个没编成，跳过了", 31, 31)
-    x.bad("com.coloros.weather2" to "编完了，系统仍说没编过", "com.heytap.quicksearchbox" to "虚拟机内存不够，两次都编到一半停下")
-    shot("failed")
+    x.at(AppCompile.State.DONE, done = 31, total = 31)
+    shot("done")
   }
 
   @Test fun light() = shots("light")

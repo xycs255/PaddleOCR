@@ -1337,49 +1337,17 @@
   <string name="engine_numen_closed_while_vm_running">虚拟机运行时灵卓被关闭</string>
   <string name="engine_so_vm_stopped">%1$s，虚拟机已停止：%2$s</string>
 
-  <!-- 应用优化（AppCompile） -->
-  <string name="engine_app_optimization">应用优化</string>
-  <string name="engine_checking_apps">正在检查应用</string>
-  <string name="engine_optimizing">正在优化 %1$s</string>
-  <string name="engine_continuing_soon">即将继续</string>
-  <string name="engine_canceled_until_next_start">已取消，重启后可用</string>
+  <!-- 好几处都会说的 -->
   <string name="engine_vm_off">虚拟机已关机</string>
-  <string name="engine_optimize_while_charging_off">“充电时自动优化”已关闭</string>
-  <string name="engine_starts_min_after_startup">开机 %1$s 分钟后开始</string>
-  <string name="engine_manual_only_android_version">此 Android 版本仅支持手动优化</string>
-  <string name="engine_continues_when_vm_idle">正在使用虚拟机，空闲后继续</string>
-  <string name="engine_continues_after_vm_idle_min">正在使用虚拟机，空闲 %1$s 分钟后继续</string>
   <string name="engine_vm_playing_sound">虚拟机正在播放声音</string>
-  <string name="engine_waiting_charging">等待充电</string>
   <string name="engine_battery_below_charge_phone">电量低于 %1$s%%，需要充电</string>
   <string name="engine_battery_saver">省电模式已开启</string>
-  <string name="engine_phone_warm_waiting_cool_down">本机温度较高，等待降温</string>
-  <string name="engine_waiting_cool_down">等待降温</string>
   <string name="engine_memory_low">本机内存紧张</string>
-  <string name="engine_less_than_gb_storage_available">本机存储空间不足 %1$s GB</string>
   <string name="engine_vm_busy">虚拟机繁忙</string>
   <string name="engine_downloading">正在下载</string>
-  <string name="engine_all_apps_optimized">已优化所有应用</string>
-  <string name="engine_optimized_failed">已优化，%1$s 个失败</string>
-  <string name="engine_cant_read_apps">无法读取应用列表：%1$s</string>
-  <string name="engine_cant_read_app_list">无法读取应用列表</string>
-  <string name="engine_optimization_had_no_effect">优化未生效</string>
-  <string name="engine_cant_optimize_apps">无法优化应用：%1$s</string>
-  <string name="engine_didnt_start_2">启动失败：%1$s</string>
-  <string name="engine_canceled_by_system_twice">两次被系统取消</string>
-  <string name="engine_not_enough_memory_vm">虚拟机内存不足</string>
-  <string name="engine_canceled_by_system_continues_later">被系统取消，稍后继续</string>
-  <string name="engine_not_enough_memory_vm_mb_available">虚拟机内存不足（可用 %1$s MB）</string>
-  <string name="engine_not_enough_storage_vm_mb_available">虚拟机存储空间不足（可用 %1$s MB）</string>
-  <string name="engine_optimizing_timed_out_stopped">优化 %1$s 超时，已停止</string>
-  <string name="engine_stopped_after_failures">连续 %1$s 个失败，已停止：%2$s</string>
-  <string name="engine_stops_after_done">%1$s 优化完成后停止</string>
   <string name="engine_left">剩余 %1$s 个</string>
-  <string name="engine_optimized_apps">已优化 %1$s 个应用</string>
   <string name="engine_not_finished">未完成</string>
   <string name="engine_not_finished_min">%1$s 分钟未完成</string>
-  <string name="engine_result_unknown_code">结果未知（退出码 %1$s）</string>
-  <string name="engine_system_reported_failure">系统返回失败</string>
 
   <!-- 自己试（RomTrial、RomAdapt） -->
   <string name="engine_trying">正在尝试</string>
@@ -2126,7 +2094,6 @@
   <string name="engine_background_with_low_memory">灵卓在后台，本机内存不足</string>
   <string name="engine_vm_uses_too_much_memory">虚拟机占用内存过多</string>
   <string name="engine_record_app_open_time">记录应用打开时间</string>
-  <string name="engine_charge_phone">需要充电</string>
   <string name="engine_full_test">完整测试</string>
   <string name="engine_quick_test">快速测试</string>
   <string name="engine_thermal_level_phone_vm">发热等级：本机 %1$s，虚拟机 %2$s</string>

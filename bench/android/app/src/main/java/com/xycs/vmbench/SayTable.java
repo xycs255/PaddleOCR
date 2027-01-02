@@ -76,7 +76,7 @@ final class SayTable {
     speed();
     gpu();
     appExit();
-    optimize();
+    common();
     trial();
     crashes();
     direct();
@@ -1503,54 +1503,16 @@ final class SayTable {
     add("{s}，虚拟机跟着停了：{s}", R.string.engine_so_vm_stopped);
   }
 
-  /** 应用优化（AppCompile） */
-  private static void optimize() {
-    add("应用编译", R.string.engine_app_optimization);
-    add("正在看哪些应用没编过", R.string.engine_checking_apps);
-    add("正在编译 {}", R.string.engine_optimizing);
-    add("马上接着编", R.string.engine_continuing_soon);
-    add("你取消了，这次开机不再编", R.string.engine_canceled_until_next_start);
+  /** 好几处都会说的。应用优化（AppCompile）的话界面不照着译，自己按原因选字 */
+  private static void common() {
     add("虚拟机停了", R.string.engine_vm_stopped);
     add("虚拟机关了", R.string.engine_vm_off);
-    add("「充电时自动优化」关着", R.string.engine_optimize_while_charging_off);
-    add("到桌面满 {n} 分钟再开始", R.string.engine_starts_min_after_startup);
-    add("这个安卓版本编着的时候停不下来，不自动编，要编就自己点", R.string.engine_manual_only_android_version);
-    add("你在用虚拟机，停手几秒后接着编", R.string.engine_continues_when_vm_idle);
-    add("你在用虚拟机，停手 {n} 分钟后接着编", R.string.engine_continues_after_vm_idle_min);
     add("虚拟机在放声音", R.string.engine_vm_playing_sound);
-    add("等手机充电", R.string.engine_waiting_charging);
-    add("电量低于 {n}%，充上电再{}", R.string.engine_battery_below_charge_phone);
     add("手机开着省电模式", R.string.engine_battery_saver);
-    add("手机有点热，等它凉下来", R.string.engine_phone_warm_waiting_cool_down);
-    add("手机刚热过，再凉几分钟", R.string.engine_waiting_cool_down);
     add("手机内存紧张", R.string.engine_memory_low);
-    add("手机存储不到 {n} GB", R.string.engine_less_than_gb_storage_available);
     add("虚拟机正忙", R.string.engine_vm_busy);
     add("正在下载", R.string.engine_downloading);
-    add("应用都编好了", R.string.engine_all_apps_optimized);
-    add("编好了，有 {n} 个没编成，跳过了", R.string.engine_optimized_failed);
-    add("没看成：{s}", R.string.engine_check_failed);
-    add("看不了虚拟机里的应用：{s}", R.string.engine_cant_read_apps);
-    add("问不到虚拟机里装了哪些应用", R.string.engine_cant_read_app_list);
-    add("编完了，系统仍说没编过", R.string.engine_optimization_had_no_effect);
-    add("虚拟机里跑不了编译的命令，这次开机不再编了：{s}", R.string.engine_cant_optimize_apps);
-    add("没跑起来：{s}", R.string.engine_didnt_start_2);
-    add("两次都被系统取消了", R.string.engine_canceled_by_system_twice);
-    add("虚拟机内存不够，两次都编到一半停下", R.string.engine_not_enough_memory_vm);
-    add("刚才被系统取消了，过一会儿再编", R.string.engine_canceled_by_system_continues_later);
-    add("虚拟机内存不够（可用 {n} MB）", R.string.engine_not_enough_memory_vm_mb_available);
-    add("虚拟机存储不够", R.string.engine_not_enough_storage_vm);
-    add("虚拟机存储不够（剩 {n} MB）", R.string.engine_not_enough_storage_vm_mb_available);
-    add("{} 一直没编完，这次开机不再编了", R.string.engine_optimizing_timed_out_stopped);
-    add("连着 {n} 个没编成，这次开机不再编了：{s}", R.string.engine_stopped_after_failures);
-    add("正在编的 {} 停不下来，要等它编完", R.string.engine_stops_after_done);
     add("还剩 {n} 个", R.string.engine_left);
-    add("开机到桌面后才能编", R.string.engine_available_after_start);
-    add("这台编过 {n} 个应用", R.string.engine_optimized_apps);
-    add("脚本没跑完", R.string.engine_not_finished);
-    add("编了 {n} 分钟还没完", R.string.engine_not_finished_min);
-    add("系统没说结果（退出码 {n}）", R.string.engine_result_unknown_code);
-    add("系统说没编成", R.string.engine_system_reported_failure);
   }
 
   /** 自己试（RomTrial、RomAdapt） */
@@ -2370,8 +2332,6 @@ final class SayTable {
     add("切到后台，手机剩的内存不多", R.string.engine_background_with_low_memory);
     add("虚拟机占的内存太多", R.string.engine_vm_uses_too_much_memory);
     add("记下点开应用多久", R.string.engine_record_app_open_time);
-    add("充上电再编", R.string.engine_charge_phone);
-    add("电量低于 {n}%，充上电再编", R.string.engine_battery_below_charge_phone);
     add("全套", R.string.engine_full_test);
     add("快速", R.string.engine_quick_test);
     add("发热等级 手机 {n}、虚拟机 {n}", R.string.engine_thermal_level_phone_vm);

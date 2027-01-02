@@ -89,7 +89,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm(R.string.system_mem, "运存 ram gb", VmAt.MEM)
     vm(R.string.system_cpu, "cpu 核心 核数 cores", VmAt.CPU)
     vm(R.string.system_gpu, "gpu 直通 图形 兼容图形 turnip adreno qualcomm 高通 驱动 driver 引擎与性能 passthrough", VmAt.GPU)
-    vm(R.string.system_opt, "优化应用 应用编译 启动慢 打开慢 卡 dex2oat dexopt 充电时自动优化 没编成 compile slow", VmAt.APPS)
+    vm(R.string.system_opt, "优化应用 应用编译 启动慢 打开慢 卡 dex2oat dexopt 空闲时自动优化 充电时自动优化 提前编译 没编成 compile slow", VmAt.APPS)
     page(R.string.system_root, "kernelsu 面具 magisk 模块 su 超级用户 module superuser", Route.Ksu(c.id))
     vm(R.string.system_net, "上网 网络 wifi 断网 internet offline", VmAt.NET)
     if (c.after().net) {

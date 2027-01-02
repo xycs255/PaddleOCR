@@ -171,6 +171,35 @@ public class MemFlowTest {
     assertEquals("关了开关，测试时也马上全放开", 0, hold);
   }
 
+  /** 编译应用问它：手机说过话、正在往回收，都不开始；已经在编的，正在往回收不用停 */
+  @Test public void compilingAppsAsksFirst() throws Exception {
+    assertEquals("没按余量给内存：不拦", null, m.crowded(400, false));
+    held = 3400;
+    desktop = true;
+    MemCap.Plan p = new MemCap.Plan(6144, 15107, 8295, new MemCap.Lines(5000, 4000, false), true, true, 0, -1);
+    hold = p.hold();
+    s = m.new Session(ctl, p);
+    java.lang.reflect.Field f = MemFlow.class.getDeclaredField("cur");
+    f.setAccessible(true);
+    f.set(m, s);
+    s.running = true;
+    sized(60);
+    assertEquals(null, m.crowded(400, false));
+    app = 1300;
+    sized(2);
+    assertEquals("灵卓占的内存快到手机的线了", m.crowded(0, true));
+    app = 300;
+    sized(60);
+    assertEquals(null, m.crowded(400, false));
+    f = MemFlow.Session.class.getDeclaredField("size");
+    f.setAccessible(true);
+    f.set(s, new MemCap.Size(hold + 33, 0, 0, 0, 0, 0));
+    assertEquals("正在给手机腾内存", m.crowded(0, false));
+    assertEquals("编着的不用停", null, m.crowded(0, true));
+    s.warned(false, 5060, "Excessive PSS Usage");
+    assertEquals("手机说灵卓占的内存太多", m.crowded(0, true));
+  }
+
   /** 随时记着，被关了也留得下；手机先说一声时马上收、马上记 */
   @Test public void theBlackBoxAndTheWarning() throws Exception {
     held = 3400;

@@ -1337,49 +1337,17 @@
   <string name="engine_numen_closed_while_vm_running">Numen was closed while the VM was running</string>
   <string name="engine_so_vm_stopped">%1$s, so the VM stopped: %2$s</string>
 
-  <!-- 应用优化（AppCompile） -->
-  <string name="engine_app_optimization">App optimization</string>
-  <string name="engine_checking_apps">Checking apps</string>
-  <string name="engine_optimizing">Optimizing %1$s</string>
-  <string name="engine_continuing_soon">Continuing soon</string>
-  <string name="engine_canceled_until_next_start">Canceled until the next start</string>
+  <!-- 好几处都会说的 -->
   <string name="engine_vm_off">VM is off</string>
-  <string name="engine_optimize_while_charging_off">Optimize while charging is off</string>
-  <string name="engine_starts_min_after_startup">Starts %1$s min after startup</string>
-  <string name="engine_manual_only_android_version">Manual only on this Android version</string>
-  <string name="engine_continues_when_vm_idle">Continues when the VM is idle</string>
-  <string name="engine_continues_after_vm_idle_min">Continues after the VM is idle for %1$s min</string>
   <string name="engine_vm_playing_sound">The VM is playing sound</string>
-  <string name="engine_waiting_charging">Waiting for charging</string>
   <string name="engine_battery_below_charge_phone">Battery below %1$s%%. Charge this phone</string>
   <string name="engine_battery_saver">Battery Saver is on</string>
-  <string name="engine_phone_warm_waiting_cool_down">This phone is warm. Waiting to cool down</string>
-  <string name="engine_waiting_cool_down">Waiting to cool down</string>
   <string name="engine_memory_low">Memory is low</string>
-  <string name="engine_less_than_gb_storage_available">Less than %1$s GB of storage available</string>
   <string name="engine_vm_busy">The VM is busy</string>
   <string name="engine_downloading">Downloading</string>
-  <string name="engine_all_apps_optimized">All apps optimized</string>
-  <string name="engine_optimized_failed">Optimized, %1$s failed</string>
-  <string name="engine_cant_read_apps">Can’t read apps: %1$s</string>
-  <string name="engine_cant_read_app_list">Can’t read the app list</string>
-  <string name="engine_optimization_had_no_effect">Optimization had no effect</string>
-  <string name="engine_cant_optimize_apps">Can’t optimize apps: %1$s</string>
-  <string name="engine_didnt_start_2">Didn’t start: %1$s</string>
-  <string name="engine_canceled_by_system_twice">Canceled by the system twice</string>
-  <string name="engine_not_enough_memory_vm">Not enough memory in the VM</string>
-  <string name="engine_canceled_by_system_continues_later">Canceled by the system. Continues later</string>
-  <string name="engine_not_enough_memory_vm_mb_available">Not enough memory in the VM (%1$s MB available)</string>
-  <string name="engine_not_enough_storage_vm_mb_available">Not enough storage in the VM (%1$s MB available)</string>
-  <string name="engine_optimizing_timed_out_stopped">Optimizing %1$s timed out. Stopped</string>
-  <string name="engine_stopped_after_failures">Stopped after %1$s failures: %2$s</string>
-  <string name="engine_stops_after_done">Stops after %1$s is done</string>
   <string name="engine_left">%1$s left</string>
-  <string name="engine_optimized_apps">Optimized apps: %1$s</string>
   <string name="engine_not_finished">Not finished</string>
   <string name="engine_not_finished_min">Not finished in %1$s min</string>
-  <string name="engine_result_unknown_code">Result unknown (code %1$s)</string>
-  <string name="engine_system_reported_failure">The system reported a failure</string>
 
   <!-- 自己试（RomTrial、RomAdapt） -->
   <string name="engine_trying">Trying</string>
@@ -2126,7 +2094,6 @@
   <string name="engine_background_with_low_memory">In background with low memory</string>
   <string name="engine_vm_uses_too_much_memory">The VM uses too much memory</string>
   <string name="engine_record_app_open_time">Record app open time</string>
-  <string name="engine_charge_phone">Charge this phone</string>
   <string name="engine_full_test">Full test</string>
   <string name="engine_quick_test">Quick test</string>
   <string name="engine_thermal_level_phone_vm">Thermal level: this phone %1$s, VM %2$s</string>

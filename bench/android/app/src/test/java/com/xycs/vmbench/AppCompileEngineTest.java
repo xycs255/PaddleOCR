@@ -52,36 +52,60 @@ public class AppCompileEngineTest {
   @Test public void onlyAtTheDesktop() throws Exception {
     assertTrue("默认开着", AppCompile.isAuto(e));
     assertEquals(AppCompile.State.OFF, AppCompile.view(e, c).state);
-    assertFalse("没开机", AppCompile.start(e, c));
     e.start(c);
     until(() -> e.running());
     assertNull("开机的时候不碰", e.apps);
-    assertFalse(AppCompile.start(e, c));
     new File(lib, "desk").createNewFile();
     until(() -> e.booted() && e.apps != null);
     AppCompile.View v = AppCompile.view(e, c);
     assertEquals(AppCompile.State.WAIT, v.state);
-    assertEquals("到桌面满 3 分钟再开始", v.line);
-    assertTrue(v.auto && v.canStart && !v.manual && !v.canPause);
-    assertTrue(e.digestNow(c), e.digestNow(c).contains("==应用编译==\n自动开着；到桌面满 3 分钟再开始\n"));
+    String when = "到桌面满 " + (e.bootMode() == 1 ? 1 : 3) + " 分钟再开始";  // 安全模式照旧
+    assertEquals(when, v.line);
+    assertEquals(AppCompile.Why.SOON, v.why);
+    assertTrue(v.auto);
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("==应用编译==\n开着；" + when + "\n"));
     AppCompile.setAuto(e, false);
     assertFalse(AppCompile.view(e, c).auto || AppCompile.isAuto(e));
     until(() -> AppCompile.view(e, c).state == AppCompile.State.OFF);
-    assertTrue(AppCompile.start(e, c));
-    v = AppCompile.view(e, c);
-    assertTrue(v.manual && v.canPause && v.canCancel);
-    AppCompile.pause(e, c);
-    assertTrue(AppCompile.view(e, c).canResume);
-    AppCompile.resume(e, c);
-    AppCompile.cancel(e, c);
-    assertEquals(AppCompile.State.STOPPED, AppCompile.view(e, c).state);
     AppCompile a = e.apps;
     new File(lib, "go").createNewFile();
     until(() -> !e.busy && !e.running());
     assertEquals(AppCompile.State.OFF, AppCompile.view(e, c).state);
-    assertFalse(AppCompile.start(e, c));
     until(() -> a.view().line.equals("虚拟机关了"));
-    assertFalse(e.digestNow(c).contains("==应用编译==\n自动关着；你取消了"));
+  }
+
+  /** 手指一按下就叫醒等着的那条线程，不用等 200 毫秒一次的那一眼；hold 放好、拿掉、换成取消 */
+  @Test public void aTouchWakesTheWatcher() throws Exception {
+    int n = SlideWatch.downs();
+    assertEquals("没人碰：等到时限", n, SlideWatch.awaitDown(n, 30));
+    long[] t = {0};
+    Thread w = new Thread(() -> {
+      try {
+        if (SlideWatch.awaitDown(n, 20_000) == n + 1) t[0] = System.nanoTime();
+      } catch (InterruptedException x) {
+        throw new AssertionError(x);
+      }
+    });
+    w.start();
+    Thread.sleep(100);
+    long t0 = System.nanoTime();
+    VmScreen.pressKey(VmScreen.KEY_BACK);
+    w.join(20_000);
+    assertTrue(t[0] > 0 && t[0] - t0 < 1_000_000_000L);
+    assertEquals("已经按过了：不等", n + 1, SlideWatch.awaitDown(n, 20_000));
+    File hold = new File(lib, "hold"), stop = new File(lib, "stop");
+    AppCompile.Mark m = new AppCompile.Mark(hold, stop);
+    m.set(AppCompile.GO, -1);
+    assertFalse(hold.exists());
+    m.set(AppCompile.HOLD, 9);
+    assertTrue(hold.exists());
+    m.set(AppCompile.HOLD, 900);
+    assertEquals("只算放下去的那一次", 9, m.lag);
+    m.set(AppCompile.GO, -1);
+    assertFalse(hold.exists());
+    m.set(AppCompile.STOP, -1);
+    m.set(AppCompile.GO, -1);
+    assertTrue("取消了就不回头", stop.exists() && m.now() == AppCompile.STOP);
   }
 
   /** 按返回、主页、音量键也算在用虚拟机 */

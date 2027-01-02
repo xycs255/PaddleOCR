@@ -24,6 +24,10 @@ final class SlideWatch {
   /** 手指按着；上次离开的时刻（SystemClock.elapsedRealtime），0 = 还没碰过 */
   private static volatile boolean touching;
   private static volatile long upAt;
+  /** 一共按下过几次（按键也算）、最近一次什么时候；{@link #awaitDown} 等在 DOWN 上 */
+  private static final Object DOWN = new Object();
+  private static int downs;
+  private static volatile long downAt;
 
   /** 手指按下时虚拟机主进程已经读盘缺页几次；-1 = 不知道。按下、取回都在 {@link #POOL} 的线程上读，不占界面线程 */
   private static final class Press {
@@ -74,6 +78,34 @@ final class SlideWatch {
   /** 按了虚拟机的键（返回、主页、音量……）：也算碰过 */
   static void key() {
     upAt = SystemClock.elapsedRealtime();
+    bump();
+  }
+
+  /** 在界面线程上：只叫醒等着的那一条，几微秒 */
+  private static void bump() {
+    synchronized (DOWN) {
+      downAt = SystemClock.elapsedRealtime();
+      downs++;
+      DOWN.notifyAll();
+    }
+  }
+
+  static int downs() {
+    synchronized (DOWN) {
+      return downs;
+    }
+  }
+
+  static long downAt() {
+    return downAt;
+  }
+
+  /** 等到按下的次数不是 seen 了，最多等这么久。返回现在的次数 */
+  static int awaitDown(int seen, long ms) throws InterruptedException {
+    synchronized (DOWN) {
+      for (long end = System.nanoTime() + ms * 1_000_000, left; downs == seen && (left = (end - System.nanoTime()) / 1_000_000) > 0; ) DOWN.wait(left);
+      return downs;
+    }
   }
 
   static long wait(long now, long since, long most) {
@@ -83,6 +115,7 @@ final class SlideWatch {
   /** 手指要按下了（事件送进虚拟机以前叫） */
   static void down(VmEngine e, Display d, boolean force) {
     touching = true;
+    bump();
     e.phoneVsync.touch();
     if (!VmGfx.canSlides()) return;
     boolean on = force || e.store.prefs().getBoolean(PREF, true);

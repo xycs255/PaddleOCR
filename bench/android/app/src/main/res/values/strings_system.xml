@@ -640,35 +640,27 @@
   <string name="system_adb_here">In Termux on this phone</string>
   <string name="system_adb_pc">From a computer, first run over USB</string>
   <string name="system_opt">App optimization</string>
-  <string name="system_opt_auto">Optimize while charging</string>
-  <string name="system_opt_auto_sub">Applies to all VMs. Needs Android 14 or later</string>
-  <string name="system_opt_failed">Apps not optimized</string>
-  <string name="system_opt_go">Optimize now</string>
-  <string name="system_opt_later">Try again after the VM starts</string>
-  <string name="system_pause">Pause</string>
-  <string name="system_continue">Resume</string>
+  <string name="system_opt_auto">Optimize when idle</string>
   <string name="system_op_level">Battery below %1$s%%</string>
   <string name="system_op_done">All apps optimized</string>
   <string name="system_op_done_but">Done. Some apps failed</string>
-  <string name="system_op_run">Optimizing %1$s</string>
+  <plurals name="system_op_made">
+    <item quantity="one">%1$d app optimized</item>
+    <item quantity="other">%1$d apps optimized</item>
+  </plurals>
+  <string name="system_op_run">Optimizing %1$s / %2$s</string>
+  <string name="system_op_left">%1$s, %2$s left</string>
   <string name="system_op_look">Checking apps</string>
   <string name="system_op_plug">Waiting for charger</string>
   <string name="system_op_saver">Battery saver is on</string>
   <string name="system_op_hot">Waiting for the phone to cool down</string>
   <string name="system_op_ram">This phone is low on memory</string>
-  <string name="system_op_used">The VM is in use. Continues later</string>
-  <string name="system_op_off">The VM is off</string>
-  <string name="system_op_manual">This system only supports manual optimization</string>
-  <string name="system_op_auto_off">Optimize while charging is off</string>
-  <string name="system_op_last">Stops after %1$s</string>
+  <string name="system_op_used">Continues when idle</string>
+  <string name="system_op_away">Paused in the background</string>
+  <string name="system_op_old">Needs Android 14 or later</string>
   <string name="system_op_vm_mem">The VM is low on memory</string>
   <string name="system_op_vm_disk">The VM is low on storage</string>
-  <string name="system_op_soon">Starts %1$s min after the home screen appears</string>
   <string name="system_op_gave_up">Stopped. Continues after the next start</string>
-  <string name="system_op_f">%1$s: %2$s</string>
-  <string name="system_op_f_unused">The system didn’t use the result</string>
-  <string name="system_op_f_stop">Canceled by the system</string>
-  <string name="system_op_f_no">The system couldn’t finish</string>
   <string name="system_op_wait">Waiting</string>
 
   <!-- Wi-Fi -->

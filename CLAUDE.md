@@ -266,7 +266,12 @@
     **不要换成读得懂的 `.he` 文件**：那样系统会接着去叫不在的 `vendor.awa.reality.IRealityTap`，在系统服务的主线程里。那个接口不要猜着实现，厂商的波形文件不拷贝、不仿写。不要用 FUSE 代替目录：它卡一下，系统服务的主线程就跟着卡。
     名字记在导入目录的 `HAPFILES`（跟着那套系统），找和学在 `rom/HapFiles.java`，什么时候找在 `MakerBuzz`；改了找法把 `HEAD` 的号加一。加别的厂商在 `HapFiles.KINDS` 加一行，目录要在 `/vendor/etc` 下。`vinit: vmvib files …` 那两种话 `VibHub.vinit` 在读。
     改了跑 `rom-test.sh`、`vmvib-test.sh`、`sel-test.sh`、`HapFilesTest`、`VibHubTest`、`RomImportTest`。`HapFilesTest` 设 `VM_HAP_SYSTEM=<放 system.img 的目录>` 可以拿真的系统量时间。
-- **应用优化**（v169，自动的默认开）没在手机上跑过。引擎在 `AppCompile`，界面在 `ui/AppCompileRows.kt`（这台的设置 → 性能）。`View.line` 直接显示，几/几、还剩几个引擎都拼好了，界面别再拼；`view()` 和四个按钮都要等引擎的锁，不在界面线程上调。「充电时自动优化」是一个开关管所有虚拟机。界面里叫「应用优化」，日志和摘要里叫「应用编译」。按钮按下时 `start/pause/resume/cancel` 自己把 `line` 换好，不等那条线程转过来；安卓 13 及以前编着的停不下来，这句由 `line()` 现拼。
+- **应用优化**（v184 起空闲时就编，默认开，细节在 `android/README.md` 的 v184）。v169 的在一加、安卓 17 上跑过；v184 的还没在手机上跑过。引擎在 `AppCompile`，界面在 `ui/AppCompileRows.kt`（虚拟机设置 → 高级）：一个开关管所有虚拟机，下面一行进度。界面里叫「应用优化」，日志和摘要里叫「应用编译」。
+  - 界面照 `View.why` 选字，不看 `View.line`（那是写日志、摘要用的，不进 `SayTable`）。`view()` 要等引擎的锁，不在界面线程上调。
+  - 一碰屏幕是冻住（`SlideWatch.awaitDown` → 脚本目录里的 `hold` → `kill -STOP`），不是取消；改脚本要守住：只冻命令行里有这个应用目录的 dex2oat、不管怎么结束都 `kill -CONT`、等的时候不起进程（安卓的 mksh 会 `read -t 0.05`，电脑上的 dash 不会，脚本自己试，不会就用 `sleep`）。测试要拿两种 sh 都跑：`VMBENCH_GUEST_TOOLS` 指一个里面 `sh` 是 mksh 的目录。
+  - 冻着的时间也算在 ART 和 dex2oat 自己的 570 秒里，`limitSec` 加 60 要比它小。
+  - 没有使用记录时 `speed-profile` 会退成 `verify`，等于没编，才用 `speed`。记录里 `verify` 的不算编好。
+  - 要不要多用内存问 `MemFlow.crowded`，那条线在 `MemCap`，别在这里另写一个数。安全模式用 `Pace.SAFE`，不改它。
 - **着色器的账**（v169）没在手机上跑过。`android/gfx/vmshader.h` 挂在 `GLDispatch` 的函数表上，只记数；摘要认渲染器日志里开头是「着色器」的行（`VmEngine.shaderLines`），改了要一起改。**不要打开 `GlProgramBinaryLinkStatus`**，原因在 `vmshader.h` 开头。测试是 `shader_gl_test`，在 `check-gfx.sh modes` 里，只证明 Mesa。
 - **滑动的四样**（v170，全都没在手机上跑过，写法见 `android/README.md` 的 v170；漏帧能少多少只是推测，不要写成「变顺了」）：
   - 送显不等显卡（`VMGFX_POST_ASYNC`，`gfxstream-android.patch` 里的 `gl/post_async.*`，默认开）：只在「直接送手机的合成器」开着（`directPresent`，v177 起默认开，不分直通还是转发）、GPU 直通时起作用。规矩：送显线程做任何事以前先 `settle()`，最多一帧在外面没画完；靠的是客户机的合成服务收到第 N 帧的回话才放开第 N−1 帧那块，换了合成服务的版本要重新核对。改了跑 `android/gfx/test/check-gfx.sh present`。

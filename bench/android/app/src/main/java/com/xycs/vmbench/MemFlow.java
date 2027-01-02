@@ -161,6 +161,15 @@ class MemFlow {
     else io.log(LogDigest.WARN + (kill ? "马上要关掉 App" : "说 App 占得太多") + "（" + say + "）");
   }
 
+  /**
+   * {@link AppCompile} 问：再用 need MB 行不行。null = 行；没按余量给内存的时候也是 null，那时只看手机剩多少。
+   * running = 已经在编：正在往回收不用停，过了线、手机说话了才停
+   */
+  String crowded(int need, boolean running) {
+    Session s = cur;
+    return s == null || !s.running ? null : s.crowded(need, running);
+  }
+
   /** 虚拟机停了。之后 {@link #judge} 还要用 */
   synchronized void end() {
     if (cur != null) cur.running = false;
@@ -451,6 +460,13 @@ class MemFlow {
       told = "；手机：" + say;
       io.log(LogDigest.WARN + (kill ? "马上要关掉 App" : "说 App 占得太多") + "（" + say + "）" + (cap == null || cap.all < 0 ? "" : "；这边算的合计 " + cap.all + (more > 0 ? "，少算了 " + more : "")));
       if (cap != null && guest != null && guest.hold >= 0) size(io.phone(), now);
+    }
+
+    synchronized String crowded(int need, boolean running) {
+      if (cap == null || guest == null || guest.hold < 0) return null;
+      if (cap.warned(now() - began)) return "手机说灵卓占的内存太多";
+      if (!running && size != null && size.hold > guest.hold + 32) return "正在给手机腾内存";
+      return cap.fits(need, io.held(), running) ? null : "灵卓占的内存快到手机的线了";
     }
 
     private boolean booted(long now) {

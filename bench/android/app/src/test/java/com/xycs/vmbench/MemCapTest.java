@@ -132,6 +132,31 @@ public class MemCapTest {
     }
   }
 
+  /** 在虚拟机里编译应用：合计没过要守的那条才开始；它还没要过的那一截要算上；编着的时候宽一点，过了才停 */
+  @Test public void roomForCompilingApps() {
+    MemCap.Plan p = plan(6144, 8295, true);
+    assertTrue("还没算过合计，不拦", p.fits(400, 1000, false));
+    long t = 200;
+    for (; t < 260; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(900), p.use, t * 1000);
+    long u = p.use;
+    assertTrue("它已经拿着的里面倒腾，合计不变", p.fits(900, u, false));
+    p.next(phone(5000, false), guest(60, p.hold()), rest(900), u - 600, t * 1000);
+    assertTrue("还有六百没要，用四百放得下", p.fits(400, u - 600, false));
+    p.next(phone(5000, false), guest(60, p.hold()), rest(4750 - 300 - (u - 600)), u - 600, (t += 2) * 1000);
+    assertTrue("合计 4450，再多三百正好到 4750", p.fits(300, u - 600, false));
+    assertFalse("再多一点就过了", p.fits(301, u - 600, false));
+    for (long[] w : new long[][] {{4814, 1, 1}, {4815, 0, 1}, {4875, 0, 1}, {4876, 0, 0}}) {
+      p = plan(6144, 8295, true);
+      u = 3600;
+      p.next(phone(5000, false), guest(60, 0), rest(w[0] - u), u, 200_000);
+      assertEquals("" + w[0], w[1] > 0, p.fits(0, 9999, false));
+      assertEquals("编着 " + w[0], w[2] > 0, p.fits(0, 9999, true));
+    }
+    p = plan(6144, 8295, false);
+    p.next(phone(5000, false), guest(60, 0), rest(3000), 6000, 200_000);
+    assertTrue("别家的手机没有这条线", p.fits(900, 0, false));
+  }
+
   /** 读回来得多：只要合计还没到线，就少压、多给 */
   @Test public void readingBackMeansMoreMemoryNotMoreSqueezing() {
     MemCap.Plan p = plan(6144, 8295, true);

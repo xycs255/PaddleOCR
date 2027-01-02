@@ -10,15 +10,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
 /**
- * 补编译的步骤：脚本在本机 sh 里真跑，cmd、getprop、setprop、logcat 是假的（照安卓 14–16 的 ART 服务的输出写），时间是假的。
- * 每个包怎么编由 do.<包名> 文件定，编成什么样记在 st.<包名>。
+ * 补编译的步骤：脚本在本机 sh 里真跑，cmd、getprop、setprop、logcat 是假的（照安卓 14–16 的 ART 服务的输出写），时间是假的；
+ * 被冻住的是真的进程（{@code dex2oat64} 这个名字的脚本）。每个包怎么编由 do.<包名> 文件定，编成什么样记在 st.<包名>。
  */
 public class AppCompileTest {
   private static final String[] PARTS = AppCompile.parts;
@@ -36,7 +38,10 @@ public class AppCompileTest {
     /** 编的时候脚本丢了：宿主等到时限 */
     boolean lost;
     String busy;
+    AppCompile.Pace pace = AppCompile.Pace.FAST;
     AppCompile.Phone phone = new AppCompile.Phone();
+    /** 整个灵卓还放得下多少 MB */
+    int room = 100_000;
     final List<String> notes = Collections.synchronizedList(new ArrayList<>());
     final List<Long> naps = new ArrayList<>();
     /** 每次要睡的时候叫，返回 false = 这次测试看够了 */
@@ -48,23 +53,24 @@ public class AppCompileTest {
       this.sh = sh;
     }
 
-    @Override public GuestShell.Res run(String script, long ms, BooleanSupplier stop) throws IOException {
+    @Override public GuestShell.Res run(String script, long ms, IntSupplier want) throws IOException {
       if (lost && script.contains("package compile")) {
         sh.run(script, ms);
         clock += ms;
         throw new IOException("等了 " + ms / 1000 + " 秒还没做完，已停止");
       }
       try (GuestShell.Task t = sh.open()) {
-        boolean[] told = {false};
+        AppCompile.Mark m = new AppCompile.Mark(t.file("hold"), t.file("stop"));
         return t.exec(script, ms, () -> {
           onTick.run();
-          if (told[0] || !stop.getAsBoolean()) return;
-          told[0] = true;
-          t.file("stop").createNewFile();
+          m.set(want.getAsInt(), 7);
         });
       }
     }
 
+    @Override public long lag() { return 7; }
+    @Override public String crowded(int need, boolean running) { return need <= room ? null : "灵卓占的内存快到手机的线了"; }
+    @Override public AppCompile.Pace pace() { return pace; }
     @Override public boolean alive() { return alive; }
     @Override public long now() { return clock + System.nanoTime() / 1_000_000; }
     @Override public long wall() { return wall; }
@@ -99,21 +105,27 @@ public class AppCompileTest {
     kit.put("meminfo", "MemTotal:  6000000 kB\nMemFree:  100000 kB\nMemAvailable:  3000000 kB\n");
     kit.fake("getprop", "case $1 in ro.build.version.sdk) cat " + b + "/p.sdk;; ro.build.fingerprint) cat " + b + "/p.fp;; pm.dexopt.shared) cat " + b + "/p.shared;; dalvik.vm.background-dex2oat-threads) cat " + b + "/p.threads;; esac; echo");
     kit.fake("setprop", "echo \"setprop $*\" >>" + kit.calls + "\ncase $1 in pm.dexopt.shared) printf %s \"$2\" >" + b + "/p.shared;; dalvik.vm.background-dex2oat-threads) printf %s \"$2\" >" + b + "/p.threads;; esac");
-    kit.fake("settings", "echo com.x.ime/.Ime");
+    kit.put("id", "0011223344556677");
+    kit.fake("settings", "case $3 in android_id) cat " + b + "/id; echo;; *) echo com.x.ime/.Ime;; esac");
     kit.fake("logcat", "cat " + b + "/starts 2>/dev/null");
-    kit.fake("dumpsys", "exec cmd package art dump");
+    kit.fake("dumpsys", "case $1 in usagestats) cat " + b + "/usage 2>/dev/null;; *) exec cmd package art dump;; esac");
+    kit.fake("unzip", "echo \"unzip $*\" >>" + b + "/unzips; for x in $(ls " + b + " | sed -n 's/^dex[.]//p'); do case \"$*\" in */$x-b*) printf '  Length      Date    Time    Name\\n---------  ---------- -----   ----\\n%10d  2009-01-01 00:00   classes.dex\\n       10  2009-01-01 00:00   classes2.dex\\n---------                     -------\\n  1                    2 files\\n' $(($(cat " + b + "/dex.$x) * 1048576));; esac; done");
+    // 只认这次测试自己起的
+    kit.fake("pidof", "r=; for p in /proc/[0-9]*; do read -r n <$p/comm || continue; case $n in dex2oat64) ;; *) continue;; esac; grep -qa " + b + " $p/cmdline && r=\"$r ${p#/proc/}\"; done 2>/dev/null; echo $r; [ -n \"$r\" ]");
+    // 编得慢的：每 0.05 秒记一下，记够 do.ticks 下就编完
+    kit.fake("dex2oat64", "i=0; while [ $i -lt $(cat " + b + "/do.ticks) ] && [ -d " + b + " ]; do echo x >>" + b + "/ticks; sleep 0.05; i=$((i + 1)); done");
     kit.fake("stat", "cat " + b + "/statfs");
     kit.put("statfs", "5000000 4096\n");
-    kit.fake("cmd", "B=" + b + "\n[ \"$2 $3\" = 'art dump' ] || echo \"cmd $*\" >>" + kit.calls + "\n"
+    kit.fake("cmd", "B=" + b + "\n[ \"$2 $3\" = 'art dump' ] && echo \"dump $4\" >>$B/dumps || echo \"cmd $*\" >>" + kit.calls + "\n"
         + "case \"$2\" in\n"
         + "list) case \"$*\" in *apex*) echo 'package:com.android.art versionCode:360000000';; *) cat $B/pkgs;; esac;;\n"
         + "query-activities) cat $B/icons;;\n"
         + "resolve-activity) echo 'priority=0 preferredOrder=0'; echo " + HOME + "/.Launcher;;\n"
         + "art) if [ $3 = cancel ]; then touch $B/cancelled; echo 'Job cancelled'; exit 0; fi\n"
-        + "  sed -n 's/^package:\\(.*\\)=\\([a-z0-9.]*\\) .*/\\2 \\1/p' $B/pkgs | while read p f; do s=$(cat $B/st.$p 2>/dev/null); echo \"[$p]\"; [ \"$s\" = - ] && continue\n"
+        + "  sed -n 's/^package:\\(.*\\)=\\([a-z0-9.]*\\) .*/\\2 \\1/p' $B/pkgs | while read p f; do [ -z \"$4\" ] || [ \"$4\" = $p ] || continue; s=$(cat $B/st.$p 2>/dev/null); echo \"[$p]\"; [ \"$s\" = - ] && continue\n"
         + "  echo \"  path: $f\"; echo \"    arm64: [status=${s:-run-from-apk}] [reason=unknown] [primary-abi]\"; echo '      [location is unknown]'; echo \"    arm: [status=run-from-apk] [reason=unknown]\"\n"
         + "  echo '  known secondary dex files:'; echo '    /data/x.jar'; echo '      arm64: [status=run-from-apk] [reason=unknown] [primary-abi]'; done;;\n"
-        + "compile) for p; do :; done; how=$(cat $B/do.$p 2>/dev/null); f=speed-profile\n"
+        + "compile) for p; do :; done; how=$(cat $B/do.$p 2>/dev/null); f=speed-profile; case \"$*\" in *'-m speed '*) f=speed;; esac\n"
         + "  end() { echo \"[$p]\"; echo \"DexContainerFileDexoptResult{dexContainerFile=/x, primaryAbi=true, abi=arm64-v8a, actualCompilerFilter=$f, status=$1, dex2oatWallTimeMillis=100, dex2oatCpuTimeMillis=200, sizeBytes=2097152, sizeBeforeBytes=0$2}\"; echo \"Final Status: $1\"; }\n"
         + "  if [ $(cat $B/p.sdk) -lt 34 ]; then case \"$*\" in *' -v '*|*' -p '*) echo 'Error: Unknown option'; exit 1;; esac; [ \"$how\" = slow ] && sleep 2; echo speed-profile >$B/st.$p; echo Success; exit 0; fi\n"
         + "  touch $B/begun; echo \"Job running. To cancel it, run 'pm art cancel 0a1b2c3d-0000-4000-8000-00000000000a' in a separate shell.\"\n"
@@ -124,19 +136,25 @@ public class AppCompileTest {
         + "  full) end SKIPPED ', extendedStatusFlags=[EXTENDED_SKIPPED_STORAGE_LOW]';;\n"
         + "  gone) echo 'cmd: Failure calling service package: Broken pipe (32)'; exit 224;;\n"
         + "  sys) end CANCELLED;;\n"
-        + "  liar) end PERFORMED;;\n  verify) f=verify; echo verify >$B/st.$p; end PERFORMED;;\n"
+        + "  liar) end PERFORMED;;\n  verify) [ $f = speed ] || f=verify; echo $f >$B/st.$p; end PERFORMED;;\n"
+        + "  real) rm -f $B/cancelled; d=$(sed -n \"s/^package:\\(.*\\)=$p .*/\\1/p\" $B/pkgs); dex2oat64 --zip-location=$d --t=$B & k=$!; while kill -0 $k 2>/dev/null; do [ -f $B/cancelled ] && { kill -9 $k; wait $k; end CANCELLED; exit 0; }; sleep 0.02; done; echo $f >$B/st.$p; end PERFORMED;;\n"
         + "  slow|eat) [ $how = eat ] && echo 'MemAvailable:  200000 kB' >$B/meminfo; rm -f $B/cancelled; i=0; while [ $i -lt 200 ] && [ ! -f $B/cancelled ]; do sleep 0.1; i=$((i + 1)); done; end CANCELLED;;\n"
-        + "  *) echo speed-profile >$B/st.$p; end PERFORMED;;\n  esac;;\nesac");
+        + "  *) echo $f >$B/st.$p; end PERFORMED;;\n  esac;;\nesac");
     pkgs(BG, ZED, THEME, WEA, CAL, SET, HOME);
     kit.put("icons", CAL + "/.A\n" + WEA + "/.A\n" + SET + "/.A\n" + ZED + "/.A\n");
     kit.put("st." + THEME, "-");
+    kit.put("do.ticks", "40");
     AppCompile.meminfo = kit.base + "/meminfo";
+    AppCompile.tmp = kit.base.getPath();
+    AppCompile.profiles = kit.base + "/profiles";
     AppCompile.parts = new String[] {kit.base + "/rom"};
     io = new Fake(kit.sh());
   }
 
   @After public void tearDown() {
     AppCompile.meminfo = "/proc/meminfo";
+    AppCompile.tmp = "/dev";
+    AppCompile.profiles = "/data/misc/profiles";
     AppCompile.parts = PARTS;
     kit.close();
   }
@@ -150,7 +168,7 @@ public class AppCompileTest {
   private AppCompile boot() {
     AppCompile a = new AppCompile("vm1", dir, io);
     a.limitSec = 20;
-    a.stepMs = 50;
+    a.slowSec = "0.05";
     return a;
   }
 
@@ -176,6 +194,43 @@ public class AppCompileTest {
     return l;
   }
 
+  /** 编了谁、怎么编的 */
+  private List<String> how() throws Exception {
+    List<String> l = new ArrayList<>();
+    for (String s : kit.calls().split("\n")) if (s.startsWith("cmd package compile")) l.add(s.substring(s.lastIndexOf(' ') + 1) + " " + s.replaceAll(".* -m (\\S+) .*", "$1"));
+    return l;
+  }
+
+  private void profile(String... pkg) throws Exception {
+    for (String p : pkg) {
+      File d = new File(kit.base, "profiles/cur/0/" + p);
+      assertTrue(d.isDirectory() || d.mkdirs());
+      kit.put("profiles/cur/0/" + p + "/primary.prof", "x");
+    }
+  }
+
+  /** 问过系统哪些编成什么样，排好序；光一个「dump 」是全部 */
+  private List<String> dumps(int from) throws Exception {
+    List<String> l = Files.readAllLines(new File(kit.base, "dumps").toPath());
+    l = new ArrayList<>(l.subList(from, l.size()));
+    Collections.sort(l);
+    return l;
+  }
+
+  private int lines(String f) throws Exception {
+    File x = new File(kit.base, f);
+    return x.exists() ? Files.readAllLines(x.toPath()).size() : 0;
+  }
+
+  /** onNap、onTick 里用：不用声明异常 */
+  private void set(String name, String text) {
+    try {
+      kit.put(name, text);
+    } catch (IOException e) {
+      throw new AssertionError(e);
+    }
+  }
+
   private void clearCalls() throws Exception {
     Files.write(kit.calls.toPath(), new byte[0]);
   }
@@ -196,18 +251,26 @@ public class AppCompileTest {
     String c = kit.calls();
     assertTrue(c, c.contains("cmd package compile -v -p PRIORITY_BACKGROUND -m speed-profile " + HOME + "\n"));
     assertTrue(c, c.contains("setprop pm.dexopt.shared verify"));
-    assertTrue(c, c.contains("setprop dalvik.vm.background-dex2oat-threads 2"));
+    assertTrue(c, c.contains("setprop dalvik.vm.background-dex2oat-threads 4"));
     assertEquals("线程数要改回空的", "", new String(Files.readAllBytes(new File(kit.base, "p.threads").toPath()), StandardCharsets.UTF_8));
-    assertEquals("一开始等到桌面满三分钟", AppCompile.SETTLE, (long) io.naps.get(0));
+    assertEquals("一开始等到桌面满一分钟", 60_000, (long) io.naps.get(0));
   }
 
   @Test public void nextBootHasNothingToDo() throws Exception {
     untilDone(boot());
     clearCalls();
     newBoot();
+    io.phone.level = 5;
     io.phone.plugged = false;
-    AppCompile a = untilDone(boot());
-    assertEquals("没有要编的就不说在等充电", "应用都编好了", a.view().line);
+    AppCompile a = boot();
+    io.onNap = () -> {
+      if (io.naps.size() == 2) assertEquals("电不够的时候连看都不看", AppCompile.Why.BATTERY, a.view().why);
+      if (io.naps.size() == 3) io.phone.level = 80;
+      if (io.naps.size() == 6) io.phone.level = 5;
+      return io.naps.size() < 9;
+    };
+    go(a);
+    assertEquals("没有要编的就不说电不够", "应用都编好了", a.view().line);
     assertEquals(AppCompile.State.DONE, a.view().state);
     assertEquals(Collections.emptyList(), compiled());
   }
@@ -218,6 +281,7 @@ public class AppCompileTest {
     for (int i = 0; i < 3; i++) {
       for (String p : new String[] {CAL, WEA}) assertTrue(new File(kit.base, "st." + p).delete());
       clearCalls();
+      kit.put("id", "001122334455667" + i);
       newBoot();
       untilDone(boot());
       assertEquals(Arrays.asList(CAL, WEA), compiled());
@@ -244,12 +308,6 @@ public class AppCompileTest {
     newBoot();
     untilDone(boot());
     assertEquals(Arrays.asList(CAL), compiled());
-    clearCalls();  // 用户点了也再试
-    newBoot();
-    a = boot();
-    a.start();
-    untilDone(a);
-    assertEquals(Arrays.asList(CAL), compiled());
   }
 
   @Test public void threeFailuresInARowStopIt() throws Exception {
@@ -260,30 +318,47 @@ public class AppCompileTest {
     AppCompile.View v = a.view();
     assertEquals(AppCompile.State.STOPPED, v.state);
     assertTrue(v.line, v.line.contains("连着 3 个没编成") && v.line.contains("Unknown package"));
-    assertTrue(v.canStart);
+    assertEquals(AppCompile.Why.TROUBLE, v.why);
   }
 
   /** 每个条件：不满足就不编，而且说得出原因；满足了就编 */
   @Test public void automaticWaitsForTheRightMoment() throws Exception {
     Object[][] when = {
-        {"等手机充电", (Runnable) () -> io.phone.plugged = false},
-        {"你在用虚拟机", (Runnable) () -> io.quiet = 60_000},
-        {"省电", (Runnable) () -> io.phone.saver = true},
-        {"有点热", (Runnable) () -> io.phone.hot = 2},
-        {"手机内存紧张", (Runnable) () -> io.phone.tight = true},
-        {"手机存储不到", (Runnable) () -> io.phone.freeMb = 900},
-        {"虚拟机正忙", (Runnable) () -> io.cpu = 80},
-        {"虚拟机在放声音", (Runnable) () -> io.playing = true},
+        {AppCompile.Why.AWAY, (Runnable) () -> io.phone.back = !(io.phone.plugged = false)},
+        {AppCompile.Why.BATTERY, (Runnable) () -> io.phone.level = (io.phone.plugged = false) ? 0 : AppCompile.LEVEL - 1},
+        {AppCompile.Why.USED, (Runnable) () -> io.quiet = 15_000},
+        {AppCompile.Why.SAVER, (Runnable) () -> io.phone.saver = true},
+        {AppCompile.Why.HOT, (Runnable) () -> io.phone.hot = 2},
+        {AppCompile.Why.HOT, (Runnable) () -> io.phone.temp = AppCompile.WARM},
+        {AppCompile.Why.RAM, (Runnable) () -> io.phone.low = true},
+        {AppCompile.Why.RAM, (Runnable) () -> io.phone.avail = (io.phone.urgent = 944) + AppCompile.NEED - 1},
+        {AppCompile.Why.RAM, (Runnable) () -> io.room = AppCompile.NEED - 1},
+        {AppCompile.Why.SPACE, (Runnable) () -> io.phone.freeMb = 900},
+        {AppCompile.Why.VM_BUSY, (Runnable) () -> io.cpu = 80},
+        {AppCompile.Why.SOUND, (Runnable) () -> io.playing = true},
     };
     for (Object[] w : when) {
       newBoot();
       ((Runnable) w[1]).run();
       io.budget = 4;
       AppCompile a = go(boot());
-      assertEquals((String) w[0], Collections.emptyList(), compiled());
-      assertEquals(AppCompile.State.WAIT, a.view().state);
-      assertTrue(a.view().line, a.view().line.contains((String) w[0]) && a.view().line.contains("还剩 6 个"));
+      assertEquals(w[0] + "", Collections.emptyList(), compiled());
+      assertEquals(w[0] + "", AppCompile.State.WAIT, a.view().state);
+      assertEquals(w[0], a.view().why);
     }
+    // 差一点就不算：用着电池、在前台、电量正好、内存正好
+    newBoot();
+    io.phone.plugged = false;
+    io.phone.level = AppCompile.LEVEL;
+    io.phone.avail = (io.phone.urgent = 944) + AppCompile.NEED;
+    io.phone.temp = AppCompile.WARM - 1;
+    io.quiet = 20_000;
+    io.room = AppCompile.NEED;
+    untilDone(boot());
+    assertEquals(6, compiled().size());
+    clearCalls();
+    for (String p : new String[] {HOME, SET, CAL, WEA, ZED, BG}) assertTrue(new File(kit.base, "st." + p).delete());
+    assertTrue(new File(dir, AppCompile.FILE).delete());
     newBoot();
     io.busy = "正在测试";
     io.budget = 4;
@@ -291,10 +366,10 @@ public class AppCompileTest {
     assertEquals("测试的时候连看都不看", "", kit.calls().replaceAll("(?m)^cmd package (list|query|resolve).*\n", "").trim());
     assertFalse(a.view().line, a.view().line.contains("还剩"));
     newBoot();
-    io.phone.plugged = false;
+    io.phone.saver = true;
     AppCompile b = boot();
     io.onNap = () -> {
-      if (io.naps.size() == 3) io.phone.plugged = true;
+      if (io.naps.size() == 3) io.phone.saver = false;
       return b.view().state != AppCompile.State.DONE;
     };
     go(b);
@@ -307,168 +382,462 @@ public class AppCompileTest {
     AppCompile a = go(boot());
     assertEquals("", kit.calls());
     assertEquals(AppCompile.State.OFF, a.view().state);
-    assertTrue(a.view().canStart);
+    assertEquals(AppCompile.Why.OFF, a.view().why);
   }
 
-  /** 一碰屏幕就取消正在编的；不算失败，停手够久再从它开始 */
-  @Test public void aTouchCancelsAndItComesBackLater() throws Exception {
-    kit.put("do." + SET, "slow");
-    AppCompile a = boot();
-    File begun = new File(kit.base, "begun");
-    boolean[] once = {false};
+  /** 在编 pkg、dex2oat 跑起来以后，一碰屏幕；放开以后过 up 次再算停手 */
+  private void touchOnce(AppCompile a, String pkg, int up) {
+    int[] n = {0};
     io.onTick = () -> {
-      if (!once[0] && begun.exists() && SET.equals(a.view().now)) {
-        once[0] = true;
+      if (n[0] == 0 && pkg.equals(a.view().now) && ticks() > 5) {
         io.quiet = 0;
+        n[0] = 1;
+      } else if (n[0] > 0 && ++n[0] == up) {
+        io.quiet = AppCompile.Pace.FAST.resume;
       }
     };
-    List<String> seen = new ArrayList<>();
+  }
+
+  private int ticks() {
+    try {
+      return lines("ticks");
+    } catch (Exception e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  /** 一碰屏幕就冻住 dex2oat，松手十秒接着编同一个：不从头来，也没叫系统取消 */
+  @Test public void aTouchFreezesItAndItGoesOn() throws Exception {
+    kit.put("do." + SET, "real");
+    AppCompile a = boot();
+    int[] at = {-1, -1, 0};
+    touchOnce(a, SET, 200);
+    Runnable touch = io.onTick;
+    long[] span = {0, 0};
+    io.onTick = () -> {
+      if (span[0] == 0 && SET.equals(a.view().now)) span[0] = System.nanoTime();
+      if (span[1] == 0 && CAL.equals(a.view().now)) span[1] = System.nanoTime();
+      touch.run();
+      if (io.quiet != 0) return;
+      if (++at[2] == 20) at[0] = ticks();
+      if (at[2] == 50) at[1] = ticks();
+    };
     io.onNap = () -> {
-      if (once[0] && io.quiet == 0) {
-        seen.add(a.view().line);
-        assertTrue(a.view().failed.isEmpty());
-        try {
-          kit.put("do." + SET, "");
-        } catch (IOException e) {
-          throw new AssertionError(e);
-        }
+      io.quiet = 3_600_000;
+      return a.view().state != AppCompile.State.DONE;
+    };
+    go(a);
+    assertEquals(Arrays.asList(HOME, SET, CAL, WEA, ZED, BG), compiled());
+    assertTrue("编着的时候在跑：" + at[0], at[0] > 5);
+    assertEquals("冻住以后一下也没动", at[0], at[1]);
+    assertEquals("接着编完", 40, ticks());
+    assertFalse(kit.calls(), kit.calls().contains("art cancel"));
+    String s = a.report();
+    Matcher m = Pattern.compile("碰到屏幕停过 1 次（接着编完 1），从按下到停住最慢 (\\d+) 毫秒").matcher(s);
+    assertTrue(s, m.find());
+    assertTrue(s, Integer.parseInt(m.group(1)) >= 57 && Integer.parseInt(m.group(1)) < 1_000);
+    assertTrue(io.notes.toString(), io.notes.toString().contains(SET + "，常用的部分编好了") && io.notes.toString().contains("中间停过 1 次"));
+    // 冻着的时间不算在它头上
+    assertTrue(AppCompile.Book.load(new File(dir, AppCompile.FILE)).apps.get(SET).ms < (span[1] - span[0]) / 1_000_000 - 1_000);
+  }
+
+  /** 一直在用：冻够久就取消，让出内存。不算失败，停手够久再从它开始 */
+  @Test public void heldTooLongIsCancelledAndComesBack() throws Exception {
+    kit.put("do." + SET, "real");
+    AppCompile a = boot();
+    a.heldSec = 1;
+    touchOnce(a, SET, 100_000);
+    boolean[] waited = {false};
+    io.onNap = () -> {
+      if (io.quiet == 0) {
+        waited[0] = true;
+        AppCompile.View v = a.view();
+        assertEquals(AppCompile.Why.USED, v.why);
+        assertTrue(v.failed.isEmpty());
+        assertEquals("还剩的连它在内", 5, v.total - v.done);
+        set("do." + SET, "");
         io.quiet = 3_600_000;
       }
       return a.view().state != AppCompile.State.DONE;
     };
     go(a);
+    assertTrue(waited[0]);
     assertTrue(kit.calls(), kit.calls().contains("cmd package art cancel 0a1b2c3d-0000-4000-8000-00000000000a"));
     assertEquals(Arrays.asList(HOME, SET, SET, CAL, WEA, ZED, BG), compiled());
-    assertEquals(1, seen.size());
-    assertTrue(seen.get(0), seen.get(0).contains("你在用虚拟机") && seen.get(0).contains("还剩 5 个"));
+    assertTrue(ticks() < 40);
+    assertTrue(a.report(), a.report().contains("没编完就取消 1 次"));
     assertTrue(io.notes.toString(), io.notes.toString().contains("先停下，你在用虚拟机"));
   }
 
-  /** 用户点的：不等充电、不等闲着、不等三分钟，线多一些；能暂停、继续、取消 */
-  @Test public void byHand() throws Exception {
-    io.auto = false;
-    io.phone.plugged = false;
-    io.phone.level = 50;
-    io.cpu = 90;
-    io.quiet = 6_000;
+  /** 冻着的时候虚拟机内存少了：人要用，马上让出来 */
+  @Test public void heldWhileMemoryIsShortIsCancelled() throws Exception {
+    kit.put("do." + SET, "real");
     AppCompile a = boot();
-    a.start();
-    assertTrue(a.view().canPause && a.view().canCancel && !a.view().canStart);
-    String[] at = {""};
-    io.desk = AppCompile.SETTLE;
+    touchOnce(a, SET, 100_000);
+    Runnable touch = io.onTick;
     io.onTick = () -> {
-      AppCompile.View v = a.view();
-      if (CAL.equals(v.now) && at[0].isEmpty()) {
-        at[0] = v.done + "/" + v.total + " " + v.line;
-        a.pause();
-      }
+      touch.run();
+      if (io.quiet == 0) set("meminfo", "MemAvailable:  450000 kB\n");
     };
-    kit.put("do." + CAL, "slow");
-    AppCompile.View[] p = {null};
-    io.onNap = () -> {
-      AppCompile.View v = a.view();
-      if (v.state == AppCompile.State.PAUSED) {
-        p[0] = v;
-        try {
-          kit.put("do." + CAL, "");
-        } catch (IOException e) {
-          throw new AssertionError(e);
-        }
-        a.resume();
-      }
-      return v.state != AppCompile.State.DONE && v.state != AppCompile.State.OFF;
-    };
-    go(a);
-    assertEquals("2/6 正在编译 " + CAL + "（3/6）", at[0]);
-    assertNotNull(p[0]);
-    assertTrue(p[0].canResume && p[0].canCancel && !p[0].canPause);
-    assertEquals("已暂停，还剩 4 个", p[0].line);
-    assertEquals(Arrays.asList(HOME, SET, CAL, CAL, WEA, ZED, BG), compiled());
-    assertTrue(kit.calls(), kit.calls().contains("background-dex2oat-threads 4"));
-    assertFalse("编完了，不再算用户点的那一轮", a.view().manual);
-  }
-
-  @Test public void byHandStillMindsBatteryAndHeat() throws Exception {
-    for (int i = 0; i < 3; i++) {
-      newBoot();
-      if (i == 0) io.phone.plugged = false;
-      if (i == 0) io.phone.level = 10;
-      if (i == 1) io.phone.hot = 3;
-      if (i == 2) io.phone.tight = true;
-      io.budget = 3;
-      AppCompile a = boot();
-      a.start();
-      go(a);
-      assertEquals(Collections.emptyList(), compiled());
-      assertEquals(AppCompile.State.WAIT, a.view().state);
-      assertTrue(a.view().line, a.view().line.contains(new String[] {"电量低于", "热", "手机内存紧张"}[i]));
-    }
-  }
-
-  @Test public void cancelledMeansNoMoreThisBoot() throws Exception {
-    kit.put("do." + SET, "slow");
-    AppCompile a = boot();
-    io.onTick = () -> {
-      if (SET.equals(a.view().now)) a.cancel();
-    };
-    io.budget = 6;
+    io.onNap = () -> io.quiet != 0;
+    long t0 = System.nanoTime();
     go(a);
     assertEquals(Arrays.asList(HOME, SET), compiled());
-    assertEquals(AppCompile.State.STOPPED, a.view().state);
+    assertTrue(kit.calls().contains("art cancel"));
+    assertTrue("不等一分钟", System.nanoTime() - t0 < 20_000_000_000L);
+  }
+
+  /** 找不到它的 dex2oat（还没起来）：直接取消，不干等 */
+  @Test public void aTouchBeforeDex2oatIsThereCancels() throws Exception {
+    kit.put("do." + SET, "slow");
+    AppCompile a = boot();
+    File begun = new File(kit.base, "begun");
+    io.onTick = () -> {
+      if (begun.exists() && SET.equals(a.view().now)) io.quiet = 0;
+    };
+    io.onNap = () -> io.quiet != 0;
+    go(a);
+    assertEquals(Arrays.asList(HOME, SET), compiled());
+    assertTrue(kit.calls(), kit.calls().contains("art cancel"));
     assertTrue(a.view().failed.isEmpty());
   }
 
-  /** 正在看哪些没编过的时候点暂停、取消：看完不再动手编 */
-  @Test public void stoppedWhileLooking() throws Exception {
-    for (boolean cancel : new boolean[] {false, true}) {
-      newBoot();
-      clearCalls();
+  /** 老是被打断的让到后面，别的先编 */
+  @Test public void theOneAlwaysInterruptedStepsAside() throws Exception {
+    pkgs(HOME, SET, CAL);
+    kit.put("do." + SET, "slow");
+    AppCompile a = boot();
+    File begun = new File(kit.base, "begun");
+    io.onTick = () -> {
+      if (SET.equals(a.view().now) && begun.exists()) io.quiet = 0;
+    };
+    io.onNap = () -> {
+      assertTrue(begun.delete() || io.quiet != 0);
+      io.quiet = 3_600_000;
+      try {
+        if (compiled().contains(CAL)) set("do." + SET, "");
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+      return a.view().state != AppCompile.State.DONE;
+    };
+    go(a);
+    assertEquals(Arrays.asList(HOME, SET, SET, SET, CAL), compiled().subList(0, 5));
+  }
+
+  /** 系统自己在编、在装应用：不凑热闹，也不冻它的 */
+  @Test public void someoneElsesDex2oatIsWaitedFor() throws Exception {
+    kit.put("do.ticks", "100000");
+    Process p = new ProcessBuilder(new File(kit.bin, "dex2oat64").getPath(), "--zip-location=/data/app/other/base.apk").start();
+    try {
+      while (lines("ticks") == 0) Thread.sleep(10);
       AppCompile a = boot();
-      a.start();
-      assertEquals("正在看哪些应用没编过", a.view().line);
-      boolean[] did = {false};
-      io.onTick = () -> {
-        if (did[0] || a.view().state != AppCompile.State.LOOK) return;
-        did[0] = true;
-        if (cancel) a.cancel();
-        else a.pause();
-      };
-      io.budget = 3;
+      io.budget = 4;
       go(a);
-      assertTrue(did[0]);
       assertEquals(Collections.emptyList(), compiled());
-      assertEquals(cancel ? AppCompile.State.STOPPED : AppCompile.State.PAUSED, a.view().state);
-      assertEquals(cancel ? "你取消了，这次开机不再编" : "已暂停，还剩 6 个", a.view().line);
+      assertEquals(AppCompile.Why.SYSTEM, a.view().why);
+      assertTrue(a.view().failed.isEmpty());
+    } finally {
+      p.destroyForcibly().waitFor();
+    }
+    newBoot();
+    untilDone(boot());
+    assertEquals(6, compiled().size());
+  }
+
+  /** 人装应用也会起 dex2oat：冻的只是我们这个 */
+  @Test public void onlyOursIsFrozen() throws Exception {
+    pkgs(HOME, SET);
+    kit.put("do." + SET, "real");
+    AppCompile a = boot();
+    File other = new File(kit.base, "other");
+    kit.put("bin/o", "");
+    Process[] p = {null};
+    int[] n = {0, 0, 0};
+    touchOnce(a, SET, 60);
+    Runnable touch = io.onTick;
+    io.onTick = () -> {
+      if (p[0] == null && SET.equals(a.view().now) && ticks() > 2) {
+        try {
+          File d = new File(kit.base, "b2/dex2oat64");
+          assertTrue(d.getParentFile().mkdirs());
+          Files.write(d.toPath(), ("#!/bin/sh\nwhile [ -d " + kit.base + " ]; do echo x >>" + other + "; sleep 0.02; done\n").getBytes(StandardCharsets.UTF_8));
+          assertTrue(d.setExecutable(true));
+          p[0] = new ProcessBuilder(d.getPath(), "--zip-location=/data/app/~~b==/" + SET + ".other/base.apk").start();
+        } catch (IOException e) {
+          throw new AssertionError(e);
+        }
+      }
+      touch.run();
+      if (io.quiet != 0) return;
+      try {
+        if (++n[2] == 20) n[0] = lines("other");
+        if (n[2] == 50) n[1] = lines("other");
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+    };
+    try {
+      io.onNap = () -> compiledSize() < 2;
+      go(a);
+    } finally {
+      if (p[0] != null) p[0].destroyForcibly().waitFor();
+    }
+    assertTrue(n[0] + " " + n[1], n[1] > n[0] + 3);
+    assertEquals(40, ticks());
+  }
+
+  private int compiledSize() {
+    try {
+      return compiled().size();
+    } catch (Exception e) {
+      throw new AssertionError(e);
     }
   }
 
-  /** 安卓 13：点了暂停也要等正在编的那个编完，这段时间说清楚，编完就只说暂停了 */
-  @Test public void pausingAnOldAndroidSaysItIsStillGoing() throws Exception {
-    kit.put("p.sdk", "33");
-    kit.put("do." + SET, "slow");
+  /** 没有使用记录：只编一部分会退成只校验，接着全编；没图标的后台应用不占这个地方 */
+  @Test public void noProfileMeansAllOfIt() throws Exception {
+    for (String p : new String[] {HOME, CAL, BG}) kit.put("do." + p, "verify");
+    AppCompile a = untilDone(boot());
+    assertEquals(Arrays.asList(HOME + " speed-profile", HOME + " speed", SET + " speed-profile", CAL + " speed-profile", CAL + " speed", WEA + " speed-profile", ZED + " speed-profile", BG + " speed-profile"), how());
+    assertEquals(6, a.view().done);
+    assertEquals("只校验的不算编好", 5, a.view().made);
+    assertTrue(a.report(), a.report().contains("常用部分 3，全部 2，只校验 1"));
+    clearCalls();
+    newBoot();
+    untilDone(boot());
+    assertEquals(Collections.emptyList(), compiled());
+  }
+
+  /** 系统说只校验过的：没有使用记录就直接全编，不先白编一遍；有记录的只编一部分；没图标的不管 */
+  @Test public void verifiedOnesGoStraightToFull() throws Exception {
+    for (String p : new String[] {HOME, SET, CAL, WEA, ZED, BG}) kit.put("st." + p, "verify");
+    profile(SET, WEA);
+    untilDone(boot());
+    assertEquals(Arrays.asList(HOME + " speed", SET + " speed-profile", CAL + " speed", WEA + " speed-profile", ZED + " speed"), how());
+  }
+
+  /** 代码特别大的不全编；全编的总数到头了也不再加；过一天有了使用记录就编常用的部分 */
+  @Test public void hugeOnesWaitForAProfile() throws Exception {
+    pkgs(HOME, SET, CAL);
+    kit.put("do." + SET, "verify");
+    kit.put("dex." + SET, "" + (AppCompile.ONE_MB / AppCompile.GROW + 1));
+    kit.put("do." + CAL, "verify");
+    kit.put("dex." + CAL, "" + AppCompile.ONE_MB / AppCompile.GROW);
+    AppCompile a = untilDone(boot());
+    assertEquals(Arrays.asList(HOME + " speed-profile", SET + " speed-profile", CAL + " speed-profile", CAL + " speed"), how());
+    assertTrue("不是失败", a.view().failed.isEmpty());
+    assertEquals(2, a.view().made);
+    assertTrue(io.notes.toString(), io.notes.toString().contains(SET + " 不全编：全编预计要 453 MB"));
+    clearCalls();
+    newBoot();
+    untilDone(boot());
+    assertEquals(Collections.emptyList(), how());
+    profile(SET);
+    kit.put("do." + SET, "");
+    newBoot();
+    io.wall += AppCompile.VERIFY_AGAIN + 1;
+    untilDone(boot());
+    assertEquals(Arrays.asList(SET + " speed-profile"), how());
+  }
+
+  private void spent(String pkg, long mb) {
+    AppCompile.Book b = AppCompile.Book.load(new File(dir, AppCompile.FILE));
+    b.apps.get(pkg).bytes = mb << 20;
+    b.sign = "";
+    b.save(new File(dir, AppCompile.FILE));
+  }
+
+  @Test public void spaceHasALimit() throws Exception {
+    untilDone(boot());
+    clearCalls();
+    // 全编的用满了：没有使用记录的不全编，别的照编
+    spent(HOME, AppCompile.FULL_MB);
+    for (String p : new String[] {CAL, WEA}) assertTrue(new File(kit.base, "st." + p).delete());
+    kit.put("do." + CAL, "verify");
+    kit.put("dex." + CAL, "10");
+    newBoot();
+    untilDone(boot());
+    assertEquals(Arrays.asList(CAL + " speed-profile", WEA + " speed-profile"), how());
+    clearCalls();
+    spent(HOME, AppCompile.ALL_MB);
+    assertTrue(new File(kit.base, "st." + WEA).delete());
+    newBoot();
+    AppCompile a = untilDone(boot());
+    assertEquals(Collections.emptyList(), how());
+    assertEquals(AppCompile.State.DONE, a.view().state);
+    assertTrue(io.notes.toString(), io.notes.toString().contains("不再加了"));
+    // 卸载了占地方的那个：又能编了
+    pkgs(WEA, CAL, SET);
+    newBoot();
+    untilDone(boot());
+    assertEquals(Arrays.asList(WEA + " speed-profile"), how());
+  }
+
+  /** 桌面、系统界面、设置、输入法、授权的框先来，再按打开过几次，再是常用的 */
+  @Test public void mostUsedFirst() throws Exception {
+    String ui = "com.android.systemui", ime = "com.x.ime", perm = "com.google.android.permissioncontroller";
+    pkgs(BG, ZED, WEA, CAL, perm, ime, SET, ui, HOME);
+    kit.put("usage", "user=0\n  In-memory daily stats\n    packages\n"
+        + "      package=" + ZED + " totalTimeUsed=\"01:02\" lastTimeUsed=\"2027-01-01 10:00:00\" totalTimeVisible=\"01:02\" lastTimeVisible=\"x\" lastTimeComponentUsed=\"x\" totalTimeFS=\"00:00\" lastTimeFS=\"x\" appLaunchCount=5\n"
+        + "      package=" + WEA + " totalTimeUsed=\"00:02\" appLaunchCount=4\n      package=" + CAL + " totalTimeUsed=\"00:00\" appLaunchCount=0\n  In-memory yearly stats\n"
+        + "      package=" + WEA + " totalTimeUsed=\"00:09\" appLaunchCount=12\n      package=" + ZED + " totalTimeUsed=\"00:02\" appLaunchCount=5\n");
+    untilDone(boot());
+    assertEquals(Arrays.asList(HOME, ui, SET, ime, perm, WEA, ZED, CAL, BG), compiled());
+  }
+
+  /** 装了新的、更新了一个：不用重新开机，也不把全部应用再查一遍 */
+  @Test public void newAndUpdatedOnesAreAdded() throws Exception {
+    pkgs(HOME, SET, CAL);
     AppCompile a = boot();
-    a.start();
-    String[] said = {null};
-    io.onTick = () -> {
-      if (said[0] != null || !SET.equals(a.view().now)) return;
-      a.pause();
-      said[0] = a.view().line;
+    boolean[] did = {false};
+    io.onNap = () -> {
+      if (a.view().state != AppCompile.State.DONE) return true;
+      if (did[0]) return false;
+      did[0] = true;
+      try {
+        assertEquals("从头看了一遍，编完只核对编过的", Arrays.asList("dump ", "dump " + HOME, "dump " + SET, "dump " + CAL), dumps(0));
+        assertTrue(new File(kit.base, "dumps").delete());
+        clearCalls();
+        pkgs(HOME, SET, CAL, WEA);
+        String s = new String(Files.readAllBytes(new File(kit.base, "pkgs").toPath()), StandardCharsets.UTF_8);
+        kit.put("pkgs", s.replace(SET + " versionCode:7", SET + " versionCode:8"));
+        assertTrue(new File(kit.base, "st." + SET).delete());
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+      io.quiet = 30_000;  // 刚用过
+      return true;
     };
-    io.budget = 3;
+    io.budget = 40;
     go(a);
-    assertEquals("已暂停；正在编的 " + SET + " 停不下来，要等它编完", said[0]);
-    assertEquals(Arrays.asList(HOME, SET), compiled());
-    assertEquals(AppCompile.State.PAUSED, a.view().state);
-    assertEquals("已暂停，还剩 4 个", a.view().line);
+    assertEquals(Arrays.asList(SET, WEA), compiled());
+    assertEquals("只问这两个，编完再核对一遍", Arrays.asList("dump " + SET, "dump " + SET, "dump " + WEA, "dump " + WEA), dumps(0));
+    assertTrue(io.notes.toString(), io.notes.toString().contains("有新装或者更新了的，没编过的 2 个"));
+  }
+
+  /** 编着的时候又装了一个：核对的那一眼看见了它，不能就此当成看过 */
+  @Test public void installedWhileCompilingIsNotMissed() throws Exception {
+    pkgs(HOME, SET);
+    AppCompile a = boot();
+    io.onTick = () -> {
+      if (!SET.equals(a.view().now)) return;
+      try {
+        pkgs(HOME, SET, CAL);
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+    };
+    io.quiet = 30_000;
+    io.onNap = () -> compiledSize() < 3;
+    go(a);
+    assertEquals(Arrays.asList(HOME, SET, CAL), compiled());
+  }
+
+  /** 没用过就不去问：手机放着，虚拟机不该一直被叫醒 */
+  @Test public void untouchedMeansNoQuestions() throws Exception {
+    untilDone(boot());
+    clearCalls();
+    newBoot();
+    io.budget = 40;
+    go(boot());
+    assertEquals(1, kit.calls().split("list packages -e").length - 1);
+  }
+
+  /** 上次都编好了、什么都没变：这次开机只看一眼名单，不惊动 ART；过一天从头看 */
+  @Test public void nothingChangedMeansNoDump() throws Exception {
+    untilDone(boot());
+    int n = lines("dumps");
+    newBoot();
+    AppCompile a = untilDone(boot());
+    assertEquals(n, lines("dumps"));
+    assertEquals(6, a.view().made);
+    newBoot();
+    io.wall += AppCompile.VERIFY_AGAIN + 1;
+    untilDone(boot());
+    assertEquals(n + 1, lines("dumps"));
+    kit.put("p.fp", "OnePlus/X:16/A/3:user");
+    newBoot();
+    untilDone(boot());
+    assertEquals("系统更新了要从头看", n + 2, lines("dumps"));
+  }
+
+  /** 安全模式：v183 以前的规矩——要充电、等得久、两条线、不全编、碰了就取消 */
+  @Test public void safeModeKeepsTheOldRules() throws Exception {
+    io.pace = AppCompile.Pace.SAFE;
+    io.phone.plugged = false;
+    io.phone.level = 90;
+    io.budget = 4;
+    AppCompile a = go(boot());
+    assertEquals(AppCompile.Why.CHARGE, a.view().why);
+    assertEquals(180_000, (long) io.naps.get(0));
+    newBoot();
+    io.pace = AppCompile.Pace.SAFE;
+    io.quiet = 119_000;
+    io.budget = 4;
+    a = go(boot());
+    assertEquals(AppCompile.Why.USED, a.view().why);
+    newBoot();
+    io.pace = AppCompile.Pace.SAFE;
+    io.phone.tight = true;
+    io.budget = 4;
+    a = go(boot());
+    assertEquals(AppCompile.Why.RAM, a.view().why);
+    newBoot();
+    io.pace = AppCompile.Pace.SAFE;
+    kit.put("meminfo", "MemAvailable:  1000000 kB\n");
+    io.budget = 4;
+    a = go(boot());
+    assertTrue(a.view().line, a.view().line.contains("可用 976 MB，要 1000"));
+    assertEquals(Collections.emptyList(), how());
+    kit.put("meminfo", "MemAvailable:  3000000 kB\n");
+    newBoot();
+    io.pace = AppCompile.Pace.SAFE;
+    io.phone.temp = 450;  // 这些是 v184 才有的门槛
+    io.phone.avail = io.phone.urgent = 944;
+    io.room = -1;
+    kit.put("do." + HOME, "verify");
+    kit.put("do." + SET, "real");
+    AppCompile b = boot();
+    touchOnce(b, SET, 100_000);
+    io.onNap = () -> io.quiet != 0;
+    go(b);
+    assertEquals(Arrays.asList(HOME + " speed-profile", SET + " speed-profile"), how());
+    assertTrue(kit.calls(), kit.calls().contains("art cancel") && kit.calls().contains("background-dex2oat-threads 2"));
+    assertFalse(b.report(), b.report().contains("碰到屏幕停过"));
+  }
+
+  /** 在后台少用几条线；厂商自己定了几条就听厂商的 */
+  @Test public void threads() throws Exception {
+    io.phone.back = true;
+    untilDone(boot());
+    assertTrue(kit.calls(), kit.calls().contains("background-dex2oat-threads 2") && !kit.calls().contains("background-dex2oat-threads 4"));
+    assertTrue(new File(kit.base, "st." + CAL).delete() && new File(dir, AppCompile.FILE).delete());
+    kit.put("p.threads", "6");
+    clearCalls();
+    newBoot();
+    untilDone(boot());
+    assertEquals(1, compiled().size());
+    assertFalse(kit.calls(), kit.calls().contains("background-dex2oat-threads"));
   }
 
   /** 虚拟机内存不够：开始前就不动；编到一半低过线就取消，两次都这样就跳过它 */
   @Test public void lowGuestMemoryStopsIt() throws Exception {
     kit.put("meminfo", "MemAvailable:  600000 kB\n");
+    for (String p : new String[] {HOME, SET, CAL, WEA, ZED, BG}) kit.put("dex." + p, "200");
     io.budget = 4;
     AppCompile a = go(boot());
     assertEquals(Collections.emptyList(), compiled());
-    assertTrue(a.view().line, a.view().line.contains("虚拟机内存不够（可用 585 MB）"));
+    assertEquals(AppCompile.Why.VM_RAM, a.view().why);
+    assertTrue(a.view().line, a.view().line.contains("虚拟机内存不够（可用 585 MB，要 700）"));
+    kit.put("dex." + CAL, "60");  // 大的放不下，不挡着后面小的
+    newBoot();
+    io.budget = 6;
+    a = go(boot());
+    assertEquals(Arrays.asList(CAL), compiled());
+    clearCalls();
+    for (String p : new String[] {HOME, SET, CAL, WEA, ZED, BG}) assertTrue(new File(kit.base, "dex." + p).delete());
+    assertTrue(new File(kit.base, "st." + CAL).delete() && new File(dir, AppCompile.FILE).delete());
     kit.put("meminfo", "MemAvailable:  3000000 kB\n");
     kit.put("do." + SET, "eat");
     newBoot();
@@ -562,19 +931,16 @@ public class AppCompileTest {
     assertEquals(Collections.emptyList(), compiled());
   }
 
-  /** 还没有使用记录的只校验：过一天再试；没图标的不再管 */
-  @Test public void verifiedOnesAreTriedAgainADayLater() throws Exception {
+  /** 没图标的还是只校验，不再管；有图标的全编以后也不再来 */
+  @Test public void verifiedServicesAreLeftAlone() throws Exception {
     kit.put("do." + CAL, "verify");
     kit.put("do." + BG, "verify");
     untilDone(boot());
     clearCalls();
     newBoot();
-    untilDone(boot());
-    assertEquals(Collections.emptyList(), compiled());
-    newBoot();
     io.wall += AppCompile.VERIFY_AGAIN + 1;
     untilDone(boot());
-    assertEquals(Arrays.asList(CAL), compiled());
+    assertEquals(Collections.emptyList(), compiled());
   }
 
   /** 手机的时钟往回调了，也不会一直编同一个 */
@@ -586,29 +952,17 @@ public class AppCompileTest {
       else io.wall = 1_600_000_000_000L;
     };
     untilDone(a);
-    assertEquals(6, compiled().size());
+    assertEquals(7, compiled().size());
   }
 
-  /** 安卓 13 及以前：没有 -v、-p，也不能取消。自动的不编；用户点的碰了屏幕就等这个编完再停 */
+  /** 安卓 13 及以前停不下来：不编 */
   @Test public void olderAndroid() throws Exception {
     kit.put("p.sdk", "33");
-    kit.put("do." + HOME, "slow");
     io.budget = 5;
     AppCompile no = go(boot());
-    assertEquals("停不下来的不自动编", Collections.emptyList(), compiled());
-    assertTrue(no.view().line, no.view().line.contains("停不下来") && no.view().canStart);
-    newBoot();
-    AppCompile a = boot();
-    a.start();
-    io.onTick = () -> {
-      if (HOME.equals(a.view().now)) io.quiet = 0;
-    };
-    io.budget = 5;
-    go(a);
-    assertEquals(Arrays.asList(HOME), compiled());
-    assertTrue(kit.calls(), kit.calls().contains("cmd package compile -m speed-profile " + HOME) && !kit.calls().contains("art cancel"));
-    assertTrue(a.view().failed.isEmpty());
-    assertTrue(a.view().line, a.view().line.contains("还剩 5 个"));
+    assertEquals(Collections.emptyList(), compiled());
+    assertEquals(AppCompile.State.WAIT, no.view().state);
+    assertEquals(AppCompile.Why.OLD, no.view().why);
   }
 
   /** 编着编着手机热了：取消；凉下来以后也再等几分钟，不贴着那条线一停一编 */
@@ -642,7 +996,7 @@ public class AppCompileTest {
     assertTrue(a.view().failed.isEmpty());
   }
 
-  /** 自动的编一阵歇一下，歇的时候看虚拟机自己忙不忙；用户点的不歇 */
+  /** 编一阵歇一下，歇的时候看虚拟机自己忙不忙 */
   @Test public void takesARestToSeeWhetherTheVmIsBusy() throws Exception {
     AppCompile a = boot();
     boolean[] once = {false};
@@ -722,7 +1076,7 @@ public class AppCompileTest {
     go(a);
     assertTrue(AppCompile.Book.load(new File(dir, AppCompile.FILE)).apps.isEmpty());
     assertEquals("虚拟机关了", a.view().line);
-    assertFalse(a.view().canStart || a.view().canPause);
+    assertEquals(AppCompile.State.OFF, a.view().state);
   }
 
   @Test public void whenItCannotAskItStops() throws Exception {
@@ -748,8 +1102,8 @@ public class AppCompileTest {
     AppCompile a = untilDone(boot());
     AppCompile.Book b = AppCompile.Book.load(new File(dir, AppCompile.FILE));
     assertEquals(2, b.boots.size());
-    String s = AppCompile.section(b, "自动开着；" + a.view().line, 0, Collections.singleton(String.format(S, 1, "io-error-no-oat", "run-from-apk", "/data/app/x/Clock.apk").trim()));
-    assertTrue(s, s.startsWith("==应用编译==\n自动开着；应用都编好了\n这个系统上我们编了 6 个（常用部分 6，只校验 0），共 "));
+    String s = AppCompile.section(b, "开着；" + a.view().line, 0, Collections.singleton(String.format(S, 1, "io-error-no-oat", "run-from-apk", "/data/app/x/Clock.apk").trim()));
+    assertTrue(s, s.startsWith("==应用编译==\n开着；应用都编好了\n这个系统上我们编了 6 个（常用部分 6，全部 0，只校验 0），共 "));
     assertTrue(s, s.contains("12 MB") && s.contains("还剩 0 个"));
     assertTrue(s, s.contains("最近一次 0/1，再前 2/3"));
     assertTrue(s, s.contains("Clock.apk=1"));
@@ -764,12 +1118,15 @@ public class AppCompileTest {
   /** ART 服务的几种结尾 */
   @Test public void readsWhatTheSystemSays() {
     AppCompile a = boot();
-    String head = "mem=3000\nfree=9000\nrc=0\nstop=%s\n==log\n[com.lib]\nDexContainerFileDexoptResult{actualCompilerFilter=speed, status=SKIPPED, dex2oatWallTimeMillis=0, sizeBytes=5, sizeBeforeBytes=0}\n[com.x]\n";
+    String head = "mem=3000\nneed=700\nfree=9000\nwant=1600\nheld=2\nfrozen=1500\nslow=60\npeak=410\ndex=44\nrc=0\nstop=%s\n==log\n[com.lib]\nDexContainerFileDexoptResult{actualCompilerFilter=speed, status=SKIPPED, dex2oatWallTimeMillis=0, sizeBytes=5, sizeBeforeBytes=0}\n[com.x]\n";
     String ok = "DexContainerFileDexoptResult{dexContainerFile=/x, primaryAbi=true, abi=arm64-v8a, actualCompilerFilter=verify, status=PERFORMED, dex2oatWallTimeMillis=1, dex2oatCpuTimeMillis=2, sizeBytes=77, sizeBeforeBytes=0}\nFinal Status: PERFORMED\n";
     AppCompile.Out o = a.parseOut("com.x", String.format(head, "") + ok);
     assertEquals(AppCompile.Out.Kind.OK, o.kind);
     assertEquals("verify", o.filter);
     assertEquals(77, o.bytes);
+    assertEquals("2 1500 60 410 44", o.held + " " + o.frozen + " " + o.slow + " " + o.peak + " " + o.dex);
+    assertEquals(AppCompile.Out.Kind.OTHER, a.parseOut("com.x", "other=1\n").kind);
+    assertEquals(AppCompile.Out.Kind.BIG, a.parseOut("com.x", "mem=3000\nneed=700\nfree=9000\nwant=1600\nbig=900\n").kind);
     assertEquals("说停的时候刚好编完", AppCompile.Out.Kind.OK, a.parseOut("com.x", String.format(head, "stop") + ok).kind);
     assertEquals(AppCompile.Out.Kind.STOPPED, a.parseOut("com.x", String.format(head, "stop") + "Final Status: CANCELLED\n").kind);
     o = a.parseOut("com.x", String.format(head, "") + "Final Status: CANCELLED\n");
