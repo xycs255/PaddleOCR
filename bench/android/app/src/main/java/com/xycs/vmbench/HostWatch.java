@@ -239,7 +239,7 @@ final class HostWatch {
         wl = null;
         ev("WakeLock 拿不到：" + e);
       }
-      ev("开始：" + state() + "，cgroup " + cgroup() + "；App " + cpus(0) + "；虚拟机 " + cpus(vmPid));
+      ev("开始：" + state() + "，cgroup " + cgroup() + "，" + memLimit() + "；App " + cpus(0) + "；虚拟机 " + cpus(vmPid));
       try {
         cb = new Application.ActivityLifecycleCallbacks() {
           public void onActivityStarted(Activity a) {
@@ -342,8 +342,8 @@ final class HostWatch {
         if (minute) {
           lastSummary = mono;
           double cpu = vmCpuSec();
-          ev(String.format(Locale.ROOT, "每分钟小结：最大心跳延迟 %.2f 秒；虚拟机主进程这一分钟用了 %.1f 秒 CPU；App %s；虚拟机 %s；%s",
-              maxLate, cpu >= 0 && lastCpu >= 0 ? cpu - lastCpu : -1.0, cpus(0), cpus(vmPid), state()));
+          ev(String.format(Locale.ROOT, "每分钟小结：最大心跳延迟 %.2f 秒；虚拟机主进程这一分钟用了 %.1f 秒 CPU；App %s；虚拟机 %s；%s；%s",
+              maxLate, cpu >= 0 && lastCpu >= 0 ? cpu - lastCpu : -1.0, cpus(0), cpus(vmPid), state(), memLimit()));
           lastCpu = cpu;
           maxLate = 0;
           memLine("");
@@ -419,6 +419,21 @@ final class HostWatch {
           last = l;
         }
         return last;
+      } catch (Exception e) {
+        return "读不到";
+      }
+    }
+
+    /** 安卓 17 起手机给每个应用定的内存上限（前台、后台不一样）：过了 high 就被拖慢。只记下来，不照它做什么 */
+    String memLimit() {
+      String at = "/sys/fs/cgroup" + cgroup() + "/memory.";
+      return "内存上限 " + mb(at + "high") + " / 换出 " + mb(at + "swap.max");
+    }
+
+    private String mb(String file) {
+      try (BufferedReader r = new BufferedReader(new FileReader(file))) {
+        String s = r.readLine().trim();
+        return s.equals("max") ? "不限" : Long.parseLong(s) / 1048576 + " MB";
       } catch (Exception e) {
         return "读不到";
       }
