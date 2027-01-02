@@ -252,7 +252,7 @@ class SystemPagesTest {
     rom(RomSamples.oplusReport(ota))
     AppState.reset(Route.Library, Route.Import)
     draw("check", 1400)
-    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "要紧的地方没读出来或者没找到，不敢导入：linkerconfig"))
+    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "这个系统不是 64 位的（arm64），请换成 arm64 的包"))
     AppState.reset(Route.Library, Route.Import)
     draw("check-bad", 1068)
     Importing.clear()

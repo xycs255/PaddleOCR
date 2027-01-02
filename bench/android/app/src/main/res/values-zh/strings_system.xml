@@ -179,16 +179,14 @@
   <string name="system_f_chunk">缺少第 %1$s 份文件</string>
   <string name="system_f_super">不支持 super 镜像，请使用完整 OTA 包</string>
   <string name="system_f_none">文件中没有系统镜像</string>
-  <string name="system_f_part">不是完整包，请使用完整 OTA 包</string>
+  <string name="system_f_part">不是完整包，请使用完整的刷机包</string>
   <string name="system_f_mem">本机内存不足</string>
   <string name="system_f_slow">处理超时</string>
   <string name="system_cancelled">已取消</string>
-  <string name="system_no_fix">系统包含不支持的内容</string>
-  <string name="system_no_part">分区结构不受支持</string>
+  <string name="system_no_16k">不支持 16 KB 内存页的系统，请使用 4 KB 版本</string>
+  <string name="system_no_abi">仅支持 64 位 ARM 系统</string>
+  <string name="system_no_old">系统版本过低，请使用 Android 10 或更高版本</string>
   <string name="system_no_read">无法读取关键分区</string>
-  <string name="system_no_lack">缺少分区：%1$s</string>
-  <string name="system_no_mount">无法读取挂载表</string>
-  <string name="system_no_todo">部分内容无法自动处理</string>
   <string name="system_no_again">请重新检查文件</string>
   <string name="system_need_stock">需要 Android 14 系统镜像</string>
   <string name="system_err">操作失败</string>
@@ -214,6 +212,7 @@
   <!-- 检查项 -->
   <string name="system_c_android">Android 版本</string>
   <string name="system_c_parts">分区</string>
+  <string name="system_c_odd">未使用的分区</string>
   <string name="system_c_blank">空分区</string>
   <string name="system_c_away">独立分区</string>
   <string name="system_c_block">不支持的分区</string>
@@ -251,6 +250,7 @@
   <string name="system_c_gap_none">无法补全</string>
   <string name="system_c_props">设备属性</string>
   <string name="system_c_prop_path">属性路径</string>
+  <string name="system_c_prop_place">属性写入位置</string>
   <string name="system_c_prop_left">未处理的属性</string>
   <string name="system_c_chip">芯片相关内容</string>
   <string name="system_c_nodes">设备节点</string>
@@ -321,6 +321,7 @@
   <string name="system_stop_yes">停止</string>
   <string name="system_stop_no">继续导入</string>
   <string name="system_can_import">可以导入</string>
+  <string name="system_known_bad">包含不支持的内容，可能无法开机</string>
   <string name="system_known_yes">该机型版本已实测开机</string>
   <string name="system_known_other">该机型的其他版本已实测开机</string>
   <string name="system_known_no">该机型未经实测</string>
@@ -336,7 +337,6 @@
   <string name="system_bad">无法导入此文件</string>
   <string name="system_bad_check">检查失败</string>
   <string name="system_bad_import">导入失败</string>
-  <string name="system_try_ota">建议使用同机型的完整 OTA 包</string>
   <string name="system_half">上次检查未完成</string>
   <string name="system_half_sub">请重新选择文件</string>
   <string name="system_last">上次检查结果</string>

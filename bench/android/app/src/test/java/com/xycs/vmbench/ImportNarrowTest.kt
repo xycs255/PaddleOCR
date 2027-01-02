@@ -138,7 +138,7 @@ class ImportNarrowTest {
     set(engine.romImport, "doneId", g.id())
     shot("$tag-9-done", h)
     set(engine.romImport, "doneId", null)
-    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "要紧的地方没读出来或者没找到，不敢导入：linkerconfig"))
+    rom(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "这个系统不是 64 位的（arm64），请换成 arm64 的包"))
     AppState.reset(Route.Library, Route.Import)
     shot("$tag-10-bad", h)
     Importing.clear()

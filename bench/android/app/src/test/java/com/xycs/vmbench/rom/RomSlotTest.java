@@ -87,6 +87,15 @@ public class RomSlotTest {
     assertTrue(s.note(), s.note().contains("包里的 VNDK none") && !s.note().contains("special"));
   }
 
+  /** 一加 13、一加 15 的包和 v182 记下的、开机清单一字不差 */
+  @Test
+  public void onePlusIsExactlyAsInV182() throws Exception {
+    RomPlanOldTest.same("op13", slot());
+    clean();
+    likePlr110();
+    RomPlanOldTest.same("op15", slot());
+  }
+
   /** 和 android/vinit/rom.h 的约定：一个字一个字对 */
   @Test
   public void thePlanIsWhatVinitReads() throws Exception {
@@ -175,7 +184,7 @@ public class RomSlotTest {
     return new RomReport(RomRules.result(l, RomRules.TABLE), "h", r.system, r.model, r.android, r.sdk, r.format, r.bytes, r.parts, l, 1);
   }
 
-  /** 报告怎么说和真的放不放行是同一个判断：每条规则、每种结论都试一遍，两边必须一样 */
+  /** 报告怎么说和真的放不放行是同一个判断：每条规则、每种结论都试一遍。只有处理器和块大小拦得住，别的都让导入、照实写 */
   @Test
   public void theReportSaysWhatTheImportDoes() throws Exception {
     slot();
@@ -193,28 +202,28 @@ public class RomSlotTest {
       r.slot = RomSlot.of(f, r);
       String at = x.id + " " + st;
       if (RomSlot.told(it)) assertEquals(at, RomReport.Result.YELLOW, r.result);
-      boolean third = RomSlot.fate(it) == RomReport.Fate.NO, blocks = third && !RomSlot.told(it);
-      assertEquals(at, x.id.equals("gap.none") && st == RomReport.State.ADAPT, RomSlot.told(it));
+      boolean third = RomSlot.fate(it) == RomReport.Fate.NO, blocks = st == RomReport.State.CANNOT && Arrays.asList("pkg.abi", "pkg.block").contains(x.id);
+      assertEquals(at, Arrays.asList("gap.none", "pkg.odd", "prop.place").contains(x.id) && st == RomReport.State.ADAPT, RomSlot.told(it));
+      assertTrue(at, third || !blocks);
+      if (st == RomReport.State.CANNOT) assertTrue(at, third && r.result == RomReport.Result.RED && (blocks || r.conclusion().endsWith("很可能开不了机。")));
       assertEquals(at, blocks, r.slot.why != null);
       assertEquals(at, !blocks, r.canImport());
       assertEquals(at, third ? 1 : 0, r.of(RomReport.Fate.NO).size());
-      if (blocks) assertTrue(at, r.slot.why.contains(x.title));
-      // 红、没有结论的一定不放行
-      if (r.result == RomReport.Result.RED || r.result == RomReport.Result.UNKNOWN) assertTrue(at, blocks);
       assertEquals(at, st == RomReport.State.HAVE || st == RomReport.State.INFO, RomSlot.fate(it) == null);
       said(r);
       if (blocks) no++;
       else yes++;
     }
-    assertTrue(yes + " " + no, yes > 100 && no > 40);
+    assertTrue(yes + " " + no, yes > 200 && no == 2);
   }
 
-  /** 结论那一句和 slot 对得上；能导入的「处理不了」一栏里只有先告诉用户的 */
+  /** 结论那一句和 slot 对得上；能导入的里有「处理不了」的，一定说出来有几处 */
   private static void said(RomReport r) {
     boolean ok = r.slot.why == null;
     assertEquals(ok, r.canImport());
     assertEquals(ok ? "可以导入" : "现在不能导入", r.verdict());
-    if (ok) for (RomReport.Item i : r.of(RomReport.Fate.NO)) assertTrue(i.id, RomSlot.told(i));
+    int no = r.of(RomReport.Fate.NO).size();
+    if (ok) assertEquals(r.conclusion(), no > 0, r.conclusion().contains("还有 " + no + " 处补不了。"));
     else assertEquals(r.slot.why + "。", r.because());
     String t = r.toText();
     assertTrue(t, t.startsWith("==ROM 检查==\n结论：" + r.conclusion() + "\n") && t.contains(ok ? "\n导入：可以试\n" : "\n导入：不能，" + r.slot.why + "\n"));
@@ -241,11 +250,11 @@ public class RomSlotTest {
     t.ext.rm("bin/hwservicemanager");
     slot();
     said(rep);
-    assertEquals("现在不能导入：有要处理的地方，App 还不会：hwservicemanager。", rep.conclusion());
+    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && rep.conclusion().contains("还有 1 处补不了。"));
     pkg.ota = false;
     again();
     said(rep);
-    assertEquals("线刷包也一样判断", "现在不能导入：有要处理的地方，App 还不会：hwservicemanager。", rep.conclusion());
+    assertTrue(rep.conclusion(), rep.canImport());
     rep.slot = null;
     assertTrue(!rep.canImport() && rep.conclusion().contains("重新检查"));
   }
@@ -528,7 +537,7 @@ public class RomSlotTest {
 
   /** 真做不到的：说清楚是哪一处，复制出去的有整张表 */
   @Test
-  public void mountsWeCannotDoAreRefused() throws Exception {
+  public void mountsWeCannotDoAreSaid() throws Exception {
     String was = fstab;
     StringBuilder many = new StringBuilder("/my_product/0");
     for (int i = 1; i < 33; i++) many.append(":/my_product/").append(i);
@@ -537,7 +546,7 @@ public class RomSlotTest {
         {"o none overlay lowerdir=/my_product/a:/product/a check", "none：不是绝对路径"}, {"o /product/a overlay lowerdir=" + many + " check", "/product/a：叠了 33 层"},
         {"o /product/" + "a".repeat(200) + " overlay lowerdir=/my_product/a:/my_product/b check", "路径太长"}}) {
       fstab = was + c[0] + "\n";
-      refused(c[1], slot());
+      left(c[1]);
     }
     fstab = was + "o /product/a overlay lowerdir=" + many.substring(0, many.lastIndexOf(":")) + " check\n";
     assertNull(slot().why);
@@ -545,17 +554,29 @@ public class RomSlotTest {
     StringBuilder wide = new StringBuilder("/my_product/0");
     for (int i = 1; i < 26; i++) wide.append(":/my_product/").append(i).append("a".repeat(150));
     fstab = was + "o /product/a overlay lowerdir=" + wide + " check\n";
-    refused("/product/a：来源的路径加起来太长", slot());
+    left("/product/a：来源的路径加起来太长");
     fstab = was + "o /product/a overlay lowerdir=" + wide.substring(0, wide.length() - 700) + " check\n";
     assertNull(slot().why);
+    for (int last : new int[] {152, 153}) {  // vinit 给每个来源前面加 /newroot，也要算进去：正好 4000 和多一个字
+      StringBuilder l = new StringBuilder();
+      for (int i = 10; i < 35; i++) l.append(i == 10 ? "" : ":").append("/my_product/").append(i).append("a".repeat((i == 34 ? last : 151) - 14));
+      fstab = was + "o /product/a overlay lowerdir=" + l + " check\n";
+      assertEquals(last == 152, slot().all("overlay").contains("/product/a " + l));
+    }
     fstab = was + "overlay /vendor/lib64 overlay lowerdir=/odm/a:/vendor/lib64 check\n";  // 芯片那边的用不到
     assertNull(slot().why);
     StringBuilder rows = new StringBuilder(was);
     for (int i = 0; i < 300; i++) rows.append("o /product/d").append(i).append(" overlay lowerdir=/my_product/a:/product/d").append(i).append(" check\n");
     fstab = rows.toString();
-    refused("要挂的东西太多", slot());
-    assertTrue(rep.refusal().contains("\no /product/d299 overlay lowerdir=/my_product/a:/product/d299 check\n"));
-    // 差一点就满的：能导入的，开关全开也要装得下
+    // 太多的：能放几处放几处，后面的写出来。开关全开也要装得下
+    RomSlot big = slot();
+    assertNull(big.why, big.why);
+    int rest = 0;
+    for (String l : big.all("unmounted")) if (l.endsWith("（挂载清单放不下）")) rest++;
+    assertTrue("" + rest, rest > 50 && big.all("overlay").size() == 300 - rest && big.all("unmounted").get(big.all("unmounted").size() - 1).equals("/product/d299（挂载清单放不下）"));
+    assertTrue(big.plan(true, true).split("\n").length <= 256 && big.plan(true, true).contains("\noverlay /product/d0 ") && !big.plan(true, true).contains("/product/d299 "));
+    assertEquals(big.text(), RomSlot.parse(big.text()).text());
+    // 差一点就满的
     int[] n = {0, 300};
     while (n[1] - n[0] > 1) {
       int mid = (n[0] + n[1]) / 2;
@@ -563,22 +584,34 @@ public class RomSlotTest {
       for (int i = 0; i < mid; i++) rows.append("o /product/d").append(i).append(" overlay lowerdir=/my_product/a:/product/d").append(i).append(" check\n");
       fstab = rows.toString();
       RomSlot s = slot();
-      n[s.why == null ? 0 : 1] = mid;
-      if (s.why == null) assertTrue(mid + "", s.plan(true, true).split("\n").length <= 256 && s.plan(true, true).length() <= 64 << 10);
+      boolean all = s.all("overlay").size() == mid;
+      n[all ? 0 : 1] = mid;
+      assertTrue(mid + "", s.plan(true, true).split("\n").length <= 256 && s.plan(true, true).length() <= 64 << 10);
     }
     assertTrue(n[0] + "", n[0] > 50);
+  }
+
+  /** 做不到的这一处：记下来，写在检查结果里，不拦导入 */
+  private void left(String say) throws Exception {
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    assertTrue(say + s.all("unmounted"), String.join("|", s.all("unmounted")).contains(say));
+    assertFalse(say, s.plan(true, true).contains("\noverlay "));
+    for (RomReport.Item i : rep.items) if (i.id.equals("pkg.unmounted")) assertTrue(say + i.evidence, String.join("|", i.evidence).contains(say));
   }
 
   @Test
   public void theWholeTableIsCopied() throws Exception {
     likePlr110();
     fstab += "o   /system \t overlay lowerdir=/my_product/a:/system check\n";
-    refused("要换掉整个 system", slot());
+    slot();
+    t.sys.block = 16384;  // 真的用不了的
+    refused("16 KB", again());
     String c = rep.refusal();
-    assertTrue(c, c.startsWith("==厂商包不能导入==\n原因：挂载表里有一处现在做不到（/system：要换掉整个 system）\n"));
+    assertTrue(c, c.startsWith("==厂商包不能导入==\n原因：这个包是给 16 KB 内核做的，虚拟机挂不上，请换成 4 KB 的包\n"));
     assertTrue(c, c.contains("机型：PLR110\n") && c.contains("\n[/vendor/etc/fstab.qcom]\n") && c.endsWith("\no /system overlay lowerdir=/my_product/a:/system check\n"));
     for (String l : NEW_TABLE.split("\n")) assertEquals(l, !l.startsWith("#"), c.contains("\n" + l + "\n"));
-    assertTrue(rep.toText().contains("\n导入：不能，挂载表里有一处"));
+    assertTrue(rep.toText().contains("\n导入：不能，这个包是给 16 KB"));
     // 太长的有个头，剪贴板放不下几 MB
     for (int i = 0; i < 1500; i++) fstab += "x" + i + " /data/" + "y".repeat(200) + " ext4 ro wait\n";
     slot();
@@ -733,29 +766,94 @@ public class RomSlotTest {
     assertEquals(was, s.text());
   }
 
+  /** 真的用不了的：处理器不对、块太大、太旧、读不出来、只带了一部分。一句话说清是什么包、换成什么 */
   @Test
-  public void redAndUnknownAreRefused() throws Exception {
+  public void whatCannotWorkIsRefused() throws Exception {
+    t.sys.put("system/bin/app_process64", RomKit.elf(62, "", "libc.so"));
+    refused("x86", slot());
+    clean();
+    t.sys.put("system/bin/app_process64", RomRulesTest.arm32());
+    refused("不是 64 位的", slot());
+    clean();
+    t.sys.put("system/lib64/libui.so", RomRulesTest.arm32());  // 混进来一个别的，不等于整个系统都是
+    String w = slot().why;
+    assertTrue(w, w == null && rep.toText().contains("不是 arm64 的"));
+    clean();
+    t.ext.block = 16384;
+    refused("16 KB", slot());
+    clean();
+    t.sys.put("system/build.prop", "ro.build.version.sdk=28\nro.system.product.cpu.abilist=arm64-v8a\n");
+    refused("安卓 9 或更早", slot());
+    clean();
+    t.sys.rm("system/build.prop");  // 没写版本，有 init：还是安卓，让导入
+    t.sys.put("system/bin/init", RomKit.elf(183, "", "libc.so"));
+    assertNull(slot().why);
+    clean();
+    t.sys.rm("system/build.prop");  // 版本写在别的分区里
+    t.parts.put("product", new RomKit.MemFs().put("etc/build.prop", "ro.build.version.sdk=36\n"));
+    assertNull(slot().why);
+    clean();
+    t.sys.rm("system/build.prop");  // 名字叫 system，里面不是安卓
+    refused("没有安卓系统", slot());
+    clean();
+    slot();
+    RomPackage.Part p = pkg.parts.get("my_manifest");  // 截断的、校验对不上的镜像
+    p.fs = null;
+    p.why = "文件不完整";
+    refused("分区 my_manifest 读不出来：文件不完整", again());
+    slot();
+    pkg.parts.get("system_ext").src = null;
+    refused("分区 system_ext 读不出来", again());
+    slot();
+    pkg.partial = true;
+    assertNull(again().why);
+    pkg.parts.remove("system_ext");
+    refused("只带要更新的分区，缺 system_ext，请换成完整的包", again());
+    pkg.partial = false;
+    assertNull(again().why);
+  }
+
+  /** 多半开不了机的、没查到的：照样导入，写得清清楚楚 */
+  @Test
+  public void redAndUnknownAreSaid() throws Exception {
     t.sys.rm("system/etc/selinux/mapping/34.0.cil");
-    refused("有补不了的东西，导入了也开不了机：SELinux 版本映射", slot());
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    assertEquals(RomReport.Result.RED, rep.result);
+    assertEquals("sel.map", s.fact("cannot"));
+    assertTrue(s.note(), s.note().contains("，补不了的 sel.map"));
+    assertTrue(rep.conclusion(), rep.conclusion().endsWith("很可能开不了机。"));
     clean();
     t.sys.put("system/lib64/libui.so", new byte[100]);
-    refused("要紧的地方没读出来或者没找到，不敢导入：显存接口", slot());
+    s = slot();
+    assertNull(s.why, s.why);
+    assertEquals(RomReport.Result.UNKNOWN, rep.result);
   }
 
-  /** 多一个小米的 mi_ext：不管有没有 my_*，都说清楚差在哪。没有 my_* 的见 RomStandardTest */
+  /** 有 my_* 又多一个别的分区：my_* 照旧，多的那个另外挂 */
   @Test
-  public void otherMakersAreRefused() throws Exception {
-    t.parts.put("mi_ext", new RomKit.MemFs().put("etc/build.prop", "c=1\n"));
-    refused("系统这边另有分区 mi_ext（像是小米的布局", slot());
+  public void oplusWithOneMorePart() throws Exception {
+    String was = slot().plan(true, true);
+    t.sys.mkdir("vgc");
+    t.parts.put("vgc", new RomKit.MemFs().put("etc/build.prop", "c=1\n"));
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    assertTrue(s.oplus());
+    assertEquals(was, s.plan(true, true).replace("part vgc /vgc may\n", ""));
+    assertTrue(s.plan(true, true).contains("\nbind /mnt/vendor/my_product /my_product\npart vgc /vgc may\n"));
   }
 
-  /** 记录里写不下的名字：导进来以后系统库里看不到、也删不掉 */
+  /** 记录里写不下的名字：不用它，写出来。要是写进去，导进来以后系统库里就看不到、也删不掉 */
   @Test
-  public void oddPartNamesAreRefused() throws Exception {
+  public void oddPartNamesAreLeftOut() throws Exception {
     for (String n : new String[] {"my_Region", "my_a.b", "my_" + "a".repeat(38)}) {
       String was = fstab;
       add(n);
-      refused("系统这边另有分区 " + n + "，怎么挂、怎么叠还没有做", slot());
+      RomSlot s = slot();
+      assertNull(s.why, s.why);
+      assertFalse(s.names().contains(n));
+      assertNotNull(RomSlot.parse(s.text()));
+      assertTrue(rep.toText(), rep.toText().contains(n + "：名字不合规矩"));
       t.parts.remove(n);
       t.sys.rm(n);
       fstab = was;
@@ -763,36 +861,71 @@ public class RomSlotTest {
     add("my_" + "a".repeat(37));
     RomSlot s = slot();
     assertNull(s.why, s.why);
+    assertTrue(s.names().contains("my_" + "a".repeat(37)));
     assertNotNull(RomSlot.parse(s.text()));
   }
 
-  /** 包里没写校验的（线刷包都没有）：先空着，导入时写完读回来再算。没算出来的不能当成能用的 */
+  /** 线刷包、super 里没有写校验：记一个减号，解开时只能核对大小 */
   @Test
-  public void aPartWithoutAChecksumIsCheckedLater() throws Exception {
+  public void aPartWithoutAChecksumIsNoted() throws Exception {
     slot();
     pkg.parts.get("my_bigball").sha = null;
     RomSlot s = again();
     assertNull(s.why, s.why);
-    for (RomSlot.Part p : s.parts) assertEquals(p.name, p.name.equals("my_bigball"), p.sha.isEmpty());
-    assertNull("没算出来的读不回来", RomSlot.parse(s.text()));
-    for (RomSlot.Part p : s.parts) if (p.sha.isEmpty()) p.sha = RomExtract.hex(new byte[32]);
-    assertNotNull(RomSlot.parse(s.text()));
+    assertTrue(s.text(), s.text().contains("\npart my_bigball 1048576 -\n"));
+    RomSlot r = RomSlot.parse(s.text());
+    assertEquals(s.text(), r.text());
+    assertEquals("", r.parts.get(3).sha);
+    assertNull(RomSlot.parse(s.text().replace("1048576 -\n", "1048576 --\n")));
   }
 
+  /** 少了 my_* 里的一个：那里挂空目录。my_company 尤其不能少，我们的属性和小文件都写在里面 */
   @Test
-  public void missingPartsAreRefused() throws Exception {
+  public void missingPartsAreBlank() throws Exception {
     slot();
     pkg.parts.remove("product");
-    assertNotNull(again().why);
+    assertNull(again().why);
+    slot();
+    pkg.parts.remove("my_bigball");
+    RomSlot s = again();
+    assertNull(s.why, s.why);
+    assertEquals(Arrays.asList("my_bigball", "my_company", "my_preload"), s.blank);
+    assertTrue(s.plan(true).contains("\nempty /mnt/vendor/my_bigball\n") && s.plan(true).contains("\nbind /mnt/vendor/my_bigball /my_bigball\n"));
+    // 官方包里占着名字、没有内容的也一样
+    slot();
+    RomPackage.Part p = pkg.parts.get("my_bigball");
+    p.size = 0;
+    p.fs = null;
+    p.src = null;
+    s = again();
+    assertNull(s.why, s.why);
+    assertTrue(s.blank.contains("my_bigball") && !s.names().contains("my_bigball"));
   }
 
-  /** 最多 16 块盘：包里 12 个加我们的 4 个正好 */
+  /** 盘不够：先让不认识的，再让另外叠上去的，再让 my_* 里不要紧的；谷歌的三个不让。让出来的 my_* 挂空目录 */
   @Test
-  public void tooManyPartsAreRefused() throws Exception {
-    for (int i = 0; i < 6; i++) add("my_z" + i);
-    assertNull(slot().why);
-    add("my_z6");
-    refused("分区太多", slot());
+  public void tooManyPartsLeaveSomeOut() throws Exception {
+    int room = RomKnow.DISKS - RomKnow.OUR_DISKS;
+    for (int i = 0; i < room - 6; i++) add("my_z" + i);
+    assertEquals(room, slot().names().size());
+    t.sys.mkdir("vgc").mkdir("prism");
+    t.parts.put("vgc", new RomKit.MemFs().put("a", "b"));
+    t.parts.put("prism", new RomKit.MemFs().put("a", "b"));
+    t.parts.remove("my_z0");
+    RomSlot s = slot();
+    assertTrue(s.names().toString(), s.names().contains("prism") && !s.names().contains("vgc") && s.names().size() == room);
+    assertTrue(rep.toText(), rep.toText().contains("vgc：盘不够放"));
+    add("my_z0");
+    add("my_engineering");
+    s = slot();
+    assertNull(s.why, s.why);
+    assertEquals(room, s.names().size());
+    assertFalse(s.names().toString(), s.names().contains("prism") || s.names().contains("vgc") || s.names().contains("my_engineering"));
+    assertTrue(s.blank.contains("my_engineering"));
+    for (int i = 20; i < 40; i++) add("my_z" + i);
+    s = slot();
+    assertNull(s.why, s.why);
+    assertTrue(s.names().size() == room && s.names().subList(0, 3).equals(Arrays.asList("system", "system_ext", "product")));
   }
 
   private void add(String n) throws Exception {
@@ -801,11 +934,14 @@ public class RomSlotTest {
     fstab += n + " /mnt/vendor/" + n + " erofs ro wait,logical\n/mnt/vendor/" + n + " /" + n + " none bind,ro wait\n";
   }
 
-  /** 会处理的只有名单里那几样；多出一样没见过的，导入了也开不了，不如先说 */
+  /** 会处理的只有名单里那几样；多出一样没见过的归「处理不了」 */
   @Test
-  public void fixesWeDoNotDoAreRefused() throws Exception {
+  public void fixesWeDoNotDoAreSaid() throws Exception {
     t.ext.rm("bin/hwservicemanager");
-    refused("hwservicemanager", slot());
+    assertNull(slot().why);
+    List<String> no = new ArrayList<>();
+    for (RomReport.Item i : rep.of(RomReport.Fate.NO)) no.add(i.id);
+    assertEquals(Arrays.asList("hwsm"), no);
   }
 
   // ---- ROM 文件 ----

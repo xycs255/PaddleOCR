@@ -1,7 +1,9 @@
 package com.xycs.vmbench.rom;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -27,6 +29,13 @@ public class RomPlanOldTest {
   }
 
   /** 每一种组合一行 */
+  /** 同样的包用现在的代码查一遍：ROM 文件要和 v182 写的一样 */
+  static void same(String name, RomSlot now) throws Exception {
+    assertNull(now.why, now.why);
+    assertEquals(name, res("../v182/" + name + ".facts"), now.text());
+    assertEquals(name, res("../v182/" + name + ".plan"), now.plan(true, true));
+  }
+
   static String sums(String name) throws Exception {
     RomSlot s = RomSlot.parse(res(name + ".facts"));
     assertNotNull(name, s);
@@ -50,6 +59,22 @@ public class RomPlanOldTest {
   }
 
   private static final String[] ALL = {"cph2649", "plr110", "plr110-noinit"};
+  /** v182 导入的：魅族 22 的样子、标准布局什么都占上的、一加 13、一加 15。另外那几个类里拿同样的包重新查一遍，记下来的也要一字不差 */
+  private static final String[] V182 = {"flyme", "flyme-more", "op13", "op15"};
+
+  @Test
+  public void romsFromV182BootExactlyAsBefore() throws Exception {
+    StringBuilder b = new StringBuilder();
+    for (String n : V182) {
+      String facts = res("../v182/" + n + ".facts");
+      RomSlot s = RomSlot.parse(facts);
+      assertEquals(n, facts, s.text());
+      assertEquals(n, res("../v182/" + n + ".plan"), s.plan(true, true));
+      assertFalse(n, s.plan(true, true).matches("(?s).*\n(part|link) .*"));
+      b.append(sums("../v182/" + n).replace("../v182/", ""));
+    }
+    assertEquals(res("../v182/sums.txt"), b.toString());
+  }
 
   @Test
   public void oldRomsBootExactlyAsBefore() throws Exception {

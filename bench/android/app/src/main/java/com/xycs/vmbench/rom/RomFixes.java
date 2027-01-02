@@ -106,6 +106,7 @@ final class RomFixes {
   static List<RomFix> of(RomSlot s, List<RomFix> found, boolean lean, boolean few) {
     List<RomFix> l = new ArrayList<>(found);
     for (String n : s.names()) if (n.startsWith("my_")) add(l, Kind.MOUNT, From.ROM, n, "", "挂上 " + n, "包里有这个分区，系统要用");
+    for (String x : s.places()) add(l, Kind.MOUNT, From.ROM, x.split(" ")[0], "", "挂上 " + x.split(" ")[0], "包里有这个分区，系统要用");
     for (String n : s.blank) add(l, Kind.MOUNT, From.ROM, n, "", n + " 按空的挂", "官方 OTA 包里不带它，系统又要有这个目录");
     for (String o : s.overlays(new ArrayList<>())) add(l, Kind.MOUNT, From.ROM, o.substring(0, o.indexOf(' ')), "", "照挂载表叠 " + o.substring(0, o.indexOf(' ')), "写在原来 vendor 的挂载表里，它自己的 init 不会叠");
     for (String x : s.all("stop32")) if (RomMounts.script(x)) add(l, Kind.SERVICE, From.ROM, x, "", "不启动 " + x.substring(x.indexOf(' ') + 1), "它是 32 位的程序，虚拟机只能跑 64 位的");

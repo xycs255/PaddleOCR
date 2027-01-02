@@ -320,7 +320,7 @@ final class RomKit {
   // ---- 内存里的文件系统 ----
 
   /** 路径 → 内容；以「-> 」开头的字符串是链接。目录自己补 */
-  static final class MemFs extends RomFs {
+  static class MemFs extends RomFs {
     private static final class N extends Node {
       byte[] data = new byte[0];
       final Map<String, Long> kids = new TreeMap<>();

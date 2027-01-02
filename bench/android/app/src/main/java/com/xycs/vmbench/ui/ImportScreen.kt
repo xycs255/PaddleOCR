@@ -599,9 +599,10 @@ private fun cancelImport() {
 @Composable
 private fun ReadyHead(r: RomReport) {
   val t = r.because()
-  // 开到过桌面的才说开到过
+  // 有处理不了的先说；开到过桌面的才说开到过
   val known = stringResource(
     when {
+      r.of(RomReport.Fate.NO).isNotEmpty() -> R.string.system_known_bad
       "这个机型的 " in t -> R.string.system_known_yes
       "这个机型只有" in t -> R.string.system_known_other
       else -> R.string.system_known_no
@@ -699,7 +700,7 @@ private fun BadHead() {
   // 自己这边出的错不能说成「包不行」
   val ours = if (Importing.bad != null) false else if (!rom) true else r == null && (s.errorText == null || s.errorText!!.contains("打开或者复制文件时出错"))
   val name = Importing.name.ifEmpty { s.name }
-  val lines = listOfNotNull(sayWhy(badWhy()), if (r != null && Regex("包里(没有|缺).*").matches(badWhy())) stringResource(R.string.system_try_ota) else null, name.ifEmpty { null })
+  val lines = listOfNotNull(sayWhy(badWhy()), name.ifEmpty { null })
   Box(Modifier.semantics { liveRegion = LiveRegionMode.Assertive }) {
     Hero(stringResource(if (!ours) R.string.system_bad else if (rom) R.string.system_bad_check else R.string.system_bad_import), lines.joinToString("\n"), { BigDot(Ic.Close, false) })
   }

@@ -186,16 +186,14 @@
   <string name="system_f_chunk">Part %1$s is missing</string>
   <string name="system_f_super">Super images aren’t supported. Use a full OTA package</string>
   <string name="system_f_none">No system image in the file</string>
-  <string name="system_f_part">Not a full package. Use a full OTA package</string>
+  <string name="system_f_part">Not a full package. Use a full ROM package</string>
   <string name="system_f_mem">Not enough memory</string>
   <string name="system_f_slow">Timed out</string>
   <string name="system_cancelled">Canceled</string>
-  <string name="system_no_fix">The system has unsupported content</string>
-  <string name="system_no_part">Partition layout not supported</string>
+  <string name="system_no_16k">16 KB memory pages aren’t supported. Use a 4 KB version</string>
+  <string name="system_no_abi">Only 64-bit ARM systems are supported</string>
+  <string name="system_no_old">Too old. Use Android 10 or later</string>
   <string name="system_no_read">Can’t read required partitions</string>
-  <string name="system_no_lack">Missing partitions: %1$s</string>
-  <string name="system_no_mount">Can’t read the mount table</string>
-  <string name="system_no_todo">Some items can’t be handled automatically</string>
   <string name="system_no_again">Check the file again</string>
   <string name="system_need_stock">Android 14 system image required</string>
   <string name="system_err">Something went wrong</string>
@@ -221,6 +219,7 @@
   <!-- 检查项 -->
   <string name="system_c_android">Android version</string>
   <string name="system_c_parts">Partitions</string>
+  <string name="system_c_odd">Unused partitions</string>
   <string name="system_c_blank">Empty partitions</string>
   <string name="system_c_away">Separate partitions</string>
   <string name="system_c_block">Unsupported partitions</string>
@@ -258,6 +257,7 @@
   <string name="system_c_gap_none">Can’t be filled in</string>
   <string name="system_c_props">Device properties</string>
   <string name="system_c_prop_path">Property paths</string>
+  <string name="system_c_prop_place">Property location</string>
   <string name="system_c_prop_left">Unhandled properties</string>
   <string name="system_c_chip">Chip-specific content</string>
   <string name="system_c_nodes">Device nodes</string>
@@ -328,6 +328,7 @@
   <string name="system_stop_yes">Stop</string>
   <string name="system_stop_no">Keep importing</string>
   <string name="system_can_import">Ready to import</string>
+  <string name="system_known_bad">Contains unsupported items and may not start</string>
   <string name="system_known_yes">This model and version is known to start</string>
   <string name="system_known_other">Another version for this model is known to start</string>
   <string name="system_known_no">This model hasn’t been tested</string>
@@ -343,7 +344,6 @@
   <string name="system_bad">Can’t import this file</string>
   <string name="system_bad_check">Check failed</string>
   <string name="system_bad_import">Import failed</string>
-  <string name="system_try_ota">Try the full OTA package for the same model</string>
   <string name="system_half">Last check didn’t finish</string>
   <string name="system_half_sub">Choose the file again</string>
   <string name="system_last">Last check result</string>

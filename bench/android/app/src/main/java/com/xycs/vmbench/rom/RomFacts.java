@@ -36,8 +36,12 @@ final class RomFacts {
   final Set<String> spares = new TreeSet<>();
   /** 包里没有、按空的算的，见 {@link RomKnow#BLANK_OK} */
   final Set<String> blank = new TreeSet<>();
-  /** 装着文件、名字却不认识的分区。不知道开机要不要用，里面没有查 */
+  /** 装着文件、名字不认识、也看不出要挂在哪的分区。不用它，里面没有查 */
   final Set<String> unknown = new LinkedHashSet<>();
+  /** 名字不认识、但挂载表或者系统的根目录说了要挂的，见 {@link #roles}。和认识的一样用、一样查 */
+  final Set<String> extra = new LinkedHashSet<>();
+  /** system 的镜像里，根目录下有哪些目录（链接不算）。vinit 只能往已经有的目录上挂 */
+  final Set<String> rootDirs = new TreeSet<>();
   /** 系统要用、但 OTA 完整包里本来就不带的分区：换个包也没有，不能叫用户去找 */
   final List<String> away = new ArrayList<>();
 
@@ -117,6 +121,8 @@ final class RomFacts {
   /** 有的 jar 太大没查，或者读不出来 */
   boolean jarsCut;
   final Set<String> badAbi = new TreeSet<>();
+  /** 里面有 x86 的 */
+  boolean x86;
   int modules;
 
   /** 一张名单最多记几个：真的包远远到不了 */
@@ -151,7 +157,7 @@ final class RomFacts {
     if (l == null) return java.util.Collections.emptyList();
     List<String> m = new ArrayList<>(from.missing(l.split(" ")));
     // 整个分区没读到：里面可能就有
-    for (RomPackage.Part p : pkg.parts.values()) if (RomKnow.isSystemPart(p.name) && p.why != null) m.add(p.name + "：" + p.why);
+    for (RomPackage.Part p : pkg.parts.values()) if (side(p.name) && p.why != null) m.add(p.name + "：" + p.why);
     for (String n : lack) {
       boolean said = pkg.parts.containsKey(n);
       for (String x : m) said |= x.endsWith(" → /" + n);
@@ -204,8 +210,9 @@ final class RomFacts {
   void gather() throws IOException {
     mount();
     pr.step("读系统信息", 8);
-    from = new RomRoots(tree, roots);
     part("fstab", this::readFstab);
+    roles();
+    from = new RomRoots(tree, roots);
     part("fstab", this::places);
     part("fstab", () -> from.mounts(table));  // 挂载表只读到一部分也用上
     part("props", this::readProps);
@@ -236,7 +243,9 @@ final class RomFacts {
     if (s == null) throw new RomException(RomException.Kind.NOT_ROM, "包里没有 system 分区（有：" + some(pkg.parts.keySet(), 12) + "），不是完整的系统包");
     if (s.fs == null) throw RomException.unsupported("system 分区读不了：" + (s.why == null ? "是空的" : s.why));
     boolean whole = false;
-    for (RomFs.Ent e : s.fs.list(s.fs.rootIno())) whole |= e.name.equals("system") && s.fs.node(e.ino).dir();
+    for (RomFs.Ent e : s.fs.list(s.fs.rootIno())) if (s.fs.node(e.ino).dir()) rootDirs.add(e.name);
+    whole = rootDirs.contains("system");
+    if (!whole) rootDirs.clear();
     tree.mount(whole ? "/" : "/system", s.fs);
     for (RomPackage.Part p : pkg.parts.values()) {
       if (p == s || p.fs == null) continue;
@@ -259,6 +268,100 @@ final class RomFacts {
     // 排成 init 读它们的先后。my_* 之类是厂商改过的 init 读的，先后不知道，放最后；
     // 只知道 my_manifest 最大：真的 ColorOS 17 里，my_product 还写着 14.0，my_manifest 才是 17.0.2
     java.util.Collections.sort(roots, (a, b) -> rank(a) - rank(b));
+  }
+
+  // ---- 哪些分区要用、挂在哪 ----
+
+  /** 系统这一边的：认得名字的，和 {@link #extra} */
+  boolean side(String n) {
+    return RomKnow.isSystemPart(n) || extra.contains(n);
+  }
+
+  /** 开机时要挂上的：导入时解开、占一块盘的就是这几个。可有可无的（{@link RomKnow#optional}）读不了、挂不上就不用它 */
+  boolean used(RomPackage.Part p) {
+    return side(p.name) && p.size > 0 && !noRoom.contains(p.name) && p.name.matches(NAME) && (!RomKnow.optional(p.name) || p.fs != null && p.fs.blockSize() <= 4096 && !cut(p));
+  }
+
+  /** system 读得出来，里面却不是安卓：没有写版本的文件，也没有 init */
+  boolean hollow() {
+    return sdk == 0 && bareOf("/system/build.prop") && bareOf("/system/bin/init");
+  }
+
+  private boolean bareOf(String path) {
+    try {
+      return tree.find(path) == null;
+    } catch (IOException e) {
+      return false;  // 读不出来不等于没有
+    }
+  }
+
+  /** 镜像比里面的文件系统自己说的还小：后面少了一截，挂上去要读到那里才发现 */
+  static boolean cut(RomPackage.Part p) {
+    return p.fs != null && p.fs.fsBytes() > p.size;
+  }
+
+  /** ROM 文件里写得下的名字（{@link RomSlot#parse}）。真包里没见过别的写法 */
+  private static final String MY = "my_[a-z0-9_]{1,37}", NAME = MY + "|(?!my_)[a-z0-9_]{1,40}";
+  /** 盘不够放、让出来的 */
+  private final Set<String> noRoom = new HashSet<>();
+
+  /** 认得名字、也有内容，却用不了的：「名字：为什么」 */
+  List<String> useless() {
+    List<String> l = new ArrayList<>();
+    for (RomPackage.Part p : pkg.parts.values())
+      if (side(p.name) && p.size > 0 && !used(p)) l.add(p.name + "：" + (!p.name.matches(NAME) ? "名字不合规矩" : p.fs == null ? p.why == null ? "读不出来" : p.why : noRoom.contains(p.name) ? "盘不够放" : cut(p) ? "镜像不完整" : "是给 16 KB 内核做的"));
+    return l;
+  }
+
+  /**
+   * 名字不认识、又装着文件的分区要不要挂，只看事实：挂载表里把它挂到系统能看到的地方，或者有东西从它那里叠到系统上；
+   * 表里没提，根目录下却留着一个同名的空目录。别的（挂给芯片那边的、哪里都没提到的）不用它，照实写在检查结果里。
+   */
+  private void roles() throws IOException {
+    for (String n : new ArrayList<>(unknown)) {
+      RomPackage.Part p = pkg.parts.get(n);
+      if (p.fs == null || p.size == 0 || !n.matches("[a-z0-9_]{1,40}") || RomKnow.ROOT_KEEP.contains(n)) continue;
+      boolean said = false, use = false;
+      for (RomText.Mount m : table) {
+        if (m.layers() || !last(m.from.get(0)).equals(n) || m.from.get(0).contains("/data/")) continue;
+        String at = RomRoots.clean(m.to);
+        said = true;
+        if (at == null) continue;
+        String top = at.length() < 2 ? "" : at.split("/", 3)[1];
+        use |= at.matches("/(system|system_ext|product)/.+") || at.equals("/" + top) && !RomKnow.ROOT_KEEP.contains(top) || feeds(at);
+      }
+      if (!use && feeds("/" + n)) use = true;
+      if (!said && !use && rootDirs.contains(n)) for (RomFs.Ent e : pkg.parts.get("system").fs.list(pkg.parts.get("system").fs.rootIno()))
+        if (e.name.equals(n)) use = pkg.parts.get("system").fs.list(e.ino).isEmpty();
+      if (!use) continue;
+      extra.add(n);
+      unknown.remove(n);
+      roots.add("/" + n);
+    }
+    java.util.Collections.sort(roots, (a, b) -> rank(a) - rank(b));
+    List<String> l = new ArrayList<>();
+    for (RomPackage.Part p : pkg.parts.values()) if (used(p)) l.add(p.name);
+    java.util.Collections.sort(l, (a, b) -> spare(b) - spare(a));
+    for (int n = l.size() + RomKnow.OUR_DISKS, i = 0; n > RomKnow.DISKS && spare(l.get(i)) > 0; n--, i++) {
+      noRoom.add(l.get(i));
+    }
+  }
+
+  /** 盘不够时谁先让：不认识的，另外叠上去的，OPLUS 里放预装应用和工程模式的，别的 my_*；谷歌的三个不让 */
+  private int spare(String n) {
+    return extra.contains(n) ? 5 : RomKnow.optional(n) ? 4 : n.matches("my_(preload|engineering|company)") ? 3 : n.startsWith("my_") ? 2 : 0;
+  }
+
+  /** 挂载表里有没有从这里叠到、绑到系统这一边的 */
+  private boolean feeds(String at) {
+    for (RomText.Mount m : table) {
+      String to = m.layers() ? RomRoots.clean(m.to) : null;
+      if (to == null || to.length() < 2) continue;
+      String top = to.split("/", 3)[1];
+      if (!RomKnow.isSystemPart(top) && (!to.equals("/" + top) || RomKnow.isVendorPart(top) || RomKnow.ROOT_KEEP.contains(top))) continue;
+      for (String f : m.from) if (f.equals(at) || f.startsWith(at + "/")) return true;
+    }
+    return false;
   }
 
   private static int rank(String root) {
@@ -326,8 +429,12 @@ final class RomFacts {
     return any;
   }
 
-  /** 哪家的系统：{名字, 版本}；认不出是 null */
+  /** 哪家的系统：{名字, 版本}；认不出是 null。先看系统这一边写的：第三方系统常带着原厂的 vendor，那里面还写着原来是哪家 */
   String[] maker() {
+    for (String[] k : RomKnow.ROMS) {
+      String v = props.getOrDefault(k[0], "");
+      if (!v.isEmpty()) return new String[] {k[1], v};
+    }
     for (String[] k : RomKnow.ROMS) {
       String v = prop(k[0]);
       if (!v.isEmpty()) return new String[] {k[1], v};
@@ -355,8 +462,22 @@ final class RomFacts {
     if (b != null) initOverlays = RomMounts.init(b, props.getOrDefault("ro.oplus.disable.overlay.mount", "").matches("1|y|yes|on|true"));
   }
 
+  /** /product/etc 里有没有东西：标准布局要改的属性只能写在那里 */
+  boolean hasEtc() {
+    try {
+      return !tree.list("/product/etc").isEmpty() || !tree.list("/system/product/etc").isEmpty();
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
   RomMounts layers() {
-    return new RomMounts(table);
+    List<String> use = new ArrayList<>();
+    Set<String> none = new TreeSet<>(), inside = new HashSet<>();
+    for (RomPackage.Part p : pkg.parts.values()) if (side(p.name) && RomKnow.optional(p.name)) (used(p) ? use : none).add(p.name);
+    for (java.util.Collection<String> l : java.util.Arrays.asList(lack, spares, away)) for (String n : l) if (RomKnow.optional(n)) none.add(n);
+    for (String n : new String[] {"product", "system_ext"}) if (roots.contains("/system/" + n)) inside.add(n);
+    return new RomMounts(table, use, none, rootDirs, inside);
   }
 
   /** 挂载表的原文，去掉注释和多余的空格。不能导入时给开发者看的，要全 */
@@ -389,6 +510,14 @@ final class RomFacts {
   /** 分区挂在哪；该有、包里却没有的分区 */
   private void places() throws IOException {
     readUses();
+    // 只占个名字没有内容的、盘不够放的 my_*：和没带一样，按空的算
+    Set<String> none = new TreeSet<>(noRoom);
+    for (RomPackage.Part p : pkg.parts.values()) if (p.size == 0 && p.fs == null) none.add(p.name);
+    for (String n : none) {
+      if (!n.matches(MY)) continue;
+      blank.add(n);
+      from.blank(n);
+    }
     // 根目录下给别的分区留的空目录（my_*、mi_ext）。system_ext、product 在 mount 里看过了
     if (tree.mounted("/")) for (String n : tree.list("/")) {
       if (!RomKnow.isSystemPart(n) || n.matches("system|system_ext|product") || pkg.parts.containsKey(n)) continue;
@@ -399,8 +528,8 @@ final class RomFacts {
       if (m.layers()) continue;
       String n = last(m.from.get(0)), at = RomRoots.clean(m.to);
       if (at == null) continue;
-      if (!RomKnow.isSystemPart(n)) n = last(at);  // 从 /data 里的文件挂的：看挂到哪
-      if (!RomKnow.isSystemPart(n)) continue;
+      if (!side(n)) n = last(at);  // 从 /data 里的文件挂的：看挂到哪
+      if (!side(n)) continue;
       if (tree.mounted("/" + n)) tree.alias(at, "/" + n);
       else if (!pkg.parts.containsKey(n) && !roots.contains("/" + n) && !roots.contains("/system/" + n)) {
         absent(n);
@@ -408,6 +537,8 @@ final class RomFacts {
         if (blank.contains(n) || spares.contains(n) && bare(at)) tree.alias(at, "/" + n);
       }
     }
+    // 少了的也挂一个空目录：系统和我们自己都要往那几处找东西、放东西。算不算少了照旧，里面有什么还是不知道
+    for (java.util.Collection<String> l : java.util.Arrays.asList(lack, away)) for (String n : l) if (n.matches(MY)) blank.add(n);
   }
 
   private static String last(String p) {
@@ -462,7 +593,8 @@ final class RomFacts {
   }
 
   /**
-   * 包里没有这个分区。能确定没有也行的只有三种，别的一律算少了，不敢说里面没有东西：
+   * 包里没有这个分区。能确定没有也行的只有四种，别的一律算少了，不敢说里面没有东西：
+   * 本来就是另外叠上去的（小米 mi_ext、三星 prism……），挂载表里没有一行非要它不可；
    * 只有个空目录，挂载表管着同一家别的分区、从头到尾没提到它（ColorOS 的 my_reserve）；
    * 每行都是 nofail，从 /data 里的文件挂（OxygenOS 的 my_reserve）；
    * 每行都是 nofail，只挂到芯片那一边（ColorOS 17 的 my_odm → /odm）。
@@ -473,13 +605,14 @@ final class RomFacts {
     if (tableRead() && !RomKnow.BLANK_OK.contains(n)) {
       if (u == null) ok = n.matches("(my|tr)_.*") && kin.contains("system") && kin.contains(n.substring(0, 3));
       else ok = !u.needed && !u.system && (u.file || u.chip);
+      if (RomKnow.optional(n) && !RomKnow.NOT_IN_OTA.contains(n)) ok = u == null || !u.needed;
     }
     if (!ok) {
       gone(n);
       return;
     }
     spares.add(n);
-    if (u == null || u.file) from.blank(n);
+    if (u == null || u.file || RomKnow.optional(n)) from.blank(n);
   }
 
   private void gone(String n) {
@@ -802,7 +935,10 @@ final class RomFacts {
       if (s == null || !Elf.is(s)) continue;
       Elf e = new Elf(s, true, false);
       // 32 位 ARM 的后台程序还能换掉或停掉，由 init.abi32 判；别的处理器的、必须 64 位的才是真的不行
-      if (e.machine != 183 && (e.machine != 40 || RomKnow.MUST64.contains(p) || !p.contains("/bin/"))) badAbi.add(p);
+      if (e.machine != 183 && (e.machine != 40 || RomKnow.MUST64.contains(p) || !p.contains("/bin/"))) {
+        badAbi.add(p);
+        x86 |= e.machine == 62 || e.machine == 3;
+      }
       String base = p.substring(p.lastIndexOf('/') + 1);
       if (hals != null && s.size() <= 64 << 20) {
         try (InputStream in = s.stream()) {

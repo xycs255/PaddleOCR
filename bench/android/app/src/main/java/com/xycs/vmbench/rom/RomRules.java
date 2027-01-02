@@ -89,6 +89,7 @@ final class RomRules {
   static final Rule[] TABLE = {
       new Rule("pkg.android", Group.PACKAGE, "安卓版本", true, "props", RomRules::android),
       new Rule("pkg.parts", Group.PACKAGE, "分区", true, "", RomRules::parts),
+      new Rule("pkg.odd", Group.PACKAGE, "没有用上的分区", false, "", RomRules::odd),
       new Rule("pkg.blank", Group.PACKAGE, "用空的代替的分区", false, "", RomRules::blank),
       new Rule("pkg.away", Group.PACKAGE, "包里不带的分区", false, "", RomRules::away),
       new Rule("pkg.block", Group.PACKAGE, "块大小", true, "", RomRules::block),
@@ -130,6 +131,7 @@ final class RomRules {
 
       new Rule("dev.props", Group.DEVICE, "机型和屏幕的属性", false, "props", RomRules::takesOver),
       new Rule("prop.path", Group.DEVICE, "属性指到的文件", false, "props", RomRules::propPath),
+      new Rule("prop.place", Group.DEVICE, "放属性的地方", false, "", RomRules::propPlace),
       new Rule("prop.left", Group.DEVICE, "没有改的属性", false, "props", RomRules::propLeft),
       new Rule("dev.chip", Group.DEVICE, "原来的芯片", false, "props", RomRules::chip),
       new Rule("dev.nodes", Group.DEVICE, "厂商的内核文件", false, "rc", RomRules::nodes),
@@ -139,7 +141,7 @@ final class RomRules {
 
   private RomRules() {}
 
-  /** 要紧的：它不确定，就不下结论，也不能导入 */
+  /** 要紧的：它不确定，就不下结论 */
   static boolean must(String id) {
     for (Rule r : TABLE) if (r.id.equals(id)) return r.must;
     return false;
@@ -234,16 +236,22 @@ final class RomRules {
   private static Say parts(RomFacts f) {
     List<String> bad = new ArrayList<>(), ok = new ArrayList<>();
     for (RomPackage.Part p : f.pkg.parts.values()) {
-      if (RomKnow.isSystemPart(p.name) && p.why != null) bad.add(p.name + "：" + p.why);
-      else if (RomKnow.isSystemPart(p.name)) ok.add(p.name + "（" + (p.kind.isEmpty() ? "空" : p.kind) + "，" + RomReport.size(p.size) + "）");
+      if (f.side(p.name) && !RomKnow.optional(p.name) && p.why != null) bad.add(p.name + "：" + p.why);
+      else if (f.used(p) || RomKnow.isSystemPart(p.name) && p.size == 0) ok.add(p.name + "（" + (p.kind.isEmpty() ? "空" : p.kind) + "，" + RomReport.size(p.size) + "）");
     }
     if (!bad.isEmpty()) return say(State.UNSURE, "有的分区读不了，里面的东西没查到").with(bad).unread();
     if (!f.lack.isEmpty() && f.pkg.partial) return say(State.UNSURE, "这个包只带要更新的分区。下面这几个手机会沿用原来的，包里没有，查不全").with(f.lack).unread();
     if (!f.lack.isEmpty()) return say(State.UNSURE, "这个 system 还要和别的分区一起用，那几个没有给，查不全。请选完整的包").with(f.lack).unread();
-    if (!f.unknown.isEmpty()) return say(State.UNSURE, "有不认识的分区，里面没有查。不知道开机要不要用").with(f.unknown).unread();
     String spare = f.spares.isEmpty() ? "" : "。包里没有 " + RomFacts.some(f.spares, 6) + "，没有也行，不用管";
     if (ok.size() == 1) return say(State.HAVE, (f.blank.isEmpty() ? "只有一个 system，和 GSI 一样" : "包里系统这一边只有一个 system") + spare).with(ok);
     return say(State.ADAPT, "不止 system 一个，另外几个开机时也要挂上" + spare).with(ok);
+  }
+
+  /** 装着文件、却不挂的：名字不认识又看不出放在哪的，还有认得名字却读不了的 */
+  private static Say odd(RomFacts f) {
+    List<String> e = new ArrayList<>(f.useless());
+    for (String n : f.unknown) e.add(n + "（" + RomReport.size(f.pkg.parts.get(n).size) + "）：挂载表和系统里都没写它放在哪");
+    return e.isEmpty() ? null : say(State.ADAPT, "这几个 App 不会挂，少了它们有没有影响要开机看").with(e);
   }
 
   private static Say blank(RomFacts f) {
@@ -261,7 +269,7 @@ final class RomRules {
   private static Say block(RomFacts f) {
     List<String> big = new ArrayList<>();
     for (RomPackage.Part p : f.pkg.parts.values())
-      if (RomKnow.isSystemPart(p.name) && p.fs != null && p.fs.blockSize() > 4096) big.add(p.name + "：" + p.fs.blockSize());
+      if (f.used(p) && p.fs != null && p.fs.blockSize() > 4096) big.add(p.name + "：" + p.fs.blockSize());
     return big.isEmpty() ? say(State.HAVE, "都是 4 KB，我们的内核能挂")
         : say(State.CANNOT, "是给 16 KB 内核做的，我们的内核是 4 KB 的，挂不上").with(big);
   }
@@ -285,15 +293,15 @@ final class RomRules {
 
   static long bytes(RomFacts f) {
     long n = 0;
-    for (RomPackage.Part p : f.pkg.parts.values()) if (RomKnow.isSystemPart(p.name)) n += p.size;
+    for (RomPackage.Part p : f.pkg.parts.values()) if (f.used(p)) n += p.size;
     return n;
   }
 
   private static Say disks(RomFacts f) {
-    int n = RomKnow.OUR_DISKS + f.away.size();
-    for (RomPackage.Part p : f.pkg.parts.values()) if (RomKnow.isSystemPart(p.name) && p.size > 0) n++;
+    int n = RomKnow.OUR_DISKS;
+    for (RomPackage.Part p : f.pkg.parts.values()) if (f.used(p)) n++;
     if (!f.lack.isEmpty()) return say(State.UNSURE, "至少 " + n + " 块。有的分区没有给，算不准").with(f.lack).unread();
-    if (!f.tableRead() || !f.unknown.isEmpty()) return say(State.UNSURE, "至少 " + n + " 块。还有没有别的要挂，没读到").with(f.unknown).unread();
+    if (!f.tableRead()) return say(State.UNSURE, "至少 " + n + " 块。还有没有别的要挂，没读到").unread();
     return n <= RomKnow.DISKS ? say(State.HAVE, "一共 " + n + " 块，没超过 " + RomKnow.DISKS + " 块" + (f.blank.isEmpty() ? "" : "。按空的算的那几个不占盘"))
         : say(State.ADAPT, "一共要 " + n + " 块，现在最多 " + RomKnow.DISKS + " 块，要放宽");
   }
@@ -301,8 +309,9 @@ final class RomRules {
   private static Say mounts(RomFacts f) {
     List<String> e = new ArrayList<>(f.mounts), own = new ArrayList<>();
     for (String o : f.overlays) e.add("叠加 " + o + " → /product");
+    for (String l : f.layers().place) e.add("单独挂上：" + l.replaceAll(" (must|may)$", "").replace(" ", " → "));
     for (RomPackage.Part p : f.pkg.parts.values()) {
-      if (!RomKnow.isSystemPart(p.name) || p.size == 0 || p.name.matches("system|system_ext|product")) continue;
+      if (!f.used(p) || p.name.matches("system|system_ext|product")) continue;
       boolean told = false;
       for (String m : e) told |= m.contains("/" + p.name + "/") || m.contains("/" + p.name + " ") || m.endsWith("/" + p.name);
       if (!told) own.add(p.name);
@@ -337,14 +346,20 @@ final class RomRules {
   private static List<String> layered(RomFacts f, List<String> left) {
     RomMounts m = f.layers();
     left.addAll(m.left);
-    if (!f.oplus()) return RomMounts.asWritten(m.over);
-    return RomMounts.todo(m.over, f.initOverlays, f.props.getOrDefault("ro.oplus.pipeline.region", ""), left);
+    if (!f.oplus()) return RomMounts.asWritten(m.over, RomSlot.homes(m.place, m.link));
+    return RomMounts.todo(m.over, f.initOverlays, f.props.getOrDefault("ro.oplus.pipeline.region", ""), left, RomSlot.homes(m.place, m.link));
   }
 
   private static Say unmounted(RomFacts f) {
     List<String> left = new ArrayList<>();
-    if (!f.trouble.containsKey("fstab")) layered(f, left);
-    if (!f.trouble.containsKey("fstab") && !f.oplus()) left.addAll(f.layers().plain);
+    if (!f.trouble.containsKey("fstab")) {
+      layered(f, left);
+      left.addAll(f.layers().cant);
+    }
+    if (!f.trouble.containsKey("fstab") && !f.oplus()) {
+      left.addAll(f.layers().plain);
+      left.addAll(f.layers().holes);
+    }
     return left.isEmpty() ? null : say(State.UNSURE, "有 " + left.size() + " 处 App 不会挂（用的是我们没有的目录，或者挂到系统外面），少了它们有没有影响要开机看").with(left);
   }
 
@@ -595,6 +610,11 @@ final class RomRules {
     for (RomProps.Gap g : RomProps.gaps(RomProps.scan(f))) if (g.to != null) e.add(g.toString());
     return e.isEmpty() ? say(State.HAVE, "没有指到缺了的文件、又该改的")
         : say(State.FIX, e.size() + " 个属性指到原来 vendor 里的文件，我们的没有，读它的程序可能会退出。开机时会改掉").with(e).found();
+  }
+
+  /** 标准布局的属性写进 product 的 build.prop，见 {@link RomSlot#plan} */
+  private static Say propPlace(RomFacts f) {
+    return f.oplus() || f.hasEtc() ? null : say(f.pkg.parts.containsKey("product") ? State.ADAPT : State.INFO, "product 里没有 etc 目录，要改的属性没有地方写").with("/product/etc");
   }
 
   private static Say propLeft(RomFacts f) {

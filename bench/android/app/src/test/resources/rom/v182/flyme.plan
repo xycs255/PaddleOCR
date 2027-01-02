@@ -1,0 +1,29 @@
+vmrom 1
+layout standard
+prop ro.product.first_api_level=34
+prop ro.mediaserver.64b.enable=true
+prop media.settings.xml=
+prop persist.sys.disable_rescue=true
+prop pm.dexopt.boot-after-ota=skip
+prop pm.dexopt.boot-after-mainline-update=skip
+prop dalvik.vm.heapstartsize=16m
+prop dalvik.vm.heapgrowthlimit=256m
+prop dalvik.vm.heaptargetutilization=0.5
+prop dalvik.vm.heapminfree=8m
+prop dalvik.vm.heapmaxfree=16m
+prop ro.kernel.watermark_scale_factor=100
+prop ro.setupwizard.mode=DISABLED
+prop ro.hwui.use_vulkan=false
+prop debug.renderengine.backend=skiaglthreaded
+prop debug.sf.enable_hwc_vds=false
+prop ro.logd.size=4M
+prop debug.hwui.renderer=skiagl
+prop pinner.pin_camera=false
+prop pinner.pin_webview_size=0
+prop ro.radio.noril=true
+prop log.tag.CompositionEngine=W
+file /product/etc/sysconfig/com.vm.components.xml <config><component-override package="com.meizu.earphone"><component class="com.meizu.earphone.biz.devicecontrol.TWSControlService" enabled="false"/></component-override><component-override package="com.meizu.smarthome"><component class="com.meizu.smarthome.AndroidDevicesService" enabled="false"/></component-override><component-override package="com.flyme.auto.launcherflow"><component class="com.flyme.auto.launcherflow.LauncherFlowService" enabled="false"/></component-override></config>
+prop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2
+prop persist.sys.activity_manager_native_boot.bcast_extra_running_urgent_process_queues=3
+file /product/etc/sysconfig/com.vm.boot.xml <config><component-override package="com.mediatek.omacp"><component class="com.mediatek.omacp.message.OmacpReceiver" enabled="false"/></component-override><component-override package="com.qualcomm.atfwd"><component class="com.qualcomm.atfwd.AtFwdAutoboot" enabled="false"/></component-override><component-override package="com.qti.qualcomm.datastatusnotification"><component class="com.qti.qualcomm.datastatusnotification.BootReceiver" enabled="false"/></component-override><component-override package="com.android.dynsystem"><component class="com.android.dynsystem.BootCompletedReceiver" enabled="false"/></component-override><component-override package="com.android.devicediagnostics"><component class="com.android.devicediagnostics.BootCompleteReceiver" enabled="false"/></component-override></config>
+end

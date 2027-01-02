@@ -1,0 +1,25 @@
+vmrom-facts 1
+part system 1048576 0000000000000000000000000000000000000000000000000000000000000000
+part system_ext 1048576 0000000000000000000000000000000000000000000000000000000000000000
+part product 1048576 0000000000000000000000000000000000000000000000000000000000000000
+id abc123
+name Flyme true
+model meizu MEIZU 22
+sdk 36
+result YELLOW
+fix pkg.android,init.abi32,vndk,vndk.list,prop.path
+apexdir /system_ext/apex
+vndk none
+need-vndk 34
+need-vendor-ndk 34
+overlay /product/app /system_ext/app:/product/app
+unmounted /product/vm-system
+unmounted /mnt/product/vm-persist
+unmounted /logfs
+unmounted /mzlogfs
+sysconfig /product/etc/sysconfig
+stop32 /system/etc/init/old.rc old
+prop-path ro.maker.fx=/odm/etc/audio_effects_x.xml
+group vendor_x::5001:
+passwd vendor_x::5001:5001::/:/bin/sh
+end

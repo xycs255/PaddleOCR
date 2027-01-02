@@ -2,7 +2,6 @@ package com.xycs.vmbench.rom;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -72,14 +71,6 @@ public class RomStandardTest {
     return s;
   }
 
-  private void refused(String... say) throws Exception {
-    RomSlot s = slot();
-    assertNotNull("应该不能导入：" + say[0], s.why);
-    for (String x : say) assertTrue(s.why, s.why.contains(x));
-    assertFalse(rep.canImport());
-    assertTrue(rep.conclusion(), rep.conclusion().equals("现在不能导入：" + s.why + "。"));
-  }
-
   private String item(String id) {
     for (RomReport.Item i : rep.items) if (i.id.equals(id)) return i.state + " " + i.text + " " + i.evidence;
     return "没有这一条";
@@ -106,6 +97,20 @@ public class RomStandardTest {
     assertEquals(s.text(), r.text());
     assertFalse(r.oplus());
     assertEquals(s.plan(true, true), r.plan(true, true));
+  }
+
+  /** 魅族的包和 v182 记下的、开机清单一字不差；另一份是标准布局里能碰到的全占上 */
+  @Test
+  public void flymeIsExactlyAsInV182() throws Exception {
+    RomPlanOldTest.same("flyme", slot());
+    t.ext.rm("apex/com.android.vndk.v34.apex");
+    t.ext.put("apex/com.android.other.apex", RomKit.apex("com.android.other"));
+    t.ext.put("etc/vintf/manifest.xml", "<manifest version=\"8.0\" type=\"framework\"><vendor-ndk><version>33</version></vendor-ndk></manifest>");
+    t.vendor.put("etc/group", "vendor_x::5001:a,b\n").put("etc/passwd", "vendor_x::5001:5001::/:/bin/sh\n");
+    t.sys.put("system/bin/old", RomRulesTest.arm32()).put("system/etc/init/old.rc", "service old /system/bin/old\n  class main\n");
+    fstab += "overlay /product/app overlay ro,lowerdir=/system_ext/app:/product/app wait\n";
+    t.sys.put("system/build.prop", "ro.build.version.sdk=36\nro.build.version.release=16\nro.system.product.cpu.abilist=arm64-v8a\nro.maker.fx=/odm/etc/audio_effects_x.xml\n");
+    RomPlanOldTest.same("flyme-more", slot());
   }
 
   /** 和 android/vinit/rom.h 的约定，一字不差。没有一行是 OPLUS 的 */
@@ -209,48 +214,51 @@ public class RomStandardTest {
     for (String[] b : RomKnow.BOOTED) assertFalse(b[0], b[0].toLowerCase(java.util.Locale.ROOT).contains("meizu"));
   }
 
-  // ---- 不能导入的，要说清楚为什么 ----
+  // ---- 少了什么、怪了什么，都先让导入，照实写 ----
 
+  /** 挂载表里做不到的：别的照做，这一处写出来 */
   @Test
-  public void otherLayoutsSayWhatIsDifferent() throws Exception {
-    for (String[] x : new String[][] {{"mi_ext", "小米"}, {"prism", "三星"}, {"optics", "三星"}, {"tr_product", "传音"}, {"cust", ""}}) {
-      t.parts.put(x[0], new RomKit.MemFs().put("etc/build.prop", "c=1\n"));
-      refused("系统这边另有分区 " + x[0], x[1], "怎么挂、怎么叠还没有做");
-      t.parts.remove(x[0]);
-    }
-    // 没见过的分区：不知道要不要用，不敢当成标准布局
-    t.parts.put("vgc", new RomKit.MemFs().put("a", "b"));
-    refused("有不认识的分区 vgc，不知道开机要不要用");
-    t.parts.remove("vgc");
-    good();
-  }
-
-  @Test
-  public void overlaysWeCannotDoAreRefused() throws Exception {
+  public void overlaysWeCannotDoAreSaid() throws Exception {
+    String plan = good().plan(true, true);
     for (String[] x : new String[][] {
-        {"overlay /product/app overlay ro,lowerdir=/mnt/vendor/mi_ext/product/app:/product/app wait\n", "/product/app：要叠的 /mnt/vendor/mi_ext/product/app 我们没有"},
         {"/odm/x /system_ext/x none bind,ro wait\n", "/system_ext/x：要叠的 /odm/x 我们没有"},
-        {"overlay /system overlay ro,lowerdir=/product/s:/system wait\n", "要换掉整个 system"},
-        {"overlay / overlay ro,lowerdir=/product/s:/ wait\n", "要换掉整个根目录"}}) {
+        {"overlay /system overlay ro,lowerdir=/product/s:/system wait\n", "/system：要换掉整个 system"},
+        {"overlay / overlay ro,lowerdir=/product/s:/ wait\n", "/：要换掉整个根目录"},
+        {"overlay /product/a$b overlay ro,lowerdir=/product/s:/system_ext/s wait\n", "/product/a$b：路径太长"}}) {
       fstab = TABLE + x[0];
-      refused("挂载表里有一处现在做不到（", x[1]);
+      RomSlot s = good();
+      assertEquals(x[0], plan, s.plan(true, true));
+      assertTrue(item("pkg.unmounted"), item("pkg.unmounted").contains(x[1]));
+      assertTrue(s.all("unmounted").toString(), String.join("|", s.all("unmounted")).contains(x[1]));
     }
-    fstab = TABLE;
-    good();
+    // 来源里有一层没有的：剩下的照叠
+    fstab = TABLE + "overlay /product/app overlay ro,lowerdir=/mnt/vendor/x/app:/system_ext/app:/product/app wait\n";
+    assertTrue(good().plan(false).contains("\noverlay /product/app /system_ext/app:/product/app\n"));
+    assertTrue(item("pkg.unmounted"), item("pkg.unmounted").contains("/product/app 里的 /mnt/vendor/x/app"));
   }
 
   @Test
-  public void missingPiecesAreRefused() throws Exception {
+  public void missingPiecesAreSaid() throws Exception {
     t.parts.put("product", new RomKit.MemFs().put("app/x", "a"));
-    refused("product 里没有 etc 目录");
-    t.parts.remove("system_ext");
-    t.sys.rm("system/system_ext").mkdir("system/system_ext/etc");
-    assertNotNull(slot().why);
+    good();
+    assertEquals(RomReport.Result.YELLOW, rep.result);
+    assertTrue(item("prop.place"), item("prop.place").contains("要改的属性没有地方写"));
+    assertEquals("prop.place", rep.of(RomReport.Fate.NO).get(0).id);
     clean();
     slot();
-    pkg.ota = false;
-    again();
-    assertTrue("线刷包也一样能导入：" + rep.conclusion(), rep.canImport());
+    pkg.ota = false;  // 线刷包、super、单独的镜像
+    assertNull(again().why);
+    pkg.parts.remove("vendor");
+    pkg.parts.remove("odm");
+    RomSlot s = again();  // 第三方的包常常不带 vendor，没有挂载表
+    assertNull(s.why, s.why);
+    assertEquals(Arrays.asList("system", "system_ext", "product"), s.names());
+    pkg.parts.remove("product");
+    s = again();
+    assertNull(s.why, s.why);
+    assertEquals(Arrays.asList("system", "system_ext"), s.names());
+    assertEquals(RomReport.Result.UNKNOWN, rep.result);
+    assertTrue(item("pkg.parts"), item("pkg.parts").contains("product"));
   }
 
   /** 说明里不再写「只能导入哪几家」：能不能导入只由上面那一句说 */

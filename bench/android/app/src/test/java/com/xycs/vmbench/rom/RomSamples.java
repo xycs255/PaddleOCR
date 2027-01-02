@@ -6,9 +6,9 @@ import java.util.List;
 public final class RomSamples {
   private RomSamples() {}
 
-  /** 能走完全程的 OTA 包，很小；结果是「没有结论」（里面几乎什么都没有） */
+  /** 能走完全程的 OTA 包，很小；结果是「没有结论」（里面几乎什么都没有），product 是坏的，所以不能导入 */
   public static byte[] ota() throws Exception {
-    byte[] pay = new RomKit.Pay().part("system", RomKit.res("ext4.img.xz"), "xz").part("my_product", RomKit.res("erofs-lz4-big.img.xz"), "xz").done();
+    byte[] pay = new RomKit.Pay().part("system", RomKit.res("ext4.img.xz"), "xz").part("my_product", RomKit.res("erofs-lz4-big.img.xz"), "xz").part("product", new byte[8192], "raw").done();
     return RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-device=PKX110\n"), "payload.bin", pay);
   }
 
