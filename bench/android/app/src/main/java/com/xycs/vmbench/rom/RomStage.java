@@ -20,7 +20,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 里面压缩着、不能随机读的刷机包：从头到尾读一遍，解到一个目录里，再拿解出来的去查、去导入。
- * 一层套一层的自己往里找。super 直接拆成一个个分区；固件和用不到的不写。
+ * 一层套一层的自己往里找。super 直接拆成一个个分区；开机用不到的（固件、*_dlkm）也留下，放在 {@link #MORE} 里，
+ * 它们坏了、放不下都不耽误系统，只在 {@link #lost}、{@link #missed} 里记下来。
  * 里面套着的是能随机读的包（payload.bin、不压缩的 zip）时，只把它拿出来，别的不动。
  * 出错、取消时写了一半的文件留着，由叫的人删整个目录。
  */
@@ -29,6 +30,12 @@ public final class RomStage {
   public static final long LIMIT_MS = 4 * 3600_000L;
   /** 一个镜像最大多少。再大的没见过，多半是坏的 */
   private static final long MAX_IMAGE = 1L << 36;
+  /** 留着不用的那些：userdata 写着的大小可以和手机一样大，里面几乎是空的 */
+  private static final long MAX_REST = 1L << 41;
+  /** 系统目录里放「留着、开机不用」的分区的子目录。开机、挂盘只看上一层，不会碰到它们 */
+  public static final String MORE = "more";
+  /** targets 里这些分区的名字前面加它，不会和要用的混 */
+  private static final String REST = "+";
   private static final int MAX_DEPTH = 6, CHUNK = 1 << 20;
   private static final int MAX_LIST = 32 << 20;
   /** 每写这么多看一次手机还有没有地方 */
@@ -47,7 +54,7 @@ public final class RomStage {
   private final Guard guard;
   private final int threads;
   private final Runnable onThread;
-  private final File dir;
+  final File dir;
   private final Room room;
   private final Progress progress;
   private final AtomicLong done = new AtomicLong(), written = new AtomicLong();
@@ -57,6 +64,14 @@ public final class RomStage {
   /** 给人看的格式名、包自己写的说明：解开以后就没有了，查的时候用这里的 */
   String format = "";
   final Map<String, String> meta = new LinkedHashMap<>();
+
+  /** 没留下来的 → 原因 */
+  final Map<String, String> lost = new TreeMap<>();
+  private final AtomicLong missed = new AtomicLong(), rest = new AtomicLong();
+  /** 手机放不下：MORE 里的都不要了，先保系统 */
+  private volatile boolean shed;
+  /** 拆 super 时写着的、MORE 里的那几个 */
+  private final List<FileChannel> moving = new ArrayList<>();
 
   private final Map<String, Target> targets = new TreeMap<>();
   private final Map<String, File> dats = new TreeMap<>();
@@ -78,6 +93,10 @@ public final class RomStage {
     boolean whole;
     /** 写到一半坏了，见 {@link #beside} */
     volatile RomException bad;
+    /** 留着不用的，见 {@link #MORE} */
+    final boolean extra;
+    /** 有不是零的内容 */
+    volatile boolean any;
     long size, end;
     final List<Integer> got = new ArrayList<>();
     /** 几份稀疏镜像各写了哪些地方：从哪里到哪里 */
@@ -86,14 +105,21 @@ public final class RomStage {
     Target(String part, boolean slotB) throws IOException {
       this.part = part;
       this.slotB = slotB;
+      extra = part.startsWith(REST);
+    }
+
+    long max() {
+      return extra ? MAX_REST : MAX_IMAGE;
     }
 
     void put(long pos, byte[] b, int off, int len) throws IOException {
-      if (pos < 0 || pos > MAX_IMAGE - len) throw RomException.big("镜像太大");
+      if (pos < 0 || pos > max() - len) throw RomException.big("镜像太大");
       guard.tick();
+      if (extra && !keeps(len)) return;
       long n = written.addAndGet(len);
-      if (n / ASK != (n - len) / ASK) room.need(0);
-      RomExtract.put(ch, pos, b, off, len);
+      if (n / ASK != (n - len) / ASK) space(0);
+      if (extra && shed) return;
+      if (RomExtract.put(ch, pos, b, off, len)) any = true;
     }
 
     /** 两份不许写同一处：几个线程一起写，谁后写说不准 */
@@ -106,14 +132,18 @@ public final class RomStage {
     }
 
     synchronized void grow(long n) throws IOException {
-      if (n < 0 || n > MAX_IMAGE) throw RomException.big("镜像太大");
+      if (n < 0 || n > max()) throw RomException.big("镜像太大");
       size = Math.max(size, n);
     }
   }
 
   /** @param onThread 每个干活的线程开头先跑它（调优先级），可以是 null */
   public RomStage(File dir, int threads, Runnable onThread, Room room, Progress progress) {
-    guard = new Guard(LIMIT_MS);
+    this(new Guard(LIMIT_MS), dir, threads, onThread, room, progress);
+  }
+
+  RomStage(Guard g, File dir, int threads, Runnable onThread, Room room, Progress progress) {
+    guard = g;
     this.dir = dir;
     this.threads = Math.max(1, threads);
     this.onThread = onThread;
@@ -143,6 +173,103 @@ public final class RomStage {
     } finally {
       for (Target t : targets.values()) t.f.close();
     }
+  }
+
+  /** 因为放不下没留的分区一共多少字节；0 是都留下了 */
+  long missed() {
+    return missed.get();
+  }
+
+  /** 留在 {@link #MORE} 里的：名字 → 多大 */
+  static Map<String, Long> more(File dir) {
+    Map<String, Long> m = new TreeMap<>();
+    File[] l = new File(dir, MORE).listFiles();
+    if (l != null) for (File f : l) if (f.getName().endsWith(".img")) m.put(f.getName().substring(0, f.getName().length() - 4), f.length());
+    return m;
+  }
+
+  /** 只解这些，全放进 {@link #MORE}。能直接查的包导入时，旁边的镜像走这里。add：又做完了多少字节 */
+  void loose(Map<String, List<Bag.Item>> l, RomExtract.Progress add) throws IOException {
+    try {
+      List<Job> jobs = new ArrayList<>();
+      rest(jobs, l, add);
+      pool(jobs);
+      finish();
+    } finally {
+      for (Target t : targets.values()) t.f.close();
+    }
+  }
+
+  // ---- 留着不用的那些 ----
+
+  /** 手机放得下吗。放不下先把留着不用的都丢掉，再问一次 */
+  private void space(long n) throws IOException {
+    try {
+      room.need(n);
+    } catch (RomException e) {
+      throw e;
+    } catch (IOException e) {
+      if (!shed && !drops()) throw e;
+      room.need(n);
+    }
+  }
+
+  /** 丢掉 {@link #MORE} 里的。本来就没有的是 false */
+  private synchronized boolean drops() throws IOException {
+    if (shed) return true;
+    boolean any = !moving.isEmpty();
+    for (Target t : targets.values()) any |= t.extra;
+    File[] l = new File(dir, MORE).listFiles();
+    if (l != null) for (File f : l) any |= f.delete();
+    if (!any) return false;
+    shed = true;
+    missed.addAndGet(rest.getAndSet(0));
+    for (Target t : targets.values()) if (t.extra) t.ch.truncate(0);
+    for (FileChannel c : moving) c.truncate(0);
+    return true;
+  }
+
+  /** 又有这么多要留的。已经说了放不下的只记数 */
+  private boolean keeps(long len) {
+    if (shed) missed.addAndGet(len);
+    else rest.addAndGet(len);
+    return !shed;
+  }
+
+  private void lost(String part, RomException e) {
+    synchronized (lost) {
+      if (lost.size() < 256) lost.putIfAbsent(part.replace(REST, ""), RomReport.plain(e.getMessage()));
+    }
+  }
+
+  private void rest(List<Job> jobs, Map<String, List<Bag.Item>> l, RomExtract.Progress add) {
+    for (Map.Entry<String, List<Bag.Item>> e : l.entrySet()) jobs.add(() -> {
+      for (Bag.Item i : e.getValue()) try (InputStream in = i.open()) {
+        write(REST + e.getKey(), false, e.getValue().size() == 1 ? -1 : RomName.of(i.name).no, in, -1);
+        if (add != null) add.add(Math.max(0, i.size));
+      } catch (RomException x) {
+        if (x.stops()) throw x;
+        lost(e.getKey(), x);
+        return;
+      }
+    });
+  }
+
+  /** 顺着读的包里的一项，开机用不到 */
+  private void rest(RomName n, InputStream in) throws IOException {
+    String k = RomName.tidy(n.part), p = k;
+    synchronized (this) {
+      for (int c = 2; n.no < 0 && !n.slotB && targets.containsKey(REST + p) && !targets.get(REST + p).slotB; c++) p = k + "_" + c;
+    }
+    write(REST + p, n.slotB, n.no, in, -1);
+  }
+
+  /** 顺着读的包里没选上的一项：不是重复的就留着 */
+  private void side(Bag.Item i, InputStream in, List<Bag.Item> use) throws IOException {
+    RomName n = RomName.of(i.name);
+    if (i.size == 0 || n.kind != RomName.Kind.IMAGE && n.kind != RomName.Kind.FIRM) return;
+    for (Bag.Item u : use) if (u == i || n.kind == RomName.Kind.IMAGE && RomName.of(u.name).part.equals(n.part)) return;
+    rest(n, in);
   }
 
   /** lz4、zstd 的文件，顺着读解开。导入通用系统也用它 */
@@ -242,7 +369,7 @@ public final class RomStage {
       for (int n; (n = Unpack.full(in, b, 0, b.length)) > 0; at += n) {
         guard.tick();
         if (at > MAX_IMAGE) throw RomException.big("压缩包里的文件太大");
-        if (at / ASK != (at + n) / ASK) room.need(0);
+        if (at / ASK != (at + n) / ASK) space(0);
         RomExtract.put(ch, at, b, 0, n);
       }
       f.setLength(at);
@@ -250,7 +377,11 @@ public final class RomStage {
   }
 
   private boolean made() {
-    return keep != null || !targets.isEmpty() || !dats.isEmpty();
+    boolean any = keep != null || !dats.isEmpty();
+    synchronized (this) {
+      for (Target t : targets.values()) any |= !t.extra;
+    }
+    return any;
   }
 
   private interface Job {
@@ -264,14 +395,20 @@ public final class RomStage {
     meta.putAll(p.meta);
     if (format.isEmpty()) format = p.label(b);
     if (p.nested) {
+      List<Job> side = new ArrayList<>();
+      if (b.apart) rest(side, p.rest(Collections.emptySet(), use), null);
+      pool(side);
       for (Bag.Item i : use) {
+        boolean extra = p.sam.contains(i) && !p.csc.contains(i);
         try {
           if (b.apart) inner(i, depth);
           else b.walk((x, in) -> {
             if (x == i) stream(in, x.name, depth + 1);
+            else if (i == use.get(0)) side(x, in, use);
           });
         } catch (RomException e) {  // 旁边可能还有别的包：Magisk、运营商的那份
-          if (e.kind != RomException.Kind.NOT_ROM) throw e;
+          if (extra && !e.stops()) lost(RomName.tidy(RomName.base(i.name)), e);
+          else if (e.kind != RomException.Kind.NOT_ROM) throw e;
         }
         if (!p.every && made()) return;
       }
@@ -286,6 +423,7 @@ public final class RomStage {
       want.addAll(use);
       b.walk((i, in) -> {
         if (want.contains(i)) item(i, in, depth + 1);
+        else side(i, in, use);
       });
       return;
     }
@@ -293,22 +431,51 @@ public final class RomStage {
     if (p.payload != null) {
       jobs.add(() -> inner(p.payload, depth));
     } else {
+      java.util.Set<String> names = new java.util.HashSet<>();
       pieces(jobs, "super", p.supers, p.places(p.supers));
-      for (Map.Entry<String, List<Bag.Item>> e : p.images.entrySet()) if (RomName.wanted(e.getKey())) pieces(jobs, e.getKey(), e.getValue(), null);
+      for (Map.Entry<String, List<Bag.Item>> e : p.images.entrySet()) if (RomName.wanted(e.getKey())) {
+        pieces(jobs, e.getKey(), e.getValue(), null);
+        names.add(e.getKey());
+      }
       for (Map.Entry<String, List<Bag.Item>> e : p.odd.entrySet()) {
         if (!RomName.wanted(e.getKey()) || !holdsFiles(e.getValue().get(0), guard)) continue;
         pieces(jobs, e.getKey(), e.getValue(), null);
+        names.add(e.getKey());
       }
       if (p.ops != null) ops = RomPick.text(p.ops, MAX_LIST);
       for (Map.Entry<String, Bag.Item> e : p.dats.entrySet()) {
         String n = e.getKey();
-        if (!RomName.wanted(n) || p.images.containsKey(n)) continue;
-        NewDat d = new NewDat(list(p, n), guard);  // 增量的、坏的，写之前就要知道
+        if (p.images.containsKey(n)) continue;
+        names.add(n);
+        boolean w = RomName.wanted(n);
+        NewDat d;
+        try {
+          d = new NewDat(list(p, n), guard);  // 增量的、坏的，写之前就要知道
+        } catch (RomException x) {
+          if (w || x.stops()) throw x;
+          lost(n, x);
+          continue;
+        }
         jobs.add(() -> {
           try (InputStream in = dat(e.getValue().open(), e.getValue().name)) {
-            dat(n, d, in);
+            dat(w ? n : REST + n, d, in);
+          } catch (RomException x) {
+            if (w || x.stops()) throw x;
+            lost(n, x);
           }
         });
+      }
+      Map<String, List<Bag.Item>> side = p.rest(names, Collections.emptyList());
+      long more = 0;
+      for (List<Bag.Item> l : side.values()) for (Bag.Item i : l) more += Math.max(0, i.size);
+      try {
+        if (more > 0) room.need(need + more);
+        rest(jobs, side, null);
+      } catch (RomException e) {
+        throw e;
+      } catch (IOException e) {  // 一开始就知道放不下
+        shed = true;
+        missed.addAndGet(more);
       }
     }
     pool(jobs);
@@ -424,15 +591,23 @@ public final class RomStage {
       case SUPER:
         if (!RomName.base(i.name).startsWith("super_empty")) write("super", false, n.no, in, -1);
         break;
+      case FIRM:
+        if (i.size != 0) rest(n, in);
+        break;
       case IMAGE:
-        if (i.size == 0 || !RomName.wanted(n.part)) break;
+        if (i.size == 0) break;
+        if (!RomName.wanted(n.part)) {
+          rest(n, in);
+          break;
+        }
         BufferedInputStream b = peel(in, guard);
         boolean more = n.no >= 0 && RomKnow.isFilePart(n.part);  // 拆开的，后面几份的开头不是文件系统
         byte[] h = Unpack.head(Unpack.peek(b));
-        if (more || !Unpack.fs(h).isEmpty() || Unpack.isSuper(h) || Unpack.isGpt(h)) write(n.part, n.slotB, n.no, b, -1);
+        if (more || !Unpack.fs(h).isEmpty() || disk(n.part, h)) write(n.part, n.slotB, n.no, b, -1);
+        else rest(n, b);
         break;
       case DAT:
-        if (!RomName.wanted(n.part) || dats.containsKey(n.part)) break;
+        if (!RomName.good(n.part) || dats.containsKey(n.part)) break;
         File f = temp("dat");
         try (InputStream x = dat(in, i.name)) {
           copy(x, f);
@@ -451,6 +626,11 @@ public final class RomStage {
       default:
         if (i.name.endsWith("META-INF/com/android/metadata")) RomPick.meta(RomPick.text(in, 1 << 16, i.name), meta);
     }
+  }
+
+  /** 开头是动态分区或者整块磁盘。gpt_main0.bin 只有一张分区表，不是 */
+  private static boolean disk(String part, byte[] h) {
+    return Unpack.isSuper(h) || Unpack.isGpt(h) && !part.startsWith("gpt");
   }
 
   private InputStream dat(InputStream in, String name) throws IOException {
@@ -477,10 +657,10 @@ public final class RomStage {
   private void write(String part, boolean slotB, int no, InputStream in, long base) throws IOException {
     BufferedInputStream b = peel(in, guard);
     byte[] h = Unpack.peek(b), x0 = Unpack.head(h);
-    if (no < 0 && (Unpack.isSuper(x0) || Unpack.isGpt(x0))) part = "super";  // 名字是 system.img，里面却是整块磁盘（模拟器镜像）
+    if (no < 0 && !part.startsWith(REST) && disk(part, x0)) part = "super";  // 名字是 system.img，里面却是整块磁盘（模拟器镜像）
     Target t = claim(part, slotB, no);
     if (t == null) return;
-    what = part;
+    what = part.replace(REST, "");
     try {
       fill(t, no, b, h, base);
     } catch (RomException e) {
@@ -562,8 +742,8 @@ public final class RomStage {
   private void dat(String part, NewDat d, InputStream in) throws IOException {
     Target t = claim(part, false, -1);
     if (t == null) return;
-    what = part;
-    t.grow(Math.max(d.size, NewDat.resize(ops, part)));
+    String n = what = part.replace(REST, "");
+    t.grow(Math.max(d.size, NewDat.resize(ops, n)));
     d.write(in, t::put);
   }
 
@@ -572,19 +752,30 @@ public final class RomStage {
   private void finish() throws IOException {
     for (Map.Entry<String, File> e : dats.entrySet()) {
       String l = lists.get(e.getKey());
-      if (l == null) throw RomException.broken("没有 " + e.getKey() + ".transfer.list");
+      boolean w = RomName.wanted(e.getKey());
       try (InputStream in = new FileInputStream(e.getValue())) {
-        dat(e.getKey(), new NewDat(l, guard), new BufferedInputStream(in, CHUNK));
+        if (l == null) throw RomException.broken("没有 " + e.getKey() + ".transfer.list");
+        dat(w ? e.getKey() : REST + e.getKey(), new NewDat(l, guard), new BufferedInputStream(in, CHUNK));
+      } catch (RomException x) {
+        if (w || x.stops()) throw x;
+        lost(e.getKey(), x);
       }
       e.getValue().delete();
     }
+    dats.clear();
     Target sup = targets.remove("super");
     for (Target t : targets.values()) {
       try {
         if (t.bad != null) throw t.bad;
         whole(t);
       } catch (RomException e) {
-        if (!beside(t.part, sup)) throw e;
+        if (t.extra) lost(t.part, e);
+        else if (!beside(t.part, sup)) throw e;
+        t.f.close();
+        t.tmp.delete();
+        continue;
+      }
+      if (t.extra && (shed || !t.any || lost.containsKey(t.part.replace(REST, "")))) {  // 全是零的不算
         t.f.close();
         t.tmp.delete();
         continue;
@@ -615,7 +806,8 @@ public final class RomStage {
   }
 
   private void name(File f, String part) throws IOException {
-    File to = new File(dir, part + ".img");
+    File to = new File(part.startsWith(REST) ? new File(dir, MORE) : dir, part.replace(REST, "") + ".img");
+    to.getParentFile().mkdirs();
     to.delete();
     if (!f.renameTo(to)) throw new IOException("改不了临时文件的名字");
   }
@@ -625,25 +817,33 @@ public final class RomStage {
     Src s = Src.file(sup.ch, guard);
     boolean disk = SuperImg.isGpt(s);
     if (disk) {
-      s = SuperImg.gpt(s).get("super");
+      Map<String, Src> g = SuperImg.gpt(s);
+      s = g.remove("super");
       if (s == null) throw RomPackage.notRom();
+      disk(g);
     } else if (!SuperImg.is(s)) {
       throw RomException.broken("super 的元数据");
     }
-    Map<String, Src> m = RomPackage.active(SuperImg.parts(s, guard));
+    Map<String, Src> in = SuperImg.parts(s, guard), m = new LinkedHashMap<>();
+    for (Map.Entry<String, Src> e : RomPackage.active(in).entrySet()) m.put(RomName.wanted(e.getKey()) ? e.getKey() : REST + RomName.tidy(e.getKey()), e.getValue());
+    for (Map.Entry<String, Src> e : RomPackage.other(in).entrySet()) m.put(REST + RomName.tidy(e.getKey()), e.getValue());
     List<FileChannel> open = new ArrayList<>();
     List<long[]> jobs = new ArrayList<>();  // 第几个分区、写到哪里、从 super 的哪里、多长
     List<File> tmp = new ArrayList<>();
     List<String> names = new ArrayList<>();
     try {
       for (Map.Entry<String, Src> e : m.entrySet()) {
-        if (!RomName.wanted(e.getKey())) continue;
+        boolean extra = e.getKey().startsWith(REST);
         Src.Pieces p = (Src.Pieces) e.getValue();
+        if (extra && p.size() == 0) continue;
         if (p.size() > MAX_IMAGE) throw RomException.big("镜像太大");
         File f = temp("part");
         @SuppressWarnings("resource")
         RandomAccessFile r = new RandomAccessFile(f, "rw");
         open.add(r.getChannel());
+        if (extra) synchronized (this) {
+          moving.add(r.getChannel());
+        }
         r.setLength(p.size());
         int no = tmp.size();
         p.each((to, from, len) -> {
@@ -662,22 +862,34 @@ public final class RomStage {
       }
       all += sum / 4;  // 搬比解压快得多
       byte[] b = new byte[CHUNK];
+      boolean[] any = new boolean[names.size()];
       for (int i = jobs.size() - 1; i >= 0; i--) {
         long[] j = jobs.get(i);
-        what = names.get((int) j[0]);
-        room.need(0);
+        String n0 = names.get((int) j[0]);
+        what = n0.replace(REST, "");
+        space(0);
+        if (n0.startsWith(REST) && !keeps(j[3])) continue;
         for (long k = 0; k < j[3]; k += b.length) {
           int n = (int) Math.min(b.length, j[3] - k);
           s.read(j[2] + k, b, 0, n);
-          RomExtract.put(open.get((int) j[0]), j[1] + k, b, 0, n);
+          if (RomExtract.put(open.get((int) j[0]), j[1] + k, b, 0, n)) any[(int) j[0]] = true;
           step(n / 4);
         }
         if (!disk) sup.f.setLength(Math.min(sup.size, end[i]));
       }
       for (FileChannel c : open) c.force(true);
+      for (int i = 0; i < any.length; i++) if (names.get(i).startsWith(REST) && (shed || !any[i])) tmp.get(i).delete();
     } finally {
+      moving.clear();
       for (FileChannel c : open) c.close();
     }
-    for (int i = 0; i < tmp.size(); i++) name(tmp.get(i), names.get(i));
+    for (int i = 0; i < tmp.size(); i++) if (tmp.get(i).exists()) name(tmp.get(i), names.get(i));
+  }
+
+  /** 整块磁盘里 super 旁边的别的分区 */
+  private void disk(Map<String, Src> g) throws IOException {
+    Map<String, List<Bag.Item>> l = new TreeMap<>();
+    for (Map.Entry<String, Src> e : g.entrySet()) if (e.getValue().size() > 0) l.put(RomName.tidy(e.getKey()), Collections.singletonList(new Bag.Item(e.getKey() + ".img", e.getValue().size(), e.getValue().size(), e.getValue())));
+    loose(l, null);
   }
 }

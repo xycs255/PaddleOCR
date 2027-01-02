@@ -158,9 +158,7 @@ final class SystemImport {
   }
 
   void delete() {
-    File[] fs = dir.listFiles();
-    if (fs != null) for (File f : fs) f.delete();
-    dir.delete();
+    VmStore.deleteTree(dir);  // 厂商系统里还有子目录：留着不用的分区、取出来的配置
   }
 
   /** 只清掉导入系统的 /data（下次启动重新格式化） */

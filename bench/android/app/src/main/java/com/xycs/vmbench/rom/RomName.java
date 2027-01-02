@@ -12,6 +12,8 @@ final class RomName {
     SUPER,
     /** 一个分区的镜像，可能分成几份；part 不一定认得 */
     IMAGE,
+    /** 固件，后缀不是 .img 的（xbl.elf、tz.mbn）。开机用不到，只是留下来 */
+    FIRM,
     /** 老式卡刷包：内容、清单、每个动态分区多大 */
     DAT, LIST, OPS,
     /** 三星的：系统、运营商的那份（清数据、不清数据）、别的（基带、引导……） */
@@ -52,6 +54,7 @@ final class RomName {
       MIDDLE = Pattern.compile("^(super|system|system_ext|product|vendor|odm)[._-](\\d{1,4})(?:\\.[a-z0-9_-]{1,64})?\\.(?:img|bin|raw)$"),
       PLAIN = Pattern.compile("^(.{1,100}?)(?:[._-]sparse|[._-]raw)?\\.(?:img|bin|raw|ext4|erofs)(?:\\.(?:sparse|raw|img|ext4|erofs))?$"),
       SAMSUNG = Pattern.compile("^(ap|csc|home_csc|bl|cp|userdata|cp2)_.{0,200}\\.tar(\\.md5)?$"),
+      FIRMWARE = Pattern.compile("^(.{1,100})\\.(?:mbn|elf|melf|fv)$"),
       DATA = Pattern.compile("^([a-z0-9_]{1,40})\\.new\\.dat$");
 
   static String base(String path) {
@@ -91,6 +94,8 @@ final class RomName {
     }
     m = PLAIN.matcher(s);
     if (m.matches()) return image(m.group(1), -1, b);
+    m = FIRMWARE.matcher(s);
+    if (m.matches()) return of(Kind.FIRM, m.group(1), -1);
     if (s.equals("super") && !s.equals(b)) return of(Kind.SUPER, "super", -1);  // super.zst
     if (b.matches(".*\\.(zip|7z|rar|tar|tgz|tbz2|txz|tzst|md5)(\\.001)?") || s.endsWith(".tar") || s.endsWith(".tar.md5")) {
       RomName n = new RomName(Kind.ARCHIVE);
@@ -117,7 +122,13 @@ final class RomName {
     return part.matches("[a-z0-9_]{1,40}");
   }
 
-  /** 解开时要不要留下这个分区：系统这一边的、vendor 和 odm（里面有挂载表和属性），还有不认识的 */
+  /** 留着不用的那些（固件……）名字里什么字都有：换成能当文件名的 */
+  static String tidy(String part) {
+    String s = part.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
+    return s.isEmpty() ? "image" : s.length() > 40 ? s.substring(0, 40) : s;
+  }
+
+  /** 检查、开机用得上吗：系统这一边的、vendor 和 odm（里面有挂载表和属性），还有不认识的。别的也留下，另放一处，见 {@link RomStage#MORE} */
   static boolean wanted(String part) {
     if (!good(part) || part.endsWith("_dlkm") || RomKnow.FIRMWARE.contains(part)) return false;
     return RomKnow.isFilePart(part) || !RomKnow.isOther(part);

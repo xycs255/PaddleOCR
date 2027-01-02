@@ -72,7 +72,7 @@ public class RomEveryPackageTest {
     assertNull(what, rep.slot().why);
     assertEquals(what, "[product, system, system_ext, version]", new java.util.TreeSet<>(rep.slot().names()).toString());
     new RomUnpack(2, null).run(use, rep.slot(), dir, (w, d, a) -> { });
-    String[] got = dir.list();
+    String[] got = dir.list((d, n) -> n.endsWith(".img"));
     Arrays.sort(got);
     assertEquals(what, "[product.img, system.img, system_ext.img, version.img]", Arrays.toString(got));
     for (String n : rep.slot().names()) {

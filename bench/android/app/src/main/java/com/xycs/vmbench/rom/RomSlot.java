@@ -67,6 +67,10 @@ public final class RomSlot {
   static final String OPLUS_SYSCONFIG = "/mnt/vendor/my_company/etc/sysconfig";
   private static final String[] SYSCONFIG = {"/product/etc/sysconfig", "/system_ext/etc/sysconfig", "/system/etc/sysconfig"};
 
+  /** 刚查完时才有：开机不用、也会留下的分区 → 大约多大；检查时因为放不下没留的有多少字节。不写进 ROM 文件 */
+  private final Map<String, Long> spare = new TreeMap<>();
+  private long missed;
+
   private RomSlot(String why) {
     this.why = why;
   }
@@ -340,6 +344,70 @@ public final class RomSlot {
     long n = 0;
     for (Part p : parts) n += p.size;
     return n;
+  }
+
+  // ---- 开机不用、只是留着的分区，见 RomStage.MORE ----
+
+  /** 检查完：包里另外还有哪些。from 是解开它的那个，直接查的是 null */
+  void spare(RomPackage p, RomStage from) {
+    for (RomPackage.Part x : p.parts.values()) if (x.size > 0 && x.raw != null && size(x.name) < 0) spare.put(RomName.tidy(x.name), x.size);
+    for (Map.Entry<String, List<Bag.Item>> e : p.loose.entrySet()) {
+      long n = 0;
+      for (Bag.Item i : e.getValue()) n += Math.max(0, i.size);
+      spare.put(e.getKey(), n);
+    }
+    if (from == null) return;
+    spare.putAll(RomStage.more(from.dir));
+    missed = from.missed();
+    for (Map.Entry<String, String> e : from.lost.entrySet()) lost(e.getKey(), e.getValue());
+  }
+
+  /** 名字 → 大约多大 */
+  public Map<String, Long> spare() {
+    return Collections.unmodifiableMap(spare);
+  }
+
+  public long spareBytes() {
+    long n = 0;
+    for (long x : spare.values()) n += x;
+    return n;
+  }
+
+  /** 手机放不下、检查时就没留的有多少字节。0 是都能留 */
+  public long missed() {
+    return missed;
+  }
+
+  void lost(String part, String why) {
+    for (String x : all("lost")) if (x.startsWith(part + " ")) return;
+    put("lost", part + " " + why);
+  }
+
+  /** 导入完记下留了哪些：名字 → 「大小 校验」 */
+  void kept(String how, Map<String, String> l) {
+    facts.remove("more");
+    facts.remove("keep");
+    put("more", how);
+    for (Map.Entry<String, String> e : l.entrySet()) put("keep", e.getKey() + " " + e.getValue());
+  }
+
+  /** 导入时怎么留的：all、lean（只要开机用的）、short（放不下）；空的是 v188 以前导入的，没有留 */
+  public String keeps() {
+    return fact("more");
+  }
+
+  /** 留下了哪些 */
+  public List<String> keptNames() {
+    List<String> l = new ArrayList<>();
+    for (String x : all("keep")) l.add(x.split(" ")[0]);
+    return l;
+  }
+
+  /** 没留下的 → 原因 */
+  public Map<String, String> lostParts() {
+    Map<String, String> m = new TreeMap<>();
+    for (String x : all("lost")) m.put(x.split(" ", 2)[0], x.substring(x.indexOf(' ') + 1));
+    return m;
   }
 
   /** 给人看的名字，比如「CPH2649 · ColorOS / OxygenOS / realme UI 16.0.7」。没有括号：说明里从括号起是另一段 */

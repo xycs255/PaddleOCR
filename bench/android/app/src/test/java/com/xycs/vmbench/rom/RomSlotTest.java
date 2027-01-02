@@ -1007,14 +1007,16 @@ public class RomSlotTest {
         at[1] = all;
       }
     });
-    assertEquals(s.bytes() * 2, at[1]);
+    assertEquals((s.bytes() + 4096) * 2, at[1]);
     assertEquals(at[1], at[0]);
-    assertEquals(6, to.list().length);  // modem 不要
+    assertEquals(6, to.listFiles(File::isFile).length);
+    assertTrue("modem 全是零，不算", RomStage.more(to).isEmpty());
+    assertEquals("all", s.keeps());
     for (String n : s.names()) {
       assertArrayEquals(n, RomSamples.image(n), Files.readAllBytes(new File(to, n + ".img").toPath()));
       assertEquals(s.size(n), new File(to, n + ".img").length());
     }
-    assertEquals(6, u.notes.size());
+    assertEquals(7, u.notes.size());  // 六个分区，另外留下的
     assertArrayEquals(b, Files.readAllBytes(ota.toPath()));
   }
 

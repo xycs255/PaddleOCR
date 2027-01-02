@@ -214,7 +214,19 @@ public class RomStageTest {
     return m;
   }
 
-  /** 先查，再照导入的做法拿出来：system 这一边的和原来的一字不差，别的都不留下 */
+  /** {@link #all} 导入以后的记录 */
+  private RomSlot slot;
+
+  /** 留着不用的那些：正好是这几个，一字不差 */
+  private void more(Object... kv) throws IOException {
+    Map<String, byte[]> w = want(kv);
+    assertEquals(w.keySet(), RomStage.more(dir).keySet());
+    assertEquals(new ArrayList<>(w.keySet()), slot.keptNames());
+    for (Map.Entry<String, byte[]> e : w.entrySet()) same(e.getKey(), e.getValue(), Files.readAllBytes(new File(dir, "more/" + e.getKey() + ".img").toPath()));
+    assertEquals(slot.text(), RomSlot.parse(slot.text()).text());
+  }
+
+  /** 先查，再照导入的做法拿出来：system 这一边的和原来的一字不差，别的在 more 里，见 {@link #more} */
   private RomPackage all(String what, Map<String, byte[]> want, Object... files) throws Exception {
     List<RomInput> l = in(files);
     RomPackage p = staged(l);
@@ -225,7 +237,8 @@ public class RomStageTest {
     }
     StringBuilder t = new StringBuilder("vmrom-facts 1\n");
     for (String n : want.keySet()) if (RomKnow.isSystemPart(n)) t.append("part ").append(n).append(' ').append(want.get(n).length).append(' ').append(RomExtract.hex(p.parts.get(n).sha == null ? new byte[32] : p.parts.get(n).sha)).append('\n');
-    RomSlot slot = RomSlot.parse(t + "id " + p.id + "\nend\n");
+    slot = RomSlot.parse(t + "id " + p.id + "\nend\n");
+    slot.spare(p, stage);
     List<RomInput> got = new ArrayList<>();
     for (File f : dir.listFiles()) if (!f.getName().endsWith(".img") == (stageKept())) {
       FileInputStream in = new FileInputStream(f);
@@ -236,7 +249,7 @@ public class RomStageTest {
     StringBuilder left = new StringBuilder(), need = new StringBuilder();
     String[] names = dir.list();
     Arrays.sort(names);
-    for (String n : names) left.append(n).append(' ');
+    for (String n : names) if (!n.equals("more") && !n.equals("give")) left.append(n).append(' ');
     for (String n : want.keySet()) if (RomKnow.isSystemPart(n)) need.append(n).append(".img ");
     assertEquals(what, need.toString(), left.toString());
     for (RomSlot.Part x : slot.parts) {
@@ -277,6 +290,7 @@ public class RomStageTest {
     w.put("cust", vend);
     w.put("rescue", vend);  // 名字不认识的也留到检查时，用不用由那边看挂载表定
     all("tgz", w, "a.tgz", gz(t));
+    more("boot", junk, "rescue", vend, "userdata", sys, "vendor", vend, "vendor_dlkm", ext);
     assertEquals("刷机包（super.img）", stage.format);
     all("tar.xz", w, "a.tar.xz", xz(t));
     all("tar.bz2", w, "a.bin", bz(t));
@@ -351,6 +365,7 @@ public class RomStageTest {
     byte[] in = RomKit.zip(false, "android-info.txt", junk, "boot.img", junk, "system.img", sys, "product.img", prod, "system_ext.img", ext, "vendor.img", vend, "vendor_dlkm.img", ext,
         "system_other.img", sys, "super_empty.img", junk);
     all("stored", four(), "a.zip", RomKit.zip(true, "x-ap1a/bootloader-x-1.img", junk, "x-ap1a/flash-all.sh", junk, "x-ap1a/image-x-ap1a.zip", in, "x-ap1a/radio-x.img", junk));
+    more("boot", junk, "bootloader_x_1", junk, "radio_x", junk, "system_other", sys, "vendor", vend, "vendor_dlkm", ext);
     all("deflated", four(), "a.zip", RomKit.zip(false, "x-ap1a/image-x-ap1a.zip", in, "x-ap1a/flash-all.sh", junk));
     assertEquals("刷机包（一个分区一个镜像）", stage.format);
   }
@@ -397,6 +412,7 @@ public class RomStageTest {
     w.put("prism", prod);
     w.put("optics", ext);
     all("zip", w, "a.zip", RomKit.zip(false, "BL_S928.tar.md5", md5(tar("x", junk)), "AP_S928.tar.md5", ap, "CP_S928.tar.md5", junk, "CSC_OXM.tar.md5", csc, "HOME_CSC_OXM.tar.md5", csc));
+    more("boot", junk, "cache", sys, "omr", junk, "userdata", sys, "vendor", vend, "vendor_dlkm", ext);
     assertEquals("三星线刷包（AP、CSC）", stage.format);
     all("几个文件", w, "CSC_OXM.tar.md5", csc, "AP_S928.tar.md5", ap, "BL_S928.tar.md5", junk);
     RomException e = refuse(Kind.UNSUPPORTED, in("BL_S928.tar.md5", junk, "CP_S928.tar.md5", junk));
@@ -601,7 +617,8 @@ public class RomStageTest {
       try {
         new RomUnpack(1, null).run(l, slot, dir, (w, d, a) -> assertTrue(d <= a));
         assertTrue(!bad);
-        assertEquals("[system.img]", Arrays.toString(dir.list()));
+        assertTrue(new File(dir, "system.img").isFile());
+        assertEquals("[product, system_ext, vendor, vendor_dlkm]", slot.keptNames().toString());
       } catch (RomException e) {
         assertTrue(e.getMessage(), bad && e.kind == Kind.BROKEN);
       }
@@ -631,6 +648,104 @@ public class RomStageTest {
     b.putInt(12288 + 256 + 52 + 40, 0);
     Map<String, byte[]> w = want("system", sys, "product", sys);
     all("共用", w, "a.gz", gz(s));
+  }
+
+  // ---- 一个分区也不丢 ----
+
+  private static final byte[] ZERO = new byte[200000];
+
+  /** 固件是什么后缀、哪里放都留下；B 那一半、全是零的不算；7z 和 zip 一样 */
+  @Test public void everyPartitionIsKept() throws Exception {
+    byte[] s = RomKit.superImg("system_a", sys, "product_a", prod, "odm_a", vend, "odm_dlkm_a", ext, "system_b", ext, "product_b", new byte[0]), p = RomKit.sparse(s, 0, s.length / 4096), gz = gz(junk);
+    Object[] kv = {"images/abl.elf", junk, "images/xbl_s.melf", vend, "images/NON-HLOS.bin", ext, "images/tz.mbn", junk, "images/tz.img", ext, "images/boot_a.img", junk, "images/boot_b.img", ext, "images/gpt_main0.bin", RomKit.gpt("x", RomKit.pad(junk, 512)),
+        "images/persist.img", ZERO, "images/userdata.img", RomKit.sparse(ZERO, 0, 48), "images/vbmeta.img.gz", gz, "images/flash_all.sh", junk, "images/super.img", p};
+    Object[] want = {"abl", junk, "xbl_s", vend, "non_hlos", ext, "tz", junk, "tz_2", ext, "boot", junk, "gpt_main0", RomKit.gpt("x", RomKit.pad(junk, 512)), "vbmeta", junk, "odm", vend, "odm_dlkm", ext, "system_b", ext};
+    Map<String, byte[]> w = want("system", sys, "product", prod, "odm", vend);
+    for (byte[] b : new byte[][] {gz(tar(kv)), RomKit.zip(false, kv), seven(kv)}) {
+      all("压缩的", w, "a", b);
+      more(want);
+      assertEquals("all", slot.keeps());
+      assertTrue(slot.lostParts().toString(), slot.lostParts().isEmpty());
+    }
+    // 能直接查的：同一个东西不先解开
+    for (boolean lean : new boolean[] {false, true}) {
+      List<RomInput> l = in("a.zip", RomKit.zip(true, kv));
+      slot = RomSlot.parse("vmrom-facts 1\npart system " + sys.length + " -\npart product " + prod.length + " -\nid " + check(l).id + "\nend\n");
+      slot.spare(check(l), null);
+      assertEquals("persist、userdata 要读过才知道是空的", want.length / 2 + 2, slot.spare().size());
+      dir = tmp.newFolder();
+      RomUnpack u = new RomUnpack(2, null);
+      u.lean = lean;
+      long[] end = new long[2];
+      u.run(l, slot, dir, (x, d, a) -> {
+        synchronized (end) {
+          end[0] = Math.max(end[0], d);
+          end[1] = a;
+        }
+      });
+      assertEquals(end[1], end[0]);
+      if (lean) more();
+      else more(want);
+      assertEquals(lean ? "lean" : "all", slot.keeps());
+    }
+  }
+
+  /** 坏的固件不耽误系统，也不悄悄丢 */
+  @Test public void aBrokenSpareIsSaid() throws Exception {
+    byte[] s = sup(), sp = RomKit.sparse(s, 0, s.length / 4096), v = RomKit.sparse(vend, 0, vend.length / 4096), cut = Arrays.copyOf(v, v.length - 5000);
+    for (byte[] b : new byte[][] {gz(tar("modem.img", cut, "dsp.img", junk, "super.img", sp)), RomKit.zip(false, "modem.img", cut, "dsp.img", junk, "super.img", sp)}) {
+      all("坏的", four(), "a", b);
+      more("dsp", junk, "vendor", vend, "vendor_dlkm", ext);
+      assertEquals("[modem]", slot.lostParts().keySet().toString());
+    }
+    byte[] pay = new RomKit.Pay().part("system", sys, "raw").part("vendor", vend, "raw").part("dsp", RomKit.pad(junk, 4096), "raw").raw("modem", 4096, new byte[0]).part("tz", ZERO, "raw").done();
+    List<RomInput> l = in("payload.bin", pay);
+    RomPackage p = check(l);
+    slot = RomSlot.parse("vmrom-facts 1\npart system " + sys.length + " " + RomExtract.hex(p.parts.get("system").sha) + "\nid " + p.id + "\nend\n");
+    dir = tmp.newFolder();
+    new RomUnpack(2, null).run(l, slot, dir, (w, d, a) -> { });
+    more("dsp", RomKit.pad(junk, 4096), "vendor", vend);
+    assertTrue(slot.text(), slot.text().contains("keep vendor " + vend.length + " " + RomExtract.hex(RomExtract.sha256(vend)) + "\n"));
+    assertEquals("[modem]", slot.lostParts().keySet().toString());
+  }
+
+  /** 手机放不下：先丢留着不用的，系统照样解完，说得出差多少。一开始就知道的、写到一半才知道的 */
+  @Test public void spareOnesGiveWayToTheSystem() throws Exception {
+    byte[] s = sup(), big = RomKit.text(3, 70 << 20), sp = RomKit.sparse(s, 0, s.length / 4096);
+    for (byte[] b : new byte[][] {gz(tar("modem.img", big, "super.img", sp, "dsp.img", junk)), RomKit.zip(false, "super.img", sp, "modem.img", big, "dsp.img", junk)}) {
+      dir = tmp.newFolder();
+      stage = new RomStage(dir, 2, null, n -> {
+        long used = n;
+        for (File f : dir.listFiles()) used += f.length();
+        if (used > (60L << 20)) throw new IOException("手机空间不够");
+      }, (w, d, a) -> { });
+      List<String> got = new ArrayList<>();
+      for (File f : stage.run(in("a", b))) got.add(f.getName());
+      assertEquals("[product.img, system.img, system_ext.img, vendor.img]", got.toString());
+      assertTrue("" + stage.missed(), stage.missed() >= big.length + junk.length);
+      assertTrue(RomStage.more(dir).isEmpty());
+      assertEquals(4, dir.listFiles(File::isFile).length);
+      same("system", sys, Files.readAllBytes(new File(dir, "system.img").toPath()));
+    }
+  }
+
+  /** 相机的配置：名单里的、原样；链接、太大的、名单外的不拿 */
+  @Test public void configFilesComeFromOdm() throws Exception {
+    RomKit.MemFs odm = new RomKit.MemFs().put("etc/camera/config/oplus_camera_config", "abc\n").put("etc/camera/config/PreloadCamera.json", "{}").put("etc/camera/config/big", RomKit.text(1, RomGive.ONE + 1))
+        .put("etc/camera/fwk_config.json", "{1}").put("etc/camera/other.json", "no").put("lib64/liba.so", "no").put("etc/camera/config/sub/x", "no");
+    Map<String, RomFs> m = new TreeMap<>();
+    dir = tmp.newFolder();
+    for (boolean apart : new boolean[] {true, false}) {
+      m.clear();
+      RomKit.MemFs v = new RomKit.MemFs().put("build.prop", "");
+      if (!apart) v.put("odm/etc/camera/fwk_config.json", "{2}");
+      m.put("vendor", v);
+      if (apart) m.put("odm", odm);
+      RomGive.take(RomPackage.of(m, RomKit.guard()), dir, RomKit.guard(), new ArrayList<>());
+      Map<String, byte[]> got = RomGive.read(dir);
+      assertEquals(apart ? "[/odm/etc/camera/config/oplus_camera_config, /odm/etc/camera/fwk_config.json]" : "[/odm/etc/camera/fwk_config.json]", got.keySet().toString());
+      assertEquals(apart ? "{1}" : "{2}", new String(got.get("/odm/etc/camera/fwk_config.json")));
+    }
   }
 
   /** 名字里带着路径的：写不到目录外面 */
@@ -691,7 +806,10 @@ public class RomStageTest {
       } catch (RomException e) {
         bad++;
       }
-      for (File f : dir.listFiles()) assertTrue(f.getName(), f.delete());
+      for (File f : dir.listFiles()) {
+        if (f.isDirectory()) for (File x : f.listFiles()) assertTrue(x.getName(), x.delete());
+        assertTrue(f.getName(), f.delete());
+      }
       dir.delete();
     }
     assertTrue("" + bad, bad > 100);
