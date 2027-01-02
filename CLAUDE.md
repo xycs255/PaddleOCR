@@ -110,8 +110,15 @@
 - **测试进程中途退出（退出码 10）**：找到一种原因（2026-12-26）：engine 说「没在开着」以后，虚拟机线程还要存日志、发通知，测试先收了场它就崩，后面的测试全没跑，而「失败」还是 0。凡是开假虚拟机的测试都要带 `VmDone` 这条规则。12-25 那次 `MemGiveTest.aKnockDuringBootWaits` 先卡了 114 秒，卡住的原因仍不清楚。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
 - **SELinux 严格**（每台自己选，默认宽容；没在手机上跑过，见 `android/README.md`）：vinit 加了新的盖文件、节点、程序，或者让别的域去做新的事，都要想严格时会不会被拦，跑一遍 `android/vinit/sel-test.sh`（放行、拒绝两边都加一行）。`/postinstall` 里加程序要写进 `sel.h` 的 `SEL_PROGS`。规则写在 `sel/gen.py`，生成 `vm.cil`；不给 `shell`、`untrusted_app` 加规则。
-- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包，v171 起也收「标准布局」的，后一种在真机上只有魅族 22 的 Flyme 到过桌面；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；PLR110（一加 Ace 6T）的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
+- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包，v171 起也收「标准布局」的，v183 起各家的刷机包格式都收、分区按它自己的挂载表挂，新收的都没在手机上开过机；标准布局的在真机上只有魅族 22 的 Flyme 到过桌面；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；PLR110（一加 Ace 6T）的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan`，三栏和报告画在 `RomCheckScreen.kt`，v168 起没有单独的页，就在导入页（`ImportScreen.kt`）里。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
+  - **认包、解包**（没在手机上跑过）：能随机读的直接查；里面压缩着的，`RomPackage.open` 抛 `UNPACK`，`RomStage` 整个解到一个新的系统位置（没有 `INFO`，页面上看不到，App 重开时自动清掉），查和导入都用那一份。两条路挑哪些文件都只由 `RomPick` 定，名字的意思都在 `RomName`，壳在 `Bag`（zip、7z、tar、`UPDATE.APP`），压缩在 `Unpack`；加新格式改这几处，别在别处再认一遍。
+    - 只认文件头，不认后缀；包里的长度、偏移、个数都先查再用，写出去的文件名只用我们自己认得的分区名。先写完再核对：外层压缩的校验在最后，读到头才算数。
+    - 不抄 GPL 或没有许可证的工具，不搬厂商的密钥：`.ozip`、`.ofp`、`.ops`、rar 都是说清楚，不解。
+    - 名字不认识、装着文件的分区不许在这一步丢掉，留给 `RomFacts.roles()` 看挂载表定；它坏了、缺一份就不要它，不能让整个包导入不了。认得的坏了要停。压缩着的先看开头，不是文件系统的不解。
+    - F2FS 由 `F2fsFs` 读（v183，照公开格式写的；加密的、LZO 压缩的文件不读）。压缩的 F2FS 要内核有 `CONFIG_F2FS_FS_COMPRESSION`。直通那条路（`DirectBuild`）的内核一半只认 ext4、erofs，碰到 F2FS 照旧不走直通。
+    - 哪种包拿真包看过、开过机，写在 `android/README.md` 的「v183（刷机包导入补全）」那张表里，有了新结果改那里。
+    - 改了跑 `RomEveryPackageTest`（每种装法从选文件走到拿出分区）、`RomStageTest`（每种壳、每种压缩各一个小包，坏的也有）、`RomPackageTest`、`RomLookTest`、`RomScanTest`、`F2fsTest`。测试里压好的 zst、lz4、br 是 `src/test/resources/rom/make-pack.py` 做的。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
   - 我们缺什么写在 `RomKnow.GAPS` 一张表（v166）：哪一栏、缺了会怎样、我们怎么办、依据（只有三种写法）。写「已经补上」要真有那一行：`RomNeeds` 的「处理了」由 `RomNeedsTest` 对着开机清单查，加一条就要填对应的行。「补不了」的一栏不单为它拦导入（`RomSlot.TOLD`），但结果至少是黄，文字里也不写能不能导入，那只由最上面一句说；按版本认的要加上是哪家的，原版没碰到过的不说；表里有的接口，`hal.known`、`hal.refs` 不再重复说。
@@ -125,8 +132,10 @@
       两个服务跟着 zygote 同时起，别再合成一个：`bluetooth_on=0` 越早写进去越好，安卓 14 和 15 的头一版只在蓝牙管理服务构造时看它一次。挡不住的：这两版的第一次开机里关一次飞行模式、恢复系统的设置备份时开关是开。适配器有了，但名字和地址是 null，不编造。
       .rc 里的脚本，美元符号要写两个（`$$`），单个的 init 会先当属性展开；init 的 `write` 不保证截断，新内容要比旧的长；严格 SELinux 下 init 写不了 /vendor 里盖过的文件，要用 `vm_ctl` 的 `exec`。`com.android.bluetooth` 要一直留在 `RomTrial.GUARD` 里。改了跑 `rom-test.sh`、`vintf-test.sh`、`old-test.sh`、`sel-test.sh`。
       指纹 HAL 和它的 VINTF 声明要一起留着；它不空转靠的是渲染器接住 `fingerprintlisten` 不断开（`vmgfx.cpp` 的 `isQemudService`），别把那一条去掉。
-    - 一加的清单一个字都不能因为别家变：`RomPlanOldTest` 拿 v170 的存样逐字比。真要改一加的，先改代码，看清楚差在哪，再更新 `src/test/resources/rom/v170/`。
-  - 新认一家：先看它是不是标准布局。不是的（小米 `mi_ext`、三星 `prism` / `optics`、传音 `tr_*`、不认识的分区）现在由 `RomSlot.other` 拦下并说为什么；要做就改它和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `holes` / `why`），再看 `HANDLED`（哪些「要处理」不拦着导入），然后查它的 init 最后读哪份属性文件。没有真机日志不要写 `BOOTED`。
+    - 一加的清单一个字都不能因为别家变：`RomPlanOldTest` 拿 v170 的存样逐字比。真要改一加的，先改代码，看清楚差在哪，再更新 `src/test/resources/rom/v170/`。`rom/v182/` 是同样的存样，多了魅族的标准布局（没有真包，照它的表编的），ROM 文件和清单都逐字比。
+  - 新认一家：布局按事实定，不按牌子，也不拦导入。`RomFacts.roles()` 看每个不认识的分区要不要挂（挂载表把它挂到系统看得到的地方、有东西从它那里叠出来、根目录下留着同名的空目录），`RomMounts` 定挂在哪（ROM 文件里的 `part-at`、`link`，清单里的 `part`、`link`，vinit 的 `rom_spot()` 再查一遍），都不沾的写进「没有用上的分区」。根目录下不许盖的名字 `RomKnow.ROOT_KEEP` 和 `rom.h` 的 `KEEP[]` 要一样，`rom-test.sh` 会比。
+    - 不让导入的只有 `RomSlot.refuse()` 里那几种（32 位、x86、安卓 9 以前、16 KB、镜像坏了、缺要紧的分区的部分包、里面不是安卓），一句话写清是什么包、要换什么。「可能开不了机」不是理由：写进检查结果，照样让导入。
+    - 小米、三星、传音、摩托、索尼的挂载方式只对过公开的挂载表和自己造的小包，**没有在手机上开过机**。下一步查它的 init 最后读哪份属性文件（小米多半在 product 之后还读 `mi_ext/etc/build.prop`，是猜的）。没有真机日志不要写 `BOOTED`。
   - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。`persist.sys.*` 写在清单里也管用，不会被 /data 里存的盖掉，除非系统自己 `setprop` 过。加属性前先对一遍，写了没用是最容易犯的错。
   - 厂商代码里等硬件服务常常没有超时。缺一个服务不等于会卡：先看有没有先问 `isDeclared`、有没有功能开关，再决定关功能还是补服务。输入线程也会这样被卡住，表现是按键、触摸一起停：`lib_inputflingerEx.so` 每按一次电源键等 5 秒，用厂商自己的开关 `persist.sys.saupwk_test=true` 跳过（v167，没在真机试过；别写成 `saupwk_en`，那个会打开统计）。`ro.soc.model=vsoc_arm64` 还会让看门狗整机重启，所以 vinit 盖住了 `/proc/sysrq-trigger`（关机时由追加的 rc 拿掉，init 清场要用它）。看门狗是 300 秒（`ro.hw_timeout_multiplier=5`），早于这个时间别下「卡死」的结论。
   - 停一个厂商应用前，先查它注册了哪些系统服务：停了会有人一直找。com.oplus.nas 注册 `oplusnetworkstack`，我们停了它，三个进程各 10 秒找一次（v166 日志，很轻，还没处理）。

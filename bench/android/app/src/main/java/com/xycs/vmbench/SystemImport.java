@@ -31,7 +31,7 @@ import java.util.zip.ZipInputStream;
  * 有 product、system_ext 的也在，只有内核用 App 的，和 Android 14 原版没有关系。
  *
  * <p>认得的格式（可以套着来，比如 zip 里的 system.img.xz）：zip / tar / 7z（取 system.img）、gzip、xz、
- * lz4、bzip2、安卓稀疏镜像（img2simg 的格式），最里面要是 ext4 / erofs / f2fs 文件系统。全零的 4 KB 块不写，
+ * lz4、zstd、bzip2、安卓稀疏镜像（img2simg 的格式），最里面要是 ext4 / erofs / f2fs 文件系统。全零的 4 KB 块不写，
  * 输出是稀疏文件，实际占用接近镜像里的数据量。
  *
  * <p>导入的系统用自己的 /data（userdata.img），和原版的分开：同一份 /data 换着系统用，
@@ -133,7 +133,7 @@ final class SystemImport {
   static String titleOf(String s) {
     int i = s.indexOf('（');
     if (i > 0) s = s.substring(0, i);
-    return s.replaceAll("(?i)(\\.(img|zip|7z|tar|xz|gz|lz4|bz2|sparse))+$", "");
+    return s.replaceAll("(?i)(\\.(img|zip|7z|tar|xz|gz|lz4|bz2|zst|sparse))+$", "");
   }
 
   /** 认「是不是同一个系统」用的：文件名去掉扩展名 + 文件系统和大小（.img 和 .img.xz 导进来是一样的） */
@@ -220,12 +220,12 @@ final class SystemImport {
   }
 
   /**
-   * 厂商的 OTA 包（检查过、{@link RomSlot#why} 是 null 的）：分区都解到这个目录里。dir 必须是新的空位置。返回写进 INFO 的那一行。
+   * 厂商的包（检查过、{@link RomSlot#why} 是 null 的）：分区都解到这个目录里。dir 是新的空位置，或者 RomStage 刚解到的那个。返回写进 INFO 的那一行。
    * 不写 API 文件：有它就当成自带 vendor 的模拟器镜像了。
    */
-  String importRom(java.nio.channels.FileChannel ch, String name, RomSlot rom, com.xycs.vmbench.rom.RomUnpack un, Progress pr) throws IOException {
+  String importRom(List<com.xycs.vmbench.rom.RomInput> in, RomSlot rom, com.xycs.vmbench.rom.RomUnpack un, Progress pr) throws IOException {
     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了目录 " + dir);
-    un.run(ch, name, rom, dir, (part, d, all) -> {
+    un.run(in, rom, dir, (part, d, all) -> {
       if (cancel) un.cancel();
       pr.step("解开 " + part, d, all);
     });
@@ -273,18 +273,12 @@ final class SystemImport {
       writeSparse(in, out);
       return checkFs(out);
     }
-    if (n >= 4 && (h[0] & 0xff) == 0x04 && (h[1] & 0xff) == 0x22 && (h[2] & 0xff) == 0x4d && (h[3] & 0xff) == 0x18)
-      return unpack(new BufferedInputStream(
-          new org.apache.commons.compress.compressors.lz4.FramedLZ4CompressorInputStream(in, true), 1 << 16),
-          out, name, depth + 1);
-    if (n >= 4 && le32(h, 0) == 0x184c2102)
-      throw new IOException("是老格式的 lz4（lz4 -l），App 不会解，请先在电脑上解压成 .img");
+    if (n >= 4 && (le32(h, 0) == 0x184d2204 || le32(h, 0) == 0x184c2102 || le32(h, 0) == 0xfd2fb528))  // lz4（新、老两种）、zstd
+      return unpack(new BufferedInputStream(com.xycs.vmbench.rom.RomStage.plain(in), 1 << 16), out, name, depth + 1);
     if (n >= 4 && h[0] == 'B' && h[1] == 'Z' && h[2] == 'h' && h[3] >= '1' && h[3] <= '9')
       return unpack(new BufferedInputStream(
           new org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream(in, true), 1 << 16),
           out, name, depth + 1);
-    if (n >= 4 && (h[0] & 0xff) == 0x28 && (h[1] & 0xff) == 0xb5 && (h[2] & 0xff) == 0x2f && (h[3] & 0xff) == 0xfd)
-      throw new IOException("是 zstd 压缩的，App 还不会解，请先在电脑上解压成 .img");
     if (n >= 6 && h[0] == '7' && h[1] == 'z' && (h[2] & 0xff) == 0xbc && (h[3] & 0xff) == 0xaf) {
       if (depth == 0 && seek != null) return from7z(seek, out, depth);
       throw new IOException("是套在别的压缩包里的 7z，App 不会解，请先解压出 system.img 或 7z 本身再导入");
@@ -299,9 +293,9 @@ final class SystemImport {
       return fs;
     }
     if (isSuper(in))
-      throw new IOException("这是 super（动态分区）镜像，不是单独的 system 镜像。现在只支持导入 system.img（GSI）");
+      throw new IOException("这是 super（动态分区）镜像，不是单独的 system 镜像。请先存到手机里，再当刷机包导入");
     throw new IOException("认不出「" + name + "」的格式（开头 " + hex(h, 0, Math.min(n, 8)) + "）。"
-        + "支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .7z / .tar / .gz / .xz / .lz4 / .bz2");
+        + "支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .7z / .tar / .gz / .xz / .lz4 / .zst / .bz2");
   }
 
   /** super 镜像：偏移 4096 处是动态分区的几何信息（liblp 的 LP_METADATA_GEOMETRY_MAGIC） */
@@ -315,7 +309,8 @@ final class SystemImport {
 
   /** 不是 system 的分区镜像：zip 里碰到这些不取 */
   private static final String NOT_SYSTEM =
-      "(boot|init_boot|vendor_boot|recovery|dtbo|vbmeta.*|vendor.*|odm.*|product.*|system_ext.*|system_dlkm.*|super.*|userdata.*|cache|persist|modem.*|.*logo.*)";
+      "(boot|init_boot|vendor_boot|recovery|dtbo|vbmeta.*|vendor.*|odm.*|product.*|system_ext.*|system_dlkm.*|system_other.*|super.*|userdata.*|cache|persist|metadata|misc|modem.*|dsp|bluetooth|.*logo.*"
+          + "|cust|mi_ext|my_.*|tr_.*|prism|optics|omr|preload|oem|radio.*|bootloader.*)";
 
   /**
    * zip：取名字是 system.img（或 system.img.xz / .gz、system_a.img 之类）的那一项；没有就取唯一一个不像别的分区的
@@ -373,12 +368,12 @@ final class SystemImport {
     return full.substring(full.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
   }
 
-  private static final String PACKED = "(xz|gz|lz4|bz2)";
+  private static final String PACKED = "(xz|gz|lz4|bz2|zst|zstd)";
 
   /** 名字就是 system.img（或 system_a.img、system.img.xz、system.sparse.img 之类） */
   static boolean isSystemName(String full) {
     String base = baseName(full);
-    return base.matches("system(_a)?(\\.sparse)?\\.img(\\.(sparse|xz|gz|lz4|bz2))?");
+    return base.matches("system(_a)?(\\.sparse)?\\.img(\\.(sparse|xz|gz|lz4|bz2|zst|zstd))?");
   }
 
   /**

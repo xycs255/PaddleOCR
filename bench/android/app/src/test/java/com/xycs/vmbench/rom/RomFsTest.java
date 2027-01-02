@@ -145,17 +145,13 @@ public class RomFsTest {
   @Test
   public void unsupportedFileSystemsSayWhy() throws Exception {
     byte[] f2 = new byte[8192];
-    RomKit.le(4).putInt(0xf2f52010).position(0);
-    f2[1024] = 0x10;
-    f2[1025] = 0x20;
-    f2[1026] = (byte) 0xf5;
-    f2[1027] = (byte) 0xf2;
+    System.arraycopy(new byte[] {'h', 's', 'q', 's'}, 0, f2, 0, 4);
     try {
       fs(f2);
       throw new AssertionError();
     } catch (RomException e) {
       assertEquals(RomException.Kind.UNSUPPORTED, e.kind);
-      assertTrue(e.getMessage().contains("F2FS"));
+      assertTrue(e.getMessage().contains("SquashFS"));
     }
     byte[] e = RomKit.res("erofs.img.xz");
     e[1024 + 80] |= (byte) 0x80;  // 48 位布局

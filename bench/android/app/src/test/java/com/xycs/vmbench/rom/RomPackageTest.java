@@ -149,12 +149,22 @@ public class RomPackageTest {
   public void imagesBesideSuperAreKept() throws Exception {
     byte[] sys = RomKit.res("ext4.img.xz"), my = RomKit.res("erofs-lz4-big.img.xz"), sup = RomKit.superImg("system_a", sys);
     RomPackage p = RomKit.open(RomKit.zip(true, "super.img", sup, "IMAGES/my_company.img", my, "IMAGES/odd.img", my, "boot.img", new byte[9000]), "a.zip");
-    // 名字不认识的不列：线刷包在 super 旁边常带着 rescue 之类，不是系统要挂的
-    assertEquals("[my_company, system]", p.parts.keySet().toString());
+    // 名字不认识、又装着文件的也列出来：用不用由 RomFacts.roles 看挂载表定
+    assertEquals("[my_company, odd, system]", p.parts.keySet().toString());
     assertEquals("erofs", p.parts.get("my_company").kind);
+    // 旁边的那个缺了一份、坏了：不耽误系统
+    byte[] half = RomKit.sparse(my, 0, my.length / 4096);
+    p = RomKit.open(RomKit.zip(true, "super.img", sup, "odd.img.0", half, "odd.img.2", half), "a.zip");
+    assertEquals("[system]", p.parts.keySet().toString());
+    // 旁边压缩着的固件不用管；压缩着的镜像要解开看
+    byte[] dull = new byte[9000];
+    assertEquals("[system]", RomKit.open(mixed(sup, "super.img", dull), "a.zip").parts.keySet().toString());
+    RomKit.refuse(Kind.UNPACK, mixed(sup, "super.img", my), "a.zip");
+    // 认得的分区缺一份：不能当没看见
+    RomKit.refuse(Kind.BROKEN, RomKit.zip(true, "system.img", sys, "product.img.0", half, "product.img.2", half), "a.zip");
   }
 
-  /** 只有一个大镜像时，旁边装着文件的陌生镜像也要列出来；压缩着的看开头 */
+  /** 只有一个大镜像时，旁边装着文件的陌生镜像也要列出来；有压缩着的就整个解开再查 */
   @Test
   public void strangeImagesBesideOneSystem() throws Exception {
     byte[] sys = RomKit.res("ext4.img.xz"), odd = RomKit.res("erofs-lz4-big.img.xz");
@@ -162,19 +172,16 @@ public class RomPackageTest {
     byte[] in = RomKit.zip(false, "odd.img", odd, "note.img", new byte[9000]);
     RomZip z = new RomZip(Src.of(in), RomKit.guard());
     assertEquals(false, z.entries.get("odd.img").stored());
-    byte[] both = mixed(sys, odd);
-    RomPackage p = RomKit.open(both, "a.zip");
-    assertEquals("[odd, system]", p.parts.keySet().toString());
-    assertTrue(p.parts.get("odd").why.contains("压缩"));
-    RomException e = RomKit.refuse(Kind.UNSUPPORTED, RomKit.zip(false, "system.img", sys, "product.img", odd), "a.zip");
-    assertTrue(e.getMessage(), e.getMessage().contains("OTA 完整包"));
+    byte[] both = mixed(sys, "system.img", odd);
+    RomKit.refuse(Kind.UNPACK, both, "a.zip");
+    RomKit.refuse(Kind.UNPACK, RomKit.zip(false, "system.img", sys, "product.img", odd), "a.zip");
   }
 
   /** system.img 直接存着，odd.img、note.img 压缩着 */
-  private static byte[] mixed(byte[] sys, byte[] odd) throws Exception {
+  private static byte[] mixed(byte[] sys, String name, byte[] odd) throws Exception {
     java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
     try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(o)) {
-      java.util.zip.ZipEntry s = new java.util.zip.ZipEntry("system.img");
+      java.util.zip.ZipEntry s = new java.util.zip.ZipEntry(name);
       java.util.zip.CRC32 c = new java.util.zip.CRC32();
       c.update(sys);
       s.setMethod(java.util.zip.ZipEntry.STORED);
@@ -369,14 +376,15 @@ public class RomPackageTest {
     ofp[9000 - 0x200 + 0x11] = 0x7c;
     ofp[9000 - 0x200 + 0x12] = ofp[9000 - 0x200 + 0x13] = 0;
     RomKit.refuse(Kind.ENCRYPTED, ofp, "a.bin");
-    byte[] tar = new byte[2048];
-    System.arraycopy(RomKit.b("ustar"), 0, tar, 257, 5);
-    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, tar, "AP_S9.tar.md5").getMessage().contains("三星"));
-    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, tar, "a.tar").getMessage().contains("解压"));
-    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, RomKit.zip(true, "AP_1.tar.md5", x, "BL_1.tar.md5", x), "a.zip").getMessage().contains("三星"));
-    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, RomKit.cat(new byte[] {0x1f, (byte) 0x8b, 8, 0}, x), "a.tgz").getMessage().contains("解压"));
-    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, RomKit.zip(false, "payload.bin", x), "a.zip").getMessage().contains("解压"));
-    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, RomKit.zip(true, "system.new.dat.br", x, "system.transfer.list", x), "a.zip").getMessage().contains("老式"));
+    // 名字像加密包，里面是好的：照样能用
+    same(RomKit.open(RomKit.zip(true, "system.img", RomKit.res("ext4.img.xz")), "a.ozip"), "system", RomKit.res("ext4.img.xz"));
+    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, RomKit.zip(true, "BL_1.tar.md5", x), "a.zip").getMessage().contains("AP"));
+    assertTrue(RomKit.refuse(Kind.UNSUPPORTED, RomKit.cat(RomKit.b("Rar!"), x), "a.rar").getMessage().contains("解压"));
+    // 压缩着的：先整个解开（RomStageTest）
+    RomKit.refuse(Kind.UNPACK, RomKit.zip(true, "AP_1.tar.md5", x, "BL_1.tar.md5", x), "a.zip");
+    RomKit.refuse(Kind.UNPACK, RomKit.cat(new byte[] {0x1f, (byte) 0x8b, 8, 0}, x), "a.tgz");
+    RomKit.refuse(Kind.UNPACK, RomKit.zip(false, "payload.bin", x), "a.zip");
+    RomKit.refuse(Kind.UNPACK, RomKit.zip(true, "system.new.dat.br", x, "system.transfer.list", x), "a.zip");
     RomKit.refuse(Kind.NOT_ROM, x, "a.txt");
     RomKit.refuse(Kind.NOT_ROM, RomKit.zip(true, "readme.txt", x), "a.zip");
     RomKit.refuse(Kind.BROKEN, Arrays.copyOf(RomKit.zip(true, "payload.bin", x), 5000), "a.zip");

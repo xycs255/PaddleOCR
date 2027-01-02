@@ -41,7 +41,7 @@ abstract class RomFs {
   /** 列过的目录留一些（同一个目录常常连着查好多次）。{@link #open} 里换成整个检查共用的那份 */
   Cache.Keep keep = new Cache.Keep(Cache.KEEP);
 
-  /** 名字：ext4、erofs */
+  /** 名字：ext4、erofs、f2fs */
   abstract String type();
 
   abstract int blockSize();
@@ -99,12 +99,12 @@ abstract class RomFs {
     if (raw.size() < 4096) return null;
     byte[] h = raw.bytes(1024, 1024);
     RomFs fs = Src.le16(h, 0x38) == 0xef53 ? new Ext4Fs(Src.paged(raw, c), g)
-        : Src.le32(h, 0) == ErofsFs.MAGIC ? new ErofsFs(Src.paged(raw, c), c, g) : null;
+        : Src.le32(h, 0) == ErofsFs.MAGIC ? new ErofsFs(Src.paged(raw, c), c, g)
+        : Src.le32(h, 0) == F2fsFs.MAGIC ? new F2fsFs(Src.paged(raw, c), c, g) : null;
     if (fs != null) {
       fs.keep = c.keep;
       return fs;
     }
-    if (Src.le32(h, 0) == 0xf2f52010) throw RomException.unsupported("是 F2FS，现在不会读");
     if (raw.le32(0) == SQUASH) throw RomException.unsupported("是 SquashFS，现在不会读");
     return null;
   }
@@ -114,7 +114,7 @@ abstract class RomFs {
   static String kind(Src raw) throws IOException {
     if (raw.size() < 4096) return "";
     byte[] h = raw.bytes(1024, 64);
-    return Src.le16(h, 0x38) == 0xef53 ? "ext4" : Src.le32(h, 0) == ErofsFs.MAGIC ? "erofs" : Src.le32(h, 0) == 0xf2f52010 ? "f2fs"
+    return Src.le16(h, 0x38) == 0xef53 ? "ext4" : Src.le32(h, 0) == ErofsFs.MAGIC ? "erofs" : Src.le32(h, 0) == F2fsFs.MAGIC ? "f2fs"
         : raw.le32(0) == SQUASH ? "squashfs" : "";
   }
 }

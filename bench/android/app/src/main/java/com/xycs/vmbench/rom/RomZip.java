@@ -16,7 +16,7 @@ final class RomZip {
     String name;
     boolean encrypted;
     int method;
-    long packed, size, local;
+    long packed, size, local, crc;
 
     boolean stored() {
       return method == 0 && !encrypted;
@@ -28,10 +28,12 @@ final class RomZip {
   private static final int MAX_NAME = 1024;
 
   private final Src in;
+  private final Guard guard;
   final Map<String, Entry> entries = new LinkedHashMap<>();
 
   RomZip(Src in, Guard g) throws IOException {
     this.in = in;
+    guard = g;
     int n = (int) Math.min(in.size(), 65557);
     byte[] t = in.bytes(in.size() - n, n);
     int e = n - 22;
@@ -55,6 +57,7 @@ final class RomZip {
       int flags = Src.le16(d, p + 8), nl = Src.le16(d, p + 28), xl = Src.le16(d, p + 30), cl = Src.le16(d, p + 32);
       x.encrypted = (flags & 1) != 0;
       x.method = Src.le16(d, p + 10);
+      x.crc = Src.u32(d, p + 16);
       x.packed = Src.u32(d, p + 20);
       x.size = Src.u32(d, p + 24);
       x.local = Src.u32(d, p + 42);
@@ -95,23 +98,97 @@ final class RomZip {
 
   /** 直接存着的才行 */
   Src src(Entry e) throws IOException {
-    if (!e.stored() || e.packed != e.size) throw RomException.unsupported("「" + e.name + "」在 zip 里是压缩过的，不能随机读。请先解压出来再选它");
+    if (!e.stored() || e.packed != e.size) throw RomException.unpack();
     return raw(e);
   }
 
-  InputStream stream(Entry e) throws IOException {
-    if (e.encrypted) throw new RomException(RomException.Kind.ENCRYPTED, "压缩包有密码，读不了");
-    if (e.method == 0) return raw(e).stream();
-    if (e.method != 8) throw RomException.unsupported("「" + e.name + "」用的压缩方法不认识（" + e.method + "）");
-    // 不带头的 deflate，Inflater 要在后面多给一个字节
-    return new InflaterInputStream(new SequenceInputStream(raw(e).stream(), new ByteArrayInputStream(new byte[1])),
-        new Inflater(true), 1 << 15) {
+  /** 同上，用到时才去看它的头在不在：一个包里几百项，不用的坏了也没关系 */
+  Src lazy(final Entry e) {
+    return new Src() {
+      private volatile Src r;
+
       @Override
-      public void close() throws IOException {
-        super.close();
-        inf.end();
+      long size() {
+        return e.size;
+      }
+
+      @Override
+      void at(long pos, byte[] b, int off, int len) throws IOException {
+        Src s = r;
+        if (s == null) r = s = src(e);
+        s.at(pos, b, off, len);
       }
     };
+  }
+
+  /** 顺着读。读到头时核对长度和 CRC */
+  InputStream stream(final Entry e) throws IOException {
+    if (e.encrypted) throw new RomException(RomException.Kind.ENCRYPTED, "压缩包有密码，请先解压");
+    final InputStream in = Unpack.tame(plain(e), "zip 里的「" + e.name + "」");
+    return new java.io.FilterInputStream(in) {
+      private final java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+      private long n;
+      private boolean end;
+
+      @Override
+      public int read() throws IOException {
+        byte[] b = new byte[1];
+        return read(b, 0, 1) < 0 ? -1 : b[0] & 0xff;
+      }
+
+      @Override
+      public int read(byte[] b, int off, int len) throws IOException {
+        int k = in.read(b, off, len);
+        if (k > 0) {
+          crc.update(b, off, k);
+          n += k;
+        }
+        if (n > e.size || k < 0 && !end && (n != e.size || crc.getValue() != e.crc)) throw RomException.broken("zip 里的「" + e.name + "」校验不对");
+        end |= k < 0;
+        return k;
+      }
+
+      @Override
+      public long skip(long want) throws IOException {
+        return Math.max(0, want <= 0 ? 0 : read(new byte[(int) Math.min(1 << 16, want)]));
+      }
+
+      @Override
+      public int available() {
+        return n < e.size ? 1 : 0;
+      }
+
+      @Override
+      public boolean markSupported() {
+        return false;
+      }
+    };
+  }
+
+  private InputStream plain(Entry e) throws IOException {
+    switch (e.method) {
+      case 0:
+        return raw(e).stream();
+      case 8:
+        // 不带头的 deflate，Inflater 要在后面多给一个字节
+        return new InflaterInputStream(new SequenceInputStream(raw(e).stream(), new ByteArrayInputStream(new byte[1])), new Inflater(true), 1 << 16) {
+          @Override
+          public void close() throws IOException {
+            super.close();
+            inf.end();
+          }
+        };
+      case 9:  // Windows 自己压的、超过 2 GB 的文件
+        return new org.apache.commons.compress.compressors.deflate64.Deflate64CompressorInputStream(raw(e).stream());
+      case 12:
+        return Unpack.open(Unpack.Kind.BZIP2, raw(e).stream(), guard);
+      case 93:
+        return Unpack.open(Unpack.Kind.ZSTD, raw(e).stream(), guard);
+      case 95:
+        return Unpack.open(Unpack.Kind.XZ, raw(e).stream(), guard);
+      default:
+        throw RomException.unsupported("「" + e.name + "」用的压缩方法不认识（" + e.method + "），请先解压");
+    }
   }
 
   /** 读小文件，超过 max 就不读 */

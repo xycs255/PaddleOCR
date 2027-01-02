@@ -170,19 +170,23 @@
   <string name="system_f_cut">文件不完整或已损坏</string>
   <string name="system_f_locked">文件已加密</string>
   <string name="system_f_format">不支持的文件格式</string>
-  <string name="system_f_super">不支持 super 镜像，请使用完整 OTA 包</string>
+  <string name="system_f_many">文件夹中的文件过多</string>
+  <string name="system_f_rar">请先解压 rar，再选择文件夹</string>
+  <string name="system_f_pass">压缩包有密码，请先解压</string>
+  <string name="system_f_sealed">加密的售后包，请使用完整 OTA 包</string>
+  <string name="system_f_ap">请选择 AP 开头的文件</string>
+  <string name="system_f_volume">请同时选择全部分卷</string>
+  <string name="system_f_chunk">缺少第 %1$s 份文件</string>
+  <string name="system_f_super">请先将刷机包保存到本机，再选择文件</string>
   <string name="system_f_none">文件中没有系统镜像</string>
-  <string name="system_f_part">不是完整包，请使用完整 OTA 包</string>
+  <string name="system_f_part">不是完整包，请使用完整的刷机包</string>
   <string name="system_f_mem">本机内存不足</string>
   <string name="system_f_slow">处理超时</string>
   <string name="system_cancelled">已取消</string>
-  <string name="system_no_ota">仅支持完整 OTA 包</string>
-  <string name="system_no_fix">系统包含不支持的内容</string>
-  <string name="system_no_part">分区结构不受支持</string>
+  <string name="system_no_16k">不支持 16 KB 内存页的系统，请使用 4 KB 版本</string>
+  <string name="system_no_abi">仅支持 64 位 ARM 系统</string>
+  <string name="system_no_old">系统版本过低，请使用 Android 10 或更高版本</string>
   <string name="system_no_read">无法读取关键分区</string>
-  <string name="system_no_lack">缺少分区：%1$s</string>
-  <string name="system_no_mount">无法读取挂载表</string>
-  <string name="system_no_todo">部分内容无法自动处理</string>
   <string name="system_no_again">请重新检查文件</string>
   <string name="system_need_stock">需要 Android 14 系统镜像</string>
   <string name="system_err">操作失败</string>
@@ -208,6 +212,7 @@
   <!-- 检查项 -->
   <string name="system_c_android">Android 版本</string>
   <string name="system_c_parts">分区</string>
+  <string name="system_c_odd">未使用的分区</string>
   <string name="system_c_blank">空分区</string>
   <string name="system_c_away">独立分区</string>
   <string name="system_c_block">不支持的分区</string>
@@ -245,6 +250,7 @@
   <string name="system_c_gap_none">无法补全</string>
   <string name="system_c_props">设备属性</string>
   <string name="system_c_prop_path">属性路径</string>
+  <string name="system_c_prop_place">属性写入位置</string>
   <string name="system_c_prop_left">未处理的属性</string>
   <string name="system_c_chip">芯片相关内容</string>
   <string name="system_c_nodes">设备节点</string>
@@ -279,7 +285,10 @@
   <string name="system_stopping">正在停止</string>
   <string name="system_result">检查结果</string>
   <string name="system_pick">选择文件</string>
-  <string name="system_pick_sub">GSI、system.img 或完整 OTA 包</string>
+  <string name="system_pick_sub">GSI、system.img、卡刷包或线刷包</string>
+  <string name="system_pick_dir">选择文件夹</string>
+  <string name="system_pick_dir_sub">已解压的刷机包</string>
+  <string name="system_files">%1$s 等 %2$d 个文件</string>
   <string name="system_cancelled_sub">已取消，未导入任何内容</string>
   <string name="system_get_sub">Android 10–17</string>
   <string name="system_opening">正在打开文件</string>
@@ -304,7 +313,7 @@
   <string name="system_copy_first_sub">当前位置的文件无法直接读取</string>
   <string name="system_change_file">更换文件</string>
   <string name="system_copy_check">复制并检查</string>
-  <string name="system_copy_note">检查完成后自动删除副本</string>
+  <string name="system_copy_note">未导入时自动删除副本</string>
   <string name="system_copy_why">复制错误信息</string>
   <string name="system_copy_why_note">错误信息包含机型、系统版本和分区名称</string>
   <string name="system_stop_ask">停止导入？</string>
@@ -312,6 +321,7 @@
   <string name="system_stop_yes">停止</string>
   <string name="system_stop_no">继续导入</string>
   <string name="system_can_import">可以导入</string>
+  <string name="system_known_bad">包含不支持的内容，可能无法开机</string>
   <string name="system_known_yes">该机型版本已实测开机</string>
   <string name="system_known_other">该机型的其他版本已实测开机</string>
   <string name="system_known_no">该机型未经实测</string>
@@ -327,7 +337,6 @@
   <string name="system_bad">无法导入此文件</string>
   <string name="system_bad_check">检查失败</string>
   <string name="system_bad_import">导入失败</string>
-  <string name="system_try_ota">建议使用同机型的完整 OTA 包</string>
   <string name="system_half">上次检查未完成</string>
   <string name="system_half_sub">请重新选择文件</string>
   <string name="system_last">上次检查结果</string>

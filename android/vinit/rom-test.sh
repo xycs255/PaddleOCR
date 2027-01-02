@@ -653,6 +653,67 @@ rom bg cpus=0-3
 rom done ok=21 warn=14 fail=0
 L
 
+echo "== 别的系统分区（小米 mi_ext、三星 prism、不认识的）"
+# 根目录下留着几个空目录，还有一个是指到外面的链接；product 里有自己的一份，也有一份给 system 用的
+cp -a "$I/sys" "$I/sysx"; mkdir -p "$I"/sysx/{mi_ext,prism,optics,odd}; ln -s /dev/r/canary "$I/sysx/evil"; put "$I/sysx/system/app/S/s" 'S\n'; put "$I/sysx/system/app/Same/v" 'system\n'; img sysx ext4
+cp -a "$I/prodstd" "$I/prodmi"; put "$I/prodmi/app/Same/v" 'product\n'; put "$I/prodmi/pangu/system/app/G/g" 'G\n'; put "$I/prodmi/pangu/system/app/Same/v" 'pangu\n'; mkdir -p "$I/prodmi/inner"; ln -s /vendor/etc "$I/prodmi/vlink"; img prodmi erofs
+put "$I/miext/product/app/M/m" 'M\n'; put "$I/miext/product/app/Same/v" 'mi\n'; put "$I/miext/system/app/E/e" 'E\n'; put "$I/miext/etc/build.prop" 'mi=1\n'; img miext erofs
+cat > "$T/plan" <<P
+vmrom 1
+layout standard
+part mi_ext /mnt/vendor/mi_ext must
+part prism /prism may
+part optics /optics may
+part tr_x /product/inner may
+part odd /nowhere may
+part evil /evil may
+part vlink /product/vlink may
+part none /mnt/vendor/none may
+link /mnt/vendor/mi_ext /mi_ext
+link /mnt/vendor/none /odd
+link /prism/app /odd
+link /prism/app /evil
+overlay /product/app /mnt/vendor/mi_ext/product/app/:/product/app
+end
+P
+sed -i 's#app/:#app:#; /^overlay/a overlay /system/app /mi_ext/system/app:/product/pangu/system/app:/system/app\noverlay /system/app /mnt/vendor/none/app:/product/pangu/system/app:/system/app\noverlay /product/etc/sysconfig /mnt/vendor/none/a:/product/etc/sysconfig' "$T/plan"
+MORE="mi_ext=miext prism=my_stock optics=junk tr_x=company0 odd=company0 evil=company0 vlink=company0"
+expect more 0 "system=sysx vendor=vendor system_ext=ext product=prodmi $MORE"
+rom_log more <<L
+rom plan lines=16
+rom layout standard（只给一加、OPPO、realme 的几处改动不做）
+rom ok part /mnt/vendor/mi_ext erofs
+rom ok part /prism ext4
+rom warn part optics /dev/ubdg 不是 ext4、erofs 或 f2fs（开头 00000000，偏移 1024 处 00000000）
+rom ok part /product/inner erofs
+rom warn part odd 挂不到 /nowhere（No such file or directory）
+rom warn part evil 挂不到 /evil（Too many levels of symbolic links）
+rom warn part vlink 挂不到 /product/vlink（Too many levels of symbolic links）
+rom warn part none vm.disks 里没有这块盘
+rom ok link /mi_ext
+rom warn link /odd 打不开来源（No such file or directory）
+rom ok link /odd
+rom warn link /evil 没有这个目录（Too many levels of symbolic links）
+rom ok overlay /product/app 2 层
+rom ok overlay /system/app 3 层
+rom ok overlay /system/app 2 层，没有 /mnt/vendor/none/app
+rom ok overlay /product/etc/sysconfig 只有它自己，不用挂
+rom bg cpus=0-3
+rom done ok=9 warn=7 fail=0
+rom fingerprint 标准布局：功能声明留着（没有录入）
+$BT_LINE
+L
+sed -i 's/^part optics .*/part optics \/optics must/' "$T/plan"
+expect more-lost 4 "system=sysx vendor=vendor system_ext=ext product=prodmi $MORE"
+if grep -q '^vinit: rom fail part optics /dev/ubdg 不是' "$T/log" && grep -q '^vinit: 失败：厂商系统有 1 个分区没挂上： optics' "$T/log"; then ok "[more-lost] 日志"; else no "[more-lost] 日志"; grep 'rom' "$T/log" || true; fi
+# 有 my_* 的也认
+printf 'vmrom 1\ndisk my_product /mnt/vendor/my_product\nbind /mnt/vendor/my_product /my_product\npart odd /odd may\noverlay /product/app /odd:/product/app\nend\n' > "$T/plan"
+expect more-my 0 "system=sysx vendor=vendor system_ext=ext product=prodmi my_product=my_product odd=miext"
+if grep -q '^vinit: rom done ok=4 warn=0 fail=0$' "$T/log"; then ok "[more-my] 日志"; else no "[more-my] 日志"; grep 'rom' "$T/log" || true; fi
+# 两边的名单：App 认为能挂的，vinit 也要认
+KEEP="$(sed -n '/ROOT_KEEP = /,/);/p' "$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomKnow.java" | grep -o '"[^"]*"' | head -2 | tr -d '"' | tr ' ' '\n' | sed '/^$/d' | sort)"
+if diff <(echo "$KEEP") <(sed -n '/KEEP\[\] = {/,/};/p' "$HERE/rom.h" | grep -o '"[^"]*"' | tr -d '"' | sort) > "$T/diff"; then ok "[more] 不能挂的名单和 App 一样"; else no "[more] 名单（< App，> vinit）"; cat "$T/diff"; fi
+
 echo "== 十六块盘"
 { printf 'vmrom 1\n'; for i in 1 2 3 4 5 6 7 8 9; do echo "disk my_$i /mnt/vendor/my_$i"; done; printf '%s\nend\n' "$APEX"; } > "$T/plan"
 expect many 0 "$MAIN my_1=my_product my_2=my_stock my_3=my_product my_4=my_stock my_5=my_product my_6=my_stock my_7=my_product my_8=company my_9=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"

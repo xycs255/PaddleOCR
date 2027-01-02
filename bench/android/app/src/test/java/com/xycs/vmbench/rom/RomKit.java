@@ -320,7 +320,7 @@ final class RomKit {
   // ---- 内存里的文件系统 ----
 
   /** 路径 → 内容；以「-> 」开头的字符串是链接。目录自己补 */
-  static final class MemFs extends RomFs {
+  static class MemFs extends RomFs {
     private static final class N extends Node {
       byte[] data = new byte[0];
       final Map<String, Long> kids = new TreeMap<>();
@@ -380,6 +380,51 @@ final class RomKit {
       put(p, b(l ? s.substring(3) : s));
       if (l) nodes.get(nodes.size() - 1).mode = LINK | 0777;
       return this;
+    }
+
+    /** 照 ext4 的格式写成镜像（只够我们自己读：一个文件一段，没有位图、日志和权限标签）：要把整个包从头走到尾时用 */
+    byte[] ext4() {
+      int b = 4096, count = nodes.size() + 11, at = 2 + (count + 31) / 32;
+      byte[][] body = new byte[nodes.size()][];
+      for (int i = 0; i < body.length; i++) {
+        N n = nodes.get(i);
+        body[i] = n.data;
+        if (!n.dir()) continue;
+        byte[] d = new byte[0];
+        int k = 0;
+        for (Map.Entry<String, Long> e : n.kids.entrySet()) {  // 每项写成一整块，省得算
+          byte[] s = b(e.getKey());
+          d = java.util.Arrays.copyOf(d, ++k * b);
+          System.arraycopy(le(8).putInt(no(e.getValue())).putShort((short) b).put((byte) s.length).put((byte) 0).array(), 0, d, (k - 1) * b, 8);
+          System.arraycopy(s, 0, d, (k - 1) * b + 8, s.length);
+        }
+        body[i] = d;
+      }
+      long total = at;
+      for (int i = 0; i < body.length; i++) if (!nodes.get(i).link()) total += (body[i].length + b - 1) / b;
+      byte[] img = new byte[(int) total * b];
+      java.nio.ByteBuffer w = java.nio.ByteBuffer.wrap(img).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+      w.putInt(1024, count).putInt(1028, (int) total).putInt(1024 + 24, 2).putInt(1024 + 32, 32768).putInt(1024 + 40, count).putShort(1024 + 56, (short) 0xef53);
+      w.putInt(1024 + 76, 1).putShort(1024 + 88, (short) 128).putInt(1024 + 96, 0x42);
+      w.putInt(b + 8, 2);
+      for (int i = 0; i < body.length; i++) {
+        N n = nodes.get(i);
+        int p = 2 * b + (no(i) - 1) * 128, blocks = (body[i].length + b - 1) / b;
+        w.putShort(p, (short) n.mode).putInt(p + 4, body[i].length);
+        if (n.link()) {
+          System.arraycopy(body[i], 0, img, p + 40, body[i].length);
+          continue;
+        }
+        w.putInt(p + 32, 0x80000).putShort(p + 40, (short) 0xf30a).putShort(p + 42, (short) (blocks == 0 ? 0 : 1)).putShort(p + 44, (short) 4);
+        w.putShort(p + 56, (short) blocks).putInt(p + 60, at);
+        System.arraycopy(body[i], 0, img, at * b, body[i].length);
+        at += blocks;
+      }
+      return img;
+    }
+
+    private static int no(long i) {
+      return i == 0 ? 2 : (int) i + 11;
     }
 
     @Override

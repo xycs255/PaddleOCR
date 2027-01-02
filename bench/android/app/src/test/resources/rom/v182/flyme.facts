@@ -1,0 +1,19 @@
+vmrom-facts 1
+part system 1048576 0000000000000000000000000000000000000000000000000000000000000000
+part system_ext 1048576 0000000000000000000000000000000000000000000000000000000000000000
+part product 1048576 0000000000000000000000000000000000000000000000000000000000000000
+id abc123
+name Flyme true
+model meizu MEIZU 22
+sdk 36
+result YELLOW
+fix pkg.android,prop.path
+apexdir /system_ext/apex
+vndk 34
+unmounted /product/vm-system
+unmounted /mnt/product/vm-persist
+unmounted /logfs
+unmounted /mzlogfs
+sysconfig /product/etc/sysconfig
+prop-path media.settings.xml=/vendor/etc/media_profiles_vendor.xml
+end

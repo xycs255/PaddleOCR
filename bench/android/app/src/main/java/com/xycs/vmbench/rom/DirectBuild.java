@@ -227,6 +227,7 @@ public final class DirectBuild {
   /** 把一个文件系统里合适的文件记下来，里面的 APEX 放进 apex */
   private void add(Reader r, Where w, List<Pick> apex) throws IOException {
     RomFs fs = r.fs(w);
+    if (fs.type().equals("f2fs")) throw RomException.unsupported("是 F2FS，现在不会读");  // 内核那一半只认 ext4、erofs
     if (fs.fsBytes() <= 0 || fs.fsBytes() > r.raw(w).size()) throw RomException.broken("文件系统的大小");
     DirectStore.Img m = new DirectStore.Img();
     m.type = fs.type().equals("erofs") ? DirectStore.EROFS : DirectStore.EXT4;

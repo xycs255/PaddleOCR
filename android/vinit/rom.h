@@ -2,10 +2,13 @@
 // 没有这个文件时，下面的函数除了找一次文件什么也不做。由 vinit.c 包含，离线测试 rom-test.sh。
 //
 //   vmrom 1                                第一行，版本
-//   layout standard                        只能是第二行。标准布局：系统这边只有 system、system_ext、product，没有 my_*。换一套做法，见下面
+//   layout standard                        只能是第二行。标准布局：没有 my_* 的都是。换一套做法，见下面
 //   disk <名字> /mnt/vendor/my_X           这块盘不在 main() 的循环里挂（那时 /mnt 还没有，挂上也会被盖住），之后只读挂到这里
 //   empty /mnt/vendor/my_X                 建个空目录
 //   bind /mnt/vendor/my_X /my_Y
+//   part <名字> <到哪> must|may             别的系统分区（小米 mi_ext、三星 prism……）：和 disk 一样先不挂，之后只读挂到这里，见 rom_spot()。
+//                                          must 的挂不上和 disk 一样停机；may 的（它自己的挂载表写着 nofail，或者表里没提）只记一行，接着开机
+//   link <从哪> <到哪>                       把挂好的那几处绑到根目录下本来就有的一个目录。来源只能在前面 part、link 写过的地方里
 //   overlay <到哪> <来源:来源…>              只读叠加，先写的在上层。来源不在的去掉；到哪不在就不挂。路径里有链接的不做。
 //                                          只写系统自己的 init 不会叠的：它看到 /product/lib64 已经挂了就整组不叠，见 App 的 RomMounts
 //   apex <盘> <盘里的文件> <目录> <文件名>    给 /system_ext/apex 或 /system/apex 添一个文件，盘用完就卸
@@ -33,9 +36,9 @@
 //   已经有 /product、/system_ext 就跳过；第二阶段只在 /vendor 上叠（fs_mgr_vendor_overlay_mount_all），读属性在这以后。SELinux 严格时
 //   sel.h 按挂载表给绑上去的文件写上原来那个文件（新添的跟着目录）的标签，都是 system_file。
 //
-// 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
+// 计划有一点不对就停机，那时什么都还没挂。disk、must 的 part 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
-// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf （ok、off、skipped；undone 是 zygote 起不来，init 把它撤了）、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
+// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf （ok、off、skipped；undone 是 zygote 起不来，init 把它撤了）、rom ok|warn <动词> <到哪> …、rom fail disk|part <名字> <原因>、rom done ok= warn= fail=
 //
 // 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
 // 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
@@ -209,15 +212,35 @@ static int rom_part(const char *p) {
     return rom_path(p) && (rom_in(p, "/product") || rom_in(p, "/system_ext") || !strncmp(p, "/system/", 8) || (!strncmp(p, "/my_", 4) && p[4] && p[4] != '/'));
 }
 
-// 来源还可以写成 /mnt/vendor/my_X。空的一段不算
-static int rom_layers(const char *s) {
+// part 能挂的地方：/mnt/vendor 下面一个目录（没有就建）、根目录下本来就有的一个目录、系统那三个分区里面的目录。
+// KEEP 是系统自己要用的，和 App 的 RomKnow.ROOT_KEEP 一样，改了两边一起改
+static int rom_spot(const char *p, int top) {
+    static const char *const KEEP[] = { "system", "vendor", "product", "system_ext", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm", "data", "data_mirror", "metadata",
+        "dev", "proc", "sys", "config", "apex", "bootstrap_apex", "linkerconfig", "mnt", "storage", "sdcard", "etc", "bin", "lib", "lib64", "init", "cache", "tmp", "d", "acct",
+        "debug_ramdisk", "postinstall", "second_stage_resources", "rom" };
+    if (!top && rom_my(p, "/mnt/vendor/")) return 1;
+    if (!top && rom_path(p) && (!strncmp(p, "/system/", 8) || !strncmp(p, "/product/", 9) || !strncmp(p, "/system_ext/", 12))) return 1;
+    if (!rom_my(p, "/")) return 0;
+    for (size_t i = 0; i < sizeof KEEP / sizeof *KEEP; i++) if (!strcmp(p + 1, KEEP[i])) return 0;
+    return 1;
+}
+
+// 在 |end| 以前的 part、link 写过的地方里
+static int rom_placed(const char *p, const struct rom_line *end) {
+    for (const struct rom_line *l = rom; rom_path(p) && l < end; l++)
+        if ((!strcmp(l->verb, "part") || !strcmp(l->verb, "link")) && rom_in(p, l->w[1])) return 1;
+    return 0;
+}
+
+// 来源还可以写成 /mnt/vendor/my_X，或者前面 part、link 写过的地方里。空的一段不算
+static int rom_layers(const char *s, const struct rom_line *end) {
     int n = 0;
     for (;; s++) {
         char p[202];
         size_t k = strcspn(s, ":");
         if (k >= sizeof p || ++n > ROM_LAYERS) return 0;
         snprintf(p, sizeof p, "%.*s", (int)k, s);
-        if (!rom_part(p) && !(rom_path(p) && !strncmp(p, "/mnt/vendor/my_", 15) && p[15] && p[15] != '/')) return 0;
+        if (!rom_part(p) && !(rom_path(p) && !strncmp(p, "/mnt/vendor/my_", 15) && p[15] && p[15] != '/') && !rom_placed(p, end)) return 0;
         s += k;
         if (!*s) return 1;
     }
@@ -252,7 +275,7 @@ static int hapf_line(char *const w[]);   // 见 hapfile.h
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words, oplus; } V[] = {   // words：0 = 后面整段算一个；oplus：1 = 标准布局不认，-1 = 只有标准布局认
-        { "disk", 2, 1 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "app-back", 1, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
+        { "disk", 2, 1 }, { "part", 3, 0 }, { "link", 2, 0 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "app-back", 1, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
         { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "hapfiles", 3, -1 }, { "group", 0, 0 }, { "passwd", 0, 0 },
     };
     size_t i = 0;
@@ -269,7 +292,8 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     int good;
     switch (l->verb[0]) {
     // my_company 上面不叠：属性和小文件都写在它里面
-    case 'o': good = rom_part(w[0]) && !rom_in(w[0], "/my_company") && rom_layers(w[1]); break;
+    case 'o': good = rom_part(w[0]) && !rom_in(w[0], "/my_company") && rom_layers(w[1], l); break;
+    case 'l': good = rom_placed(w[0], l) && rom_spot(w[1], 1); break;
     case 'd': good = l->verb[3] != 'k' ? rom_script(w[0]) && rom_chars(w[1], ".-", 100) : rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
     case 'e': good = rom_my(w[0], "/mnt/vendor/my_"); break;
     case 'b': good = l->verb[1] == 'l' ? rom_blankable(w[0]) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
@@ -286,6 +310,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
         good = eq && rom_chars(w[0], ".:@-", 200);
         if (eq) *eq = '=';
     }
+    if (!strcmp(l->verb, "part")) good = rom_name(w[0]) && rom_spot(w[1], 0) && (!strcmp(w[2], "must") || !strcmp(w[2], "may"));
     if (!strcmp(l->verb, "app-back")) good = rom_chars(w[0], ".", 150) && strchr(w[0], '.');
     if (!strcmp(l->verb, "feature-off")) good = !strcmp(w[0], ROM_FEATURES) && rom_chars(w[1], "", 60);
     if (!strcmp(l->verb, "file") && good) {
@@ -332,7 +357,7 @@ static int rom_is(int i, const char *verb) { return !strcmp(rom[i].verb, verb); 
 // 这块盘归计划管，main() 的循环不要挂
 static int rom_takes(const char *name) {
     for (int i = 0; i < rom_n; i++)
-        if ((rom_is(i, "disk") || rom_is(i, "apex")) && !strcmp(rom[i].w[0], name)) return 1;
+        if ((rom_is(i, "disk") || rom_is(i, "part") || rom_is(i, "apex")) && !strcmp(rom[i].w[0], name)) return 1;
     return 0;
 }
 
@@ -460,21 +485,24 @@ static int rom_add(const char *dir, const char *name, int file) {
     return bad ? -1 : 0;
 }
 
+// disk 和 part。要去的地方里有链接的不挂：镜像里一个链接就能挂到别处去
 static int rom_do_disk(const struct rom_line *l, char *const names[], int nnames) {
     char why[300], q[32];
     const char *to = l->w[1], *type = rom_attach(l->w[0], names, nnames, why, sizeof why);
     if (type) {
-        int up = rom_dir("/mnt/vendor"), fd = -1;
-        if (up >= 0 && (mkdirat(up, strrchr(to, '/') + 1, 0755) == 0 || errno == EEXIST)) fd = rom_dir(to);
+        int up = strncmp(to, "/mnt/vendor/", 12) ? -1 : rom_dir("/mnt/vendor");
+        if (up >= 0) mkdirat(up, strrchr(to, '/') + 1, 0755);
+        int fd = rom_plain(to, O_DIRECTORY);
         int bad = fd < 0 || mount(ROM_DISK, rom_fd(fd, q), NULL, MS_MOVE, NULL) < 0, e = errno;
         if (fd >= 0) close(fd);
         if (up >= 0) close(up);
-        if (!bad) { rom_good("disk", to, type); return 0; }
+        if (!bad) { rom_good(l->verb, to, type); return 0; }
         umount2(ROM_DISK, MNT_DETACH);
         snprintf(why, sizeof why, "挂不到 %s（%s）", to, strerror(e));
     }
+    if (l->w[2] && !strcmp(l->w[2], "may")) { rom_bad(l->verb, l->w[0], why, 0); return 0; }
     rom_fail++;
-    say("rom fail disk %s %s", l->w[0], why);
+    say("rom fail %s %s %s", l->verb, l->w[0], why);
     return -1;
 }
 
@@ -486,13 +514,14 @@ static void rom_do_empty(const char *path) {
     else rom_good("empty", path, "");
 }
 
-static void rom_do_bind(const char *from, const char *to) {
-    int a = rom_dir(from);
-    if (a < 0) { rom_bad("bind", to, "打不开来源", errno); return; }
-    int b = rom_dir(to);
-    if (b < 0) rom_bad("bind", to, "没有这个目录", errno);
-    else if (rom_mount(a, b) < 0) rom_bad("bind", to, "绑定不了", errno);
-    else rom_good("bind", to, "");
+// bind 和 link
+static void rom_do_bind(const char *verb, const char *from, const char *to) {
+    int link = *verb == 'l', a = link ? rom_plain(from, O_DIRECTORY) : rom_dir(from);
+    if (a < 0) { rom_bad(verb, to, "打不开来源", errno); return; }
+    int b = link ? rom_plain(to, O_DIRECTORY) : rom_dir(to);
+    if (b < 0) rom_bad(verb, to, "没有这个目录", errno);
+    else if (rom_mount(a, b) < 0) rom_bad(verb, to, "绑定不了", errno);
+    else rom_good(verb, to, "");
     close(a);
 }
 
@@ -947,9 +976,9 @@ static void rom_run(char *const names[], int nnames) {
     for (int i = 0; i < rom_n; i++) {
         struct rom_line *l = &rom[i];
         size_t k = strlen(lost);
-        if (rom_is(i, "disk")) { if (rom_do_disk(l, names, nnames) < 0) snprintf(lost + k, sizeof lost - k, " %s", l->w[0]); }
+        if (rom_is(i, "disk") || rom_is(i, "part")) { if (rom_do_disk(l, names, nnames) < 0) snprintf(lost + k, sizeof lost - k, " %s", l->w[0]); }
         else if (rom_is(i, "empty")) rom_do_empty(l->w[0]);
-        else if (rom_is(i, "bind")) rom_do_bind(l->w[0], l->w[1]);
+        else if (rom_is(i, "bind") || rom_is(i, "link")) rom_do_bind(l->verb, l->w[0], l->w[1]);
         else if (rom_is(i, "overlay")) rom_do_overlay(l->w[0], l->w[1]);
         else if (rom_is(i, "disable")) rom_do_disable(l->w[0], l->w[1]);
         else if (rom_is(i, "apex")) rom_do_apex(l, names, nnames);

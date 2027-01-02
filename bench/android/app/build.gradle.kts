@@ -193,6 +193,8 @@ dependencies {
   implementation("org.tukaani:xz:1.10")
   // 导入 .7z / .tar / .lz4 / .bz2 的 GSI（7z 里的 LZMA2 也靠上面的 xz 解）
   implementation("org.apache.commons:commons-compress:1.27.1")
+  // 导入老式卡刷包：里面的 system.new.dat.br 是 brotli 压的。谷歌自己的纯 Java 解压（MIT）
+  implementation("org.brotli:dec:0.1.2")
   // 界面（v181 起）：Compose + miuix 的玻璃组件。怎么用见 android/docs/ui.md。
   // blur 的 minSdk 是 33（AndroidManifest 里 overrideLibrary）：安卓 13 以下一律走实底，见 ui/Glass.kt 的 canBlur
   val miuix = "0.9.5-rc08"

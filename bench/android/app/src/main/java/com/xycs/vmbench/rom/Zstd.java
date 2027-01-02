@@ -1,10 +1,12 @@
 package com.xycs.vmbench.rom;
 
 import java.io.IOException;
+import java.io.InputStream;
 
 /**
  * Zstandard 解压（RFC 8878），照格式文档写的，不带字典。安卓系统和 App 现有的库都没有纯 Java 的。
- * 输出整个放在一个数组里，写满 want 字节就停，所以窗口不另占内存。校验码不查：外面有 SHA-256。
+ * {@link #decode}：输出整个放在一个数组里，写满 want 字节就停，所以窗口不另占内存。校验码不查：外面有 SHA-256。
+ * {@link Stream}：顺着读多大的文件都行，要占一个窗口多一点的内存；校验码要查。
  */
 final class Zstd {
   static final int MAGIC = 0xfd2fb528;
@@ -109,9 +111,9 @@ final class Zstd {
     }
   }
 
-  private final byte[] in, out;
+  private byte[] in, out;
   private final Guard g;
-  private final int want;
+  private int want;
   private int ip, end, op;
 
   private final byte[] lit = new byte[BLOCK];
@@ -168,6 +170,15 @@ final class Zstd {
     if (n < 0 || n > end - ip) throw bad();
   }
 
+  /** 一个新的帧：前面的表和偏移都不算数了 */
+  private void fresh() {
+    ll = of = ml = null;
+    hufSym = null;
+    rep0 = 1;
+    rep1 = 4;
+    rep2 = 8;
+  }
+
   private void frame() throws IOException {
     int d = u8(), fcs = d >> 6;
     boolean single = (d & 0x20) != 0;
@@ -177,11 +188,7 @@ final class Zstd {
     int skip = (single ? 0 : 1) + ids[d & 3] + (fcs == 0 ? single ? 1 : 0 : 1 << fcs);
     need(skip);
     ip += skip;
-    ll = of = ml = null;
-    hufSym = null;
-    rep0 = 1;
-    rep1 = 4;
-    rep2 = 8;
+    fresh();
     boolean last = false;
     while (!last) {
       g.tick();
@@ -446,5 +453,140 @@ final class Zstd {
       s = (s << k) + b.read(k) & mask;
     }
     if (b.off != -log) throw bad();
+  }
+
+  /** 顺着读的 .zst 文件，几个帧接在一起的也行 */
+  static final class Stream extends InputStream {
+    /** 窗口最大认这么多：再大手机上放不下，默认的级别只有 2 MB */
+    static final long MAX_WINDOW = 128L << 20;
+    private final InputStream in;
+    private final Zstd z;
+    private final byte[] h = new byte[14];
+    private boolean frame, last, sum;
+    private int window, at;
+    private long left;
+    private XxHash hash;
+
+    Stream(InputStream in, Guard g) {
+      this.in = in;
+      z = new Zstd(new byte[BLOCK], 0, 0, new byte[0], 0, g);
+    }
+
+    @Override
+    public int read() throws IOException {
+      return fill() ? z.out[at++] & 0xff : -1;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      if (len == 0) return 0;
+      if (!fill()) return -1;
+      int n = Math.min(len, z.op - at);
+      System.arraycopy(z.out, at, b, off, n);
+      at += n;
+      return n;
+    }
+
+    @Override
+    public void close() throws IOException {
+      in.close();
+    }
+
+    private boolean fill() throws IOException {
+      try {
+        while (at == z.op) {
+          z.g.tick();
+          if (!frame) {
+            if (!head()) return false;
+          } else if (last) {
+            if (left > 0) throw bad();
+            if (sum) {
+              Unpack.must(in, h, 0, 4);
+              if (Src.le32(h, 0) != (int) hash.value()) throw RomException.broken("zstd 的校验");
+            }
+            frame = false;
+          } else {
+            block();
+          }
+        }
+        return true;
+      } catch (IndexOutOfBoundsException | NegativeArraySizeException e) {
+        throw bad();
+      }
+    }
+
+    private boolean head() throws IOException {
+      int n = Unpack.full(in, h, 0, 4);
+      if (n == 0) return false;
+      if (n < 4) throw bad();
+      int m = Src.le32(h, 0);
+      if (m >>> 4 == 0x184d2a5) {
+        Unpack.must(in, h, 0, 4);
+        Unpack.skip(in, Src.u32(h, 0));
+        return true;
+      }
+      if (m != MAGIC) throw bad();
+      Unpack.must(in, h, 0, 1);
+      int d = h[0] & 0xff, fcs = d >> 6, size = fcs == 0 ? (d & 0x20) != 0 ? 1 : 0 : 1 << fcs;
+      boolean single = (d & 0x20) != 0;
+      if ((d & 8) != 0) throw bad();
+      if ((d & 3) != 0) throw RomException.unsupported("用了带字典的 zstd，不会解");
+      sum = (d & 4) != 0;
+      long w = 0;
+      if (!single) {
+        Unpack.must(in, h, 0, 1);
+        int e = h[0] & 0xff;
+        w = 1L << 10 + (e >> 3);
+        w += (w >> 3) * (e & 7);
+      }
+      java.util.Arrays.fill(h, 0, 8, (byte) 0);
+      Unpack.must(in, h, 0, size);
+      left = size == 0 ? -1 : Src.le64(h, 0) + (size == 2 ? 256 : 0);
+      if (left < -1) throw bad();
+      if (single) w = left;
+      if (w > MAX_WINDOW) throw RomException.big("解压要的内存太多（zstd 窗口 " + (w >> 20) + " MB）");
+      window = (int) w;
+      int more = Math.max(1 << 20, Math.min(window, 16 << 20)), need = window + more;
+      if (z.out.length < need) {
+        Unpack.memory(need);
+        z.out = null;
+        z.out = new byte[need];
+      }
+      z.op = at = 0;
+      z.want = z.out.length;
+      z.fresh();
+      hash = sum ? new XxHash(true) : null;
+      frame = true;
+      last = false;
+      return true;
+    }
+
+    private void block() throws IOException {
+      if (z.out.length - z.op < BLOCK) {  // 放不下一块了：只留窗口那么多
+        int keep = Math.min(window, z.op);
+        System.arraycopy(z.out, z.op - keep, z.out, 0, keep);
+        z.op = at = keep;
+      }
+      Unpack.must(in, h, 0, 3);
+      int v = h[0] & 0xff | (h[1] & 0xff) << 8 | (h[2] & 0xff) << 16, type = v >> 1 & 3, n = v >> 3, from = z.op;
+      last = (v & 1) != 0;
+      if (type == 3 || n > BLOCK) throw bad();
+      if (type == 0) {
+        Unpack.must(in, z.out, z.op, n);
+        z.op += n;
+      } else if (type == 1) {
+        Unpack.must(in, h, 0, 1);
+        java.util.Arrays.fill(z.out, z.op, z.op + n, h[0]);
+        z.op += n;
+      } else {
+        Unpack.must(in, z.in, 0, n);
+        z.ip = 0;
+        z.end = n;
+        z.block(n);
+        if (z.op - from > BLOCK) throw bad();
+      }
+      if (sum) hash.update(z.out, from, z.op - from);
+      if (left >= 0 && (left -= z.op - from) < 0) throw bad();
+    }
   }
 }

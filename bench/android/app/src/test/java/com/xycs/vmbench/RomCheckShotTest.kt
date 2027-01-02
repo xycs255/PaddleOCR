@@ -217,7 +217,7 @@ class RomCheckShotTest {
     RuntimeEnvironment.setFontScale(1.6f)
     AppState.reset(Route.Library)
     ctl.configurationChange(Configuration(ctl.get().resources.configuration))
-    show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "现在只能导入 OTA 完整包（里面有 payload.bin）"))
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), "这个系统不是 64 位的（arm64），请换成 arm64 的包"))
     shot("6-bigfont", 1800)
     show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), null))
     shot("6-bigfont-ready", 1900)
@@ -237,9 +237,9 @@ class RomCheckShotTest {
     var mimes: Array<String>? = null
     val h = AppState.host
     AppState.host = object : Host by h {
-      override fun pick(mimes_: Array<String>, cb: (Uri) -> Unit) {
+      override fun pickMany(mimes_: Array<String>, cb: (List<Uri>) -> Unit) {
         mimes = mimes_
-        cb(uri)
+        cb(listOf(uri))
       }
       override fun copy(text: String) { copied = text }
     }
@@ -311,7 +311,7 @@ class RomCheckShotTest {
     }
     assertEquals(null, s.start(uri))
     pump { !s.busy() }
-    page().let { assertTrue(it, it.contains("请先复制到本机") && it.contains("检查完成后自动删除副本")) }
+    page().let { assertTrue(it, it.contains("请先复制到本机") && it.contains("未导入时自动删除副本")) }
     tap("复制并检查")
     pump { s.done > 32 shl 20 }
     page().let { assertTrue(it, it.contains("正在复制文件") && it.contains("6.0 GB")) }
@@ -395,10 +395,30 @@ class RomCheckShotTest {
     shot("17-standard", 1100)
   }
 
+  /** 有处理不了的也让导入，只在上面说可能开不了机；真的用不了的说清是什么包 */
+  @Test fun importUntested() {
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), null))
+    set(s, "uri", uri)
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("包含不支持的内容，可能无法开机") && !it.contains("该机型未经实测") && !it.contains("完整 OTA 包")) }
+    shot("16-untested", 1100)
+    for ((why, say) in listOf(
+      "这个包是给 16 KB 内核做的，虚拟机挂不上，请换成 4 KB 的包" to "不支持 16 KB 内存页的系统",
+      "这是 x86 处理器用的系统，请换成 arm64 的包" to "仅支持 64 位 ARM 系统",
+      "这个系统不是 64 位的（arm64），请换成 arm64 的包" to "仅支持 64 位 ARM 系统",
+      "这是安卓 9 或更早的系统，太旧了，请换成安卓 10 或更新的包" to "请使用 Android 10 或更高版本",
+      "system 分区里没有安卓系统，请重新下载" to "文件中没有系统镜像",
+      "分区 system 的镜像不完整，请重新下载" to "文件不完整",
+      "这个包只带要更新的分区，缺 system_ext，请换成完整的包" to "不是完整包",
+    )) {
+      show(RomSamples.refused(RomSamples.report(RomReport.Result.RED), why))
+      page().let { assertTrue(why + "\n" + it, it.contains("无法导入此文件") && it.contains(say) && !it.contains("可以导入")) }
+    }
+  }
+
   /** 不能导入的说为什么，能把原因复制出来；没导入成的说原因，能再试 */
   @Test fun importRefusedAndFailed() {
-    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "系统这边另有分区 mi_ext（像是小米的布局），怎么挂、怎么叠还没有做"))
-    page().let { assertTrue(it, it.contains("无法导入此文件") && it.contains("分区结构不受支持") && it.contains("复制错误信息") && !it.contains("导入（占用")) }
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "分区 mi_ext 读不出来：不认识的压缩方式"))
+    page().let { assertTrue(it, it.contains("无法导入此文件") && it.contains("无法读取关键分区") && it.contains("复制错误信息") && !it.contains("导入（占用")) }
     shot("16-refused", 1100)
     var copied = ""
     val old = AppState.host
@@ -410,7 +430,7 @@ class RomCheckShotTest {
     } finally {
       AppState.host = old
     }
-    assertTrue(copied, copied.startsWith("==厂商包不能导入==\n原因：系统这边另有分区 mi_ext") && copied.contains("\n— 挂载表\n") && copied.contains("\nApp 版本 ") && !copied.contains("OnePlus12Oxygen"))
+    assertTrue(copied, copied.startsWith("==厂商包不能导入==\n原因：分区 mi_ext 读不出来") && copied.contains("\n— 挂载表\n") && copied.contains("\nApp 版本 ") && !copied.contains("OnePlus12Oxygen"))
     val ota = RomSamples.oplusOta()
     s.files = Files(File(dir.root, "c.zip").apply { writeBytes(RomSamples.ota()) })
     show(RomSamples.oplusReport(ota))

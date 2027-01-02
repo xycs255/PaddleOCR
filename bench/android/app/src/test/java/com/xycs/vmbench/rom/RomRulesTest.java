@@ -307,7 +307,7 @@ public class RomRulesTest {
     assertEquals(Collections.singletonList("/system/bin/surfaceflinger"), item("pkg.abi").evidence);
   }
 
-  /** 传音的分区要查；不认识的不能当成用不到，也不能给绿 */
+  /** 传音的分区要查；不认识、又看不出挂在哪的不用它，也不能给绿 */
   @Test
   public void otherSystemPartitions() throws Exception {
     MemFs t = new MemFs().put("etc/build.prop", "ro.tranos.version=14\n").put("etc/init/t.rc", "service tran /tr_product/bin/t\n  critical\n");
@@ -316,7 +316,7 @@ public class RomRulesTest {
     assertEquals("传音", facts.maker()[0]);
     parts.remove("tr_product");
     parts.put("strange", t);
-    assertEquals(Collections.singletonList("strange"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
+    assertTrue(expect(Result.YELLOW, "pkg.odd", State.ADAPT).evidence.get(0).startsWith("strange（1 MB）：挂载表和系统里都没写它放在哪"));
     parts.remove("strange");
     parts.put("system_other", new MemFs());
     parts.put("vendor_dlkm", new MemFs());

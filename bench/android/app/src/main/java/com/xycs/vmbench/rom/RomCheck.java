@@ -70,6 +70,15 @@ public final class RomCheck {
    * @param progress 可以是 null
    */
   public RomReport run(FileChannel ch, String name, final Progress progress) throws RomException {
+    return run(java.util.Collections.singletonList(new RomInput(name, ch)), null, progress);
+  }
+
+  /**
+   * 一次选的几个文件。里面压缩着的抛 {@link RomException.Kind#UNPACK}：用 {@link RomStage} 解开，再拿解出来的文件来查一次。
+   *
+   * @param from 这些文件是它解出来的；不是就是 null
+   */
+  public RomReport run(List<RomInput> in, RomStage from, final Progress progress) throws RomException {
     long t = System.nanoTime();
     try {
       final int[] last = {-1};
@@ -82,7 +91,11 @@ public final class RomCheck {
         if (progress != null) progress.step(what, v);
       };
       st.step("认格式", 0);
-      RomPackage pkg = RomPackage.open(Src.file(ch, guard), name == null ? "" : name, cache, guard, seen);
+      RomPackage pkg = RomPackage.open(in, cache, guard, seen);
+      if (from != null) {  // 解开以后看不出原来是什么包
+        if (!from.format.isEmpty()) pkg.format = from.format;
+        for (java.util.Map.Entry<String, String> e : from.meta.entrySet()) pkg.meta.putIfAbsent(e.getKey(), e.getValue());
+      }
       st.step("读分区", 5);
       RomFacts f = new RomFacts(pkg, guard, st);
       f.gather();
@@ -104,7 +117,7 @@ public final class RomCheck {
 
   static RomReport report(RomFacts f, List<RomReport.Item> items, RomReport.Result r, long ms) {
     List<RomReport.Part> parts = new ArrayList<>();
-    for (RomPackage.Part p : f.pkg.parts.values()) parts.add(new RomReport.Part(p.name, p.size, p.kind, RomKnow.isSystemPart(p.name), !f.unknown.contains(p.name)));
+    for (RomPackage.Part p : f.pkg.parts.values()) parts.add(new RomReport.Part(p.name, p.size, p.kind, f.used(p), !f.unknown.contains(p.name)));
     String rel = f.prop("ro.build.version.release");
     if (rel.isEmpty()) rel = f.prop("ro.system.build.version.release");
     String android = f.sdk == 0 ? "不确定" : "安卓 " + (rel.isEmpty() ? "?" : clean(rel)) + "（API " + f.sdk + "）";

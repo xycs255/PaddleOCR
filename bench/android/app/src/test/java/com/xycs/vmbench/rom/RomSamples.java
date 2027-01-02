@@ -6,10 +6,15 @@ import java.util.List;
 public final class RomSamples {
   private RomSamples() {}
 
-  /** 能走完全程的 OTA 包，很小；结果是「没有结论」（里面几乎什么都没有） */
+  /** 能走完全程的 OTA 包，很小；结果是「没有结论」（里面几乎什么都没有），product 是坏的，所以不能导入 */
   public static byte[] ota() throws Exception {
-    byte[] pay = new RomKit.Pay().part("system", RomKit.res("ext4.img.xz"), "xz").part("my_product", RomKit.res("erofs-lz4-big.img.xz"), "xz").done();
+    byte[] pay = new RomKit.Pay().part("system", RomKit.res("ext4.img.xz"), "xz").part("my_product", RomKit.res("erofs-lz4-big.img.xz"), "xz").part("product", new byte[8192], "raw").done();
     return RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-device=PKX110\n"), "payload.bin", pay);
+  }
+
+  /** 压着的 ext4：zst、lz4、old.lz4 */
+  public static byte[] packed(String ext) throws java.io.IOException {
+    return RomKit.res("ext4.img." + ext);
   }
 
   private static final String[] OPLUS = {"my_bigball", "my_manifest", "my_product", "product", "system", "system_ext"};
@@ -35,6 +40,51 @@ public final class RomSamples {
     r.slot = RomSlot.parse(b.append("blank my_company\nid ").append(p.id)
         .append("\nname ColorOS / OxygenOS / realme UI 16.0.7\nmodel PJD110\nsdk 36\nresult YELLOW\nfix vndk\napexdir /system_ext/apex\nvndk none\nneed-vndk 34\nneed-vendor-ndk 34\nend\n").toString());
     return r;
+  }
+
+  private static final java.util.Map<String, byte[]> PARTS = new java.util.TreeMap<>();
+
+  /** 真的能查出「可以导入」的四个分区，是 ext4，标准布局。只做一次：里面的 zip 带着时间，每次做的不一样 */
+  public static synchronized byte[] part(String n) throws Exception {
+    if (PARTS.isEmpty()) {
+      RomRulesTest t = new RomRulesTest();
+      t.clean();
+      for (String p : new String[] {"system", "system_ext", "product", "vendor"}) PARTS.put(p, ((RomKit.MemFs) t.parts.get(p)).ext4());
+    }
+    return PARTS.get(n);
+  }
+
+  /** 装着它们的 super */
+  public static byte[] superImage() throws Exception {
+    return RomKit.superImg("system_a", part("system"), "system_ext_a", part("system_ext"), "product_a", part("product"), "vendor_a", part("vendor"));
+  }
+
+  /** 小米那种线刷包：.tgz，里面是稀疏的 super */
+  public static byte[] flashTgz() throws Exception {
+    byte[] s = superImage();
+    return RomStageTest.gz(RomStageTest.tar("x_images/flash_all.sh", RomKit.text(1, 900), "x_images/images/super.img", RomKit.sparse(s, 0, s.length / 4096)));
+  }
+
+  /** 只有 system 的一个镜像，外面压了一层 */
+  public static byte[] gzSystem() throws Exception {
+    return RomStageTest.gz(part("system"));
+  }
+
+  /** 解压过的文件夹：super 分成几份 */
+  public static java.util.Map<String, byte[]> flashFolder() throws Exception {
+    byte[] s = superImage();
+    int n = s.length / 4096, k = n / 3;
+    java.util.Map<String, byte[]> m = new java.util.LinkedHashMap<>();
+    m.put("flash_all.sh", RomKit.text(1, 900));
+    m.put("super.img_sparsechunk.1", RomKit.sparse(s, k, k));
+    m.put("super.img_sparsechunk.0", RomKit.sparse(s, 0, k));
+    m.put("super.img_sparsechunk.2", RomKit.sparse(s, 2 * k, n - 2 * k));
+    return m;
+  }
+
+  /** 一份直接能查的线刷包：super 原样放在 zip 里 */
+  public static byte[] flashZip() throws Exception {
+    return RomKit.zip(true, "images/super.img", superImage());
   }
 
   /** 标准布局的包（系统这边只有三个分区），另外带一个手机芯片那边的 */

@@ -256,6 +256,199 @@ public class RomScanTest {
     assertTrue(s.error, s.error.contains("空的"));
   }
 
+  /** 解到一半的、解好没要的，有没有留下 */
+  private long staged() {
+    long n = 0;
+    java.util.ArrayDeque<File> q = new java.util.ArrayDeque<>();
+    q.add(StoreFixture.files());
+    while (!q.isEmpty()) {
+      File[] l = q.remove().listFiles();
+      if (l != null) for (File f : l) {
+        if (f.isDirectory()) q.add(f);
+        else if (f.getName().matches("(system|product|vendor|system_ext)\\.img|.*\\.pack|tmp.*")) n += f.length();
+      }
+    }
+    return n;
+  }
+
+  private void imported() throws Exception {
+    assertNull(e.romImport.start(s.report));
+    until(() -> !e.romImport.active);
+    assertNull(e.romImport.error, e.romImport.error);
+    SystemImport g = e.store.gsis().get(0);
+    assertEquals(e.romImport.doneId, g.id());
+    String[] names = g.dir.list((d, n) -> !n.equals(com.xycs.vmbench.rom.HapFiles.FILE));
+    java.util.Arrays.sort(names);
+    assertEquals("[INFO, ROM, product.img, system.img, system_ext.img]", java.util.Arrays.toString(names));
+    for (String n : new String[] {"product", "system", "system_ext"})
+      org.junit.Assert.assertArrayEquals(n, RomSamples.part(n), Files.readAllBytes(new File(g.dir, n + ".img").toPath()));
+    assertFalse(g.info(), g.info().contains("zhangsan"));
+  }
+
+  /** 压缩着的线刷包：自己解开、查完、导入，不留多余的 */
+  @Test
+  public void compressedPackagesAreUnpackedFirst() throws Exception {
+    Files.write(ota.toPath(), RomSamples.flashTgz());
+    java.util.Set<RomScan.Phase> saw = new java.util.HashSet<>();
+    assertNull(s.start(Uri.fromFile(ota)));
+    until(() -> {
+      saw.add(s.phase);
+      return !s.busy();
+    });
+    assertNull(s.error, s.error);
+    assertTrue(s.report.toText(), s.report.canImport());
+    assertEquals("刷机包（super.img）", s.report.format);
+    assertTrue(s.kept());
+    assertEquals("解好的不用再占地方", 0, s.room(s.report.slot()));
+    assertEquals("没导入以前看不到", 0, e.store.gsis().size());
+    assertTrue(ota.delete());  // 原来的文件用不着了
+    imported();
+    assertFalse(s.kept());
+    // 没有导入、选了别的：删掉
+    Files.write(ota.toPath(), RomSamples.flashTgz());
+    long before = staged();
+    s.start(Uri.fromFile(ota));
+    finish();
+    assertTrue(staged() > before);
+    s.drop();
+    until(() -> staged() == before);
+    // 能直接查的照旧不解
+    Files.write(ota.toPath(), RomSamples.flashZip());
+    s.start(Uri.fromFile(ota));
+    finish();
+    assertNull(s.error, s.error);
+    assertFalse(s.kept());
+    assertEquals(before, staged());
+  }
+
+  /** 解出来的那份名字认不出、后来才知道是 system：导入还要再写一份，空间要算上 */
+  @Test
+  public void aRenamedSystemNeedsRoomAgain() throws Exception {
+    Files.write(ota.toPath(), RomSamples.gzSystem());
+    assertNull(s.start(Uri.fromFile(ota)));
+    finish();
+    assertNull(s.error, s.error);
+    assertTrue(s.kept());
+    assertEquals("[system]", s.report.slot().names().toString());
+    assertEquals(s.report.slot().bytes(), s.room(s.report.slot()));
+  }
+
+  /** 解压过的文件夹、一起选的几个文件 */
+  @Test
+  public void aFolderOfFiles() throws Exception {
+    java.util.List<Uri> l = new java.util.ArrayList<>();
+    for (java.util.Map.Entry<String, byte[]> x : RomSamples.flashFolder().entrySet()) {
+      File f = new File(dir.getRoot(), x.getKey());
+      Files.write(f.toPath(), x.getValue());
+      l.add(Uri.fromFile(f));
+    }
+    assertNull(s.start(l, null));
+    finish();
+    assertNull(s.error, s.error);
+    assertTrue(s.report.toText(), s.report.canImport());
+    assertFalse("直接就能查，不用解", s.kept());
+    imported();
+    assertTrue(l.remove(Uri.fromFile(new File(dir.getRoot(), "super.img_sparsechunk.1"))));
+    s.start(l, null);
+    finish();
+    assertTrue(s.error, s.error.contains("缺第 1 份"));
+  }
+
+  /** 选的是文件夹：往下找两层，空的、文件太多的说清楚 */
+  @Test
+  public void listsAFolder() throws Exception {
+    org.robolectric.Robolectric.buildContentProvider(Tree.class).create("docs.x").get();
+    CancellationSignal c = new CancellationSignal();
+    java.util.List<String> got = new java.util.ArrayList<>();
+    for (Uri u : s.files.list(android.provider.DocumentsContract.buildTreeDocumentUri("docs.x", "top"), c)) got.add(android.provider.DocumentsContract.getDocumentId(u));
+    assertEquals("[top/a, top/d/a, top/d/d/a]", got.toString());
+    for (String[] x : new String[][] {{"empty", "没有找到手机系统"}, {"many", "太多"}}) try {
+      s.files.list(android.provider.DocumentsContract.buildTreeDocumentUri("docs.x", x[0]), c);
+      throw new AssertionError(x[0]);
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains(x[1]));
+    }
+  }
+
+  /** 每个文件夹里一个文件、一个文件夹，没有底 */
+  public static class Tree extends android.content.ContentProvider {
+    @Override
+    public android.database.Cursor query(Uri u, String[] p, String s, String[] a, String o) {
+      String id = android.provider.DocumentsContract.getDocumentId(u), dir = android.provider.DocumentsContract.Document.MIME_TYPE_DIR;
+      android.database.MatrixCursor m = new android.database.MatrixCursor(p);
+      if (id.startsWith("top")) {
+        m.addRow(new Object[] {id + "/d", dir});
+        m.addRow(new Object[] {id + "/a", "application/zip"});
+      }
+      if (id.equals("many")) for (int i = 0; i < 20000; i++) m.addRow(new Object[] {"m" + i, "image/png"});
+      return m;
+    }
+
+    @Override public boolean onCreate() { return true; }
+    @Override public String getType(Uri u) { return null; }
+    @Override public Uri insert(Uri u, android.content.ContentValues v) { return null; }
+    @Override public int delete(Uri u, String s, String[] a) { return 0; }
+    @Override public int update(Uri u, android.content.ContentValues v, String s, String[] a) { return 0; }
+  }
+
+  /** 虚拟机开着：不解，说清楚；取消、坏的、空间不够：什么都不留 */
+  @Test
+  public void unpackingThatCannotGoOn() throws Exception {
+    byte[] b = RomSamples.flashTgz();
+    Files.write(ota.toPath(), b);
+    vm(ON);
+    s.start(Uri.fromFile(ota));
+    finish();
+    assertTrue(s.error, s.error.contains("先把虚拟机关掉"));
+    vm(null);
+    assertEquals(0, staged());
+    StoreFixture.space(1L << 20);
+    s.start(Uri.fromFile(ota));
+    finish();
+    assertTrue(s.error, s.error.contains("空间不够"));
+    until(() -> staged() == 0);
+    StoreFixture.space(100L << 30);
+    Files.write(ota.toPath(), java.util.Arrays.copyOf(b, b.length / 2));
+    s.start(Uri.fromFile(ota));
+    finish();
+    assertTrue(s.error, s.error.contains("没下完整"));
+    until(() -> staged() == 0);
+    Files.write(ota.toPath(), b);
+    s.start(Uri.fromFile(ota));
+    until(() -> s.phase == RomScan.Phase.UNPACK || !s.busy());
+    s.cancel();
+    finish();
+    if (s.report == null) assertEquals("已取消", s.error);
+    else s.drop();
+    until(() -> staged() == 0);
+    assertFalse(e.working());
+    // 都停了以后还能再来
+    s.start(Uri.fromFile(ota));
+    finish();
+    assertNull(s.error, s.error);
+  }
+
+  /** 网盘里的：复制进来、解开、导入 */
+  @Test
+  public void aCopiedOneCanBeImported() throws Exception {
+    for (byte[] b : new byte[][] {RomSamples.flashTgz(), RomSamples.flashZip()}) {
+      Files.write(ota.toPath(), b);
+      s.files = new Fake();
+      s.start(uri);
+      finish();
+      assertTrue(s.canCopy);
+      assertNull(s.copyFirst());
+      finish();
+      assertNull(s.error, s.error);
+      assertTrue(s.report.canImport());
+      assertTrue(s.kept());
+      imported();
+      assertFalse(s.kept());
+      assertEquals(0, temps());
+      e.store.gsis().get(0).delete();
+    }
+  }
+
   /** 系统报的错里有路径和文件名：只在屏幕上看得到，「复制」的文字里没有 */
   @Test
   public void theCopiedReasonHasNoPath() throws Exception {

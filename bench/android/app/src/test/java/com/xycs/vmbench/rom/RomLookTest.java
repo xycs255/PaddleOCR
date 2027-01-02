@@ -47,6 +47,10 @@ public class RomLookTest {
     both(RomLook.Kind.ROM, "pixel.zip", zip("flash-all.sh", "image-husky-ap1a.zip"));
     both(RomLook.Kind.ROM, "三星.zip", zip("AP_S928.tar.md5", "BL_S928.tar.md5"));
     both(RomLook.Kind.ROM, "AP_S928.tar.md5", RomKit.text(1, 9000));
+    both(RomLook.Kind.ROM, "a.zip", RomKit.zip(false, "readme.txt", RomKit.text(1, 900), "rom/update.zip", RomSamples.ota()));
+    for (String n : new String[] {"images/super.img", "a/payload.bin", "AP_S928.tar.md5", "system.new.dat.br"})
+      both(RomLook.Kind.ROM, "a.tgz", RomStageTest.gz(RomStageTest.tar("a/readme", RomKit.text(1, 900), "a/" + n, RomKit.text(2, 9000), "system.transfer.list", RomKit.text(3, 9))));
+    both(RomLook.Kind.ROM, "super.img.zst", RomStageTest.zst(RomKit.superImg("system_a", RomKit.res("ext4.img.xz"))));
     both(RomLook.Kind.ROM, "x.ozip", RomKit.pad(RomKit.b("OPPOENCRYPT!"), 9000));
     // 里面两样都有：是刷机包
     assertEquals(RomLook.Kind.ROM, at("a.zip", zip("system.img", "payload.bin")).kind);
@@ -112,6 +116,17 @@ public class RomLookTest {
       throw new AssertionError("目录在后半截，读得出来才怪");
     } catch (RomException e) {
       assertEquals(RomLook.Kind.SYSTEM, RomLook.head(new ByteArrayInputStream(cut), "半截.zip", SYS).kind);
+    }
+  }
+
+  /** 名字的意思：各家的写法 */
+  @Test public void whatNamesMean() {
+    for (String[] x : new String[][] {{"super.img", "SUPER super -1"}, {"super.img.0", "SUPER super 0"}, {"super.img_sparsechunk.12", "SUPER super 12"}, {"super_1.img", "SUPER super 1"}, {"images/super.img.lz4", "SUPER super -1"},
+        {"super.3.abcd1234.img", "SUPER super 3"}, {"superior.img", "IMAGE superior -1"}, {"superuser.img", "IMAGE superuser -1"}, {"system.img.ext4", "IMAGE system -1"}, {"system.ext4.img", "IMAGE system -1"},
+        {"system_a.img", "IMAGE system -1"}, {"vendor.erofs.img.zst", "IMAGE vendor -1"}, {"system_ext.raw.img", "IMAGE system_ext -1"}, {"my_product.img", "IMAGE my_product -1"}, {"payload.bin", "PAYLOAD  -1"},
+        {"HOME_CSC_OXM.tar.md5", "HOME_CSC  -1"}, {"super_empty.img", "SIGN  -1"}, {"../../etc/passwd", "NONE  -1"}}) {
+      RomName n = RomName.of(x[0]);
+      assertEquals(x[0], x[1], n.kind + " " + n.part + " " + n.no);
     }
   }
 }

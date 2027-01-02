@@ -51,7 +51,10 @@ internal class SwitchTo(val vm: String, val done: (String) -> Unit)
 
 /** 放在页面外面：做的事在后台，离开再回来接着看。同一时间只有一个 */
 internal object Importing {
-  private var uri: Uri? = null
+  private var uris = listOf<Uri>()
+
+  /** 选的是文件夹；不是就是 null */
+  private var tree: Uri? = null
 
   /** 选的文件叫什么、多大（-1 不知道）。只在这里显示，不进日志和复制的文字 */
   var name by mutableStateOf("")
@@ -93,7 +96,8 @@ internal object Importing {
 
   fun clear() {
     turn++
-    uri = null
+    uris = listOf()
+    tree = null
     name = ""
     size = -1
     looking = false
@@ -115,6 +119,7 @@ internal object Importing {
       r.error = null
       r.errorText = null
       r.canCopy = false
+      r.drop()
     }
   }
 
@@ -190,11 +195,15 @@ internal object Importing {
 
   // ---- 认文件 ----
 
-  fun start(u: Uri, switch: SwitchTo?) {
+  fun start(u: Uri, switch: SwitchTo?) = start(listOf(u), null, switch)
+
+  /** 几个文件是同一个包拆开的；from 是选的文件夹，它里面有什么在后台看 */
+  fun start(l: List<Uri>, from: Uri?, switch: SwitchTo?) {
     clear()
     to = switch
     forDraft = Route.NewSystem in AppState.stack
-    uri = u
+    uris = l
+    tree = from
     looking = true
     stopping = false
     val me = turn
@@ -207,12 +216,22 @@ internal object Importing {
       var s = -1L
       var got: RomLook? = null
       var err: String? = null
+      var all = l
       try {
+        if (from != null) {
+          all = RomScan.ask({ files.list(from, c) }, halted)
+        }
+        val u = all[0]
         n = RomScan.ask({ files.name(u, c) }, halted)
+        if (all.size > 1) n = Words.get(R.string.system_files, n, all.size)
         val known = n
         ui.post { if (turn == me) name = known }
-        s = RomScan.ask({ files.size(u, c) }, halted)
-        got = look(files, u, n, c, halted)
+        if (all.size == 1) {
+          s = RomScan.ask({ files.size(u, c) }, halted)
+          got = look(files, u, n, c, halted)
+        } else {
+          got = RomLook.rom()
+        }
       } catch (e: GuestShell.Cancelled) {
       } catch (e: SecurityException) {
         err = "手机不让读这个文件了，请重新选一次"
@@ -223,6 +242,7 @@ internal object Importing {
         if (turn != me) return@post
         name = n
         size = s
+        uris = all
         looking = false
         kind = got?.kind
         when {
@@ -276,9 +296,9 @@ internal object Importing {
 
   /** 认出来了就开始：厂商包先检查，通用系统直接导入。现在不行的停在那里，写着原因 */
   fun go() {
-    val u = uri ?: return
+    val u = uris.firstOrNull() ?: return
     if (rom) {
-      waiting = engine.rom.start(u) != null
+      waiting = engine.rom.start(uris, tree) != null
       return
     }
     waiting = gsiWhy() != null
@@ -325,8 +345,8 @@ private fun pickFor(id: String) {
   AppState.draft.use(VmConfig.gsi(id), store)
 }
 
-/** 选一个文件来导入；正在导的，去看它。switch = 导好以后给哪台换系统，别处来的不用给 */
-internal fun importFile(switch: SwitchTo?) {
+/** 选文件来导入（一个包拆成几个文件的一起选）；folder = 选一个文件夹。正在导的，去看它。switch = 导好以后给哪台换系统，别处来的不用给 */
+internal fun importFile(switch: SwitchTo?, folder: Boolean = false) {
   AppState.sheet = null
   // 正在做的是从别的手机点进来的：现在从这台来，导好了就问这台。只是来看看的不动它
   val look = {
@@ -334,11 +354,13 @@ internal fun importFile(switch: SwitchTo?) {
     toImport()
   }
   if (Importing.busy()) return look()
-  AppState.host.pick(arrayOf("*/*")) { uri ->
-    if (Importing.busy()) return@pick look()
-    Importing.start(uri, switch)
-    toImport()
+  val got = { l: List<Uri>, from: Uri? ->
+    if (Importing.busy()) look() else {
+      Importing.start(l, from, switch)
+      toImport()
+    }
   }
+  if (folder) AppState.host.pickTree { got(listOf(it), it) } else AppState.host.pickMany(arrayOf("*/*")) { got(it, null) }
 }
 
 internal fun importFile() = importFile(null)
@@ -352,7 +374,7 @@ internal fun importLabel(): String {
   val e = engine
   if (!Importing.busy() && !e.importingSys) return Words.get(R.string.system_import_here)
   val r = e.rom
-  if (r.busy()) return Words.get(R.string.system_st_scan) + if (r.phase == RomScan.Phase.CHECK) " ${r.percent}%" else ""
+  if (r.busy()) return Words.get(if (r.phase == RomScan.Phase.UNPACK) R.string.system_st_unpack else R.string.system_st_scan) + if (r.phase == RomScan.Phase.CHECK || r.phase == RomScan.Phase.UNPACK) " ${r.percent}%" else ""
   if (!e.importingSys) return Words.get(R.string.system_st_look)
   return Words.get(R.string.system_st_import) + (importPct()?.let { " $it%" } ?: "")
 }
@@ -437,6 +459,7 @@ private fun NonePart() {
     CardHead(stringResource(R.string.system_import_kinds), stringResource(R.string.system_pick_sub), Tile(Ic.Document, TileColor.Purple))
     if (Importing.wasCancelled()) Txt(stringResource(R.string.system_cancelled_sub), Ty.Value, LocalPal.current.grey, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     MainButton(stringResource(R.string.system_pick), { importFile(Importing.to) }, Modifier.fillMaxWidth())
+    GlassRow(stringResource(R.string.system_pick_dir), sub = stringResource(R.string.system_pick_dir_sub), onClick = { importFile(Importing.to, folder = true) })
     GlassRow(stringResource(R.string.system_get), sub = stringResource(R.string.system_get_sub), onClick = ::goDownload)
     val note = if (!stay) stringResource(R.string.system_no_stay) else if (e.running() || e.busy) stringResource(R.string.system_slow) else null
     if (note != null) Txt(note, Ty.Sub, LocalPal.current.grey)
@@ -464,8 +487,9 @@ private fun StepsCard(step: ImportStep) {
   val s = e.rom
   val rom = Importing.rom
   val copying = step == ImportStep.CHECK && s.phase == RomScan.Phase.COPY
+  val unpacking = step == ImportStep.CHECK && s.phase == RomScan.Phase.UNPACK
   val pct = when (step) {
-    ImportStep.CHECK -> if (s.phase == RomScan.Phase.CHECK) s.percent else if (copying && s.all > 0) (s.done * 100 / s.all).toInt().coerceIn(0, 100) else null
+    ImportStep.CHECK -> if (s.phase == RomScan.Phase.CHECK || unpacking) s.percent else if (copying && s.all > 0) (s.done * 100 / s.all).toInt().coerceIn(0, 100) else null
     ImportStep.IMPORT -> importPct()
     else -> null
   }
@@ -476,6 +500,7 @@ private fun StepsCard(step: ImportStep) {
       halt -> R.string.system_stopping
       step == ImportStep.LOOK -> R.string.system_st_look
       copying -> R.string.system_st_copy
+      unpacking -> R.string.system_st_unpack
       step == ImportStep.CHECK -> R.string.system_st_scan
       else -> R.string.system_st_import
     },
@@ -574,9 +599,10 @@ private fun cancelImport() {
 @Composable
 private fun ReadyHead(r: RomReport) {
   val t = r.because()
-  // 开到过桌面的才说开到过
+  // 有处理不了的先说；开到过桌面的才说开到过
   val known = stringResource(
     when {
+      r.of(RomReport.Fate.NO).isNotEmpty() -> R.string.system_known_bad
       "这个机型的 " in t -> R.string.system_known_yes
       "这个机型只有" in t -> R.string.system_known_other
       else -> R.string.system_known_no
@@ -597,7 +623,7 @@ private fun ReadyBar() {
   val why = rememberOff<String?>(null, AppState.tick) { m.cannotStart(r)?.let { sayWhy(it) } }
   Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
     if (err != null) NoteText(sayWhy(err), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, center = true)
-    if (on != null && !e.rom.copied) {
+    if (on != null) {
       MainButton(stringResource(R.string.system_shut, on.name), { stopVm(on) }, w, busy = if (e.shuttingDown) stringResource(R.string.phone_stopping) else null)
       NoteText(stringResource(R.string.system_off_first), center = true)
     } else {
@@ -674,7 +700,7 @@ private fun BadHead() {
   // 自己这边出的错不能说成「包不行」
   val ours = if (Importing.bad != null) false else if (!rom) true else r == null && (s.errorText == null || s.errorText!!.contains("打开或者复制文件时出错"))
   val name = Importing.name.ifEmpty { s.name }
-  val lines = listOfNotNull(sayWhy(badWhy()), if (r != null && !r.format.startsWith("OTA")) stringResource(R.string.system_try_ota) else null, name.ifEmpty { null })
+  val lines = listOfNotNull(sayWhy(badWhy()), name.ifEmpty { null })
   Box(Modifier.semantics { liveRegion = LiveRegionMode.Assertive }) {
     Hero(stringResource(if (!ours) R.string.system_bad else if (rom) R.string.system_bad_check else R.string.system_bad_import), lines.joinToString("\n"), { BigDot(Ic.Close, false) })
   }

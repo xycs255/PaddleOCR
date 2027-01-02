@@ -214,6 +214,7 @@ private val LIBS = listOf(
   R.string.setting_pt_zip to listOf(
     Lib("XZ for Java", "1.10", BSD0),
     Lib("Apache Commons", "Compress 1.27.1", APACHE),
+    Lib("Brotli", "0.1.2", Law("MIT", "brotli.txt")),
   ),
   R.string.setting_pt_other to listOf(
     Lib("LLVM libc++", "NDK 30", Law("Apache-2.0", "apache-2.0.txt")),

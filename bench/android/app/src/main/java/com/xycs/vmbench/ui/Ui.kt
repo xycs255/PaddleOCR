@@ -129,6 +129,9 @@ interface Host {
   fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit)
   /** 一次选多个文件；什么都没选不回调 */
   fun pickMany(mimes: Array<String>, cb: (List<android.net.Uri>) -> Unit)
+
+  /** 选一个文件夹 */
+  fun pickTree(cb: (android.net.Uri) -> Unit) {}
   /** 让人选一个位置新建文件（备份导出、安卓 10 以下存文件），回调它的 Uri */
   fun createDoc(name: String, cb: (android.net.Uri) -> Unit)
   fun share(text: String, title: String)

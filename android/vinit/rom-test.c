@@ -408,6 +408,16 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(!strcmp(ls("/my_product/only"), "R Same m") && !strcmp(ls("/mnt/vendor/my_product/only"), "m"), "%s", ls("/my_product/only"));
         CHECK(same("/product/etc/init/a.rc", "# service one /bin/no\non boot\n    start one\n  service one /bin/one \\\n   -a\n    disabled\n    oneshot\n    class main\n    critical\n"
                    "service oneone /bin/x\nservice\ttwo /bin/two\n    disabled\n    oneshot"), "停掉的服务");
+    } else if (!strcmp(which, "more")) {
+        CHECK(at(mounts, "/mnt/vendor/mi_ext", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs ") && at(mounts, "/mi_ext", m) == 1 && ro("/mi_ext") && same("/mi_ext/etc/build.prop", "mi=1\n"), "%s", m);
+        CHECK(at(mounts, "/prism", m) == 1 && !strncmp(m, "ro", 2) && same("/prism/app/s", "stock\n") && !at(mounts, "/optics", m) && !*ls("/optics"), "%s", m);
+        CHECK(same("/product/inner/keep", "K\n") && same("/odd/s", "stock\n") && access("/nowhere", F_OK) && !at(mounts, "/vendor/etc", m), "%s", m);
+        CHECK(!strcmp(ls("/mnt/vendor"), "mi_ext") && !at(mounts, "/mi_ext/etc", m), "%s", ls("/mnt/vendor"));
+        CHECK(!strcmp(ls("/product/app"), "M Same p") && same("/product/app/Same/v", "mi\n") && at(mounts, "/product/app", m) == 1 && strstr(m, "lowerdir=" NEWROOT "/mnt/vendor/mi_ext/product/app:" NEWROOT "/product/app"), "%s %s", ls("/product/app"), m);
+        // 表里同一处写了两次的：后一次叠在前一次上面，前一次的东西还在
+        CHECK(!strcmp(ls("/system/app"), "E G S Same") && same("/system/app/Same/v", "pangu\n") && at(mounts, "/system/app", m) == 2, "%s", ls("/system/app"));
+    } else if (!strcmp(which, "more-my")) {
+        CHECK(same("/my_product/build.prop", "p=1\n") && at(mounts, "/odd", m) == 1 && !strcmp(ls("/product/app"), "Same etc p product system"), "%s", ls("/product/app"));
     } else if (!strcmp(which, "many")) {
         CHECK(same("/mnt/vendor/my_9/app/s", "stock\n") && same("/mnt/vendor/my_1/build.prop", "p=1\n"), "盘接错了");
         CHECK(is_apex(NEW), "第十四块盘");
@@ -516,11 +526,21 @@ static int bad_plans(void) {
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },
         { "file /mnt/vendor/my_company/build.prop x", OUT }, { "file /system/a x", OUT }, { "file /product/etc/sysconfig/com.vm.a.xml x", OUT },
+        { "part a", WORDS }, { "part a /a", WORDS }, { "part a /a may x", WORDS }, { "part a /a maybe", OUT }, { "part a /a ", OUT }, { "part a /mnt/vendor/a may", NULL }, { "part a /a must", NULL }, { "part a /product/a/b may", NULL },
+        { "part system /a may", OUT }, { "part vendor /a may", OUT }, { "part userdata /a may", OUT }, { "part a/b /a may", OUT }, { "part a / may", OUT }, { "part a /system may", OUT }, { "part a /vendor may", OUT }, { "part a /data may", OUT },
+        { "part a /dev may", OUT }, { "part a /etc may", OUT }, { "part a /mnt may", OUT }, { "part a /mnt/vendor may", OUT }, { "part a /mnt/vendor/ may", OUT }, { "part a /mnt/vendor/.. may", OUT }, { "part a /mnt/vendor/a/b may", OUT },
+        { "part a /product may", OUT }, { "part a /product/ may", OUT }, { "part a /product/../vendor may", OUT }, { "part a /vendor/a may", OUT }, { "part a /a/b may", OUT }, { "part a a may", OUT }, { "part a //a may", OUT }, { "part a /my_company may", NULL },
+        { "link /mnt/vendor/a /a", OUT }, { "part a /mnt/vendor/a may\nlink /mnt/vendor/a", WORDS }, { "part a /mnt/vendor/a may\nlink /mnt/vendor/a /a", NULL }, { "part a /mnt/vendor/a may\nlink /mnt/vendor/a/b /a", NULL },
+        { "part a /mnt/vendor/a may\nlink /mnt/vendor/ab /a", OUT }, { "part a /mnt/vendor/a may\nlink /mnt/vendor/a/../b /a", OUT }, { "part a /mnt/vendor/a may\nlink /mnt/vendor/a /data", OUT }, { "part a /mnt/vendor/a may\nlink /mnt/vendor/a /product/a", OUT },
+        { "link /mnt/vendor/a /a\npart a /mnt/vendor/a may", OUT }, { "part a /mnt/vendor/a may\noverlay /product/app /mnt/vendor/a/app:/product/app", NULL }, { "part a /a may\noverlay /product/app /a:/product/app", NULL },
+        { "part a /mnt/vendor/a may\nlink /mnt/vendor/a /b\noverlay /product/app /b/app:/product/app", NULL }, { "overlay /product/app /b/app:/product/app", OUT }, { "part a /mnt/vendor/a may\noverlay /product/app /mnt/vendor/b/app:/product/app", OUT },
+        { "part a /mnt/vendor/a may\noverlay /product/app /mnt/vendor/a/../b:/product/app", OUT }, { "overlay /product/app /a:/product/app\npart a /a may", OUT }, { "part a /a may\noverlay /a /product/app:/a", OUT },
         { "layout standard\nlayout standard", VERB }, { "layout other", VERB }, { "\nlayout standard", VERB }, { "prop a=1\nlayout standard", VERB }, { "layout standard ", VERB },
     };
     // 前面都加一行 layout standard
     static const char STD[] = "标准布局没有这一行";
     static const struct { const char *line, *want; } PLAIN[] = {
+        { "part a /mnt/vendor/a may\nlink /mnt/vendor/a /a\noverlay /product/app /a/app:/mnt/vendor/a/app:/product/app", NULL }, { "part system /a may", OUT }, { "part a /data may", OUT },
         { "app-back com.a.b", NULL }, { "prop a=1", NULL }, { "overlay /product/app /system_ext/app:/product/app", NULL }, { "group a::1:", NULL },
         { "disk my_a /mnt/vendor/my_a", STD }, { "empty /mnt/vendor/my_company", STD }, { "bind /mnt/vendor/my_a /my_a", STD }, { "blank /system_ext/etc/a.xml", STD },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", STD },
