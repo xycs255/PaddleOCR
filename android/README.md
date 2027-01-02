@@ -2,6 +2,17 @@
 
 目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
 
+## v188.2（Pixel 系统进桌面几秒就重启）
+
+日志 84cefcdf（v188.1，vm17，AxionOS 安卓 16 QPR2）：v188.1 补的清单管用，第 17.7 秒到桌面；第 23 秒 system_server 空指针退出，以后每次都一样。
+
+- **重启的原因**：它自己的性能服务（`DeviceData.initCpuProps()`）逐个核读 `cpuN/cpufreq/cpuinfo_max_freq`，一个都读不到就留个空的，接着就用，空指针。补丁 0143 只有 `cpufreq/policy0` 这个目录，没有每个核下面的链接。补丁 0241 把链接补上，和真机一样指到 policy0，文件还是那两个。对着它公开的源码（`plugin` 分支，行号和参数个数对得上）看过只有一组核时怎么走：小核是 0–7，大核、超大核是空的，不会再空。
+- **电话程序空转**：没有基带、两个卡槽时，PhoneSwitcher 换上网的卡失败就马上再换，4 秒 15 万行日志，占满一个核。没开虚拟基带就只留一个卡槽（`rom.h` 的 `rom_pixel()`）。
+- **`com.android.pixeldisplayservice` 每秒崩一次**：常驻程序，只管 Pixel 的屏幕，库里有这颗处理器没有的指令。安装包换成空的。
+- 后两样只在补过 hwservicemanager 的系统上做，`vm.rom.lack=0` 一起关。cpufreq 的链接所有厂商系统都有。
+- v188 的内核已经在手机上转正，`prev.conf` 换成它。
+- 没在手机上跑过。进桌面 5 秒以后的事没有日志，不能保证没有下一处。
+
 ## v188.1（补上的 hwservicemanager 读不了安卓 16 的清单）
 
 **没在手机上跑过。** 只改 vinit（要重新编）和诊断摘要的一行。没有改内核，安全模式的命令行不变；已经导入的系统不用重新导入。**只有系统里真没有 hwservicemanager、由我们补上的才有变化**，别的系统一个字不变。

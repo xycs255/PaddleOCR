@@ -67,6 +67,7 @@ put "$I/ext/apex/com.a.apex" 'A\n'; chmod 640 "$I/ext/apex/com.a.apex"; chown 10
 put "$I/ext/apex/com.android.vndk.v30.apex" '30\n'
 put "$I/ext/apex/inner/x" 'X\n'
 put "$I/ext/etc/vintf/blank.me" "content\n"
+put "$I/ext/priv-app/PixelDisplayService/PixelDisplayService.apk" "apk\n"
 put "$I/ext/bin/minidumpreader" 'elf\n'; put "$I/ext/bin/minidumpreader2" 'elf\n'
 ln -s com.a.apex "$I/ext/apex/link"
 put "$I/ext/etc/vintf/manifest.xml" '<!-- <vendor-ndk><version>34</version></vendor-ndk> -->\n<manifest version="1.0" type="framework">\n    <vendor-ndk>\n        <version>30</version>\n        <library>libbase.so</library>\n    </vendor-ndk>\n    <hal><version>34</version></hal>\n</manifest>\n'

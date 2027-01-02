@@ -1,0 +1,56 @@
+Subject: [PATCH] um: um_cpu_policy: every CPU has its cpufreq link
+
+cpufreq puts a link into each CPU's directory, cpu<n>/cpufreq -> ../cpufreq/policy<m>, and
+that is where most programs look: AxionOS' system_server reads
+cpu<n>/cpufreq/cpuinfo_max_freq for every CPU, keeps a null when none answers, and dies of
+it some seconds after the desktop is there, each time. um_cpu_policy= (0143) had the
+directory only. The link leads to the same two files; nothing else is claimed.
+
+diff --git a/arch/um/kernel/cpu_policy.c b/arch/um/kernel/cpu_policy.c
+index 5c802bb..555712a 100644
+--- a/arch/um/kernel/cpu_policy.c
++++ b/arch/um/kernel/cpu_policy.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * um_cpu_policy=<kHz>: /sys/devices/system/cpu/cpufreq/policy0 with two files, and
+- * nothing behind it.
++ * nothing behind it; cpu<n>/cpufreq leads there, as on every phone.
+  *
+  * Some vendors' systems list that directory to learn which CPUs form a cluster, and take
+  * for granted that it can be opened: OPLUS' Process.getCpuClusters() returns null without
+@@ -10,6 +10,9 @@
+  * purpose. In particular scaling_available_frequencies: with it, Android's
+  * libtimeinstate runs a BPF program at every context switch. One policy, because the
+  * guest's CPUs are threads of the host, which moves them between its clusters.
++ *
++ * Others ask CPU by CPU and never look at the directory: AxionOS' DeviceData reads
++ * cpu<n>/cpufreq/cpuinfo_max_freq, and with no answer for any CPU system_server dies.
+  */
+ #include <linux/cpu.h>
+ #include <linux/cpumask.h>
+@@ -51,6 +54,7 @@ static int __init um_cpu_policy_init(void)
+ {
+ 	struct kobject *dir = NULL, *policy = NULL;
+ 	struct device *root;
++	unsigned int cpu;
+ 	int err = -ENOMEM;
+ 
+ 	if (!um_cpu_policy)
+@@ -68,7 +72,15 @@ static int __init um_cpu_policy_init(void)
+ 		pr_warn("um_cpu_policy: cannot make cpufreq/policy0: %d\n", err);
+ 		kobject_put(policy);
+ 		kobject_put(dir);
++		return err;
++	}
++	for_each_possible_cpu(cpu) {
++		struct device *dev = get_cpu_device(cpu);
++
++		err = dev ? sysfs_create_link(&dev->kobj, policy, "cpufreq") : -ENODEV;
++		if (err)
++			pr_warn("um_cpu_policy: cannot make cpu%u/cpufreq: %d\n", cpu, err);
+ 	}
+-	return err;
++	return 0;
+ }
+ device_initcall(um_cpu_policy_init);

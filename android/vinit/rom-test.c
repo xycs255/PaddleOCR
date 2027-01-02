@@ -353,6 +353,10 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(!strstr(rc, "\nservice hwservicemanager ") == !on && !strstr(rc, "\n    start hwservicemanager\n") == !on, "%s", rc);
         const char *ill = strstr(rc, "\nservice vm-sigill /system/bin/sh -c \"");
         CHECK(!ill == !on, "停掉一直崩的");
+        // 只在补过的系统上：管 Pixel 屏幕的常驻程序没有了，卡槽只留一个
+        CHECK(!strstr(rc, "\n    setprop persist.radio.multisim.config ssss\n") == !on, "卡槽：%s", rc);
+        if (on) CHECK(!*cat("/system_ext/priv-app/PixelDisplayService/PixelDisplayService.apk") && !stat("/system_ext/priv-app/PixelDisplayService/PixelDisplayService.apk", &st) && !st.st_size && ro("/system_ext/priv-app"), "常驻程序");
+        else CHECK(access("/system_ext/priv-app/PixelDisplayService/PixelDisplayService.apk", F_OK) || same("/system_ext/priv-app/PixelDisplayService/PixelDisplayService.apk", "apk\n"), "不该动");
         if (ill) printf("ILLSH %.*s\n", (int)strcspn(ill + 38, "\""), ill + 38);
         if (on) {
             CHECK(strstr(rc, "\n    setenv LD_LIBRARY_PATH /system_ext/bin/vmhidl\n") && !strstr(rc, "\n    critical\n"), "%s", rc);

@@ -1187,12 +1187,27 @@ static void rom_ill(void) {
     append_file(init_rc(), "init-ill.rc", rc, n);
 }
 
+// 同一类系统里还有两样，都是照原来那部手机的硬件来的，在这里只会一直白转：
+// 1. PixelDisplayService：管 Pixel 那块屏幕的常驻程序，里面的库用了别的处理器没有的指令，一起来就 SIGILL；常驻的程序系统会马上再起，
+//    每秒一次。底座没有那块屏幕的驱动，起得来也没有用。安装包换成空的，包管理就当没有它，界面本来就没等到过它。
+// 2. 双卡：没有基带时，PhoneSwitcher 换上网的卡失败就马上再换一次，没有间隔，一个核一直占满（日志里一秒七万行）。只有一个卡槽时它不换。
+//    用户开了虚拟基带就不归这里管。
+#define ROM_PIXEL_DISPLAY "/system_ext/priv-app/PixelDisplayService/PixelDisplayService.apk"
+static void rom_pixel(void) {
+    static const char RC[] = "\non property:ro.persistent_properties.ready=true\n    setprop persist.radio.multisim.config ssss\n";
+    int f = rom_file(rom_root, ROM_PIXEL_DISPLAY);
+    if (f >= 0) { close(f); rom_do_blank(ROM_PIXEL_DISPLAY); }
+    if (with_modem) return;
+    append_file(init_rc(), "init-sim.rc", RC, sizeof RC - 1);
+    say("rom sim 没有基带，只留一个卡槽");
+}
+
 static void rom_lack(char *const names[], int nnames) {
     char v[8] = "";
     cmdline_get("vm.rom.lack", v, sizeof v);
     if (!strcmp(v, "0")) { say("rom lack off"); return; }
     rom_hidl(names, nnames);
-    if (rom_hidl_on) rom_ill();
+    if (rom_hidl_on) rom_ill(), rom_pixel();
 }
 
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调
