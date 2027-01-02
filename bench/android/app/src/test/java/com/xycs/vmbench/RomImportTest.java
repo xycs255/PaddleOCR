@@ -323,7 +323,7 @@ public class RomImportTest {
     assertTrue(cmd, cmd.contains("vm.prop.ro.sf.lcd_density=" + dpi + " ") && cmd.contains(" androidboot.lcd_density=" + dpi + " "));
     for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m", "um_cpu_policy=4320000", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
     for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
-    for (List<String> l : Arrays.asList(RunMode.TUNE_ARGS, RunMode.GC_ARGS)) for (String a : l) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
+    for (List<String> l : Arrays.asList(RunMode.TUNE_ARGS, RunMode.GC_ARGS, RunMode.EROFS_ARGS)) for (String a : l) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
     assertFalse("安全模式里也不让内核听 App 的归还", cmd.contains("um_mem_flow") || cmd.contains("um_erofs_cache"));
     // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
@@ -473,9 +473,9 @@ public class RomImportTest {
     e.setAccel(true, Arrays.asList("accelWait"));
     e.setMemCap(false);
     List<String> cmd = bootsInSameAddressMode(c);
-    for (String a : Arrays.asList("um_mem_flow", "um_erofs_cache", "zram", "cohost_pin", "wake_here", "um_file_order", "um_compact", "erofs.bounce", "ubd=merge")) assertFalse(cmd.toString(), cmd.toString().contains(a));
+    for (String a : Arrays.asList("um_mem_flow", "um_erofs_cache", "zram", "cohost_pin", "wake_here", "um_file_order", "um_compact", "ubd=merge")) assertFalse(cmd.toString(), cmd.toString().contains(a));
     assertTrue(cmd.toString(), cmd.containsAll(Arrays.asList("cohost_park_us=0", "um_idle_poll_us=150", "cohost_prewake=1")) && !cmd.contains("cohost_park_us=150"));
-    assertTrue("应用回收内存少停：一直带", cmd.containsAll(RunMode.GC_ARGS));
+    assertTrue("应用回收内存少停、解压不建映射：一直带", cmd.containsAll(RunMode.GC_ARGS) && cmd.containsAll(RunMode.EROFS_ARGS));
     assertFalse(e.exportLog().contains(MakerBoost.TAG));
     assertFalse(MemFlow.file(c.dir).exists());
   }
@@ -530,13 +530,14 @@ public class RomImportTest {
     stock();
     SystemImport s = install();
     VmConfig c = vm(s);
-    e.store.prefs().edit().putBoolean(VmEngine.LEAN_PREF, false).putBoolean(GuestRefresh.PIN_PREF, false).putString("extraArgs", "um_lock_nap_us=0 vm.rom.bg=0 um_gc_pause=0").commit();
+    e.store.prefs().edit().putBoolean(VmEngine.LEAN_PREF, false).putBoolean(GuestRefresh.PIN_PREF, false).putString("extraArgs", "um_lock_nap_us=0 vm.rom.bg=0 um_gc_pause=0 erofs.bounce=0").commit();
     e.setRunMode(1);
     kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
     e.start(c);
     until(() -> read("in").contains("romlog.sh log"));
     List<String> cmd = Arrays.asList(read("boots").trim().split(" "));
     assertTrue(cmd.toString(), cmd.contains("um_lock_nap_us=0") && !cmd.contains("um_lock_nap_us=100") && cmd.containsAll(Arrays.asList("cohost=all", "cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=2")) && cmd.contains("vm.rom.bg=0"));
+    assertTrue("写了 0 就不再补 1：" + cmd, cmd.contains("erofs.bounce=0") && !cmd.contains("erofs.bounce=1"));
     assertTrue("三样各关各的：" + cmd, cmd.contains("um_gc_pause=0") && !cmd.contains("um_gc_pause=1") && cmd.contains("um_uffd_contig=1") && cmd.contains("um_mremap_lazy=1"));
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
     byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, new String(rd, StandardCharsets.ISO_8859_1).indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
