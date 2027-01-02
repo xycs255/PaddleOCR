@@ -34,7 +34,7 @@ t="$(mktemp -d)" && trap 'rm -rf "$t"' EXIT
 # 装进手机才发现加载不了太晚了：导出、依赖、对齐都在这里拦
 names() { "$NB/llvm-nm" -D --defined-only "$1" | awk '{ print $NF }' | sort | tr '\n' ' '; }
 [ "$(names "$OUT/vulkan.ranchu.so")" = "HMI " ] || die "包装驱动导出的应该只有 HMI"
-[ "$(names "$OUT/mapper.qti.so")" = "AIMapper_loadIMapper ANDROID_HAL_MAPPER_VERSION vmshim_end vmshim_info " ] || die "mapper.qti.so 的导出不对"
+[ "$(names "$OUT/mapper.qti.so")" = "AIMapper_loadIMapper ANDROID_HAL_MAPPER_VERSION vmshim_end vmshim_info vmshim_test_free vmshim_test_new " ] || die "mapper.qti.so 的导出不对"
 for f in "$OUT"/*.so; do
   d="$("$NB/llvm-readelf" -dW "$f")"
   grep -qF "soname: [${f##*/}]" <<<"$d" || die "${f##*/} 的 SONAME 不对"

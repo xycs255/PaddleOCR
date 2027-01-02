@@ -718,6 +718,65 @@ static void test_run_limited(void) {
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 127, "st=%#x", st);
 }
 
+// init.rc 末尾那段「开完机看一眼是不是全黑」（gpu_look_rc）：照 init 的规则取出来，用假的 screencap、dumpsys 真跑一遍，看它往 /dev/kgsl-3d0 说什么
+#define FAKE "/mnt/fakebin"
+static void look(const char *cmd, const char *name, const char *shots, const char *power, const char *policy, const char *want) {
+    char env[600], got[200] = "";
+    put("/mnt/look-n", "0\n");
+    put("/dev/kgsl-3d0", "");
+    snprintf(env, sizeof env, "PATH=" FAKE ":/usr/bin:/bin SHOTS=\"%s\" POWER=%s POLICY=\"%s\"; export PATH SHOTS POWER POLICY", shots, power, policy);
+    char *sh;
+    if (asprintf(&sh, "%s; %s", env, cmd) < 0) exit(2);
+    CHECK(system(sh) == 0, "%s：脚本出错", name);
+    free(sh);
+    slurp("/dev/kgsl-3d0", got, sizeof got);
+    CHECK(!strcmp(got, want), "%s：说了「%s」", name, got);
+}
+
+static void test_look(void) {
+    static const char HEAD[] = "\non property:sys.boot_completed=1\n    exec_background u:r:bpfloader:s0 root root -- /system/bin/sh -c \"";
+    char *rc = slurp_root("/system/etc/init/hw/init.rc"), *p = strstr(rc, HEAD), cmd[2000];
+    size_t n = 0;
+    CHECK(p && count(rc, "vmadreno: screen black") == 1, "没接在 init.rc 后面：%s", rc);
+    if (!p) return;
+    for (p += sizeof HEAD - 1; *p && *p != '"' && n < sizeof cmd - 1; cmd[n++] = *p++) {  // 引号里的反斜杠不动；$$ 是 $，别的 $ 是错的
+        if (*p != '$') continue;
+        CHECK(p[1] == '$', "init 不认：%.20s", p);
+        p++;
+    }
+    cmd[n] = 0;
+    CHECK(!strncmp(p, "\"\n", 2), "引号没收好：%.20s", p);
+    free(rc);
+    mkdir(FAKE, 0755);
+    mknod("/dev/zero", S_IFCHR | 0666, makedev(1, 5));   // 这里的 /dev 是空的
+    // 500×600。第 i 次看用 SHOTS 的第 i 个词（最后一个一直用）：black、top（只有最上面几行有东西）、dot（黑底上一个灰点）、white、color、clear（全是 0）、none（截不了）
+    put(FAKE "/screencap", "#!/bin/sh\nread n </mnt/look-n; echo $((n+1)) >/mnt/look-n; i=$((n/2+1)); set -- $SHOTS; [ $i -le $# ] || i=$#; eval \"w=\\$$i\"\n"
+        "px() { head -c $(($1*4)) /dev/zero | tr '\\000' 'A' | sed \"s/AAAA/$2/g\"; }\n"
+        "[ $w = none ] && { echo 'Failed' >&2; exit 1; }\nhead -c 16 /dev/zero\n"
+        "case $w in\nblack) px 300000 '\\x00\\x00\\x00\\xff';;\ntop) px 2000 'abc\\xff'; px 298000 '\\x00\\x00\\x00\\xff';;\n"
+        "dot) px 200000 '\\x00\\x00\\x00\\xff'; px 1 '\\x20\\x20\\x20\\xff'; px 99999 '\\x00\\x00\\x00\\xff';;\n"
+        "white) px 300000 '\\xff\\xff\\xff\\xff';;\ncolor) px 300000 '\\x10\\x80\\x00\\xff';;\nclear) head -c 1200000 /dev/zero;;\nesac\n");
+    put(FAKE "/dumpsys", "#!/bin/sh\n[ \"$1\" = power ] && { echo \"  mWakefulness=$POWER\"; exit; }\n[ \"$1 $2\" = 'window policy' ] && printf '%b' \"$POLICY\"\n");
+    put(FAKE "/sleep", "#!/bin/sh\n:\n");
+    chmod(FAKE "/screencap", 0755); chmod(FAKE "/dumpsys", 0755); chmod(FAKE "/sleep", 0755);
+    setenv("LC_ALL", "C", 1);
+    static const char OPEN[] = "    showing=false\\n    secure=false\\n", PIN[] = "    showing=true\\n    occluded=false\\n    secure=true\\n", SWIPE[] = "    showing=true\\n    secure=false\\n";
+    static const char BLACK[] = "vmadreno: screen black", OK[] = "vmadreno: screen ok";
+    look(cmd, "一直黑", "black", "Awake", OPEN, BLACK);
+    look(cmd, "只有最上面几行有东西（v182）", "top", "Awake", OPEN, BLACK);
+    look(cmd, "连 A 都是 0", "clear", "Awake", OPEN, BLACK);
+    look(cmd, "滑一下就开的锁屏也是黑的", "black", "Awake", SWIPE, BLACK);
+    look(cmd, "先黑两次，后来有了", "black black color", "Awake", OPEN, OK);
+    look(cmd, "黑底上一个灰点", "dot", "Awake", OPEN, OK);
+    look(cmd, "全白", "white", "Awake", OPEN, OK);
+    look(cmd, "平常的画面", "color", "Awake", OPEN, OK);
+    look(cmd, "屏幕没点亮", "black", "Asleep", OPEN, "");
+    look(cmd, "在输密码的锁屏上", "black", "Awake", PIN, "");
+    look(cmd, "截不了屏", "none", "Awake", OPEN, "");
+    look(cmd, "黑的中间截不了一次，重新数", "black black none black black color", "Awake", OPEN, OK);
+    unlink("/dev/kgsl-3d0");
+}
+
 // gpu_check / gpu_install / gpu_selftest：每一种不通都要说对代码并且「关机」，通的要把驱动、节点、规则都放好
 static void test_gpu(void) {
     static char out[8192];
@@ -770,18 +829,20 @@ static void test_gpu(void) {
     mode_t um = umask(022);
     CHECK(gpu_run(do_install, out, sizeof out) == 0, "%s", out);
     umask(um);
-    char *d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so"), *u = slurp_root("/vendor/etc/ueventd.rc");
+    char *d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so"), *u = slurp_root("/vendor/etc/ueventd.rc"), *w = slurp_root("/system/etc/init/hw/init.rc");
     CHECK(!strcmp(d, "turnip"), "驱动没盖上：%s", d);
+    CHECK(!strstr(w, "screen black"), "Turnip 用不着看是不是全黑");
     CHECK(!strncmp(u, "/dev/ion", 8) && count(u, "\n/dev/kgsl-3d0             0666   system     graphics\n") == 1 && count(u, "/dev/vmbuf  ") == 1, "规则没接上：%s", u);
     struct stat a, b, h;
     CHECK(!stat(NEWROOT "/dev/kgsl-3d0", &a) && !stat(NEWROOT "/dev/vmbuf", &b) && !stat(NEWROOT "/dev/dma_heap/system", &h), "节点不在");
     CHECK(S_ISCHR(a.st_mode) && (a.st_mode & 0777) == 0666 && (b.st_mode & 0777) == 0666 && (h.st_mode & 0777) == 0444 && a.st_rdev == makedev(1, 3), "节点的权限或编号不对");
-    free(d); free(u);
+    free(d); free(u); free(w);
     umount2(HAL, MNT_DETACH); umount2(UE, MNT_DETACH);
     d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
     CHECK(!strcmp(d, "ranchu"), "镜像本身被改了");
     free(d);
 
+    static const char RCF[] = NEWROOT "/system/etc/init/hw/init.rc";
     // 手机自带的驱动：缺库要说缺哪个；目录照原样抄一份再加上我们的，盖回去，别的挂载和镜像都不动；Turnip 也在旁边
 #define ADIR NEWROOT "/vendor/lib64/mediadrm"
     static const char *const LIBS[] = {"vulkan.ranchu.so", "mapper.qti.so", "vulkan.adreno.so", "libgsl.so", "vendor.qti.hardware.display.mapperextensions@1.1.so"};
@@ -803,6 +864,8 @@ static void test_gpu(void) {
     CHECK(gpu_run(do_adreno, out, sizeof out) == 77 && strstr(out, "VMGPU FAIL amapper mapper.ranchu.so"), "%s", out);
     unlink(NEWROOT "/vendor/lib64/hw/mapper.ranchu.so");
     CHECK(gpu_run(do_adreno, out, sizeof out) == 0 && strstr(out, "放在 /vendor/lib64/mediadrm（6 个文件）") && strstr(out, "包装驱动盖到 /vendor/lib64/hw/vulkan.ranchu.so"), "%s", out);
+    test_look();
+    umount2(RCF, MNT_DETACH);
     d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
     CHECK(!strcmp(d, "vulkan.ranchu.so"), "%s", d);
     free(d);
@@ -1152,6 +1215,7 @@ static void test_hwc(const char *outdir) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--gpu-probe")) return gpu_probe();
     if (argc == 3 && !strcmp(argv[1], "--hwc")) { test_hwc(argv[2]); return fails ? 1 : 0; }  // 只跑这一组：给写坏的版本用
+    if (argc == 2 && !strcmp(argv[1], "--gpu")) { test_bpf_skip(); test_gpu(); return fails ? 1 : 0; }  // 只跑 GPU 直通：不要镜像，/mnt、/dev 要是空的，见 vintf-test.sh 里 unshare 那句
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);

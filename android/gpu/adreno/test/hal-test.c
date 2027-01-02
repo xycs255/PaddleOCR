@@ -1,10 +1,20 @@
 // 包装驱动的云端自检：hal-test <目录> <期望用谁 adreno|turnip> <日志里该有的，| 隔开> [日志里不该有的]
 // 由 check.sh 用 exec -a 起成 surfaceflinger、别的进程或者 zygote；错误由 AD_FAKE 注入到 fake-drv.c。/dev/kgsl-3d0 换成一个 FIFO。
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 
+/* 试画的内存在这里是 memfd，不认缓存同步那一句 */
+static int fake_sync(int fd, unsigned long cmd, const void *a)
+{
+	(void)fd, (void)cmd, (void)a;
+	return getenv("AD_FAKE") && !strcmp(getenv("AD_FAKE"), "sync") ? errno = EACCES, -1 : 0;
+}
+#define ioctl fake_sync
 #include "../hal.c"
-
-#include <stdlib.h>
+#undef ioctl
 
 static const char *dir;
 static int failed;
@@ -109,15 +119,16 @@ int main(int argc, char **argv)
 
 	VkDeviceCreateInfo dc = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	CK(CreateDevice(pd, &dc, NULL, &dev) == 0);
-	CK(!GetDeviceProcAddr(dev, "vkWaitForFences")); /* 驱动没有的不冒出来 */
+	CK(!GetDeviceProcAddr(dev, "vkQueueWaitIdle")); /* 驱动没有的不冒出来 */
 #define D(n) PFN_vk##n n = (PFN_vk##n)GetDeviceProcAddr(dev, "vk" #n)
 	D(CreateImage);
+	CK(hal->gipa(in, "vkGetImageSubresourceLayout") != NULL);
 	D(GetSwapchainGrallocUsageANDROID);
 	D(GetSwapchainGrallocUsage4ANDROID);
 	D(QueueSubmit);
 	D(QueueSignalReleaseImageANDROID);
 	D(GetAndroidHardwareBufferPropertiesANDROID);
-	uint32_t rgba = 1, blob = 0x21;
+	uint32_t rgba = 1, blob = 0x21, small = 1 | 0x100; /* 0x100：384x384 的小图 */
 	CK(GetAndroidHardwareBufferPropertiesANDROID(dev, (void *)&rgba, NULL) == 0);
 	CK(GetAndroidHardwareBufferPropertiesANDROID(dev, (void *)&blob, NULL) == (adreno ? VK_ERROR_INVALID_EXTERNAL_HANDLE : 0)); /* 不是图片的那种，高通的不许碰 */
 	/* 图形服务（ANGLE）的路：导入，提交，没有交换链。缓冲和第一帧这时就该说了，要在下面那条路之前 */
@@ -127,16 +138,31 @@ int main(int argc, char **argv)
 	VkDeviceMemory mem;
 	const bool good = adreno && is_sf && !getenv("AD_FAKE");
 	size_t at;
+	VkImage ahb_im[3];
+	VkImageCreateInfo ac = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .extent = { 1440, 3168, 1 } };
+	VkMemoryDedicatedAllocateInfo de = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+	D(BindImageMemory);
+	D(BindImageMemory2);
+	im_b.pNext = &de;
 	ma.pNext = &im_b;
 	AllocateMemory(dev, &plain, NULL, &mem);
 	QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
 	at = (size_t)read(log, text, sizeof(text) - 1) + 1 ? strlen(text) : 0;
 	CK(!strstr(text, " buf ") && !strstr(text, "firstframe"));
-	AllocateMemory(dev, &ma, NULL, &mem);
+	for (int j = 0; j < 3; j++) {
+		im_b.buffer = (void *)(j ? &rgba : &small);
+		CK(CreateImage(dev, &ac, NULL, &ahb_im[j]) == 0);
+		de.image = ahb_im[j];
+		VkBindImageMemoryInfo bi = { .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = ahb_im[j] };
+		AllocateMemory(dev, &ma, NULL, &mem);
+		CK(j ? BindImageMemory2(dev, 1, &bi) == 0 : BindImageMemory(dev, ahb_im[j], mem, 0) == 0);
+		for (int k = 0; k < 32; k++)
+			CK(!waiting[k].im); /* 绑上就看，看过就划掉：两种绑法都是 */
+	}
 	QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
 	if (read(log, text + at, sizeof(text) - 1 - at) > 0)
 		at = strlen(text);
-	CK(!good || (strstr(text, "buf 1440x3168 fmt=1 stride=1472") && strstr(text, "firstframe")));
+	CK(!good || (strstr(text, "buf 384x384 fmt=1 stride=1472 pitch=5888/5888 off=0 size=18653184") && strstr(text, "shape 1440x3168 fmt=1 stride=1472 pitch=5888/5888 off=0 size=18653184") && strstr(text, "firstframe")));
 	struct native_buffer nb = { .sType = ST_NATIVE_BUFFER, .handle = &nb, .stride = 1440, .format = 1 };
 	VkImageCreateInfo mc = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &nb, .extent = { 1440, 3168, 1 } };
 	VkImage im;
@@ -154,14 +180,19 @@ int main(int argc, char **argv)
 
 	/* 没用上的那一份不许留着实例、设备 */
 	int *i = var("vulkan.adreno.so", "drv_instances"), *k = var("vulkan.adreno.so", "drv_devices");
-	CK(!i || *i == (adreno ? 2 : 0));
-	CK(!k || *k == (adreno ? 1 : 0));
+	const int stuck = !adreno && strstr(argv[3], "why=timeout") ? 1 : 0; /* 显卡没画完的，一样也不拆 */
+	CK(!i || *i == (adreno ? 2 : stuck));
+	CK(!k || *k == (adreno ? 1 : stuck));
 
 	if (read(log, text + at, sizeof(text) - 1 - at) < 0) { /* 没有新的 */ }
 	n = 0;
 	for (const char *w = text; (w = strstr(w, " submit r=")); w++)
 		n++;
 	CK(n == (sr ? 4 : 0)); /* 每个进程最多 4 行 */
+	n = 0;
+	for (const char *w = text; (w = strstr(w, " badshape ")); w++)
+		n++;
+	CK(n == (!strcmp(inj, "badbind") ? 2 : !strcmp(inj, "badshape") ? 1 : 0));
 	for (char *w = strtok(argv[3], "|"); w; w = strtok(NULL, "|"))
 		if (!strstr(text, w))
 			printf("FAIL 日志里没有「%s」：%s\n", w, text), failed = 1;

@@ -194,6 +194,10 @@ final class GpuAdreno {
   private static final List<String> VITAL = Arrays.asList("GPU_COMMAND", "DRAWCTXT_CREATE", "GPUOBJ_ALLOC", "GPUOBJ_IMPORT");
   private static final Pattern FAIL = Pattern.compile("^ok=(\\S*) fail=(\\S+) r=(-?\\d+) why=(.*)$");
   private static final String SF = "surfaceflinger";
+  /** 「名字」是它的：虚拟机开完机以后截屏看的那一眼说的（vinit.c 的 gpu_look_rc），不是哪个程序 */
+  private static final String SCREEN = "screen";
+  /** 缓冲的形状最多留几种（包装驱动自己也只说这么多） */
+  private static final int SHAPES = 6;
 
   /** 一次开机。桌面归图形服务画，所以它那几步单独记 */
   static final class Progress {
@@ -203,6 +207,10 @@ final class GpuAdreno {
     /** 驱动接手、第一块缓冲、第一帧、出错各在虚拟机开机第几秒 */
     private double readyAt, bufferAt, frameAt, whyAt;
     private String odd = "";
+    /** 接手前试画的一块：ok、bad:错了几个点、skip:没试成；开完机截屏看的：ok、black、空 = 没说 */
+    private String draw = "", screen = "";
+    /** 驱动给每种缓冲定的形状 */
+    private final Set<String> shapes = new LinkedHashSet<>();
     /** 内核按规则没放行的命令：哪种、为什么 → 带的是什么。一种不落，一趟真机就看得全 */
     private final Map<String, Set<String>> refused = new LinkedHashMap<>();
     /** 最近一条没放行的，和 {@link #VITAL} 里最近的一条：驱动说不清为什么时，多半就是它 */
@@ -233,6 +241,11 @@ final class GpuAdreno {
         while (sec - when.peekFirst() > LOST_MS / 1000.0) when.removeFirst();
         return when.size() < LOST ? null : fail(sec, "lost", who + " 这些程序在 " + LOST_MS / 60_000 + " 分钟里有 " + LOST + " 次显卡出错（" + at + "）" + also());
       }
+      if (who.equals(SCREEN)) return ready ? screen(sec, s.trim()) : null;  // 图形服务早就是 Turnip 在画的，不怪它
+      if (s.startsWith("badshape ")) {
+        if (!sf) return other(who, s);
+        return fail(sec, "buffer", "驱动给画面缓冲定的行距和真的不一样，会画歪、画黑（" + GpuPass.clean(s) + "）" + also());
+      }
       // 接手以后建设备、提交没成：命令没到显卡，画面出不来。别的程序的只记下
       if (s.startsWith("submit r=") || s.startsWith("device r=") && !s.equals("device r=0")) {
         if (!sf) return other(who, s);
@@ -255,9 +268,14 @@ final class GpuAdreno {
         int v = s.indexOf(" v="), d = s.indexOf(" device=");
         if (v > 0) driver = GpuPass.clean(s.substring(v + 3).split(" ", 2)[0]);
         if (d > 0) device = GpuPass.clean(s.substring(d + 8));
+        int w = s.indexOf(" draw=");
+        if (w > 0) draw = GpuPass.clean(s.substring(w + 6).split(" ", 2)[0]);
       } else if (s.startsWith("buf ")) {
         buffer = news = true;
         bufferAt = sec;
+        shape(s.substring(4));
+      } else if (s.startsWith("shape ")) {
+        shape(s.substring(6));
       } else if (s.startsWith("image ") && !s.contains(" r=0 ")) {
         return fail(sec, "buffer", "图形服务的画面缓冲用不了（" + GpuPass.clean(s) + "）" + also());
       } else if (s.startsWith("image ") || s.startsWith("ahb ")) {
@@ -268,6 +286,19 @@ final class GpuAdreno {
         frameAt = sec;
       }
       return null;
+    }
+
+    private void shape(String s) {
+      if (s.contains(" pitch=") && shapes.size() < SHAPES) shapes.add(cut(GpuPass.clean(s)));
+      news = true;
+    }
+
+    /** 开完机以后看的那一眼。全黑和丢了显卡一样处理：图形服务自己不知道，只能替用户重启 */
+    private String screen(double sec, String s) {
+      if (!s.equals("ok") && !s.equals("black")) return null;
+      screen = s;
+      news = true;
+      return s.equals("ok") ? null : fail(sec, "black", "到了桌面，可是画面一直是全黑的" + also());
     }
 
     private void refuse(String what, String cmd, String with) {
@@ -298,14 +329,17 @@ final class GpuAdreno {
       return n;
     }
 
-    /** 是用着用着出错的，不是一开始就没用上 */
+    /** 是用着用着出错的（显卡出错、画面全黑），不是一开始就没用上：到了桌面也要替用户重启 */
     synchronized boolean lost() {
-      return "lost".equals(step);
+      return "lost".equals(step) || "black".equals(step);
     }
 
-    /** 驱动接手以后才坏的（缓冲、提交、建设备、显卡出错）：那句原因；没有是 null */
+    /**
+     * 驱动接手以后才坏的（缓冲、提交、建设备、显卡出错、全黑）：那句原因；没有是 null。试画画错的也算：图形服务自己换成了 Turnip，
+     * 可是别的程序不试画，还会用它，画出来一样是错的，所以也要马上重启
+     */
     synchronized String dead() {
-      return "buffer".equals(step) || "submit".equals(step) || "open".equals(step) || lost() ? why : null;
+      return "buffer".equals(step) || "submit".equals(step) || "open".equals(step) || "pitch".equals(step) || "draw".equals(step) || lost() ? why : null;
     }
 
     private String also() {
@@ -314,8 +348,8 @@ final class GpuAdreno {
 
     private String fail(double sec, String step, String why) {
       news = true;
-      // 提交、缓冲有一次没成，后来真丢了显卡：说后面这个更要紧的
-      if (this.why != null && !(step.equals("lost") && dead() != null && !lost())) return null;
+      // 提交、缓冲有一次没成，后来真丢了显卡、画面全黑：说后面这个更要紧的
+      if (this.why != null && !((step.equals("lost") || step.equals("black")) && dead() != null && !lost())) return null;
       whyAt = sec;
       this.step = step;
       this.why = why;
@@ -337,6 +371,8 @@ final class GpuAdreno {
       if (w != null) b.append("（").append(w).append("）");
       if (why != null && !ready) b.append("，已改用 Turnip");  // 包装驱动自己换的，不用等重启
       if (!device.isEmpty()) b.append("；").append(device).append("，驱动 ").append(driver);
+      if (!draw.isEmpty() && !draw.equals("ok")) b.append("；试画：").append(draw);
+      if (screen.equals("ok")) b.append("；到桌面后看过，不是全黑");
       if (apps > 0) b.append("；").append(apps).append(" 个程序自己换成了 Turnip");
       if (lost > 0 && !"lost".equals(step)) b.append("；有 ").append(lost).append(" 次显卡出错");
       if (!odd.isEmpty()) b.append("；有的缓冲不认：").append(odd);
@@ -351,6 +387,7 @@ final class GpuAdreno {
     /** 摘要里接在那一句后面的几行，每行前面带换行：内核没放行的全部，别的程序出错的原因。都没有是空串 */
     synchronized String details() {
       StringBuilder b = new StringBuilder();
+      if (!shapes.isEmpty()) b.append("\n画面缓冲（行距是 驱动定的/真正的）：").append(String.join("；", shapes));
       if (refusals > 0) b.append("\n内核没放行的 ").append(refusals).append(" 种：");
       int left = refusals;
       for (boolean first : new boolean[] {true, false})
@@ -376,6 +413,8 @@ final class GpuAdreno {
       case "instance": return "驱动起不来";
       case "device": case "name": return "驱动没认出显卡";
       case "create": return "驱动打不开显卡";
+      case "pitch": return "驱动把画面缓冲的行距弄错了";
+      case "draw": return "让驱动试画一块，画出来不对";
       default: return "驱动在虚拟机里加载不了";
     }
   }

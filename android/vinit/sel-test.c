@@ -136,6 +136,9 @@ int main(int argc, char **argv) {
     snprintf(want_ui, sizeof want_ui, "\non post-fs-data\n    exec u:r:%s:s0 root root -- /postinstall/swcodecui %d\n", strict ? "vm_ctl" : "bpfloader", sdk);
     slurp(NEWROOT "/system/etc/init/hw/init.rc", props, sizeof props);
     CHECK(!!strstr(props, want_ui) == (!old && sdk > 35 && old_gralloc_only()) && !!strstr(props, "swcodecui") == !!strstr(props, want_ui), "sdk %d：swcodecui 接得不对", sdk);
+    // 手机自带的驱动：开完机看一眼是不是全黑，严格时也要换成控制台的域（别的域截不了屏）
+    snprintf(want_ui, sizeof want_ui, "\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"sleep 8;", strict ? "vm_ctl" : "bpfloader");
+    CHECK(!!strstr(props, want_ui) == adreno, "看全黑的那段接得不对");
     char *names[] = { "system", "vendor", "userdata", "init_boot" };
     fflush(stdout);
     int before = 0, after = 0;
