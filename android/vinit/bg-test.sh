@@ -41,7 +41,9 @@ printf "on init\n$(echo "$C$F" | sed 's/    mkdir/    # mkdir/g')" > "$T/topoff.
 printf "on init\n$C$F\non boot\n    write /dev/cpuctl/top-app/cpu.shares 512\n" > "$T/topown.rc"; top "init.rc 自己写了" "$T/topown.rc" no yes
 W='on property:sys.boot_completed=1\n    write /dev/cpuctl/top-app/cpu.shares 3072\n'
 for d in vendor/etc/init/x.rc vendor/etc/init/hw/init.maker.rc odm/etc/init/x.rc my_product/etc/init/x.rc system/etc/init/flyme_tuning.rc; do top "别处写了：/$d" "$T/top.rc" no yes "$d" "$W"; done
-top "别处只改属主" "$T/top.rc" no yes system_ext/etc/init/x.rc 'on boot\n\tchown system system /dev/cpuctl/top-app/cpu.shares\n'
+O='    chown system system /dev/cpuctl/top-app/cpu.shares\n    chmod 0664 /dev/cpuctl/top-app/cpu.shares\n'
+top "别处只改属主，写不写由它的服务定（一加的 uaf_common.rc）" "$T/top.rc" yes yes system_ext/etc/init/uaf_common.rc "on post-fs-data && property:ro.oplus.osense.uaf_qos_enable=true\n$O"
+top "别处改属主又自己写" "$T/top.rc" no yes system_ext/etc/init/x.rc "on init\n$O    write /dev/cpuctl/top-app/cpu.shares 4096\n"
 top "核别处自己分了" "$T/top.rc" yes no vendor/etc/init/hw/init.maker.rc 'on boot\n    write /dev/cpuset/foreground/cpus 0-6\n'
 top "核那一行注释掉的不算" "$T/top.rc" yes yes vendor/etc/init/hw/init.maker.rc 'on boot\n    # write /dev/cpuset/foreground/cpus 0-6\n'
 # 真的 init.rc：份额，里面有这一组就该加，没有（安卓 10、11）就不加；留核都该加

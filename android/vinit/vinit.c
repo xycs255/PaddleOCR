@@ -2037,7 +2037,8 @@ static int rc_any_has(const char *key, char *who, size_t sz) {
 
 // 排队等核时，正在用的应用（top-app 组）先排上：vm.topshare=<份额>，2048–8192，App 的「应用优先用核」带 4096（默认开），和内核的 um_wake_heavy、um_sched_clock 一起。两样：
 // 一、份额。init.rc 建了这些组，都没写份额，全是 1024。只动这一组：Flyme 自己会改 background 的。写在 on boot：组在 on init 里才建。
-//     有哪个 rc 碰这个文件（写它，或者改属主留给开机后的服务写）就不加，免得和它抢。
+//     有哪个 rc 自己写这个文件才不加。只改属主、权限的照加：那是让开机后的服务能写，它要写就盖掉我们的，不写就还是 1024。
+//     v184 以前见到就不加，一加的 uaf_common.rc 正是这样（还挂在一条没成立的属性后面），正在用的应用和后台一直分得一样多。
 // 二、给它留核。foreground 组只用前四分之三的核（8 个里 6 个），剩下的别的应用和系统服务的大部分不占；看得见的其他窗口、相机、system-background 和内核仍能用。
 //     光收 background（bg_half、rom_bg）不够：系统服务、谷歌服务、刚启动还没报到的应用都在 foreground，刚到桌面时还是 8 个核全满。真手机由 vendor 的脚本收，我们没有那个 vendor。
 //     不碰 system-background，合成服务的主线程在里面。写在开机完成以后：开机那段还没有正在用的应用，不拖它。
@@ -2052,7 +2053,7 @@ static void top_share(void) {
     if (slurp(src, rc, sizeof rc) < 0) { say("top shares skipped（读不了 init.rc）"); return; }
     int w = 0, nc = ROM_NCPU, fg = nc - nc / 4;
     if (!rc_has(rc, "on init", "mkdir /dev/cpuctl/top-app")) say("top shares skipped（init.rc 里没有这一组）");
-    else if (rc_any_has("top-app/cpu.shares", who, sizeof who)) say("top shares skipped（%s 自己管）", who);
+    else if (rc_any_has("write /dev/cpuctl/top-app/cpu.shares", who, sizeof who)) say("top shares skipped（%s 自己管）", who);
     else {
         w += snprintf(add + w, sizeof add - w, "\non boot\n    write /dev/cpuctl/top-app/cpu.shares %ld\n", n);
         say("top shares=%ld", n);
