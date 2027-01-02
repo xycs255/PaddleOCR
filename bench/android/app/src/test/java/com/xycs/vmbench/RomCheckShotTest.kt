@@ -19,6 +19,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -393,6 +394,31 @@ class RomCheckShotTest {
     set(s, "uri", uri)
     page().let { assertTrue(it, it.contains("可以导入") && it.contains("该机型未经实测")) }
     shot("17-standard", 1100)
+  }
+
+  /** 开机不用的分区也留下：默认开，关了占用变小；以前没留的，系统详情里提示重新导入 */
+  @Test fun everyPartitionOrOnlyTheNeeded() {
+    s.files = Files(File(dir.root, "b.zip").apply { writeBytes(RomSamples.flashZip()) })
+    for (lean in listOf(false, true)) {
+      Importing.clear()
+      assertNull(s.start(uri))
+      pump { !s.busy() }
+      AppState.reset(Route.Library, Route.Import)
+      page().let { assertTrue(it, it.contains("保留全部分区") && it.contains("vendor、odm、固件等占用")) }
+      if (lean) {
+        val all = go()
+        tap("保留全部分区")
+        page().let { assertTrue(it, it.contains("仅保留开机所需分区") && go() != all) }
+        shot("20-lean", 1400)
+      } else shot("20-all", 1400)
+      tap(go())
+      pump { !engine.romImport.active }
+      assertNull(engine.romImport.error, engine.romImport.error)
+      lastLib = null
+      AppState.reset(Route.Library, Route.SystemHere(engine.romImport.doneId!!))
+      page().let { assertTrue(it, it.contains("分区") && it.contains("重新导入可保留全部分区") == lean) }
+      shot(if (lean) "21-here-lean" else "21-here", 1100)
+    }
   }
 
   /** 有处理不了的也让导入，只在上面说可能开不了机；真的用不了的说清是什么包 */
