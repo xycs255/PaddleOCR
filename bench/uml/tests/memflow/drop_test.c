@@ -12,7 +12,7 @@
 #define PGDAT_RECLAIM_LOCKED 0
 typedef struct { unsigned long flags; int node_id; } pg_data_t;
 struct reclaim_state { unsigned long reclaimed; };
-struct scan_control { unsigned long nr_to_reclaim, nr_reclaimed; int gfp_mask, reclaim_idx, priority; unsigned proactive:1, no_slab:1, may_unmap:1, may_writepage:1, may_swap:1; int *proactive_swappiness; struct reclaim_state reclaim_state; };
+struct scan_control { unsigned long nr_to_reclaim, nr_reclaimed, nr_scanned; int gfp_mask, reclaim_idx, priority; unsigned proactive:1, no_slab:1, may_unmap:1, may_writepage:1, may_swap:1; int *proactive_swappiness; struct reclaim_state reclaim_state; };
 static struct task { struct reclaim_state *reclaim_state; } task;
 #define current (&task)
 static pg_data_t node;
@@ -54,6 +54,7 @@ static void lists(struct scan_control *sc)
 		if (*sc->proactive_swappiness != SWAPPINESS_ANON_ONLY || !sc->may_unmap || !sc->may_writepage || !sc->may_swap || !sc->proactive || !sc->no_slab)
 			lowest = -1;
 		n = anon >> sc->priority;
+		sc->nr_scanned += n;
 		n = n < sc->nr_to_reclaim - sc->nr_reclaimed ? n : sc->nr_to_reclaim - sc->nr_reclaimed;
 		anon -= n;
 		sc->nr_reclaimed += n;
@@ -99,17 +100,18 @@ int main(void)
 	node.flags = 1;			/* somebody else is at it */
 	EQ(um_drop_file_cache(10, 1000, true), 0);
 
-	/* squeezing takes anonymous memory only, in small steps, and stops in time */
+	/* squeezing takes anonymous memory only, in small steps, and stops in time; it says at how many it looked */
+	unsigned long seen;
 	node.flags = 0;
 	SET(1 << 20, 1 << 18); anon = 1 << 19;
-	EQ(um_squeeze_anon(256, 8), 256);
-	EQ(clean, 1 << 20); EQ(slab, 1 << 18); EQ(anon, (1 << 19) - 256); EQ(slabs, 0); EQ(rounds, 1); EQ(node.flags, 0);
+	EQ(um_squeeze_anon(256, 8, &seen), 256);
+	EQ(clean, 1 << 20); EQ(slab, 1 << 18); EQ(anon, (1 << 19) - 256); EQ(slabs, 0); EQ(rounds, 1); EQ(node.flags, 0); EQ(seen, 512);
 	SET(1 << 20, 1 << 18); anon = 0;
-	EQ(um_squeeze_anon(256, 8), 0); EQ(clean, 1 << 20); EQ(lowest, 3);
+	EQ(um_squeeze_anon(256, 8, &seen), 0); EQ(clean, 1 << 20); EQ(lowest, 3);
 	SET(1 << 20, 1 << 18); anon = 1 << 12; took = 5;
-	EQ(um_squeeze_anon(1 << 12, 8) < 1 << 12, 1); EQ(rounds, 2); took = 0;
-	lru_gen = true; anon = 1 << 19; EQ(um_squeeze_anon(256, 8), 0); lru_gen = false;
-	node.flags = 1; EQ(um_squeeze_anon(256, 8), 0); node.flags = 0; EQ(um_squeeze_anon(0, 8), 0);
+	EQ(um_squeeze_anon(1 << 12, 8, &seen) < 1 << 12, 1); EQ(rounds, 2); took = 0;
+	lru_gen = true; anon = 1 << 19; EQ(um_squeeze_anon(256, 8, &seen), 0); lru_gen = false;
+	node.flags = 1; EQ(um_squeeze_anon(256, 8, &seen), 0); node.flags = 0; EQ(seen, 0); EQ(um_squeeze_anon(0, 8, &seen), 0);
 
 	/* EROFS keeps the compressed data by default, not with um_erofs_cache=0, but then with large folios after all */
 	EQ(um_erofs_strategy(), EROFS_ZIP_CACHE_READAROUND);

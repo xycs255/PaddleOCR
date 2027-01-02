@@ -12,8 +12,11 @@ um_mem_hold=<MB>, with um_mem_flow=:
   lines ("v2 ... hold= squeeze= want=") how much is to be held from then on. Less: freed, 64 MB a step.
   More: what is free beyond want= is taken and punched. MemTotal stays.
 - A thread, um_squeeze, moves the coldest anonymous pages to the compressed swap before they are
-  needed, so that want= MB stay free; at most squeeze= MB a second, 75 of 250 ms. um_squeeze_anon() is
-  um_drop_file_cache() for the other kind. Meanwhile kswapd takes from both kinds (um_fair_scan).
+  needed, so that want= MB stay free; at most squeeze= MB a second, 75 of 250 ms. The first
+  look at a page only takes its mark of use away, and at 5 us a page a round of them takes seconds: it
+  is made ahead, from twice want= on. If most pages turn out to be in use, it takes small looks only.
+  um_squeeze_anon() is um_drop_file_cache() for the other kind. Meanwhile kswapd takes from both kinds
+  (um_fair_scan).
 - Both wait for 1.5 s after a touch (um_hand.h, set by the pipe of the input events), and the requests
   for memory for up to 10 s. Squeezing stops when a quarter of it comes back, or at 6/10 of the swap.
 - With less than 70 MB free, held blocks are freed without asking, up to 512 MB below what the App said,
@@ -143,7 +146,7 @@ index dde59b135..cefdc7742 100644
  {
  	unsigned int cache = 0, free = 0, keep = GB_KEEP_MB, max = physmem_size >> 20;
 diff --git a/mm/um_mem.h b/mm/um_mem.h
-index a3abf0d43..9da7d3d11 100644
+index a3abf0d43..c16395e71 100644
 --- a/mm/um_mem.h
 +++ b/mm/um_mem.h
 @@ -1,5 +1,5 @@
@@ -177,8 +180,8 @@ index a3abf0d43..9da7d3d11 100644
 +bool um_hold_hand(void);			/* somebody is touching the screen */
 +int um_hold_say(char *buf, int size);
 +
-+/* vmscan.c; pages that became free */
-+unsigned long um_squeeze_anon(unsigned long nr_pages, unsigned int max_ms);
++/* vmscan.c; pages that became free; *looked: pages looked at */
++unsigned long um_squeeze_anon(unsigned long nr_pages, unsigned int max_ms, unsigned long *looked);
 +
  #endif
 diff --git a/mm/um_mem_flow.c b/mm/um_mem_flow.c
@@ -322,10 +325,10 @@ index 686b8edb7..340be653c 100644
  }
 diff --git a/mm/um_mem_hold.c b/mm/um_mem_hold.c
 new file mode 100644
-index 000000000..465e6e5c1
+index 000000000..738d9299d
 --- /dev/null
 +++ b/mm/um_mem_hold.c
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,421 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * um_mem_hold=<MB>, with um_mem_flow=: the guest starts smaller than mem= says,
@@ -349,7 +352,9 @@ index 000000000..465e6e5c1
 + * read again and again. So a thread keeps some memory free by moving the
 + * coldest anonymous pages to the compressed swap, a few MB at a time, before
 + * anybody has to wait. That costs 6 us a page and takes a quarter of it; to
-+ * drop a page of a file and read it again is 77 us. While it is at work, kswapd
++ * drop a page of a file and read it again is 77 us. The first look at a page
++ * only takes its mark of use away, and a new page always has one; so a round of
++ * nothing but looking comes first, before memory is short. At work, kswapd
 + * is fair to both kinds as well (um_fair_scan in vmscan.c): by itself it would
 + * take the page cache first and leave anonymous memory alone.
 + *
@@ -434,6 +439,9 @@ index 000000000..465e6e5c1
 +	unsigned long at, out, in, rest;
 +	unsigned int slow;
 +} hot;
++
++/* pages looked at: since the boot, and without finding one in 8 to squeeze */
++static unsigned long sq_seen, sq_barren;
 +
 +static bool hand(void)
 +{
@@ -616,13 +624,21 @@ index 000000000..465e6e5c1
 +	return hot.slow && time_before(jiffies, hot.rest);
 +}
 +
++/* Somebody is touching the screen, and there is enough to wait: once kswapd is about to start it would do the same. */
++static bool sq_yield(unsigned long free)
++{
++	return hand() && free > low_pages() + MB_TO_PAGES(16UL);
++}
++
 +/* One look; how many ms until the next. */
 +static unsigned int squeeze_tick(void)
 +{
 +	unsigned long free = nr_free_pages(), rate = READ_ONCE(sq_rate);
 +	unsigned long aim = READ_ONCE(hold_aim), have = READ_ONCE(um_hold_pages);
-+	unsigned long goal = READ_ONCE(sq_want), want, n = 0;
++	unsigned long goal = READ_ONCE(sq_want), want, n = 0, all = 0;
++	unsigned long anon = global_node_page_state(NR_INACTIVE_ANON);
 +	long swap = get_nr_swap_pages();
++	bool early;
 +	ktime_t t0;
 +
 +	/* not before there is a swap: without one the page cache is all there is */
@@ -633,26 +649,36 @@ index 000000000..465e6e5c1
 +		return SQ_IDLE_MS;
 +	if (aim > have)
 +		goal += min(aim - have, HOLD_AHEAD);
-+	if (too_hot() || free >= goal)
-+		return free < goal ? SQ_TICK_MS : SQ_IDLE_MS;
++	if (too_hot())
++		return SQ_TICK_MS;
++	/* the first look at each takes seconds: not only when the memory is needed */
++	early = free >= goal && free < goal * 2 && sq_seen < anon;
++	if (free >= goal && !early)
++		return SQ_IDLE_MS;
 +	if (swap * 10 <= total_swap_pages * (10 - HOT_PART))
 +		return SQ_IDLE_MS;
-+	/* kswapd is about to start, and would do more of the same */
-+	if (hand() && free > low_pages() + MB_TO_PAGES(16UL)) {
++	if (sq_yield(free)) {
 +		sum.yields++;
 +		return SQ_TICK_MS;
 +	}
 +	/* the full rate when half of it is gone, a quarter when it is nearly all there */
-+	want = free <= goal / 2 ? rate : max(rate / 4, rate * (goal - free) / (goal / 2));
++	want = free <= goal / 2 ? rate : early ? rate / 4 : max(rate / 4, rate * (goal - free) / (goal / 2));
 +	want = max(want >> hot.slow, SWAP_CLUSTER_MAX);
 +	t0 = ktime_get();
 +	while (n < want && ktime_ms_delta(ktime_get(), t0) < SQ_WORK_MS) {
-+		unsigned long got = um_squeeze_anon(min(want - n, SQ_STEP), SQ_STEP_MS);
++		unsigned long seen;
 +
-+		n += got;
++		n += um_squeeze_anon(early ? SWAP_CLUSTER_MAX : min(want - n, SQ_STEP), SQ_STEP_MS, &seen);
++		all += seen;
 +		cond_resched();
-+		if (!got)
++		/* most are in use, a round and a half says: only a small look a tick, until it is worth more */
++		if (!seen || sq_barren > anon + anon / 2 || sq_yield(nr_free_pages()))
 +			break;
++	}
++	sq_seen += all;
++	if (!early) {
++		sq_barren += all;
++		sq_barren = min(sq_barren - min(sq_barren, n * 8), anon * 2);
 +	}
 +	sum.squeezed += n;
 +	sum.ms += ktime_ms_delta(ktime_get(), t0);
@@ -725,7 +751,7 @@ index 000000000..465e6e5c1
 +	return 1;
 +}
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index a1e7f4d35..2ba37b8b9 100644
+index a1e7f4d35..20839b289 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -71,6 +71,11 @@
@@ -749,7 +775,7 @@ index a1e7f4d35..2ba37b8b9 100644
  		sc->cache_trim_mode = 1;
  	else
  		sc->cache_trim_mode = 0;
-@@ -7669,6 +7674,56 @@ unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms, bo
+@@ -7669,6 +7674,59 @@ unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms, bo
  	clear_bit_unlock(PGDAT_RECLAIM_LOCKED, &pgdat->flags);
  	return sc.nr_reclaimed;
  }
@@ -759,13 +785,14 @@ index a1e7f4d35..2ba37b8b9 100644
 + * for longest go to the swap, which is compressed memory here, and nothing of
 + * the page cache goes. The first time a page is looked at only its mark of use
 + * is taken away, as ever. Starts no further round after @max_ms, and looks at
-+ * no more than an eighth of the lists.
++ * no more than a quarter of the lists; *looked says at how many pages. 0 of
++ * them: somebody else is at it, or there are none.
 + *
 + * Like um_drop_file_cache() it is nobody's wait for memory (no PSI, no
 + * vmpressure), takes turns with it, and leaves the slab alone. Nothing is
 + * drained: that would wake every CPU, several times a second.
 + */
-+unsigned long um_squeeze_anon(unsigned long nr_pages, unsigned int max_ms)
++unsigned long um_squeeze_anon(unsigned long nr_pages, unsigned int max_ms, unsigned long *looked)
 +{
 +	int swappiness = SWAPPINESS_ANON_ONLY;
 +	struct scan_control sc = {
@@ -784,6 +811,7 @@ index a1e7f4d35..2ba37b8b9 100644
 +	unsigned int noreclaim_flag;
 +	unsigned long stop;
 +
++	*looked = 0;
 +	if (!nr_pages || lru_gen_enabled() ||
 +	    test_and_set_bit_lock(PGDAT_RECLAIM_LOCKED, &pgdat->flags))
 +		return 0;
@@ -801,6 +829,7 @@ index a1e7f4d35..2ba37b8b9 100644
 +	memalloc_noreclaim_restore(noreclaim_flag);
 +	fs_reclaim_release(sc.gfp_mask);
 +	clear_bit_unlock(PGDAT_RECLAIM_LOCKED, &pgdat->flags);
++	*looked = sc.nr_scanned;
 +	return sc.nr_reclaimed;
 +}
  #endif /* CONFIG_UML */
