@@ -371,12 +371,19 @@ fun SystemHereScreen(id: String) {
     item("size") { HereCells(g.bytes, g.users.size, g.snaps) }
     if (g.users.isNotEmpty()) item("users") { LiveTick { Users(g.users, g.version) } }
     if (x != null) item("facts") { Facts(x, apps = true) }
+    if (g.parts > 0) item("parts") {
+      GlassGroup {
+        GlassRow(stringResource(R.string.system_c_parts), value = g.parts.toString())
+        if (g.lost.isNotEmpty()) GlassRow(stringResource(R.string.system_parts_lost), sub = g.lost.joinToString(", "), value = g.lost.size.toString())
+      }
+    }
     item("do") {
       Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         MainButton(stringResource(R.string.system_new), { newVmWith(g.id) }, Modifier.fillMaxWidth())
         GlassButton(stringResource(R.string.system_delete), { confirmDeleteGsi(g) { AppState.backFrom(Route.SystemHere(id)) } }, Modifier.fillMaxWidth(), red = true)
         val note = deleteNote(g.users.map { it.second }, g.snaps)
         if (note != null) NoteText(note, center = true)
+        if (!g.whole) NoteText(stringResource(R.string.system_parts_again), center = true)
       }
     }
   }

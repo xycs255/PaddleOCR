@@ -335,6 +335,13 @@
   <string name="system_shut">Shut down %1$s</string>
   <string name="system_retry">Retry</string>
   <string name="system_import_size">Import (uses %1$s)</string>
+  <string name="system_parts_all">Keep all partitions</string>
+  <string name="system_parts_all_sub">vendor, odm, firmware and others use %1$s</string>
+  <string name="system_parts_boot">Only partitions needed to start</string>
+  <string name="system_parts_short">Other partitions not kept, %1$s more storage needed</string>
+  <string name="system_parts_again">Import again to keep all partitions</string>
+  <string name="system_parts_lost">Not kept</string>
+  <string name="system_parts_lost_x">Partitions not kept: %1$s</string>
   <string name="system_done">Import complete</string>
   <string name="system_use_new">Create VM with this system</string>
   <string name="system_use_switch">Change to this system</string>

@@ -303,9 +303,11 @@ public final class RomScan {
   }
 
   /** 导入还要再写多少：解好的里面已经有的不用再写 */
-  synchronized long room(RomSlot s) {
+  synchronized long room(RomSlot s, boolean lean) {
     long n = 0;
     for (String p : s.names()) if (stage == null || stage.part(p).length() != s.size(p)) n += s.size(p);
+    if (!lean) for (java.util.Map.Entry<String, Long> e : s.spare().entrySet())
+      if (stage == null || stage.part(e.getKey()).length() != e.getValue() && !new File(stage.dir, RomStage.MORE + "/" + e.getKey() + ".img").isFile()) n += e.getValue();
     return n;
   }
 

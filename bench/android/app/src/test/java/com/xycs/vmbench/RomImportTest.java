@@ -150,6 +150,36 @@ public class RomImportTest {
     assertArrayEquals("用户的文件没动", pkg, Files.readAllBytes(ota.toPath()));
   }
 
+  /** 包里别的分区默认都留下，放在一边；选了只留开机要用的就没有。算空间、界面上的选择都跟着 */
+  @Test public void everyPartitionIsKeptUnlessToldNot() throws Exception {
+    Files.write(ota.toPath(), RomSamples.flashZip());
+    assertNull(e.rom.start(Uri.parse("content://x/2")));
+    until(() -> !e.rom.busy());
+    com.xycs.vmbench.rom.RomSlot k = (rep = e.rom.report).slot();
+    assertTrue(k.spare().toString(), k.spareBytes() > 0 && k.spare().containsKey("vendor"));
+    assertEquals(k.bytes() + k.spareBytes(), e.rom.room(k, false));
+    assertEquals(k.bytes(), e.rom.room(k, true));
+    VmStore.disk = new VmStore.Disk() {
+      @Override long free(File d) { return VmStore.RESERVE + k.bytes(); }
+    };
+    assertTrue(m.cannotStart(rep), m.cannotStart(rep).startsWith("手机空间不够：要 "));
+    m.lean(rep, true);
+    assertTrue(m.lean(rep));
+    SystemImport s = install();
+    assertFalse(new File(s.dir, "more").exists());
+    assertEquals("lean", s.rom().keeps());
+    VmStore.disk = new VmStore.Disk();
+    e.rom.start(Uri.parse("content://x/2"));
+    until(() -> !e.rom.busy());
+    rep = e.rom.report;
+    assertFalse("换一个结果就回到全部留下", m.lean(rep));
+    SystemImport a = install();
+    assertEquals("all", a.rom().keeps());
+    assertEquals(String.join(" ", a.rom().keptNames()).replaceAll("(\\S+)", "$1.img"), ls(new File(a.dir, "more")));
+    assertTrue(a.rom().keptNames().contains("vendor"));
+    assertArrayEquals("开机的清单不变", s.rom().plan(true).getBytes(StandardCharsets.UTF_8), a.rom().plan(true).getBytes(StandardCharsets.UTF_8));
+  }
+
   /** 少一个分区、大小不对、ROM 文件坏了，都不能当成好的系统去开 */
   @Test public void damagedOnesAreNotOffered() throws Exception {
     SystemImport s = install();
@@ -334,6 +364,25 @@ public class RomImportTest {
     assertTrue("刷新率默认锁定", e.refresh.view(true).maker && e.refresh.view(true).pin);
     assertTrue(new File(e.shareDir(), "romlog/romlog.sh").isFile());
     assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
+  }
+
+  /** 取出来的相机配置：相机开着才带，在虚拟机里是 /rom/give 加原来的路径，清单多一行 */
+  @Test public void cameraFilesRideAlong() throws Exception {
+    stock();
+    SystemImport s = install();
+    StoreFixture.put(new File(s.dir, "give/odm/etc/camera/config/a_config"), (byte) 'x');
+    VmConfig c = vm(s);
+    c.camera = CamHub.REAL;
+    c.save();
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...", "vinit: rom done ok=9 warn=0 fail=0");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    String iso = new String(rd, StandardCharsets.ISO_8859_1);
+    byte[] seg = Arrays.copyOf(rd, iso.indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3);
+    assertEquals(s.rom().plan(true).replaceAll("end\n$", "give /odm/etc/camera\nend\n"), new String(BootLoader.cpioFile(seg, "rom/plan"), StandardCharsets.UTF_8));
+    assertEquals("x", new String(BootLoader.cpioFile(seg, "rom/give/odm/etc/camera/config/a_config"), StandardCharsets.UTF_8).substring(0, 1));
+    for (String d : new String[] {"rom/give", "rom/give/odm", "rom/give/odm/etc", "rom/give/odm/etc/camera", "rom/give/odm/etc/camera/config"}) assertTrue(d, iso.contains(d + "\0"));
   }
 
   /** 标准布局的：分区只有三个，照样挂、照样带清单；只有一加、OPPO、realme 认的参数、属性、设置一个都没有 */

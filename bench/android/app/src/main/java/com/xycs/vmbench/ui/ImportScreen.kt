@@ -620,15 +620,22 @@ private fun ReadyBar() {
   val m = e.romImport
   val on = e.active()
   val err = if (m.doneFor === r) m.error else null
+  val s = r.slot()
+  val lean = m.lean(r)
   val why = rememberOff<String?>(null, AppState.tick) { m.cannotStart(r)?.let { sayWhy(it) } }
+  val toFree = rememberOff(0L, AppState.tick) { if (s.missed() > 0) m.toFree(r) else 0L }
   Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    if (s.spareBytes() > 0) GlassGroup {
+      SwitchRow(stringResource(R.string.system_parts_all), !lean, { m.lean(r, !it) }, sub = stringResource(if (lean) R.string.system_parts_boot else R.string.system_parts_all_sub, VmStore.sizeText(s.spareBytes())))
+    }
+    if (s.missed() > 0) NoteText(if (toFree > 0) stringResource(R.string.system_parts_short, VmStore.sizeText(toFree)) else stringResource(R.string.system_parts_again), center = true)
     if (err != null) NoteText(sayWhy(err), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, center = true)
     if (on != null) {
       MainButton(stringResource(R.string.system_shut, on.name), { stopVm(on) }, w, busy = if (e.shuttingDown) stringResource(R.string.phone_stopping) else null)
       NoteText(stringResource(R.string.system_off_first), center = true)
     } else {
       MainButton(
-        if (err != null) stringResource(R.string.system_retry) else stringResource(R.string.system_import_size, VmStore.sizeText(r.slot().bytes())), { m.start(r)?.let { AppState.host.toast(sayWhy(it)) } }, w, enabled = why == null,
+        if (err != null) stringResource(R.string.system_retry) else stringResource(R.string.system_import_size, VmStore.sizeText(s.bytes() + if (lean) 0L else s.spareBytes())), { m.start(r)?.let { AppState.host.toast(sayWhy(it)) } }, w, enabled = why == null,
       )
       if (why != null) NoteText(why, center = true)
     }
@@ -641,6 +648,7 @@ private fun ReadyBar() {
 @Composable
 private fun DoneCard() {
   val id = Importing.madeId() ?: return
+  val lost = rememberOff(emptyList<String>(), id) { store.gsis().firstOrNull { it.id() == id }?.rom()?.lostParts()?.keys?.toList().orEmpty() }
   val f = rememberOff<Triple<String, String, Boolean>?>(null, id) {
     store.gsis().firstOrNull { it.id() == id }?.let { Triple(it.title(), VmStore.sizeText(VmStore.usedBytes(it.dir)), !store.image.ready() && store.needsStock(VmConfig.gsi(id))) }
   }
@@ -656,6 +664,7 @@ private fun DoneCard() {
       Importing.drop()
       AppState.back()
     }, w)
+    if (lost.isNotEmpty()) NoteText(stringResource(R.string.system_parts_lost_x, lost.joinToString(", ")), center = true)
     if (Importing.rom) NoteText(stringResource(R.string.system_rom_note), center = true)
   }
 }
