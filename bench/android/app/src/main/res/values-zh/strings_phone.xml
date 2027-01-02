@@ -89,7 +89,6 @@
   <string name="phone_sen_none">本机没有可用的传感器</string>
   <string name="phone_all_off">全部关闭</string>
   <string name="phone_old">Android 13 及更早版本不支持</string>
-  <string name="phone_maker">导入的厂商系统暂不支持</string>
   <string name="phone_no_cam">本机没有相机</string>
   <string name="phone_restart_to">重启后生效</string>
   <string name="phone_restart_gone">重启前画面为黑色</string>

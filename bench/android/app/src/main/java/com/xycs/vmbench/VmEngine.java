@@ -655,6 +655,7 @@ public final class VmEngine {
     gpuLeft(gone);
     accelKilled(gone);
     quickOpen();
+    makerAskAgain();
     for (VmConfig v : store.list()) {  // 换了 App 版本：以前换过开机方式的，按原来的再试
       recoveryExpire(v);
       adrenoExpire(v);
@@ -2544,6 +2545,8 @@ public final class VmEngine {
   private volatile boolean partsOn, partsWipe;
   /** 这次为什么没带；带着是 null */
   private volatile String partsNo;
+  /** 厂商系统没开成、{@link MakerExtras} 放下了的，写在日志里的原因 */
+  private static final String DROPPED = "上次带着没开好，厂商系统先不带";
 
   /** 定这次带不带，带就把盘加进命令行。建不成、放不下都不拦开机，照以前的样子开 */
   private void partsBoot(VmConfig c, boolean selftest, boolean maker, List<String> cmd, List<String> ex) {
@@ -2551,7 +2554,7 @@ public final class VmEngine {
     partsWipe = false;
     String no = selftest ? "GPU 自检那次不带" : !"all".equals(RunMode.finalPolicy(cmd, ex)) ? "只在同址模式里带" : !store.prefs().getBoolean(Parts.PREF, true) ? "开关没开"
         : ex.contains(Parts.OFF_ARG) ? "附加内核参数里关了" : trialBoot ? "自己试的那几次不带" : d.off.contains(BootDoctor.Remedy.PARTS) ? "自动恢复让这台这样开，点「按原来的方式再试」才会再带"
-        : maker && !extras.allowed() ? "上次带着没开好，厂商系统先不带" : null;
+        : maker && !extras.allowed(c, MakerExtras.PARTS) ? DROPPED : null;
     File f = Parts.file(c);
     try {
       if (no == null) {
@@ -3266,19 +3269,19 @@ public final class VmEngine {
         : Carried.first(accel, test, maker || boost.stock() ? "附加内核参数里关了" : "原版没打开新加速"));
     l.add("新加速" + (boost.now() > 0 ? "第 " + boost.now() + " 档" : ""), boost.now() > 0, Carried.first(accel, boost.level() == 0 ? "开关没开" : maker ? null : "原版没打开"));
     // 跟着手机走的几样：厂商系统另外要过 MakerExtras 那一关
-    String sw = Carried.first(test, maker ? Carried.first(mode, extras.allowed() ? null : "上次带着没开好，厂商系统先不带") : null);
-    l.add(PhoneVsync.TITLE, "1".equals(RunMode.knobValue(cmd, VSYNC_KEY)), !p.getBoolean(PhoneVsync.PREF, true) ? "开关没开" : Carried.first(sw, mode, back, !gfx || !VmGfx.canVsync() ? "图形渲染器不支持" : "附加内核参数里写了别的"));
-    l.add(RunMode.JIT_TITLE, RunMode.hasKey(cmd, RunMode.JIT_ARG), bpfJit() == 0 ? "开关没开" : Carried.first(sw, back));
-    l.add(GuestDefaults.BATTERY_TITLE, RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG), !wantsBattery() ? "开关没开" : Carried.first(sw, d.off.contains(BootDoctor.Remedy.BATTERY) ? back : null, leftOut(GuestDefaults.BATTERY_ARG) ? "启动参数太长" : "读不到手机的电量"));
-    l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
-    String trying = Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, "启动参数太长");
-    l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, true) ? "开关没开" : trying);
-    l.add(VmGfx.ONE_GO_TITLE, "1".equals(RunMode.knobValue(cmd, COMPOSE_KEY)), !VmGfx.oneGo ? "开关没开" : trying);
+    java.util.function.IntFunction<String> sw = bit -> Carried.first(test, maker ? Carried.first(mode, extras.allowed(c, bit) ? null : DROPPED) : null);
+    l.add(PhoneVsync.TITLE, "1".equals(RunMode.knobValue(cmd, VSYNC_KEY)), !p.getBoolean(PhoneVsync.PREF, true) ? "开关没开" : Carried.first(sw.apply(MakerExtras.VSYNC), mode, back, !gfx || !VmGfx.canVsync() ? "图形渲染器不支持" : "附加内核参数里写了别的"));
+    l.add(RunMode.JIT_TITLE, RunMode.hasKey(cmd, RunMode.JIT_ARG), bpfJit() == 0 ? "开关没开" : Carried.first(sw.apply(MakerExtras.JIT), back));
+    l.add(GuestDefaults.BATTERY_TITLE, RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG), !wantsBattery() ? "开关没开" : Carried.first(sw.apply(MakerExtras.BATTERY), d.off.contains(BootDoctor.Remedy.BATTERY) ? back : null, leftOut(GuestDefaults.BATTERY_ARG) ? "启动参数太长" : "读不到手机的电量"));
+    l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw.apply(MakerExtras.SF), mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
+    java.util.function.IntFunction<String> trying = bit -> Carried.first(sw.apply(bit), mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, "启动参数太长");
+    l.add(TOP_SHARE_TITLE, !"0".equals(Carried.first(RunMode.knobValue(cmd, TOP_SHARE_ARG), "0")), !p.getBoolean(TOP_SHARE_PREF, true) ? "开关没开" : trying.apply(MakerExtras.TOP));
+    l.add(VmGfx.ONE_GO_TITLE, "1".equals(RunMode.knobValue(cmd, COMPOSE_KEY)), !VmGfx.oneGo ? "开关没开" : trying.apply(MakerExtras.COMPOSE));
     l.add(HwVideo.Say.TITLE + "（" + HwVideo.names(video.now() == 0 ? HwVideo.ALL : video.now()) + "）", video.now() != 0, Carried.first(videoNo, "原因见「视频解码」那行"));
-    l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
-    l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
+    l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(sw.apply(MakerExtras.SENSORS), test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
+    l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(sw.apply(MakerExtras.CAMERA), test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
-    l.add(RKP_TITLE, "0".equals(RunMode.knobValue(cmd, RKP_ARG)), !p.getBoolean(RKP_PREF, true) ? "开关没开" : trying);
+    l.add(RKP_TITLE, "0".equals(RunMode.knobValue(cmd, RKP_ARG)), !p.getBoolean(RKP_PREF, true) ? "开关没开" : trying.apply(MakerExtras.RKP));
     l.add(Parts.TITLE, partsOn, partsNo);
     l.add("自动内存" + (c.memMb == 0 ? " " + store.memMb(c) + " MB" : ""), c.memMb == 0, "自己选了 " + c.memMb + " MB");
     return l.line();
@@ -3357,10 +3360,11 @@ public final class VmEngine {
     // 只同步改过的页（v129 的修复，默认开）：关掉时告诉内核照旧整段同步；不是同址模式就不带。它不是加速，出问题时不会自动关
     RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
     // 跟着手机的刷新、编译 bpf 程序、虚拟电池：平常开机才带。厂商系统另外只在同址模式里带，没开成就先放下（MakerExtras）
-    final boolean everyday = everyday(doctor, gpuSelftest), switches = everyday && (rom == null || extras.allowed() && "all".equals(RunMode.finalPolicy(cmd, ex)));
+    final boolean everyday = everyday(doctor, gpuSelftest), switches = everyday && (rom == null || "all".equals(RunMode.finalPolicy(cmd, ex)));
+    final java.util.function.IntPredicate may = bit -> rom == null || extras.allowed(c, bit);
     if (rom != null && everyday && !extras.allowed()) note(MakerExtras.TAG + extras.off());
     // 编译 bpf 程序（开发者选项，默认关）：出了问题自动恢复会先去掉它
-    int jit = !switches || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
+    int jit = !switches || !may.test(MakerExtras.JIT) || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
     RunMode.injectKnobs(jit > 0, Arrays.asList(RunMode.JIT_ARG + "=" + RunMode.JIT_VALUES[jit]), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
@@ -3371,7 +3375,7 @@ public final class VmEngine {
     // 跟着手机的 vsync（开发者选项，默认开）：自动恢复、自检、测速那几次、安全模式不带；自己写了 vm.vsync= 的听他的
     boolean vsyncGiven = false;
     for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
-    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && switches && asUsual(doctor.off, rom != null)
+    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && switches && may.test(MakerExtras.VSYNC) && asUsual(doctor.off, rom != null)
         && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(PhoneVsync.PREF, true)) cmd.add(PhoneVsync.ARG + "1");
     // 新加速、压缩内存、随时归还：选了档就管厂商系统，原版的要另外打开
     final boolean boosted = !noAccel && (rom != null || boost.stock());
@@ -3418,19 +3422,19 @@ public final class VmEngine {
     // 「原样再开」那次也不带（它只记在 tried 里）：合成服务要是因为这个中止，自动恢复就只会原样再开一次
     sf.boot();
     boolean retry = !asUsual(doctor.off, rom != null) || !asUsual(doctor.tried, rom != null);
-    String depth = SfTiming.arg(store.prefs().getBoolean(SfTiming.PREF, false) && everyday && (rom == null || extras.allowed())
+    String depth = SfTiming.arg(store.prefs().getBoolean(SfTiming.PREF, false) && everyday && may.test(MakerExtras.SF)
         && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)), guestApi, SfTiming.top(refresh.view(true)));
     if (depth != null && retry) note(SfTiming.TITLE + "：这次在自动恢复，不带它。这样能开、平常又开不了，就把它关掉");
     else if (depth != null) opt.add(depth);
     // 「应用优先用核」：默认开，带不带和上面那个一样的规矩
-    if (store.prefs().getBoolean(TOP_SHARE_PREF, true) && everyday && (rom == null || extras.allowed()) && "all".equals(RunMode.finalPolicy(cmd, ex))) {
+    if (store.prefs().getBoolean(TOP_SHARE_PREF, true) && everyday && may.test(MakerExtras.TOP) && "all".equals(RunMode.finalPolicy(cmd, ex))) {
       if (!retry) opt.addAll(TOP_SHARE_ARGS);
       else note(TOP_SHARE_TITLE + "：这次在自动恢复，不带。这样能开、平常又开不了，就关掉");
     }
     // 不去远程领认证密钥：虚拟机领不到，不带的话系统每次都要等它失败。规矩和上面的一样
-    if (store.prefs().getBoolean(RKP_PREF, true) && everyday && !retry && (rom == null || extras.allowed()) && (gsi == null || !gsi.ownVendor()) && "all".equals(RunMode.finalPolicy(cmd, ex))) opt.add(RKP_ARG + "=0");
+    if (store.prefs().getBoolean(RKP_PREF, true) && everyday && !retry && may.test(MakerExtras.RKP) && (gsi == null || !gsi.ownVendor()) && "all".equals(RunMode.finalPolicy(cmd, ex))) opt.add(RKP_ARG + "=0");
     // 图层直接在手机上合成：默认开，带不带也是那样的规矩。看进程起来时的开关，渲染器那一半也是那时定的
-    if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex))) {
+    if (VmGfx.oneGo && everyday && !retry && may.test(MakerExtras.COMPOSE) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex))) {
       opt.add(VmGfx.COMPOSE_ARG + "1");
       opt.add(VmGfx.VIDEO_ARG + "1");
       // 合成不干等显卡：GPU 直通才有这种栅栏；上面那个没带上的话，vinit 也不打它
@@ -3438,7 +3442,7 @@ public final class VmEngine {
     }
     // 视频硬件解码：默认开，带不带还是那样的规矩，另外要手机和这个系统都有解码的那一头
     videoNo = Carried.first(!video.on() ? HwVideo.Say.OFF : null, gpuSelftest ? "GPU 自检那次不带" : !everyday ? "测速、对比、自己试的那几次不带" : null,
-        !"all".equals(RunMode.finalPolicy(cmd, ex)) ? HwVideo.Say.SAFE : null, rom != null && !extras.allowed() ? "上次带着没开好，厂商系统先不带" : null, retry ? "这次在自动恢复" : null,
+        !"all".equals(RunMode.finalPolicy(cmd, ex)) ? HwVideo.Say.SAFE : null, !may.test(MakerExtras.MEDIA) ? DROPPED : null, retry ? "这次在自动恢复" : null,
         gfxSock == null ? "图形渲染器没起来" : !VmGfx.canMedia() ? HwVideo.Say.OLD_LIB : null, gsi != null && gsi.ownVendor() ? HwVideo.Say.OWN_VENDOR : null);
     List<HwVideo.Dec> codecs = HwVideo.look();
     List<String> videoArgs = HwVideo.args(video.want(videoNo, codecs));
@@ -3447,15 +3451,16 @@ public final class VmEngine {
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
       opt.addAll(GuestDefaults.localeProps(Words.phone(ctx), java.util.TimeZone.getDefault().getID()));
     }
-    if (switches && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
+    if (switches && may.test(MakerExtras.BATTERY) && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
       GuestDefaults.Battery b = PhoneSync.read(ctx);
       if (b != null) opt.add(GuestDefaults.BATTERY_ARG + "=" + b.withCharge(PhoneSync.charge(ctx)).line());
     }
-    // 传感器：用户给这台打开了才有；厂商系统有意不带（「隐私权限」页里写着为什么）。自动恢复、测速那几次也不带
-    int sensors = rom != null || !everyday || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
+    // 传感器：用户给这台打开了才有。自动恢复、测速那几次不带；厂商系统还只在同址模式里带，没开成就先放下（MakerExtras），安全模式的命令行不变
+    final boolean asks = switches && asUsual(doctor.off, rom != null);
+    int sensors = !asks || !may.test(MakerExtras.SENSORS) || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
     if (sensors != 0 && guestApi != 29) opt.add("vm.sensors=1");  // vinit 装上 vmsens.so；安卓 10 的驱动不用它
     // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
-    int lens = rom != null || !everyday || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
+    int lens = !asks || !may.test(MakerExtras.CAMERA) || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
     // 振动：开关关着也带，开着虚拟机时能马上打开。安卓 10 的振动服务是另一种，换不了。
     // 厂商系统也带：不能问 doctor.noRetry()，它对厂商系统一直是真的（BootDoctor.trial），v169 就因为这个在厂商系统里一下也不振
@@ -3489,6 +3494,8 @@ public final class VmEngine {
         | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP)
         | (RunMode.hasKey(ex, COMPOSE_KEY) || !RunMode.hasKey(cmd, COMPOSE_KEY) ? 0 : MakerExtras.COMPOSE)
         | (video.mine() == 0 ? 0 : MakerExtras.MEDIA) | (partsOn ? MakerExtras.PARTS : 0)
+        | (sensors == 0 || RunMode.hasKey(ex, "vm.sensors") || !RunMode.hasKey(cmd, "vm.sensors") ? 0 : MakerExtras.SENSORS)
+        | (lens == 0 || RunMode.hasKey(ex, "vm.camera") || !RunMode.hasKey(cmd, "vm.camera") ? 0 : MakerExtras.CAMERA)
         | (RunMode.hasKey(ex, RKP_ARG) || !RunMode.hasKey(cmd, RKP_ARG) ? 0 : MakerExtras.RKP)
         | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
@@ -3775,7 +3782,7 @@ public final class VmEngine {
     if (g != null && g.ownVendor()) return HwVideo.Say.OWN_VENDOR;
     List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
     if (!wantsCohostAll() || recoverySafe(c)) return HwVideo.Say.SAFE;
-    if (store.isMaker(c) && !extras.allowed()) return extras.off();
+    if (store.isMaker(c) && !extras.allowed(c, MakerExtras.MEDIA)) return extras.off();
     if (!asUsual(recoveryOff(c), store.isMaker(c))) return HwVideo.Say.RECOVERY;
     List<HwVideo.Dec> l = HwVideo.known();
     if (l == null) return HwVideo.Say.LOOKING;
@@ -8541,6 +8548,7 @@ public final class VmEngine {
   /** 传感器给不给。没开着、或者开机时就带着的马上生效；开机时没带的要重开虚拟机（驱动只在开机时问一次有哪些） */
   public void setSensors(VmConfig c, boolean on) {
     c.sensors = on ? DevHub.REAL : DevHub.OFF;
+    if (on) extras.forget(c, MakerExtras.SENSORS);
     c.save();
     if (isRunning(c)) dev.apply();
     changed();
@@ -8549,6 +8557,7 @@ public final class VmEngine {
   /** 相机给什么。开机时就有相机的马上换；开机时没有的要重开虚拟机（驱动只在开机时问一次有哪些） */
   public void setCamera(VmConfig c, String how) {
     c.camera = how;
+    if (!CamHub.OFF.equals(how)) extras.forget(c, MakerExtras.CAMERA);
     c.save();
     if (isRunning(c)) cam.apply();
     changed();
@@ -8576,8 +8585,30 @@ public final class VmEngine {
 
   /** 这台现在的相机和选的对不上，要重启：打开了但开机时没带，或者关了但虚拟机里还有（画面是黑的） */
   boolean cameraStale(VmConfig c) {
-    // 厂商系统重启了也不带
-    return isRunning(c) && !romLogs && CamHub.works(guestApi) && CamHub.OFF.equals(c.camera) != (cam.lens == 0);
+    return isRunning(c) && CamHub.works(guestApi) && CamHub.OFF.equals(c.camera) != (cam.lens == 0) && (cam.lens != 0 || restartBrings(c, MakerExtras.CAMERA));
+  }
+
+  /** 开着的这台重启就会带上。厂商系统放下了的、不是同址模式的不会 */
+  private boolean restartBrings(VmConfig c, int bit) {
+    return !romLogs || extras.allowed(c, bit) && !needsFast(c);
+  }
+
+  /** v185 以前厂商系统不给传感器、相机，界面写着关，存着的选择却可能是早先打开的：第一次打开新版时都关掉，要用户自己再开 */
+  private void makerAskAgain() {
+    String done = "makerAsks";
+    if (store.prefs().getBoolean(done, false)) return;
+    for (VmConfig v : store.list()) {
+      if (!store.isMaker(v) || CamHub.OFF.equals(v.camera) && DevHub.OFF.equals(v.sensors)) continue;
+      v.camera = CamHub.OFF;
+      v.sensors = DevHub.OFF;
+      v.save();
+    }
+    store.prefs().edit().putBoolean(done, true).apply();
+  }
+
+  /** 厂商系统的传感器、相机只在同址模式里有，现在选的不是 */
+  boolean needsFast(VmConfig c) {
+    return store.isMaker(c) && (!wantsCohostAll() || recoverySafe(c));
   }
 
   /** 启动参数太长，这次开机没放进去的 */
@@ -8590,7 +8621,7 @@ public final class VmEngine {
 
   /** 这台打开了传感器，但这次开机时没带上 */
   boolean sensorsStale(VmConfig c) {
-    return isRunning(c) && !romLogs && DevHub.REAL.equals(c.sensors) && dev.mask == 0;
+    return isRunning(c) && DevHub.REAL.equals(c.sensors) && dev.mask == 0 && restartBrings(c, MakerExtras.SENSORS);
   }
 
   /** 定位给什么，马上生效；lat、lng 只有指定位置用 */

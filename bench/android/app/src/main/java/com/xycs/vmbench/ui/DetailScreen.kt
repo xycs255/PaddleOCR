@@ -406,7 +406,7 @@ private fun PhoneRows(c: VmConfig, fact: State<VmFact>) {
   val f = fact.value
   val snaps by rememberSnapCount(c)
   // 引擎和配置的值先取出来再给行用：GlassGroup 的内容只有用到的值变了才重画
-  val line = privacyLine(c, f.api, f.maker)
+  val line = privacyLine(c, f.api)
   val r = if (engine.isRunning(c)) Readings.now else Reading()
   val using = if (r.any) usingText(r) else null
   GlassGroup {
