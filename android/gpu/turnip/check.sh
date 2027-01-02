@@ -5,6 +5,7 @@
 #   2) u_gralloc_vm（patches/0001）：假 /dev/vmbuf，合法句柄和各种坏句柄、坏回答
 #   2.5) 补丁 0004、0009、0016–0019：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块开头、写回之前、抢占回来写不写那三个寄存器（把那几个函数从源码里剪出来跑）；
 #      补丁 0025：命令流的地址跨 4 GB 时换一块
+#      补丁 0026：只上传一次的图，写回、作废、等待的先后，哪些图不压缩
 #   3) gpu-hello：在 lavapipe 上真的画、真的核对；再逐个注入错误，看它是不是在该报的那一步报 FAIL（分块渲染的只报情况，不算 FAIL）
 # 都不能代替手机：真的 Adreno、kgsl、gralloc 只有真机有。
 #
@@ -112,6 +113,35 @@ badib "正好挨着边的也算跨" 's/size - 1/size/'
 badib "换了不还" 's/IOCTL_KGSL_GPUMEM_FREE_ID/0/'
 snip "$M/src/freedreno/vulkan/tu_knl_kgsl.cc" kgsl_bo_init | grep -F 'kgsl_stay_within_4gb(' >/dev/null || fail "补丁 0025：分配时没有用上"
 snip "$M/src/freedreno/vulkan/tu_cs.cc" tu_cs_add_bo | grep -F TU_BO_ALLOC_ALLOW_DUMP >/dev/null || fail "补丁 0025：命令流不再带 ALLOW_DUMP，认不出来了"
+
+# 补丁 0026：只上传一次的图，缓存怎么清、先后对不对；别的芯片、olduploads、渲染通道里面和上游一样
+U="$OUT/careful"; mkdir -p "$U"
+careful() { g++ -std=c++20 -Wall -Wno-unused-function "${SAN[@]}" -I"$1" -I"$OUT" -I"$M/include" -o "$1/t" "$HERE/test/careful-uploads-test.cc" && "$1/t"; }
+if { snip "$V/tu_device.h" tu8_careful_uploads; echo 'template <chip CHIP>'; snip "$V/tu_cmd_buffer.cc" tu6_emit_flushes; } >"$U/careful.inc" && snip "$V/tu_image.cc" tu_usage_is_upload_only >"$U/usage.inc" &&
+  { echo 'template <chip CHIP>'; snip "$V/tu_cmd_buffer.cc" tu_emit_cache_flush_ccu; } >"$U/ccu.inc" &&
+  sed -n '/^enum tu_cmd_flush_bits {/,/^};/p; /^enum tu_cmd_ccu_state {/,/^};/p; /^struct tu_cache_state {/,/^};/p' "$V/tu_cmd_buffer.h" >"$U/flush-bits.inc" && careful "$U"; then ok careful-uploads-test; else fail careful-uploads-test; fi
+badcareful() { # <哪儿改坏了> <sed 的写法>
+  local d="$OUT/badcareful" n
+  rm -rf "$d"; mkdir -p "$d"
+  for n in careful usage ccu flush-bits; do sed "$2" "$U/$n.inc" >"$d/$n.inc"; done
+  ! diff -rq "$U" "$d" -x t >/dev/null || { fail "careful-uploads-test：找不到要改坏的地方（$1）"; return; }
+  ! careful "$d" >"$d/out.txt" 2>&1 && grep -q '^不对：' "$d/out.txt" && ok "careful-uploads-test：$1，报得出来" || fail "careful-uploads-test：$1，没报出来"
+}
+badcareful "没等写回就作废" '/if (careful && (flushes & TU_CMD_FLAG_CACHE_INVALIDATE))/,+1d'
+badcareful "CCHE 靠 UCHE 顺带" 's/if (careful ||/if (false ||/'
+badcareful "不认 olduploads" 's/ && !TU_DEBUG(OLD_UPLOADS)//'
+badcareful "按系列放开" 's/chip_id == 0x44050001/chip_id != 0/'
+badcareful "没人读就分块画也不等" 's/if (CHIP >= A8XX && cmd_buffer->state.unread_uploads)/if (false)/'
+badcareful "第一次读没写全" 's/flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR | TU_CMD_FLAG_CACHE_CLEAN |/flushes |= TU_CMD_FLAG_CACHE_CLEAN |/'
+badcareful "渲染通道里也改" 's/ && cs == &cmd_buffer->cs//'
+badcareful "画得上去的图也算" 's/!(usage & ~(/!(usage \& ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | /'
+# 都真的接上了：定要不要压缩的地方（UBWC 的 modifier 排在后面，还能要回来）、上传以后、命令缓冲开头和末尾
+snip "$V/tu_image.cc" tu_image_init | awk '/tu_usage_is_upload_only\(/ { u = NR } /modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED/ { q = NR } END { exit !(u && u < q) }' || fail "补丁 0026：定压缩的地方没接上"
+snip "$V/tu_clear_blit.cc" tu_CmdCopyBufferToImage2 | tr -d '\n ' | grep -F '{tu_emit_event_write<CHIP>(cmd,&cmd->cs,FD_CCU_CLEAN_COLOR);cmd->state.unread_uploads=true;}' >/dev/null || fail "补丁 0026：上传以后没有马上写回"
+snip "$V/tu_cmd_buffer.cc" tu_init_hw | tr -d '\n ' | grep -F 'tu8_careful_uploads(phys_dev)){tu_cs_emit_wfi(cs);tu_cs_emit_pkt7(cs,CP_CCHE_INVALIDATE,0);}' >/dev/null || fail "补丁 0026：命令缓冲开头没有作废 CCHE"
+snip "$V/tu_cmd_buffer.cc" tu_EndCommandBuffer | tr -d '\n ' | grep -F 'if(cmd_buffer->state.unread_uploads)cmd_buffer->state.cache.flush_bits|=TU_CMD_FLAG_WAIT_FOR_IDLE;tu_emit_cache_flush<CHIP>(cmd_buffer);' >/dev/null || fail "补丁 0026：命令缓冲末尾没有等"
+
+snip "$V/tu_cmd_buffer.cc" tu_CmdExecuteCommands | grep -F 'cmd->state.unread_uploads |= secondary->state.unread_uploads;' >/dev/null || fail "补丁 0026：二级命令缓冲里的上传没有记到外面"
 
 # ---------- 3) gpu-hello ----------
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -o "$OUT/gpu-hello.arm64" \

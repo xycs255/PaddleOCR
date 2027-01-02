@@ -1,0 +1,264 @@
+tu: a830: handle with care the pictures that are uploaded once
+
+On a vendor system the black rounded corner at the top left of the screen came
+out as a field of 16x4 and 16x16 blocks and stayed like that (v181). The damage
+is cut off at exactly 330x330 pixels, which is the size of that one bitmap and
+not of a bin. The other three corners, in the same window buffer, were fine. The
+system draws that window once, 0.12 s after its process opened the GPU, and
+never again. So it was the texture, or the sampling of it: an upload by CP_BLIT
+into a UBWC image, a barrier, a draw.
+
+16x4 is one UBWC block. Parts of the corner are missing and blocks that should
+be transparent are not, as if flags and texels did not belong together. Which
+step loses it was not found. This closes the ones that the code leaves open, all
+of them cheap:
+
+- Images that are only copied to and sampled (bitmaps, icons, glyphs) get no
+  UBWC, so there are no flags that could be out of date. They stay tiled.
+  Render targets, storage images and images with a UBWC modifier are not
+  touched.
+- CP_CCHE_INVALIDATE is sent along with the invalidation of UCHE. Turnip leaves
+  it out because UCHE "seems to also invalidate CCHE"; freedreno (gallium) sends
+  both at the start of every command stream on a8xx, and both in its barriers.
+  Also once at the start of a command buffer: kgsl hands out the addresses of
+  every process from the same place, so a stale line there is a line of another
+  program's first texture.
+- Outside of render passes, wait for what is being written back before UCHE is
+  invalidated. The events were only put in order, and the wait came last.
+- After a buffer was copied to an image, start to write the CCU back at once
+  (outside of render passes its lines live in GMEM), wait for it at the end of a
+  command buffer in which nothing read it, and make the first barrier
+  with a reader after the copy a complete one.
+- Before the CCU changes from sysmem to GMEM, wait if there is an upload that
+  nothing has read. There was no wait at all then, and the register and the bins
+  that follow touch the GMEM its lines are written back from.
+
+Cost: no stall at the copy, two more CP_WAIT_FOR_IDLE in barriers that
+invalidate UCHE (most had one at their end anyway, so the GPU drains once, only
+earlier), a cold CCHE after them, more bandwidth when sampling the pictures
+above.
+
+Only for chip_id 0x44050001 (Adreno 830, kgsl).
+
+  olduploads       what it was before this patch
+
+Not seen on a phone yet.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2771,6 +2771,15 @@
+       tu_copy_buffer_to_image<CHIP>(cmd, src_buffer, dst_image,
+                               pCopyBufferToImageInfo->pRegions + i);
+ 
++   /* Outside of a render pass the CCU keeps its lines in GMEM. Start writing
++    * them back now instead of at the barrier that comes some time later; the
++    * event does not stall anything.
++    */
++   if (CHIP >= A8XX && tu8_careful_uploads(cmd->device->physical_device)) {
++      tu_emit_event_write<CHIP>(cmd, &cmd->cs, FD_CCU_CLEAN_COLOR);
++      cmd->state.unread_uploads = true;
++   }
++
+    if (dst_image->lrz_layout.lrz_total_size) {
+       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
+    }
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -369,6 +369,25 @@
+                  TU_CMD_FLAG_WAIT_FOR_IDLE |
+                  TU_CMD_FLAG_WAIT_FOR_ME;
+ 
++   /* Outside of render passes only: what is read after a barrier in there was
++    * written by the pass itself.
++    */
++   const bool careful =
++      CHIP >= A8XX && cs == &cmd_buffer->cs &&
++      (flushes & (TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_CCHE_INVALIDATE)) &&
++      tu8_careful_uploads(cmd_buffer->device->physical_device);
++
++   /* The first read after an upload. The picture may never be uploaded again,
++    * and what is drawn with it may stay on the screen for hours, so don't rely
++    * on what the barrier asked for.
++    */
++   if (careful && cmd_buffer->state.unread_uploads) {
++      tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
++      flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR | TU_CMD_FLAG_CACHE_CLEAN |
++                 TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE;
++      cmd_buffer->state.unread_uploads = false;
++   }
++
+    /* Experiments show that invalidating CCU while it still has data in it
+     * doesn't work, so make sure to always flush before invalidating in case
+     * any data remains that hasn't yet been made available through a barrier.
+@@ -386,6 +405,11 @@
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_INVALIDATE_DEPTH);
+    if (flushes & TU_CMD_FLAG_CACHE_CLEAN)
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_CLEAN);
++   /* What the events above write back, and what the last bin stored, has to be
++    * in memory before anything can be fetched again.
++    */
++   if (careful && (flushes & TU_CMD_FLAG_CACHE_INVALIDATE))
++      tu_cs_emit_wfi(cs);
+    if (flushes & TU_CMD_FLAG_CACHE_INVALIDATE)
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
+    if (flushes & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) {
+@@ -403,9 +427,12 @@
+        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
+        */
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
+-   if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+-       /* Invalidating UCHE seems to also invalidate CCHE */
+-       !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
++   if (careful ||
++       (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
++        /* Invalidating UCHE seems to also invalidate CCHE. Nobody has shown
++         * that for a830, and freedreno (gallium) does both on a8xx.
++         */
++        !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE))) {
+       /* CP_CCHE_INVALIDATE is just a plain register write underneath, so
+        * it needs WFI before it, in order to invalidate at the right point.
+        */
+@@ -737,6 +764,15 @@
+          TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
+          TU_CMD_FLAG_CCU_INVALIDATE_DEPTH |
+          (CHIP == A6XX ? TU_CMD_FLAG_WAIT_FOR_IDLE : 0));
++
++      /* An upload that is not read before the next render pass comes here
++       * without a barrier, so with its write back under way and no wait. The
++       * register below moves the lines to another part of GMEM, and bins that
++       * avoid the CCU (TU_GMEM_LAYOUT_AVOID_CCU) reach into the part they were
++       * in. The binning pass waits, but a pass with few bins has none.
++       */
++      if (CHIP >= A8XX && cmd_buffer->state.unread_uploads)
++         cmd_buffer->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+    }
+ 
+    tu_emit_cache_flush<CHIP>(cmd_buffer);
+@@ -2738,6 +2774,15 @@
+          tu_cs_set_writeable(cs, false);
+ 
+       tu7_set_thread_br_patchpoint(cmd, cs, false);
++
++      /* The addresses of every process start at the same place, so the first
++       * textures of this one have been the first textures of others. Like
++       * fd6_emit_restore(), and on BR like there.
++       */
++      if (CHIP >= A8XX && tu8_careful_uploads(phys_dev)) {
++         tu_cs_emit_wfi(cs);
++         tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
++      }
+    }
+ 
+    bool track_preempt_latency = dev->autotune->emit_preempt_latency_tracking_setup(cmd, cs);
+@@ -5716,6 +5761,9 @@
+       cmd_buffer->state.cache.flush_bits |=
+          TU_CMD_FLAG_CCU_CLEAN_COLOR |
+          TU_CMD_FLAG_CCU_CLEAN_DEPTH;
++      /* The next command buffer invalidates its caches first thing. */
++      if (cmd_buffer->state.unread_uploads)
++         cmd_buffer->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+       tu_emit_cache_flush<CHIP>(cmd_buffer);
+    }
+ 
+@@ -6921,6 +6969,7 @@
+             }
+          }
+ 
++         cmd->state.unread_uploads |= secondary->state.unread_uploads;
+          cmd->state.total_renderpasses += secondary->state.total_renderpasses;
+          cmd->state.total_dispatches += secondary->state.total_dispatches;
+       }
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -537,6 +537,11 @@
+    struct tu_cache_state cache;
+    struct tu_cache_state renderpass_cache;
+ 
++   /* A buffer was copied to an image and nothing has read it since. Only kept
++    * with tu8_careful_uploads().
++    */
++   bool unread_uploads;
++
+    enum tu_cmd_ccu_state ccu_state;
+ 
+    /* Decides which GMEM layout to use from the tu_pass, based on whether the CCU
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -191,6 +191,18 @@
+ VK_DEFINE_HANDLE_CASTS(tu_physical_device, vk.base, VkPhysicalDevice,
+                        VK_OBJECT_TYPE_PHYSICAL_DEVICE)
+ 
++/* Whether pictures that are uploaded once and then only sampled get the careful
++ * treatment: no UBWC, written back right after the copy, and caches that are
++ * invalidated in an order that cannot be mistaken. Adreno 830 (as kgsl says it)
++ * only, that is where the damage was seen. TU_DEBUG=olduploads turns all of it
++ * off.
++ */
++static inline bool
++tu8_careful_uploads(const struct tu_physical_device *phys_dev)
++{
++   return phys_dev->dev_id.chip_id == 0x44050001 && !TU_DEBUG(OLD_UPLOADS);
++}
++
+ struct tu_knl;
+ 
+ struct tu_instance
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -517,6 +517,19 @@
+    return true;
+ }
+ 
++/* Images that are only ever filled by copies and sampled: bitmaps, icons, glyphs.
++ * A usage that is not known here says no.
++ */
++static bool
++tu_usage_is_upload_only(VkImageUsageFlags usage)
++{
++   return (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
++          (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
++          !(usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                      VK_IMAGE_USAGE_SAMPLED_BIT));
++}
++
+ template <chip CHIP>
+ VkResult
+ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -670,6 +683,16 @@
+       ubwc_enabled = false;
+    }
+ 
++   /* The texels and the flags of a UBWC image are two things in memory that
++    * have to be seen together. A small picture gains little from it, and when
++    * it is uploaded once it stays wrong for good. Images with a modifier that
++    * says UBWC get it back below.
++    */
++   if (tu8_careful_uploads(device->physical_device) &&
++       tu_usage_is_upload_only(image->vk.usage | image->vk.stencil_usage)) {
++      ubwc_enabled = false;
++   }
++
+    /* Layout computation begins here */
+    enum a6xx_tile_mode tile_mode = TILE6_3;
+ #if DETECT_OS_LINUX || DETECT_OS_BSD
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -131,6 +131,7 @@
+    { "rbnote", TU_DEBUG_RBNOTE },
+    { "nocntl4", TU_DEBUG_NO_CNTL4 },
+    { "noresume", TU_DEBUG_NO_RESUME },
++   { "olduploads", TU_DEBUG_OLD_UPLOADS },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -92,6 +92,7 @@
+    TU_DEBUG_RBNOTE                   = BITFIELD64_BIT(52),
+    TU_DEBUG_NO_CNTL4                 = BITFIELD64_BIT(53),
+    TU_DEBUG_NO_RESUME                = BITFIELD64_BIT(54),
++   TU_DEBUG_OLD_UPLOADS              = BITFIELD64_BIT(55),
+ };
+ 
+ /* TU_DEBUG=rpnote: what tu_note() tells apart, each with its own number of

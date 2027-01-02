@@ -49,9 +49,19 @@
   - `0023`（1c87c6018）：读刚写过的寄存器以前先等。A8xx 上会读到旧值，`rbnote` 也碰到过。
   - `0024`（a995eaeda、8a494f248）：`vkCmdClearAttachments` 和挂起的渲染通道各漏了一次刷新。
 - `patches/0025`：命令缓冲不跨 4 GB 的边。固件被抢占以后接着读时，地址的高 32 位不进位（上游 118ec7f45、cc656a6ce、df911094d）。上游的改法是全放到最低的 4 GB，它自己说那样在 A8xx 上会弄坏别的；我们看 kgsl 给的地址，跨了就先占着、再要一块、再还掉。要不到就照旧。每 4 GB 地址最多碰上一次，很少见。
+- `patches/0026`（v182）：只上传一次、以后只采样的图，处处小心。只给 `chip_id` 0x44050001，`olduploads` 整个退回。**没在手机上跑过，也没查实坏在哪一步。**
+  - 现象：系统圆角那层里 330×330 的左上圆角图花了，16×4 的格子（RGBA8 的一个 UBWC 块）和竖着四格的方块，纯黑或者一种透明度；圆角本身丢了。这张图按黑色着色，只看得见透明度。16×1 的细条才像处理器那边没刷，这里没有。
+  - **不压缩**（`tu_usage_is_upload_only`）：用途只有 `TRANSFER_SRC`、`TRANSFER_DST`、`SAMPLED` 的图。Skia 的 `GrVkImage::MakeTexture` 给不能画上去的图正好这三样；能画的多 `COLOR_ATTACHMENT`，不受影响。仍是铺块的（`TILE6_3`）。带 UBWC modifier 的排在后面，还会要回来。
+  - **CCHE**：上游 `tu6_emit_flushes` 发了 `CACHE_INVALIDATE` 就不发 `CP_CCHE_INVALIDATE`，注释是「seems to also invalidate」。同一份源码里 gallium 的 `fd6_emit_flushes` 两样都发，`fd6_emit_restore` 还特意在 A8xx 的开头加了一条。kgsl 每个进程的地址提示 `va_hint` 都从 `va_start` 起，新进程的第一张图容易和别的进程同址。开头那条和 gallium 一样只在 BR 上发。
+  - **先等再作废**：上游是「写回、作废、等」，现在是「写回、等、作废、等、CCHE、等」。分块画完的离屏层去采样也走这里。渲染通道里面（`draw_cs`）不动。
+  - **上传以后**：`vkCmdCopyBufferToImage` 末尾发 `CCU_CLEAN_COLOR`，不等。记一个 `unread_uploads`，之后第一个有人读的屏障把 `CCU_CLEAN_BLIT_CACHE`、`CCU_CLEAN_COLOR`、`CACHE_CLEAN` 都补上；命令缓冲里一直没人读，末尾等一次。
+  - **上传了没人读就开始分块画**（复审时加的）：`tu_emit_cache_flush_ccu` 在 A8xx 上换 CCU 的位置时只发写回、作废，不等（上游只给 A6xx 等）。有「上传、屏障、采样」的已经在屏障里等过；先画别的图的没有。不分块时颜色 CCU 占 GMEM 的 0x9f0000–0xab0000（A830，12 MB，照 `fd6_gmem_cache.h` 算的），而 `TU_GMEM_LAYOUT_AVOID_CCU` 的块能用到 0xb4c000，盖得到它。分 bin 的那一趟自己会等，块少不分 bin 的没有。`unread_uploads` 还记着时，现在先等。
+  - 升级 Mesa 时看上游 `tu6_emit_flushes` 里那句 CCHE 的条件还在不在。
 
 0019–0025 在电脑上怎么看的（手机上没跑过）：上游自带的 `drm-shim`（假的 msm 内核，什么也不画）把 `chip_id` 改成 0x44050001，x86 上开着断言编一份 Turnip，拿 `gpu-hello` 把对照表和字形图整套命令录一遍，留空、`sysmem`、`noresume`、`gmem,resolvefull` 都没崩、没断言。
 抢占回来跑的那段逐字看过（9 个字，只在 BR 上跑）；只有一条运算的着色器后面多了一条 `mov`；`barrier()` 后面接循环的，那个等待还在。`check.sh` 只查写不写、写什么，不编这一份（要十分钟）。
+
+0026 也这样看过（手机上没跑过）：一张 330x330 的图上传、屏障、再读，录出来的命令是「写回解析、写回颜色、作废颜色、写回 UCHE、等、作废 UCHE、等、作废 CCHE、等」；填 `olduploads` 是「写回颜色、作废颜色、作废 UCHE、等」，和以前一样。上传以后不设屏障、先分块画一张 1296x330 的（不分 bin）：以前是「写回、作废、换到分块、清屏」，中间一次都不等；现在换以前有「等」。上传放在二级命令缓冲里的、`sysmem` 的也录过，先后都对，没有断言。只上传的图少了 8 KB 的压缩说明，画得上去的、存储用的大小不变；`chip_id` 是桌面内核那种写法的不变。`gpu-hello` 在留空、`olduploads`、`sysmem`、`gmem` 下录命令都没崩、没断言。平时 `check.sh` 里的 `careful-uploads-test` 查的是先后和哪些图不压缩。
 
 没抄的：只管深度的 LRZ 几个、只管快慢的几个、只给 A710/720/722 的 65dba12a4。A810 关掉的 `has_fs_tex_prefetch`，上游说 A830「可能也要」，没有依据，没动。
 
@@ -81,6 +91,7 @@
 | `nocrcntl` | 不写 0x8816（补丁 0016），命令和 v174 的驱动一样（没有同时填 `rbnote` 的话）。只用来对照；手机上查明写不写它没有分别 |
 | `nocntl4` | 不写 0x88f0（补丁 0017），等于 v175 的驱动。只用来对照，**会大片留着上一帧** |
 | `noresume` | 被抢占以后回来、命令缓冲开头都不补写那三个寄存器，写回之前只写 0x88f0（补丁 0019 以前的样子） |
+| `olduploads` | 只上传一次的图不再特别小心（补丁 0026 以前的样子）：照样压缩、CCHE 靠 UCHE 顺带清、上传完不马上写回。不用和 `gmem` 一起填 |
 | `rbnote` | 让 GPU 把写回用的 37 个寄存器抄到内存。只有 `gpu-hello` 会来要，单独填没有用。要抄每一块的话，写回前后各多一次等待，**先后和时间就和平时不一样了** |
 | `resolvedim` | 写上游从来不写的另外两样写回用的寄存器：分块大小、分区 |
 | `foveat0` | 注视点渲染的分块偏移清零，上游平时也不写 |
