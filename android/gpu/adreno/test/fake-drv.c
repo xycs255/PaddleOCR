@@ -42,7 +42,7 @@ static const void *chain(const void *p, VkStructureType t)
 			return s;
 	return NULL;
 }
-static uintptr_t obj[8], inst[8];
+static uintptr_t obj[8], inst[8], devs[8];
 /* 一张图：行距，和要画的话往哪个 fd 里画（试画的那块，句柄第一个数就是 fd） */
 static struct img { uint32_t pitch, w, h; int fd; } img[64];
 static int nimg;
@@ -142,7 +142,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mkdev(VkPhysicalDevice p, const VkDeviceCr
 	if (is("noext") && c->enabledExtensionCount)
 		return VK_ERROR_EXTENSION_NOT_PRESENT;
 	drv_devices++;
-	*o = (VkDevice)&obj[2];
+	*o = (VkDevice)&devs[drv_devices % 8]; /* 拆了的编号马上给下一个用 */
 	return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL rmdev(VkDevice d, const VkAllocationCallbacks *a) { (void)d, (void)a; drv_devices--; }

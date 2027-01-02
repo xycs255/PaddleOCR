@@ -240,7 +240,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 	X(EnumerateDeviceExtensionProperties) X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceImageFormatProperties2) \
 	X(CreateImage) X(AllocateMemory) X(BindImageMemory) X(BindImageMemory2) X(GetAndroidHardwareBufferPropertiesANDROID) X(GetMemoryAndroidHardwareBufferANDROID) \
 	X(GetSwapchainGrallocUsageANDROID) X(GetSwapchainGrallocUsage2ANDROID) X(GetSwapchainGrallocUsage3ANDROID) X(GetSwapchainGrallocUsage4ANDROID) \
-	X(EnumeratePhysicalDevices) X(CreateSamplerYcbcrConversion) X(DestroySamplerYcbcrConversion) X(CreateSampler) X(CreateImageView) \
+	X(EnumeratePhysicalDevices) X(DestroyDevice) X(CreateSamplerYcbcrConversion) X(DestroySamplerYcbcrConversion) X(CreateSampler) X(CreateImageView) \
 	X(AcquireImageANDROID) X(QueueSignalReleaseImageANDROID) X(QueueSubmit) X(QueueSubmit2) X(QueueWaitIdle) X(DeviceWaitIdle) X(WaitForFences) X(GetFenceStatus)
 #define X(n) static _Atomic(PFN_vk##n) r_##n;
 HOOKS(X)
@@ -257,23 +257,28 @@ HOOK(PFN_vkVoidFunction, GetDeviceProcAddr)(VkDevice d, const char *name)
 
 /*
  * 安卓 14 和更早的系统画应用里的视频（TextureView）。这些缓冲在宿主上已经是 RGBA，驱动照实答「普通 RGBA」；那时候的 Skia 见到不认识的缓冲格式，
- * 只收「VK_FORMAT_UNDEFINED + 外部格式」的，别的一律不画（安卓 14 的 libhwui.so 反汇编查实），结果有声音没画面。安卓 15 起的 Skia 没有这一条。
+ * 只收「VK_FORMAT_UNDEFINED + 外部格式」的，别的当成不能用（m112 的源码和安卓 14 的 libhwui.so 反汇编查实）。结果：安卓 14 的 hwui 当场 abort，
+ * 整个应用闪退（AutoBackendTextureRelease.cpp，崩溃记录里有「Invalid GrBackendFormat」）；11 到 13 没有这一句检查，那一块不画。安卓 15 起的 Skia 没有这一条。
  * 所以只对老系统里界面自己的那个设备（实例的引擎名是 android framework；ANGLE、图形服务、应用自己的都不是）答一个我们编的外部格式，
  * 等它拿着这个号来建转换、图、视图、采样器，再换回不用转换的 RGBA。号里带着驱动原来答的格式。
  */
 #define OLD_YUV 0x5955560000000000ull
 #define IS_OLD_YUV(v) ((uint64_t)(v) >> 32 == OLD_YUV >> 32)
 int android_get_device_api_level(void);
-static _Atomic(VkInstance) old_in;
-static _Atomic(VkPhysicalDevice) old_pd;
-static _Atomic(VkDevice) old_dev;
+/* hwui 建实例、问设备、建设备是同一个线程里接着做的 */
+static _Thread_local VkInstance old_in;
+static _Thread_local VkPhysicalDevice old_pd;
+/* 安卓 10、11 的一个应用里有两个：画界面的一个，传图片的那个用完就拆、要用再建。以后的版本只有一个 */
+static _Atomic(VkDevice) old_dev[8];
 
 static void old_ui(const VkInstanceCreateInfo *ci, VkInstance in)
 {
 	const VkApplicationInfo *a = ci->pApplicationInfo;
 
+	old_in = NULL;
+	old_pd = VK_NULL_HANDLE;
 	if (!is_sf && a && a->pEngineName && !strcmp(a->pEngineName, "android framework") && android_get_device_api_level() <= 34)
-		atomic_store(&old_in, in);
+		old_in = in;
 }
 
 /* 设备是拿这里答的去建的。别的实例要是拿到同一个，就不算界面的了 */
@@ -281,16 +286,35 @@ HOOK(VkResult, EnumeratePhysicalDevices)(VkInstance in, uint32_t *n, VkPhysicalD
 {
 	VkResult r = REAL(EnumeratePhysicalDevices)(in, n, o);
 
-	if (r >= 0 && o && *n && in == atomic_load(&old_in))
-		atomic_store(&old_pd, o[0]);
-	else if (r >= 0 && o && *n && o[0] == atomic_load(&old_pd))
-		atomic_store(&old_pd, VK_NULL_HANDLE);
+	if (r >= 0 && o && *n)
+		old_pd = in == old_in ? o[0] : VK_NULL_HANDLE;
 	return r;
+}
+
+/* 记着的设备里的 was 换成 to：一个是空的，就是记上、划掉。没有 was 就什么也不做 */
+static bool old_swap(VkDevice was, VkDevice to)
+{
+	for (size_t k = 0; k < sizeof(old_dev) / sizeof(old_dev[0]); k++) {
+		VkDevice v = was;
+
+		if (atomic_compare_exchange_strong(&old_dev[k], &v, to))
+			return true;
+	}
+	return false;
+}
+
+/* 拆了就划掉：编号会给后来别人的设备用 */
+HOOK(void, DestroyDevice)(VkDevice d, const VkAllocationCallbacks *al)
+{
+	if (d)
+		old_swap(d, VK_NULL_HANDLE);
+	REAL(DestroyDevice)(d, al);
 }
 
 static void old_answer(VkDevice d, uint32_t hal, VkAndroidHardwareBufferPropertiesANDROID *o)
 {
-	if (d != atomic_load(&old_dev) || (hal != 0x13 && hal != 0x23 && hal != 0x36 && hal != 0x32315659)) /* mapper.c 当成 RGBA 的那几种 */
+	/* mapper.c 当成 RGBA 的那几种，加上「由系统挑」的 0x22（相机预览）：缓冲自己写的还是 0x22，老 Skia 一样不认识 */
+	if ((hal != 0x13 && hal != 0x22 && hal != 0x23 && hal != 0x36 && hal != 0x32315659) || !old_swap(d, d))
 		return;
 	for (VkBaseOutStructure *s = o->pNext; s; s = s->pNext) {
 		VkAndroidHardwareBufferFormatPropertiesANDROID *f = (VkAndroidHardwareBufferFormatPropertiesANDROID *)s;
@@ -391,8 +415,8 @@ HOOK(VkResult, CreateDevice)(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, c
 
 	if (r && !atomic_flag_test_and_set(&said))
 		say("device r=%d", r);
-	if (!r && p == atomic_load(&old_pd))
-		atomic_store(&old_dev, *out);
+	if (!r && p && p == old_pd)
+		old_swap(VK_NULL_HANDLE, *out);
 	return r;
 }
 

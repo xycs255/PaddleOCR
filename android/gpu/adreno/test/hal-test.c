@@ -34,7 +34,7 @@ static int *var(const char *so, const char *name)
 /* 老系统的 Skia 放视频的那一路，一步不差（GrAHardwareBufferUtils、GrVkImageView、GrVkSampler）。old = 该不该换成我们编的外部格式 */
 static void old_video(struct vk_hal *hal, VkInstance in, bool yes, const char *name)
 {
-	static const struct { uint32_t hal; bool yuv; } fmt[] = { { 1, false }, { 0x23, true }, { 0x32315659, true }, { 0x13, true }, { 0x36, true } };
+	static const struct { uint32_t hal; bool yuv; } fmt[] = { { 1, false }, { 0x23, true }, { 0x32315659, true }, { 0x13, true }, { 0x36, true }, { 0x22, true } };
 	const VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pEngineName = name };
 	const VkInstanceCreateInfo ic = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
 	const VkDeviceCreateInfo dc = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
@@ -60,6 +60,22 @@ static void old_video(struct vk_hal *hal, VkInstance in, bool yes, const char *n
 			CK(EnumeratePhysicalDevices(in, &n, &pd) == 0);
 		CK(CreateDevice(pd, &dc, NULL, &dev) == 0);
 #define H(n) PFN_vk##n n = (PFN_vk##n)GetDeviceProcAddr(dev, "vk" #n)
+		if (turn) { /* 安卓 10、11：传图片的那个设备建了又拆，界面的照旧算；拆掉的编号给了别人，不算 */
+			VkAndroidHardwareBufferFormatPropertiesANDROID f = { .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
+			VkAndroidHardwareBufferPropertiesANDROID p = { .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &f };
+			const uint32_t b = 0x23;
+			VkPhysicalDevice pd2;
+			VkDevice d2, d3;
+			PFN_vkGetAndroidHardwareBufferPropertiesANDROID ask = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)GetDeviceProcAddr(dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+
+			CK(CreateDevice(pd, &dc, NULL, &d2) == 0 && d2 != dev);
+			CK(ask(d2, (const void *)&b, &p) == 0 && !f.format == old);
+			DestroyDevice(d2, NULL);
+			CK(EnumeratePhysicalDevices(in, &n, &pd2) == 0);
+			CK(CreateDevice(pd2, &dc, NULL, &d3) == 0 && d3 == d2);
+			CK(ask(d3, (const void *)&b, &p) == 0 && f.format);
+			DestroyDevice(d3, NULL);
+		}
 		H(GetAndroidHardwareBufferPropertiesANDROID);
 		H(CreateImage);
 		H(CreateImageView);
