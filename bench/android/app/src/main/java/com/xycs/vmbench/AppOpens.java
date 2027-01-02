@@ -236,7 +236,7 @@ final class AppOpens {
     private static final long GAP_MS = 30_000;
     /** 内核一批 40 条，再加四批为止 */
     static final int BATCH = 40, BATCHES = 4;
-    static final String KNOB = "/sys/module/kernel/parameters/cohost_launches";
+    static final String KNOB = "/sys/module/launch_stat/parameters/cohost_launches";
     /** 单测里换成假的 */
     static volatile String knob = KNOB;
     /** 上次读到哪，再往回看这么多：点开到一半时读的，下一次要能看到它的进程是什么时候起的 */
