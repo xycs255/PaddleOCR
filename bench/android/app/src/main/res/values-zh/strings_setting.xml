@@ -169,7 +169,7 @@
   <string name="setting_dev_battery">虚拟电池</string>
   <string name="setting_dev_battery_sub">提供电压和剩余容量</string>
   <string name="setting_dev_parts">底层分区</string>
-  <string name="setting_dev_parts_sub">metadata、misc、frp</string>
+  <string name="setting_dev_parts_sub">metadata、misc</string>
   <string name="setting_dev_battery_need">请先在“更多设置”中开启“电量”</string>
   <string name="setting_dev_selinux_sub">在各虚拟机中设置</string>
   <string name="setting_dev_nostops">不停用预设组件</string>

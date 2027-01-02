@@ -75,13 +75,11 @@ checks() {   # 一项不过就写出来，返回 1
     t 更新的进度清掉 nots grep -Eq "M ./(ota|apex|gsi)/" "$T/see"
     t 别的都留着 test "$(grep -cE "vold/other|aconfig/pb|ksu/modules.rc|M ./ota$" "$T/see")" = 4
     t 不跟着链接走 grep -q keep "$T/outside"
-    t 链接 test "$(grep -cE "^L (metadata /dev/block/ubdc1|misc /dev/block/ubdc2|frp /dev/block/ubdc3)$" "$T/see")" = 3
-    t "frp 的权限" grep -q "N block special file 660 1000 1000 .*ubdc3" "$T/see"
+    t 链接 test "$(grep -cE "^L (metadata /dev/block/ubdc1|misc /dev/block/ubdc2)$" "$T/see")" = 2
+    t "frp 不给系统看到" nots grep -Eq "/dev/block/ubdc3|by-name/frp|ro.frp.pst|frp_block_device" "$T/see" "$T/out"
     t "misc 的权限" grep -q "N block special file 600 0 0 .*ubdc2" "$T/see"
-    t 规则 grep -Eq "^/dev/block/ubdc3 +0660 +system +system" "$T/see"
-    t 属性 grep -q "^ro.frp.pst=/dev/block/by-name/frp" "$T/out"
     t 挂载表 grep -q "^FSTAB /dev/block/by-name/misc /misc emmc" "$T/out"
-    t 标签 grep -q "ubdc3 u:object_r:frp_block_device:s0" "$T/out"
+    t 标签 grep -q "ubdc2 u:object_r:misc_block_device:s0" "$T/out"
     t "老 /data 的 frp 不动" test "$(raw $((66 << 20)) 4)" = FRP.
     t "misc 不动" test "$(raw $((65 << 20)) 4)" = MISC
 
@@ -89,9 +87,6 @@ checks() {   # 一项不过就写出来，返回 1
     t "新 /data：frp 清空" test "$(raw $((66 << 20)) 4)$(raw $((65 << 20)) 4)" = ........
     t "新 /data：metadata 清空" test "$(grep -c "^M " "$T/see")" = 2
     t "新 /data：照样挂上" grep -q "VMPARTS on .* 新的" "$T/out"
-
-    fresh; attach; UE=0 go system,userdata,parts
-    t "没有 ueventd.rc 不给 frp" nots grep -q ro.frp.pst "$T/out"
 
     # 下面几种都要退回内存盘：HAS 0，写明原因，不留节点，不停住
     back() { t "$1：退回" grep -q "HAS 0" "$T/out"; t "$1：写明" grep -q "VMPARTS FAIL $2" "$T/out"; t "$1：不留东西" nots grep -Eq " ext4 |/dev/block/ubdc|ro.frp.pst|/misc emmc" "$T/see" "$T/out"; }
@@ -121,6 +116,6 @@ mutant "新 /data 不清 frp" 's/if (fresh && (parts_zero/if (0 \&\& (parts_zero
 mutant "检查点不清" 's/unlinkat(v, "checkpoint", 0);//'
 mutant "不看出过错" 's/return b\[0x3a\] & 2 ? 1 : 0;/return 0;/'
 mutant "挂不上就停住" 's/{ parts_fail("metadata 挂不上"); return 0; }/die("metadata 挂不上");/'
-mutant "没规则也给 frp" 's/^    if (!parts_frp) return used;//'
+mutant "又把 frp 给了系统" 's/k < PARTS_FRP; k++) {/k < PARTS_N; k++) {/'
 mutant "跟着链接走" 's/ | O_NOFOLLOW//; s/unlinkat(dirfd(d), e->d_name, 0) == 0 ||/0 ||/; s/(errno != EISDIR \&\& errno != EPERM)/0/'
 exit $fail

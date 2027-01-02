@@ -4,7 +4,8 @@
 //
 //   metadata  挂到 /metadata。系统在里面记 aconfig 的开关、更新和回滚的进度；KernelSU 也在里面留东西
 //   misc      系统给引导程序留话的地方（bootloader_message）。App 就是引导程序，停了以后去看
-//   frp       OEM 解锁开关和防盗数据，由 system_server 读写（ro.frp.pst）
+//   frp       OEM 解锁开关和防盗数据。盘里留着位置，不给系统看到：没有节点、没有 ro.frp.pst。v183 给过，安卓 17 严格模式下
+//             init 没有权限把它的标签贴上（relabelto），system_server 打不开，等 10 秒就崩，一直重启（真机日志）。现在没有功能要它
 #include <stdint.h>
 
 #ifndef PARTS_OPTS   // 离线测试可以换。断电（App 被杀）也不能坏：数据也走日志、1 秒落一次盘；出了错变只读，不许 panic
@@ -16,7 +17,6 @@ static const char *const PARTS_LABEL[PARTS_N] = { "metadata_block_device", "misc
 static int parts_no[PARTS_N], parts_ready;   // 第几个分区；parts_ready：三个都在，/metadata 也挂好了
 static char parts_disk;                      // ubd 后面的字母
 static dev_t parts_dev[PARTS_N];
-static int parts_frp;                        // frp 的权限有人管了，可以告诉系统它在哪
 
 static int parts_is(const char *name) { return !strcmp(name, "parts"); }
 
@@ -158,49 +158,29 @@ static int parts_mount(char *const names[], int n) {
     return 1;
 }
 
-// 新根的 /dev/block 建好以后：节点和按名字的链接。frp 给 system_server（uid 1000）读写，别的只有 root
+// 新根的 /dev/block 建好以后：节点和按名字的链接，只有 root 能碰。frp 不给，见文件头
 static void parts_nodes(void) {
-    for (int k = 0; parts_ready && k < PARTS_N; k++) {
+    for (int k = 0; parts_ready && k < PARTS_FRP; k++) {
         char d[64], p[128], l[128];
         snprintf(d, sizeof d, "/dev/block/ubd%c%d", parts_disk, parts_no[k]);
         snprintf(p, sizeof p, NEWROOT "%s", d);
         snprintf(l, sizeof l, NEWROOT "/dev/block/by-name/%s", PARTS_NAME[k]);
-        int frp = k == PARTS_FRP;
-        if ((mknod(p, S_IFBLK | 0600, parts_dev[k]) < 0 && errno != EEXIST) || (frp && (chown(p, 1000, 1000) < 0 || chmod(p, 0660) < 0))
-            || (symlink(d, l) < 0 && errno != EEXIST)) say("VMPARTS warn %s：%s", PARTS_NAME[k], strerror(errno));
+        if ((mknod(p, S_IFBLK | 0600, parts_dev[k]) < 0 && errno != EEXIST) || (symlink(d, l) < 0 && errno != EEXIST)) say("VMPARTS warn %s：%s", PARTS_NAME[k], strerror(errno));
     }
 }
 
-// setup_root() 里、改属性之前：ueventd 冷启动会把没写规则的块设备改回只有 root 能用。规则加上了才告诉系统 frp 在哪，
-// 不然 system_server 每次都去碰一个打不开的设备
+// setup_root() 里调
 static void parts_rules(void) {
-    static const char *const UE[] = { "/vendor/etc/ueventd.rc", "/vendor/ueventd.rc" };   // 安卓 10 是后面那个
-    char r[100];
     if (!parts_ready) return;
-    for (size_t i = 0; i < sizeof UE / sizeof *UE && !parts_frp; i++) {
-        if (!exists(UE[i])) continue;
-        int w = snprintf(r, sizeof r, "/dev/block/ubd%c%-12d 0660   system     system\n", parts_disk, parts_no[PARTS_FRP]);
-        append_file(UE[i], "ueventd-parts.rc", r, w);
-        parts_frp = 1;
-    }
-    if (!parts_frp) say("VMPARTS warn 没有 ueventd.rc，frp 不给系统用");
     // 一加的 init、vold 每挂一次盘就往这里记一行，真手机上是一个分区。给个空目录，不做假分区
     if (rom_on && !rom_std && mkdir(NEWROOT "/mnt/vendor/oplusreserve", 0771) == 0 && chown(NEWROOT "/mnt/vendor/oplusreserve", 0, 1000) < 0) say("chown oplusreserve：%s", strerror(errno));
-}
-
-// prop_overrides() 拼好它那一段以后调；返回新的长度
-static size_t parts_props(char *out, size_t sz, size_t used) {
-    if (!parts_frp) return used;
-    int w = snprintf(out + used, sz - used, "ro.frp.pst=/dev/block/by-name/frp\n");
-    if (w < 0 || (size_t)w >= sz - used) { out[used] = 0; return used; }
-    return used + w;
 }
 
 // fstab 里的 misc：uncrypt、init 靠它找到往哪里给引导程序留话。没有这一行时它们只是报错
 static const char *parts_fstab(void) { return parts_ready ? "/dev/block/by-name/misc /misc emmc defaults defaults\n" : ""; }
 
-// sel.h：file_contexts 里补上三个分区的标签
+// sel.h：file_contexts 里补上标签
 static void parts_contexts(char *out, size_t sz) {
-    for (int k = 0; parts_ready && k < PARTS_N; k++)
+    for (int k = 0; parts_ready && k < PARTS_FRP; k++)
         snprintf(out + strlen(out), sz - strlen(out), "/dev/block/ubd%c%d u:object_r:%s:s0\n", parts_disk, parts_no[k], PARTS_LABEL[k]);
 }

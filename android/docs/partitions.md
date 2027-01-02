@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | metadata | 64 MB，ext4 | aconfig 的开关、vold、apexd、系统更新的进度；KernelSU 也在这里放开机脚本 | 内存盘，每次开机都是空的 |
 | misc | 1 MB | 系统给引导程序留话（`bootloader_message`）：要进恢复模式、要清空数据 | 没有，系统写不进去只报错 |
-| frp | 512 KB | `PersistentDataBlockService`：OEM 解锁开关、防盗数据 | 没有，`ro.frp.pst` 是空的，这个服务不起来 |
+| frp | 512 KB | `PersistentDataBlockService`：OEM 解锁开关、防盗数据 | 没有，`ro.frp.pst` 是空的，这个服务不起来。**v183.1 起又是这样**，盘里只留着位置：没有功能要它，v183 给了以后安卓 17 进不了系统（见下面） |
 
 都是空的起步，里面只有这台虚拟机自己写的东西。没有从任何真手机上拿来的内容，也不放证书、密钥。
 
@@ -82,8 +82,8 @@ vinit 另外守一道：`userdata` 还没格式化过的，frp、misc 清零，m
 
 ## 6. 系统里看到的
 
-- `/dev/block/by-name/{metadata,misc,frp}` 指到 `/dev/block/ubdXN`。frp 是 `0660 system system`，另外两个只有 root 能碰。ueventd 冷启动会把权限改回去，所以在 `ueventd.rc` 里加了一条规则；加不上就不告诉系统有 frp。
-- `ro.frp.pst=/dev/block/by-name/frp`。
+- `/dev/block/by-name/{metadata,misc}` 指到 `/dev/block/ubdXN`，只有 root 能碰。
+- **frp 不给**（没有节点、没有 `ro.frp.pst`）。v183 给过：节点是 vinit 先建的，标签是 `tmpfs`；安卓 17 自己的规则不许 init 把它改成 `frp_block_device`（`relabelto`），严格模式下 system_server 打不开，`PersistentDataBlockService` 等 10 秒超时，系统服务崩掉重来，一直循环（真机日志 2027-01-02）。以后要给，让 ueventd 自己建这个节点，它建的时候标签就是对的；而且先清零，那时盘里的是旧的。
 - fstab 多一行 `/misc emmc`。**不加** `keydirectory=`、`checkpoint=`：那是换加密方式、换挂载方式，已有的 /data 会打不开。
 - 一加的系统每挂一次盘就往 `/mnt/vendor/oplusreserve` 记一行，没有这个目录就一直报错。给了一个空目录，在内存里。
 
