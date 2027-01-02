@@ -90,6 +90,13 @@
   <string name="engine_closed_by_phone_probably_due_child">Closed by this phone, probably due to the child process limit or low memory</string>
   <string name="engine_couldnt_run">Couldn’t run</string>
   <string name="engine_kernel_exit_code">Kernel exit code %1$s</string>
+  <string name="engine_keys_lost">The device keys can’t be read</string>
+  <string name="engine_keys_busy">This phone’s keystore isn’t responding. Try again later</string>
+  <string name="engine_keys_base">This system can’t use the device keys. Switch back to the original system</string>
+  <string name="engine_keys_failed">The device keys weren’t received. Start it again</string>
+  <string name="engine_keys_odd">The device key service didn’t start. Share the log</string>
+  <string name="engine_keys_again">The device key service didn’t start. Restarting without separate keys</string>
+  <string name="engine_keys_last">Restarting without separate device keys</string>
 
   <!-- 现在不能做：正忙 -->
   <string name="engine_shut_down_first">Shut down first</string>
@@ -211,6 +218,7 @@
   <string name="engine_no_virtual_battery">No virtual battery</string>
   <string name="engine_no_bpf_compilation">No bpf compilation</string>
   <string name="engine_no_virtual_modem">No virtual modem</string>
+  <string name="engine_no_device_partitions">No device partitions</string>
   <string name="engine_retry_as">Retry as is</string>
   <string name="engine_safe_mode">Safe mode</string>
   <string name="engine_fast_mode">Fast mode</string>
@@ -241,6 +249,7 @@
   <string name="engine_other_start_settings_probably_wont">Other start settings probably won’t help</string>
   <string name="engine_possibly_caused_by_virtual_battery">Possibly caused by the virtual battery</string>
   <string name="engine_possibly_caused_by_virtual_modem">Possibly caused by the virtual modem</string>
+  <string name="engine_possibly_caused_by_device_partitions">Possibly caused by device partitions</string>
   <string name="engine_possibly_caused_by_bpf_compilation">Possibly caused by bpf compilation</string>
   <string name="engine_possibly_caused_by_direct_file">Possibly caused by direct file mapping</string>
   <string name="engine_possibly_caused_by_fast_mode">Possibly caused by Fast mode</string>
@@ -1584,6 +1593,9 @@
   <string name="engine_skipped_2">%1$s skipped</string>
   <string name="engine_command_channel">Command channel</string>
   <string name="engine_system_services_time">System services and time</string>
+  <string name="engine_keys">Device keys</string>
+  <string name="engine_keys_own">Running with its own keys, in software</string>
+  <string name="engine_keys_base_used">Running with shared keys, in software</string>
   <string name="engine_memory_storage">Memory and storage</string>
   <string name="engine_keys_display_updates">Keys and display updates</string>
   <string name="engine_display_content">Display content</string>

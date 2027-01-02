@@ -118,6 +118,12 @@ int main(int argc, char **argv) {
     int post = exists("/postinstall");   // 安卓 10 没有
     if (!post) umount2(NEWROOT "/oem", MNT_DETACH);
     const int adreno = !old && !std;   // 两种直通各走一遍
+    // 安全密钥服务：底座是认识的那份才换（tee.h）
+    static char *const DK[] = { "system", "vendor", "userdata", "init_boot" };
+    mkdir(NEWROOT "/dev/vmkeys", 0711);
+    write_file(NEWROOT "/dev/vmkeys/km", "", 0), write_file(NEWROOT "/dev/vmkeys/att", "", 0), write_file(NEWROOT "/dev/vmkeys/gk", "", 0);
+    tee_start(DK, 4);
+    const int rkp = !old && !strstr(slurp(NEWROOT TEE_KM_XML, props, sizeof props) > 0 ? props : "IRemotelyProvisionedComponent", "IRemotelyProvisionedComponent");
     setup_root(old ? GPU_NONE : adreno ? GPU_ADRENO : GPU_TURNIP);
     if (post) CHECK(mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
     if (post) {   // 改 ro.soc.model 的那几条：宽容时和以前一个字不差，严格时换个写得了属性的域
@@ -143,6 +149,8 @@ int main(int argc, char **argv) {
     fflush(stdout);
     int before = 0, after = 0;
     sel_mounts(); before = sel_n;
+    parts_ready = 1, parts_disk = 'e';   // 冒充 parts_mount()
+    for (int k = 0; k < PARTS_N; k++) parts_no[k] = k + 1;
     sel_setup(names, 4);
     sel_mounts(); after = sel_n;
     if (!strict) {
@@ -159,6 +167,10 @@ int main(int argc, char **argv) {
                       strstr(list, "s0 /vendor/lib64/soundfx\n") < strstr(list, " /vendor/lib64/soundfx/vulkan.adreno.so\n"), "手机的驱动那个目录：%s", list);
     if (qp) CHECK(has("system_lib_file", "/system/lib64/libcompiler_rt.so") && !strstr(list, "/libqti_performance.so"), "性能库替身的标签");   // 挪过去的那个还在它自己的分区里，标签没变
     if (exists(VIB_RC)) CHECK(has("hal_vibrator_default_exec", VIB_HAL) && has("vendor_configs_file", VIB_RC), "振动服务的标签");
+    if (rkp) CHECK(has("hal_keymint_default_exec", TEE_BIN.path) && has("vendor_configs_file", TEE_KM_RC) && has("vendor_configs_file", TEE_KM_XML), "keymint 的标签：%s", list);
+    CHECK(has("vm_keys", "/dev/vmkeys") && has("vm_keys", "/dev/vmkeys/km") && has("vm_keys", "/dev/vmkeys/att") && has("vm_keys", "/dev/vmkeys/gk"), "密钥的标签");
+    CHECK(slurp(NEWROOT "/vendor/etc/selinux/vendor_file_contexts", props, sizeof props) > 0 && strstr(props, "\n/dev/block/ubde1 u:object_r:metadata_block_device:s0\n") &&
+          strstr(props, "\n/dev/block/ubde2 u:object_r:misc_block_device:s0\n") && strstr(props, "\n/dev/block/ubde3 u:object_r:frp_block_device:s0\n"), "底层分区的标签");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
     if (std && exists(VIB_RC)) CHECK(has("vendor_configs_file", "/vendor/etc") && has("vendor_configs_file", "/vendor/etc/awa"), "放波形文件的目录：%s", list);

@@ -378,6 +378,13 @@
   <string name="system_backup_other">不是灵卓的备份文件</string>
   <string name="system_backup_newer">备份来自更新版本的灵卓，请先更新</string>
   <string name="system_backup_renum">编号与现有虚拟机相同，已重新生成，部分应用需要重新登录</string>
+  <string name="system_backup_pass">输入备份密码</string>
+  <string name="system_backup_pass_sub">导出时设置的密码</string>
+  <string name="system_backup_pass_bad">密码错误</string>
+  <string name="system_backup_pass_go">导入</string>
+  <string name="system_backup_forgot">忘记密码</string>
+  <string name="system_backup_forgot_ask">不使用密码导入？</string>
+  <string name="system_backup_forgot_sub">应用和照片会保留，锁屏密码和应用保存的密钥将被清除，部分应用需要重新登录</string>
 
   <!-- 自动尝试 -->
   <string name="system_try_once">可在“厂商系统适配”中再次适配，正常开机后不再自动适配</string>
@@ -712,6 +719,11 @@
   <string name="system_renew">更换</string>
   <string name="system_renew_all">更换全部编号</string>
   <string name="system_renew_note">更换后部分应用需要重新登录</string>
+  <string name="system_gsf">Google 设备编号</string>
+  <string name="system_gsf_sub">登记未认证设备时使用</string>
+  <string name="system_gsf_none">尚无编号，请先打开一次 Google Play 商店</string>
+  <string name="system_gsf_bad">无法读取编号</string>
+  <string name="system_gsf_site">登记</string>
   <string name="system_renew_ask">更换全部编号？</string>
   <string name="system_renew_sub">序列号、网卡地址和 Wi-Fi 名称将更换，部分应用需要重新登录</string>
   <string name="system_random_ask">随机更换机型？</string>

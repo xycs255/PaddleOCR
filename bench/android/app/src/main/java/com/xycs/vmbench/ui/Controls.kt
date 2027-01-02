@@ -56,6 +56,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -223,6 +225,8 @@ fun DialogHost() {
   }
 }
 
+private val SECRET_KEYS = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password)
+
 /** 弹窗后面压暗多少 */
 private const val SCRIM = 0.5f
 
@@ -240,7 +244,7 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
       if (d.message != null) Txt(d.message, Ty.Body, p.grey, Modifier.padding(top = 10.dp))
       if (d.input != null) {
         Spacer(Modifier.height(16.dp))
-        AppTextField(input, onInput, d.inputHint, focusRequester = focus, onDone = { dismiss(); d.onConfirm(input) })
+        AppTextField(input, onInput, d.inputHint, keyboard = if (d.secret) SECRET_KEYS else null, focusRequester = focus, onDone = { dismiss(); d.onConfirm(input) })
       }
       if (d.check != null) CompositionLocalProvider(LocalRowInset provides 0.dp) {
         Column(Modifier.padding(top = 8.dp)) { d.check.let { k -> SwitchRow(k.title, k.on, { k.on = it }, sub = k.sub) } }

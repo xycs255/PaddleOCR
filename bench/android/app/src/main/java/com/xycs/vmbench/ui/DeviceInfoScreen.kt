@@ -72,6 +72,7 @@ fun DeviceInfoScreen(c: VmConfig) {
         }
       }
     }
+    item("gsf") { GsfRow(c) }
     item("renew") {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         GlassButton(stringResource(R.string.system_renew_all), { askRenew(edit) { it.renewAll() } }, Modifier.fillMaxWidth())
@@ -205,6 +206,25 @@ private fun fieldName(k: Field): String = Words.get(
 
 @Composable
 private fun FieldRow(x: Identity, k: Field, edit: Edit, empty: String = SAME_AS_SYSTEM) = GlassRow(fieldName(k), value = x.get(k).ifEmpty { empty }, onClick = { askField(x, k, edit) })
+
+/** 谷歌给这台发的编号：问虚拟机，只显示，不存、不进日志 */
+@Composable
+private fun GsfRow(c: VmConfig) {
+  val no by remember(c.id) { derivedStateOf { AppState.tick; engine.guideCannot(c) } }
+  val asking by remember { derivedStateOf { AppState.tick; engine.gsfBusy } }
+  val title = stringResource(R.string.system_gsf)
+  GlassGroup {
+    GlassRow(title, sub = stringResource(R.string.system_gsf_sub), value = if (no == "开机后可用") stringResource(R.string.system_after_boot) else null, enabled = no == null && !asking, onClick = {
+      engine.gsfAsk(c) { id, error ->
+        if (id == null) AppState.alert(title, Words.get(if (error == null) R.string.system_gsf_none else R.string.system_gsf_bad))
+        else AppState.dialog = DialogSpec(title, id, Words.get(R.string.system_copy), onConfirm = { AppState.host.copy(id) }, extra = Words.get(R.string.system_gsf_site), onExtra = {
+          AppState.host.copy(id)
+          AppState.host.openUrl("https://www.google.com/android/uncertified/")
+        })
+      }
+    })
+  }
+}
 
 /** 编号写在下面一行：右边留给「更换」 */
 @Composable

@@ -25,7 +25,7 @@ FIRST=
 
 run() {   # 目录 vendor镜像 strict|std|none 输出目录。std = 严格，照标准布局的厂商系统换文件（rom.h 的 rom_std）
     mkdir -p "$4"
-    printf 'androidboot.hardware=ranchu vm.sensors=1 vm.vib=1,27,1:12 %s\n' "$([ "$3" != none ] && echo vm.selinux=strict)" > "$T/cmdline"
+    printf 'androidboot.hardware=ranchu vm.sensors=1 vm.rkp=0 vm.vib=1,27,1:12 %s\n' "$([ "$3" != none ] && echo vm.selinux=strict)" > "$T/cmdline"
     D="$1" V="$2" S="$3" O="$4" SEL="$HERE/sel" X="$T" unshare -m bash -ec '
         mount -o ro,loop "$D/system.img" /media
         for p in system_ext product; do [ -f "$D/$p.img" ] && [ -d "/media/$p" ] && [ ! -L "/media/$p" ] && mount -o ro,loop "$D/$p.img" "/media/$p"; done

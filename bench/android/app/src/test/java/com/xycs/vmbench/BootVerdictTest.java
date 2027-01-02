@@ -70,6 +70,7 @@ public class BootVerdictTest {
   @Test public void diskErrorsOrJustNotMounted() {
     String failed = "init: Got shutdown_command 'reboot,mount_userdata_failed' Calling HandlePowerctlMessage()", err = "EXT4-fs error (device ubdd): ext4_lookup:1700: inode #2: x";
     assertFalse(v(99, 3, failed).diskErrors());
+    is(BootVerdict.Kind.PANIC, v(134, 5, "EXT4-fs error (device ubdh1): ext4_lookup:1700: inode #2", "Kernel panic - not syncing: Attempted to kill init!"));  // 底层分区的，不怪 /data
     assertFalse("第一次开机盘还没格式化，不是出错", v(99, 3, "EXT4-fs (ubdd): VFS: Can't find ext4 filesystem", failed).diskErrors());
     assertTrue(v(99, 3, "[    3.1] " + err, failed).diskErrors());
     assertTrue(v(134, 5, err, "Kernel panic - not syncing: x").diskErrors());

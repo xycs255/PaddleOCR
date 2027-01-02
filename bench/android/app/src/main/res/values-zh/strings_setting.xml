@@ -168,6 +168,8 @@
   <string name="setting_dev_jit_test">仅自测</string>
   <string name="setting_dev_battery">虚拟电池</string>
   <string name="setting_dev_battery_sub">提供电压和剩余容量</string>
+  <string name="setting_dev_parts">底层分区</string>
+  <string name="setting_dev_parts_sub">metadata、misc、frp</string>
   <string name="setting_dev_battery_need">请先在“更多设置”中开启“电量”</string>
   <string name="setting_dev_selinux_sub">在各虚拟机中设置</string>
   <string name="setting_dev_nostops">不停用预设组件</string>
@@ -212,6 +214,9 @@
   <string name="setting_dev_each_sub">不影响虚拟机数据</string>
   <string name="setting_dev_queues">广播队列减半</string>
   <string name="setting_dev_queues_sub">通知可能延迟</string>
+  <string name="setting_dev_keys">独立设备密钥</string>
+  <string name="setting_dev_keys_sub">仅对新建或恢复出厂设置后的虚拟机生效</string>
+  <string name="setting_dev_rkp">不申请远程证书</string>
   <string name="setting_dev_ex">实验和对比</string>
   <string name="setting_dev_sync">仅同步已修改的页</string>
   <string name="setting_dev_sync_sub">仅在对比测试时关闭</string>

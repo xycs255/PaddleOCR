@@ -140,6 +140,7 @@ static const char *const SEL_DEVS[][2] = {
     {"/dev/ion", SEL_T("ion_device")}, {"/dev/hvc1", SEL_T("serial_device")},
     // zram.h 在策略加载前建的：init 只会改成 block_device，ueventd 又碰不了还是 tmpfs 的块设备
     {"/dev/block/zram0", SEL_T("ram_device")},
+    {"/dev/vmkeys", SEL_T("vm_keys")}, {"/dev/vmkeys/km", SEL_T("vm_keys")}, {"/dev/vmkeys/att", SEL_T("vm_keys")}, {"/dev/vmkeys/gk", SEL_T("vm_keys")},
     {"/dev/binder", SEL_T("binder_device")}, {"/dev/hwbinder", SEL_T("hwbinder_device")}, {"/dev/vndbinder", SEL_T("vndbinder_device")},
 };
 static const char *const SEL_BASE[] = { "/dev", "/mnt", "/debug_ramdisk", "/second_stage_resources", "/apex", "/metadata", "/proc", "/sys" };
@@ -322,6 +323,7 @@ static void sel_setup(char *const *names, int n) {
         for (size_t k = 0; k < sizeof DISK / sizeof *DISK; k++)
             if (!strcmp(names[i], DISK[k].name))
                 snprintf(disks + strlen(disks), sizeof disks - strlen(disks), "/dev/block/ubd%c u:object_r:%s:s0\n", 'a' + i, DISK[k].type);
+    parts_contexts(disks, sizeof disks);
 
     const char *const cil[] = { SEL_DIR "/vm.cil", old_api == 29 ? SEL_DIR "/vm29.cil" : NULL, NULL };
     const char *const ctx[] = { SEL_DIR "/vm_contexts", NULL }, *const svc[] = { SEL_DIR "/vm_service_contexts", NULL };

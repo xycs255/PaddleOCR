@@ -1,0 +1,30 @@
+Subject: [PATCH] um: ubd: room for 20 disks
+
+There was room for 16. The systems of some phone makers come on up to 12 partitions, a disk
+each; with the vendor of Android 14, its VNDK, /data and init_boot that is all there is, and
+one more, with the small partitions misc, frp and metadata on it, would be refused.
+
+Nothing else knows how many there are. A disk has 16 minor numbers, so those of the 17th on
+are above 255: whoever makes the nodes has to do it with makedev(), as vinit and ueventd do.
+An App that does not know of this patch gives no more than 16 and sees no difference.
+
+Compiled; no phone has run this yet.
+
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 291cfb6..d534119 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -114,7 +114,12 @@ static int ubd_ioctl(struct block_device *bdev, blk_mode_t mode,
+ 		     unsigned int cmd, unsigned long arg);
+ static int ubd_getgeo(struct gendisk *disk, struct hd_geometry *geo);
+ 
+-#define MAX_DEV (16)
++/*
++ * A maker's system takes 15 or 16 by itself, and then comes the disk with
++ * misc, frp and metadata on it. The names go on, ubdq is the 17th; its minor
++ * numbers start at 256.
++ */
++#define MAX_DEV (20)
+ 
+ static const struct block_device_operations ubd_blops = {
+         .owner		= THIS_MODULE,

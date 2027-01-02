@@ -184,7 +184,7 @@ public class VmBackupTest {
     assertEquals("不是灵卓的备份文件", refused(bo.toByteArray()));
     byte[] z = export(null);
     assertEquals("不是灵卓的备份文件", refused(head(z, "type", "x")));
-    assertTrue(refused(head(z, "v", 2)).contains("先升级"));
+    assertTrue(refused(head(z, "v", 3)).contains("先升级"));
     assertTrue(refused(head(z, "dataLen", LEN * 2L)).contains("对不上"));
     assertTrue(refused(head(z, "dataLen", 1L << 50)).contains("大小不对"));
     assertTrue(refused(repack(z, (n, d) -> n.equals("userdata.simg") ? null : d)).contains("不完整"));

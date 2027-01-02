@@ -185,6 +185,8 @@ class DialogSpec(
   /** 点了取消、点了外面、按了返回 */
   val onCancel: () -> Unit = {},
   val check: DialogCheck? = null,
+  /** 输入的是密码：键盘不记、不联想。字照样看得见，省得再输一遍核对 */
+  val secret: Boolean = false,
 )
 
 /** 弹窗里的一个开关（「拍完自动开机」） */

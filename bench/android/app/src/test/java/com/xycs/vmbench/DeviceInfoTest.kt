@@ -214,4 +214,16 @@ class DeviceInfoTest {
     for (w in listOf("型号", "设备名", "序列号", "网卡地址")) assertTrue(w + t, t.contains(w))
     for (w in listOf("其他参数", "虚拟基带", "品牌")) assertFalse(w, t.lines().contains(w))
   }
+
+  /** 谷歌给的编号只有问虚拟机才知道：没开着时说开机后可用，点了没反应 */
+  @Test fun theGoogleIdNeedsARunningPhone() {
+    assertTrue(labels(), labels().contains(Words.get(R.string.system_gsf)) && labels().contains("开机后可用"))
+    var got = 0
+    engine.gsfAsk(c) { id, err ->
+      got++
+      assertNull(id)
+      assertEquals("开机后可用", err)
+    }
+    assertEquals(1, got)
+  }
 }

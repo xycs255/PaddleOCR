@@ -45,6 +45,7 @@ public class GpuEngineTest {
     c = store.create("主力机");
     open();
     e.setRunMode(1);
+    store.prefs().edit().putBoolean(Parts.PREF, false).commit();  // 默认开着，没开成会多开一次；它有自己的测试
     e.setGpuMode(c, GpuPass.TURNIP);
   }
 

@@ -28,8 +28,8 @@ final class RomKnow {
   static final int SDK_MIN = 34, SDK_MAX = 37;
   /** 从这一版起，厂商的系统更适合配安卓 16 的 vendor（显存接口换了），我们还没有那个底座。Google 的系统没有这个问题 */
   static final int SDK_NEW_BASE = 36;
-  /** 内核的盘上限（ubd 的 MAX_DEV），其中 vendor、system_dlkm、userdata、init_boot 固定占 4 块 */
-  static final int DISKS = 16, OUR_DISKS = 4;
+  /** 内核的盘上限（ubd 的 MAX_DEV，补丁 0222 从 16 放到 20），其中 vendor、VNDK 或 system_dlkm、userdata、init_boot、底层分区占 5 块 */
+  static final int DISKS = 20, OUR_DISKS = 5;
 
   /** 我们的 vendor 自己声明的属性。厂商的 system 再声明一遍，init 会当成重复而出错 */
   static final Set<String> OUR_PROPS = set("vendor.dlkm.modules.ready vendor.qemu.adb.copykey vendor.qemu.keyboard_layout"

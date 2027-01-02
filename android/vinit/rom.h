@@ -255,7 +255,7 @@ static int rom_script(const char *p) {
 
 // 这几块盘 main() 要自己挂或者留给第二阶段，计划不能拿走
 static int rom_name(const char *s) {
-    static const char *const OURS[] = { "system", "vendor", "product", "system_ext", "system_dlkm", "metadata", "userdata", "init_boot", "boot", "misc" };
+    static const char *const OURS[] = { "system", "vendor", "product", "system_ext", "system_dlkm", "metadata", "userdata", "init_boot", "boot", "misc", "parts" };
     for (size_t i = 0; i < sizeof OURS / sizeof OURS[0]; i++) if (!strcmp(s, OURS[i])) return 0;
     return rom_chars(s, "", 60);
 }

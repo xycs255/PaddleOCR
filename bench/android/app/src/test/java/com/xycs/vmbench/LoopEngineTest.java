@@ -48,6 +48,7 @@ public class LoopEngineTest {
     e.guest.pollMs = 10;
     c = e.store.find(id);
     e.setRunMode(1);
+    e.store.prefs().edit().putBoolean(Parts.PREF, false).commit();  // 默认开着，没开成会多开一次；它有自己的测试
     e.setGpuMode(c, GpuPass.TURNIP);
     UiKt.setEngine(e);
     tombs = new File(cache, "looptombs");

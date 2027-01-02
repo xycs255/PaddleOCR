@@ -173,16 +173,14 @@ internal fun exportBackup(c: VmConfig, s: SnapshotStore.Snap? = null) {
     AppState.host.toast(Words.get(R.string.phone_bak_empty))
     return
   }
-  AppState.confirm(
-    Words.get(R.string.phone_bak_title), (if (s == null) "" else s.name + "\n") + Words.get(R.string.phone_bak_sub) + if (s == null) fsNote(fs) else "", Words.get(R.string.phone_bak_pick),
-  ) {
+  askExport((if (s == null) "" else s.name + "\n") + Words.get(R.string.phone_bak_sub) + if (s == null) fsNote(fs) else "", VmBackup.wantsPass(c, s)) { pass ->
     AppState.host.createDoc(VmBackup.fileName(c.name)) { uri ->
       if (s == null && refuseModify(c)) {
         dropDoc(store.ctx.contentResolver, uri)  // 选位置时文件已经建好了，空的别留着
         return@createDoc
       }
       var checked = false
-      val ok = engine.runJob("导出备份", true, { checked = exportTo(store.ctx.contentResolver, uri, c, s, jobStep) }, {
+      val ok = engine.runJob("导出备份", true, { checked = exportTo(store.ctx.contentResolver, uri, c, s, pass, jobStep) }, {
         if (checked) AppState.host.toast(Words.get(R.string.phone_bak_done))
         else AppState.alert(Words.get(R.string.phone_bak_unchecked), Words.get(R.string.phone_bak_unchecked_sub))
       }, jobFailed(Words.get(R.string.phone_bak_bad)))
@@ -191,15 +189,26 @@ internal fun exportBackup(c: VmConfig, s: SnapshotStore.Snap? = null) {
   }
 }
 
+/** 有自己密钥的那台要设一个密码，别的直接确认；太短就带着原因再问，写过的字还在 */
+private fun askExport(say: String, wants: Boolean, text: String = "", short: Boolean = false, go: (String?) -> Unit) {
+  val title = Words.get(R.string.phone_bak_title)
+  val pick = Words.get(R.string.phone_bak_pick)
+  if (!wants) return AppState.confirm(title, say, pick) { go(null) }
+  AppState.dialog = DialogSpec(
+    title, say + "\n" + Words.get(if (short) R.string.phone_bak_pass_short else R.string.phone_bak_pass), pick, input = text, inputHint = Words.get(R.string.phone_bak_pass_hint), secret = true,
+    onConfirm = { s -> if (s.length < TeeKeys.PASS_MIN) askExport(say, true, s, true, go) else go(s) },
+  )
+}
+
 /**
  * 写到 uri，再从头读一遍核对（网盘一类的位置可能悄悄写坏；卸载 App 之后才发现就晚了）。返回 false = 写好了但读不回来，没核对。
  * 失败或取消就把那个文件删掉，免得留下半份被当成好的
  */
-internal fun exportTo(cr: ContentResolver, uri: Uri, c: VmConfig, s: SnapshotStore.Snap?, step: SparseFiles.Progress): Boolean {
+internal fun exportTo(cr: ContentResolver, uri: Uri, c: VmConfig, s: SnapshotStore.Snap?, pass: String?, step: SparseFiles.Progress): Boolean {
   try {
     jobNote = R.string.phone_bak_write
     openOut(cr, uri).use { o ->
-      VmBackup.write(store, c, s, o, step)
+      VmBackup.write(store, c, s, pass, o, step)
       try {
         (o as? FileOutputStream)?.fd?.sync()
       } catch (e: IOException) {  // 管道之类的不支持；关的时候还会再报错

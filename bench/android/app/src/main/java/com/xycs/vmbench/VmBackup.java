@@ -22,7 +22,9 @@ import org.json.JSONObject;
 
 /**
  * 备份文件（.vmbak.zip）：普通 zip，顺着写、顺着读（系统文件选择器给的流不能回头）。依次是 vmbackup.json、init_boot.img、
- * userdata.simg（安卓稀疏镜像，电脑上 simg2img 能解）、end。每一项 zip 自带 CRC32；没有 end = 文件不完整。没有加密。
+ * userdata.simg（安卓稀疏镜像，电脑上 simg2img 能解）、end。每一项 zip 自带 CRC32；没有 end = 文件不完整。
+ * /data 没有加密；有自己密钥的那台（{@link TeeKeys}）把密钥用密码包着写在头里，这种是第 2 版，别的还是第 1 版，旧的 App 也能读。
+ * 底层分区（{@link Parts}）不带：里面没有用户的东西，导入以后第一次开机建空的就行；带了的话旧版 App 就打不开这份备份了。
  */
 final class VmBackup {
   static final String MAGIC = "vmbench-backup", SUFFIX = ".vmbak.zip";
@@ -40,6 +42,20 @@ final class VmBackup {
       this.title = title;
     }
   }
+
+  /** 备份里的密钥要密码才打得开。在写 /data 之前抛，问到了再从头读一遍 */
+  static final class NeedPass extends IOException {
+    /** 给过一个，不对 */
+    final boolean wrong;
+
+    NeedPass(boolean wrong) {
+      super(wrong ? "备份的密码不对" : "这个备份要密码");
+      this.wrong = wrong;
+    }
+  }
+
+  /** 忘了密码：应用、照片照样导入，锁屏密码和存着的密钥开机时清掉。用户不可能输入它（有换行） */
+  static final String FORGOT = "\n";
 
   /** 备份里的头：这台叫什么、用什么系统、硬件设置 */
   static final class Head {
@@ -75,6 +91,21 @@ final class VmBackup {
       return a == null ? null : a.toString();
     }
 
+    /** 把密钥放进 dst：手机的 Keystore 重新包一份。备份里没有密钥就什么都不做 */
+    void keys(File dst, String pass) throws IOException {
+      JSONObject t = o.optJSONObject("tee");
+      if (t == null) return;
+      if (pass == null) throw new NeedPass(false);
+      if (pass.equals(FORGOT)) {
+        TeeKeys.startOver(dst);
+        return;
+      }
+      TeeKeys.Keys k = TeeKeys.unpack(t, pass);
+      if (k == null) throw new NeedPass(true);
+      if (t.optBoolean("rescue")) SparseFiles.writeAtomic(new File(dst, TeeKeys.RESCUE), k.id().getBytes(StandardCharsets.US_ASCII));
+      TeeKeys.save(dst, k);
+    }
+
     /** Wi-Fi 的名字这些；旧备份里没有，返回 null。读的时候每一项都重新查过 */
     WifiSet wifi() {
       JSONObject w = o.optJSONObject("wifi");
@@ -97,6 +128,16 @@ final class VmBackup {
 
   /** 现在的状态：live 是虚拟机目录；或者某个快照（snap 不为空），那就用快照自己的系统和 Root */
   static void write(VmStore st, VmConfig c, SnapshotStore.Snap snap, OutputStream raw, SparseFiles.Progress pr) throws IOException {
+    write(st, c, snap, null, raw, pr);
+  }
+
+  /** 导出这台（或者这份快照）要不要先设密码 */
+  static boolean wantsPass(VmConfig c, SnapshotStore.Snap snap) {
+    return TeeKeys.has(snap == null ? c.dir : snap.dir);
+  }
+
+  /** pass：有自己密钥的一定要给 */
+  static void write(VmStore st, VmConfig c, SnapshotStore.Snap snap, String pass, OutputStream raw, SparseFiles.Progress pr) throws IOException {
     c = c.after();  // 开着时也能导出快照：硬件写用户看到的那些
     File src = c.dir;
     String system = c.system, info, root = c.root;
@@ -121,16 +162,22 @@ final class VmBackup {
     if (ib.length() > BootLoader.INIT_BOOT_BYTES)
       throw new IOException(snap != null ? "这份快照的 init_boot 太大，备份装不下；先恢复这份快照，到 Root 页修补一次，再导出这台"
           : "这台的 init_boot 太大，备份装不下；先到 Root 页修补一次或还原原版，再导出");
+    JSONObject tee = null;
+    if (TeeKeys.has(src)) {
+      if (pass == null || pass.length() < TeeKeys.PASS_MIN) throw new IOException("密码至少 " + TeeKeys.PASS_MIN + " 位");
+      tee = TeeKeys.pack(TeeKeys.load(src), pass);
+    }
     ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(raw, 1 << 18));
     z.setLevel(Deflater.BEST_SPEED);
     try {
       JSONObject o = new JSONObject();
-      o.put("type", MAGIC).put("v", 1).put("name", c.name).put("system", gsi ? "gsi" : VmConfig.STOCK).put("systemInfo", info)
+      o.put("type", MAGIC).put("v", tee == null ? 1 : 2).put("name", c.name).put("system", gsi ? "gsi" : VmConfig.STOCK).put("systemInfo", info)
           .put("root", root).put("cpus", c.cpus).put("memMb", c.memMb).put("res", c.res).put("dpi", c.dpi).put("net", net)
           .put("autoEnter", c.autoEnter).put("created", System.currentTimeMillis())
           .put("dataLen", ud.length()).put("used", SparseFiles.dataBytes(ud));
       // 改动不在 /data 里，不带的话新的一台可能开不到桌面。快照的系统不是现在这个时，读回来对不上指纹，不会用
       File af = new File(c.dir, com.xycs.vmbench.rom.RomAdapt.FILE);
+      if (tee != null) o.put("tee", TeeKeys.rescuing(src) ? tee.put("rescue", true) : tee);
       String ad = !gsi || !af.exists() || af.length() > 1 << 20 ? null : com.xycs.vmbench.rom.RomAdapt.backup(new String(java.nio.file.Files.readAllBytes(af.toPath()), StandardCharsets.UTF_8));
       if (ad != null) o.put("adapt", new JSONObject(ad));
       if (c.ident != null) {
@@ -246,7 +293,7 @@ final class VmBackup {
       throw new IOException("不是灵卓的备份文件");
     }
     if (!MAGIC.equals(h.o.optString("type"))) throw new IOException("不是灵卓的备份文件");
-    if (h.o.optInt("v") > 1) throw new IOException("这个备份是更新的 App 导出的，先升级 App");
+    if (h.o.optInt("v") > 2) throw new IOException("这个备份是更新的 App 导出的，先升级 App");
     h.gsi = !VmConfig.STOCK.equals(h.o.optString("system", VmConfig.STOCK));
     String name = h.o.optString("name", "").replaceAll("\\p{Cntrl}", "").trim();
     h.name = name.isEmpty() ? "虚拟手机" : name.length() > 24 ? name.substring(0, 24) : name;

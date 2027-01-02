@@ -18,7 +18,7 @@ import org.junit.Test;
 /** 到桌面之前反复崩溃：几次算、算谁的、崩在哪儿、接着怎么办。行的写法：安卓 17 写 SIGKILL，14 写 signal 9 */
 public class CrashLoopTest {
   /** 虚拟电池、虚拟基带默认不开，不在里面 */
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM));
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.ADRENO, Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.DIRECT, Remedy.JIT, Remedy.MODEM, Remedy.PARTS));
   private static final String AT = "开机动画";
   private int pid = 500;
 

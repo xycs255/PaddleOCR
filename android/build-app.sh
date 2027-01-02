@@ -89,6 +89,12 @@ QP="$HERE/.work/qperf"; mkdir -p "$QP"
 "$NB/aarch64-linux-android30-clang" -shared -fPIC -O2 -Wall -Wextra -Werror -fvisibility=hidden -s -Wl,-soname,libcompiler_rt.so -Wl,--no-as-needed -o "$R/vmqperf.so" "$HERE/vinit/vmqperf.c" -L"$QP" -lqti_performance
 # 振动服务（见 vinit/vmvib.c）：vinit 在 vm.vib= 时拿它换掉底座的样品，离线测试 vinit/vmvib-test.sh
 "$NB/aarch64-linux-android30-clang" -O2 -Wall -Wextra -s -o "$R/vmvib" "$HERE/vinit/vmvib.c" -lbinder_ndk -llog
+# 每台自己的密钥（见 vinit/tee.h、docs/tee.md）：vmkeys.so 顶替底座的 libsoft_attestation_cert.so，vmgk 顶替门卫，离线测试 vinit/tee-test.sh。
+# 要的两个库不在 NDK 里，连的时候拿同名的空库，少一个名字就停下（名字逐个列在 tee-stub.sh）
+"$HERE/vinit/tee-stub.sh" "$NB/aarch64-linux-android30-clang" "$HERE/.work/teestub"
+"$NB/aarch64-linux-android30-clang" -shared -fPIC -O2 -Wall -Wextra -Werror -fvisibility=hidden -s -Wl,-soname,libsoft_attestation_cert.so -Wl,-z,defs -Wl,-z,now \
+  -o "$R/vmkeys.so" "$HERE/vinit/vmkeys.c" -L"$HERE/.work/teestub" -lkeymaster_portable -lcrypto -l:libc++.so -llog
+"$NB/aarch64-linux-android30-clang" -O2 -Wall -Wextra -Werror -s -o "$R/vmgk" "$HERE/vinit/vmgk.c" -L"$HERE/.work/teestub" -lcrypto -lbinder_ndk -llog
 # GPU 转发自检（见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -I"$HERE/../bench/native" -o "$R/kgslpt-selftest" "$HERE/gpu/kgslpt-selftest.c"
 # 内核能力自测（见 vinit/kcheck.c）：vinit 在 vm.kcheck=only 时起它，离线测试 vinit/kcheck-test.sh

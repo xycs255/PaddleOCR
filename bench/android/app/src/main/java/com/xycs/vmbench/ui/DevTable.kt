@@ -152,10 +152,17 @@ internal val DEV: List<DevSection> = listOf(
     toggle(GuestDefaults.PREF_BATTERY_DEV, R.string.setting_dev_battery, GuestDefaults.BATTERY_DEV_DEF, "电量 电压 电池 voltage", put = { makerSwitch(GuestDefaults.PREF_BATTERY_DEV, it) }) {
       line(w(if (pref(GuestDefaults.PREF_BATTERY, true)) R.string.setting_dev_battery_sub else R.string.setting_dev_battery_need), dropped())
     },
+    toggle(Parts.PREF, R.string.setting_dev_parts, true, "底层分区 分区 metadata misc frp oem 解锁 parts.img partition", put = { makerSwitch(Parts.PREF, it); if (it) engine.recoveryAllow(BootDoctor.Remedy.PARTS) }) {
+      line(w(R.string.setting_dev_parts_sub), dropped())
+    },
     DevGo("selinux", R.string.system_s_selinux, "", { w(R.string.setting_dev_selinux_sub) }, needVm = true) { AppState.jump(vmPage(it!!.id, VmAt.SELINUX), VmAt.SELINUX) },
   )),
   DevSection(DevPart.Boot, "maker", R.string.setting_dev_maker, listOf(
     toggle(VmEngine.NO_STOPS_PREF, R.string.setting_dev_nostops, false, "不带写死的停用名单 厂商系统 自己试 停用名单 组件 oplus vendor", R.string.setting_dev_nostops_sub),
+  )),
+  DevSection(DevPart.Boot, "keys", R.string.engine_keys, listOf(
+    toggle(VmEngine.TEE_PREF, R.string.setting_dev_keys, true, "安全密钥 密钥 tee keymint keystore gatekeeper 锁屏密码 keys", R.string.setting_dev_keys_sub),
+    maker(VmEngine.RKP_PREF, R.string.setting_dev_rkp, true, "远程证书 远程认证 rkp rkpd keymint 证书 vm.rkp attestation", now = RESTART),
   )),
   // ---------------- 加速 ----------------
   DevSection(DevPart.Accel, "accel", R.string.setting_dev_accel, RunMode.ACCEL.map { a ->

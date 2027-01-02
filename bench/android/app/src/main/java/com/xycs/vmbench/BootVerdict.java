@@ -19,6 +19,8 @@ final class BootVerdict {
   /** 系统开机时的自检：看的是内核能力、分区和加密，和 App 换哪种开机方式多半没关系 */
   private static final Pattern SELF_TEST = Pattern.compile("bpfloader|netbpfload|netd1shot|apexd|vold|boringssl");
   private static final Pattern WIPE = Pattern.compile("(?:reboot,)?recovery(?:[,-].*)?");
+  /** ubdq1 这样带分区号的：只有底层分区（{@link Parts}）那块盘有 */
+  private static final Pattern PARTITION = Pattern.compile("\\(device ubd[a-z]\\d");
   private static final Pattern DATA = Pattern.compile("mount_userdata|userdata_fail");
   /** 程序要求重启，但说的理由是出了事：不能当成用户要的 */
   private static final Pattern BAD = Pattern.compile("fail|missing|error|crash|panic|watchdog|rescue|corrupt", Pattern.CASE_INSENSITIVE);
@@ -66,7 +68,7 @@ final class BootVerdict {
   }
 
   private void first(String l) {
-    if (l.startsWith("EXT4-fs error (device ")) ext4 = true;
+    if (l.startsWith("EXT4-fs error (device ")) ext4 |= !PARTITION.matcher(l).find();  // 底层分区坏了会自己重建，和 /data 没关系
     else if (l.startsWith("Kernel panic - not syncing")) first(ext4 || l.contains(": EXT4-fs (") ? Kind.DATA_ERROR : Kind.PANIC, l);
     else if (init.blamed()) {
       first(init.critical() ? Kind.CRITICAL : Kind.SERVICE, l);

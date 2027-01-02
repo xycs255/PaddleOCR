@@ -127,6 +127,13 @@ final class SayTable {
     add("被手机系统杀掉了（多半是子进程数超限，或者手机内存不够）", R.string.engine_closed_by_phone_probably_due_child);
     add("没能运行", R.string.engine_couldnt_run);
     add("内核退出码 {n}", R.string.engine_kernel_exit_code);
+    add(TeeKeys.LOST, R.string.engine_keys_lost);
+    add(TeeKeys.BUSY, R.string.engine_keys_busy);
+    add(TeeKeys.BASE, R.string.engine_keys_base);
+    add(TeeKeys.FAILED, R.string.engine_keys_failed);
+    add(TeeKeys.ODD, R.string.engine_keys_odd);
+    add("安全密钥在这个系统上没起来，这台不用它，再开一次", R.string.engine_keys_again);
+    add("这台还没用过，这次不用安全密钥，再开一次", R.string.engine_keys_last);
   }
 
   /** 现在不能做：正忙 */
@@ -282,6 +289,7 @@ final class SayTable {
     add("不带虚拟电池", R.string.engine_no_virtual_battery);
     add("不编译 bpf 程序", R.string.engine_no_bpf_compilation);
     add("不带虚拟基带", R.string.engine_no_virtual_modem);
+    add("不带底层分区", R.string.engine_no_device_partitions);
     add("原样再开", R.string.engine_retry_as);
     add("安全模式", R.string.engine_safe_mode);
     add("快速模式", R.string.engine_fast_mode);
@@ -314,6 +322,7 @@ final class SayTable {
     add("换开机方式多半没有用", R.string.engine_other_start_settings_probably_wont);
     add("可能和虚拟电池有关", R.string.engine_possibly_caused_by_virtual_battery);
     add("可能和虚拟基带有关", R.string.engine_possibly_caused_by_virtual_modem);
+    add("可能和底层分区有关", R.string.engine_possibly_caused_by_device_partitions);
     add("可能和编译 bpf 程序有关", R.string.engine_possibly_caused_by_bpf_compilation);
     add("可能和「系统文件直接映射」有关", R.string.engine_possibly_caused_by_direct_file);
     add("可能和快速模式有关", R.string.engine_possibly_caused_by_fast_mode);
@@ -1778,6 +1787,9 @@ final class SayTable {
     add("跳过 {n} 项", R.string.engine_skipped_2);
     add("命令通道", R.string.engine_command_channel);
     add("系统服务和时间", R.string.engine_system_services_time);
+    add("安全密钥", R.string.engine_keys);
+    add("在跑，用这台自己的密钥，软件实现", R.string.engine_keys_own);
+    add("在跑，用底座的密钥，软件实现", R.string.engine_keys_base_used);
     add("内存和空间", R.string.engine_memory_storage);
     add("按键和画面刷新", R.string.engine_keys_display_updates);
     add("画面内容", R.string.engine_display_content);

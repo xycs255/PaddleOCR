@@ -2528,6 +2528,81 @@ public final class VmEngine {
     store.prefs().edit().putInt("gfxMode", m).apply();
   }
 
+  /** 没有 /data 就建一个空的 */
+  private void newData(VmConfig c) throws IOException {
+    if (c.userdata().exists()) return;
+    Parts.drop(c.dir);  // 是旧的 /data 那时的
+    try (RandomAccessFile f = new RandomAccessFile(c.userdata(), "rw")) {
+      f.setLength(VmStore.USERDATA_BYTES);
+    }
+    post("新建 /data（" + (VmStore.USERDATA_BYTES >> 30) + " GB 稀疏文件），第一次启动会格式化");
+  }
+
+  // ---- 底层分区（Parts）：默认带，只在同址模式里；没带的那次顺手删掉 ----
+
+  private volatile boolean partsOn, partsWipe;
+  /** 这次为什么没带；带着是 null */
+  private volatile String partsNo;
+
+  /** 定这次带不带，带就把盘加进命令行。建不成、放不下都不拦开机，照以前的样子开 */
+  private void partsBoot(VmConfig c, boolean selftest, boolean maker, List<String> cmd, List<String> ex) {
+    BootDoctor d = doctor;
+    partsWipe = false;
+    String no = selftest ? "GPU 自检那次不带" : !"all".equals(RunMode.finalPolicy(cmd, ex)) ? "只在同址模式里带" : !store.prefs().getBoolean(Parts.PREF, true) ? "开关没开"
+        : ex.contains(Parts.OFF_ARG) ? "附加内核参数里关了" : trialBoot ? "自己试的那几次不带" : d.off.contains(BootDoctor.Remedy.PARTS) ? "自动恢复让这台这样开，点「按原来的方式再试」才会再带"
+        : maker && !extras.allowed() ? "上次带着没开好，厂商系统先不带" : null;
+    File f = Parts.file(c);
+    try {
+      if (no == null) {
+        String did = Parts.prepare(f, () -> ctx.getAssets().open(Parts.ASSET));
+        if (did != null) note(Parts.TAG + did);
+        String[] old = Parts.takeMessage(f);  // 上次停的时候没来得及看的，过时了
+        if (old != null) note(Parts.messageText(old, false));
+        if (!Parts.addDisk(cmd, f)) no = "启动命令里没有盘";
+      }
+    } catch (IOException | RuntimeException e) {
+      no = "没建成（" + e.getMessage() + "）";
+      note(Parts.TAG + no + "，这次不带");
+    }
+    partsNo = no;
+    partsOn = no == null;
+    if (!partsOn && !selftest) partsDrop(c);
+  }
+
+  private void partsDrop(VmConfig c) {
+    try {
+      Parts.drop(c.dir);
+    } catch (IOException e) {
+      note(Parts.TAG + e.getMessage());
+    }
+  }
+
+  private void partsLine(String line) {
+    String why = partsOn ? Parts.failed(line) : null;
+    if (why == null) return;
+    partsNo = "虚拟机里没用上：" + why;
+    note(Parts.TAG + "没用上（" + why + "），这次用内存里的，下次开机重建");
+  }
+
+  /** 这次开机结束了：没用上的删掉重建；要求重启的，看看它给引导程序留了什么话 */
+  private void partsEnded(VmConfig c, boolean restart) {
+    if (!partsOn) return;
+    partsOn = false;
+    if (partsNo != null) {
+      partsDrop(c);
+      return;
+    }
+    if (!restart) return;
+    try {
+      String[] m = Parts.takeMessage(Parts.file(c));
+      if (m == null) return;
+      partsWipe = Parts.userWipe(m) && !trialBoot;
+      note(Parts.messageText(m, partsWipe));
+    } catch (IOException e) {
+      note(Parts.TAG + "misc 读不出来（" + e.getMessage() + "）");
+    }
+  }
+
   /** r 是停掉马上再开的（重启没反应、换个方式再开）：上一次的崩溃要带到这一次的记录里。换一台的（next）不用 */
   private String runVm(VmConfig c, File kernel, Retry r) throws Exception {
     File dir = c.dir;
@@ -2564,12 +2639,7 @@ public final class VmEngine {
     if (rom != null && c.memMb == 0) note("内存自动：手机现在可用 " + avail + " MB，给 " + store.memMb(c) + " MB" + (same ? "（停了接着再开，和上一次一样）" : store.autoByFree(c.system) ? "" : "（只看手机一共多少；「" + MemAuto.TITLE + "」关着）"));
     if (rom != null) note(rom.note() + "；" + LEAN_TITLE + (lean() ? "开着" : "关着"));
     else if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
-    if (!userdata.exists()) {
-      try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
-        f.setLength(VmStore.USERDATA_BYTES);
-      }
-      post("新建 /data（" + (VmStore.USERDATA_BYTES >> 30) + " GB 稀疏文件），第一次启动会格式化");
-    }
+    newData(c);
     File gfxLog = new File(ctx.getFilesDir(), "vmgfx.log");
     // 清空而不是删除：渲染线程在第二次以后启动时还活着，它一直握着旧文件的句柄，删掉的话新日志就空了
     try { new java.io.FileOutputStream(gfxLog, false).close(); } catch (Exception ignored) { gfxLog.delete(); }
@@ -2633,6 +2703,7 @@ public final class VmEngine {
         bootExtra = noArgs ? "" : d.args;
         bootMode = d.off.contains(BootDoctor.Remedy.SAFE) ? 0 : wantMode;
         if (!RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+")))) store.memSafe(c);
+        if (!teePrepare(c, gsi)) return "（密钥打不开，没有开）";
         if (quickBoot(c, d)) note(BootDoctor.TAG + "第一次用快速模式，开不成会换回安全模式");
         if (!d.off.isEmpty()) note(BootDoctor.TAG + "这次开机：" + String.join("、", BootDoctor.names(d.off)));
         final boolean gpu = gpuPrepare(c, gfxSock != null);
@@ -2653,14 +2724,14 @@ public final class VmEngine {
         String romPlan = rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()), buzzFiles);
         String who = identPrepare(c, id, rom != null, gfxSock != null, d), desc;
         try {
-          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who);
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who, tee);
         } catch (IOException | OutOfMemoryError e) {
           // 手机的驱动三十来 MB：读到一半出错、手机存不下、内存不够，都别连累开机，这次用 Turnip；不是它的错的话，下面照样报出来
           if (gpuAdreno == null) throw e;
           initrd.delete();
           gpuAdreno = null;
           gpuAdrenoNo = "手机的驱动带不进虚拟机：" + GpuPass.clean(String.valueOf(e.getMessage()));
-          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who);
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who, tee);
         }
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -2674,11 +2745,18 @@ public final class VmEngine {
           opens.boot();
           wifiStop();
         }
+        final boolean wiped = partsWipe;
+        partsWipe = false;
+        if (wiped) {  // 在虚拟机的「设置」里清除了所有数据：和在灵卓里恢复出厂一样。快照不动
+          store.factoryReset(c);
+          store.memStart(c, true);  // 开着时改的内存，恢复出厂时一起用上了
+          newData(c);
+        }
         // 自己试的不在这里接着开：回到 start() 末尾，那里会看手机热不热、App 在不在前台，日志也从头收
         if (lastExit != REBOOT_EXIT || stopping || trialStep != null || trialing(c) != null) return end;
         writeLog(end);
         post(end);
-        boolean asked = rebootReqAt != 0;
+        boolean asked = rebootReqAt != 0 || wiped;
         guardEnded(c, asked);
         boostEnded(verdict.kind == BootVerdict.Kind.ASKED, hostKilled);
         ctxRelief.stopped();
@@ -2717,6 +2795,97 @@ public final class VmEngine {
       if (dns != null) dns.stop();
       if (net != null) net.destroy();
     }
+  }
+
+  // ---- 每台自己的密钥（TeeKeys，android/docs/tee.md） ----
+
+  static final String TEE_PREF = "teeKeys", RKP_PREF = "teeNoRkp", RKP_ARG = "vm.rkp", RKP_TITLE = "不申请远程证书";
+  /** 密钥服务、门卫、钥匙串这几个在到桌面以前一共退出这么多次，就是起不来 */
+  private static final int TEE_DEATHS = 4;
+  private static final java.util.regex.Pattern TEE_SERVICE = java.util.regex.Pattern.compile("Service '(?:vendor\\.keymint-default|vendor\\.gatekeeper-1-0|keystore2)'");
+  /** 这次开机带着的；null = 这台没有自己的密钥，和以前一样 */
+  private volatile TeeKeys.Boot tee;
+  private int teeDeaths;
+  /** 这次因为它开不下去的原因；新的一台会换成不用它再开，老的停下来说清楚 */
+  private volatile String teeWhy;
+  private volatile boolean teeSkipped;
+
+  /** 已经有密钥的每次都带，哪种模式都一样；没有的只在快速模式、空白的 /data 上新建。false = 打不开，不能开机，原因在 {@link #plan} 里 */
+  private boolean teePrepare(VmConfig c, SystemImport gsi) {
+    tee = null;
+    teeWhy = null;
+    teeDeaths = 0;
+    teeSkipped = false;
+    try {
+      if (TeeKeys.drop(c)) {
+        note(TeeKeys.TAG + "上次它没起来，那时还没到过桌面。/data 重新建一份，这台不再用它");
+        newData(c);
+      }
+      boolean make = store.prefs().getBoolean(TEE_PREF, true) && RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+"))) && (gsi == null || !gsi.ownVendor());
+      tee = TeeKeys.boot(c, make, this::note);
+    } catch (IOException e) {
+      plan = new BootDoctor.Plan(false, null, e.getMessage());
+      note(TeeKeys.TAG + e.getMessage());
+      return false;
+    }
+    logOnly(TeeKeys.TAG + (tee == null ? "这台没有自己的，用底座的" : tee.rescue ? "换了新的，这次清掉锁屏密码和旧密钥" : "这台自己的"));
+    return true;
+  }
+
+  /** 虚拟机来要就给，给的那一行不进日志（{@link #send} 不写） */
+  private void teeLine(VmConfig c, String line) {
+    TeeKeys.Boot b = tee;
+    if (b == null) return;
+    boolean vinit = !b.over();
+    String l = line.startsWith("[") ? CohostCheck.strip(line) : line, say = b.line(l);
+    if (say != null) send(say);
+    if (vinit && l.startsWith("vinit: TEE no ")) {
+      try {
+        if (!teeSkipped && !(teeSkipped = TeeKeys.skip(c))) teeStop(TeeKeys.BASE);
+        else send("tee-skip");
+      } catch (IOException e) {
+        teeStop(TeeKeys.BASE);
+      }
+    } else if (vinit && l.startsWith("vinit: TEE rescued")) TeeKeys.rescued(c.dir);
+    else if (vinit && l.startsWith("vinit: TEE ok")) logOnly(TeeKeys.TAG + "这台自己的，软件实现（" + b.ok + "）");
+    else if (vinit && l.startsWith("vinit: TEE FAIL ")) teeFailed("no key".equals(b.fail) ? TeeKeys.FAILED : "unsupported".equals(b.fail) ? TeeKeys.BASE : TeeKeys.ODD);
+    else if (stage < DONE && teeWhy == null && TEE_SERVICE.matcher(l).find() && LogDigest.Reboots.ENDED.matcher(l).find() && ++teeDeaths >= TEE_DEATHS && TeeKeys.fresh(c)) teeStop(TeeKeys.ODD);
+  }
+
+  /** 不是别的毛病：加速、直通、严格模式这些都不怪，也不记 */
+  private void teeFailed(String why) {
+    teeWhy = why;
+    bootTest = true;
+  }
+
+  private void teeStop(String why) {
+    teeFailed(why);
+    Process p = vm;
+    if (p != null) p.destroy();
+  }
+
+  private static final String TEE_AGAIN = "安全密钥在这个系统上没起来，这台不用它，再开一次", TEE_LAST = "这台还没用过，这次不用安全密钥，再开一次";
+  /** 刚结束的这次带着它，这台又还没到过桌面：别的办法都用完了，最后不用它再开一次 */
+  private boolean teeFresh;
+
+  /** 一次开机结束：因为它没开成的接下来怎么办；不是因为它是 null */
+  private BootDoctor.Plan teeEnded(VmConfig c, boolean reached) {
+    TeeKeys.Boot b = tee;
+    String why = teeWhy;
+    teeFresh = b != null && !reached && TeeKeys.fresh(c);
+    tee = null;
+    teeWhy = null;
+    if (b != null) b.end();
+    if (b == null || why == null || reached) return null;
+    return TeeKeys.bad(c) ? new BootDoctor.Plan(true, null, TEE_AGAIN) : new BootDoctor.Plan(false, null, why);
+  }
+
+  /** 密钥打不开了：换新的，开机时清掉锁屏密码和旧密钥，应用和照片都在。放得下就先拍一份快照 */
+  void teeRescue(VmConfig c, SparseFiles.Progress pr, String snap) throws IOException {
+    if (!TeeKeys.lost(c.dir)) throw new IOException("这台的密钥没有坏");
+    if (SparseFiles.ext4State(c.userdata()) >= 0 && VmStore.noSpace(c.dir, SnapshotStore.need(c.dir)) == null) SnapshotStore.take(store, c, snap, pr);
+    TeeKeys.rescue(c);
+    Parts.drop(c.dir);  // frp 里有照旧密钥算的锁屏凭据，留着会要一个谁也对不上的密码；空的系统自己会建好
   }
 
   /** 虚拟机进程和渲染器线程在手机上的 nice 值（安卓的 THREAD_PRIORITY_URGENT_DISPLAY，和系统合成线程一样） */
@@ -3041,7 +3210,7 @@ public final class VmEngine {
   }
 
   /**
-   * 厂商系统的盘：包里的分区都在，vendor 是原版的；最多 16 块，所以不带 system_dlkm。包里没有 VNDK 34 的，把安卓 14 原版的
+   * 厂商系统的盘：包里的分区都在，vendor 是原版的；不带 system_dlkm。包里没有 VNDK 34 的，把安卓 14 原版的
    * system.img 也挂上，vinit 从里面拿；它在 vm.disks 里不能也叫 system。my_* 挂在哪由 /rom/plan 说（{@link RomSlot#plan}）。
    */
   private static List<String> romDisks(AndroidImage image, SystemImport gsi, RomSlot rom, File userdata, File initBoot) {
@@ -3108,6 +3277,8 @@ public final class VmEngine {
     l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
     l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
+    l.add(RKP_TITLE, "0".equals(RunMode.knobValue(cmd, RKP_ARG)), !p.getBoolean(RKP_PREF, true) ? "开关没开" : trying);
+    l.add(Parts.TITLE, partsOn, partsNo);
     l.add("自动内存" + (c.memMb == 0 ? " " + store.memMb(c) + " MB" : ""), c.memMb == 0, "自己选了 " + c.memMb + " MB");
     return l.line();
   }
@@ -3167,6 +3338,7 @@ public final class VmEngine {
     int n0 = cmd.size();
     RunMode.inject(bm, cmd, ex);
     List<String> injected = new ArrayList<>(cmd.subList(n0, cmd.size()));
+    partsBoot(c, gpuSelftest, rom != null, cmd, ex);
     // GSI 应急（开发者选项，默认关，不会自动打开）：跳过 init 里的 exec_start bpfloader。不是修复：没有 bpf map / prog，联网多半不可用
     // 一次性：只管这一次开机，取走就写回关掉（和 gpuSelftest 一样）。它对所有虚拟机生效，A14 的 bpfloader 也会被跳过，不能留着；
     // GSI 要连续几次都跳过，在附加内核参数里写 vm.bpf_skip=1（那个是这台机器自己的、一直有效）
@@ -3254,6 +3426,8 @@ public final class VmEngine {
       if (!retry) opt.addAll(TOP_SHARE_ARGS);
       else note(TOP_SHARE_TITLE + "：这次在自动恢复，不带。这样能开、平常又开不了，就关掉");
     }
+    // 不去远程领认证密钥：虚拟机领不到，不带的话系统每次都要等它失败。规矩和上面的一样
+    if (store.prefs().getBoolean(RKP_PREF, true) && everyday && !retry && (rom == null || extras.allowed()) && (gsi == null || !gsi.ownVendor()) && "all".equals(RunMode.finalPolicy(cmd, ex))) opt.add(RKP_ARG + "=0");
     // 图层直接在手机上合成：默认开，带不带也是那样的规矩。看进程起来时的开关，渲染器那一半也是那时定的
     if (VmGfx.oneGo && everyday && !retry && (rom == null || extras.allowed()) && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)))
       opt.add(VmGfx.COMPOSE_ARG + "1");
@@ -3309,7 +3483,8 @@ public final class VmEngine {
         | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF)
         | (RunMode.hasKey(ex, TOP_SHARE_ARG) || !RunMode.hasKey(cmd, TOP_SHARE_ARG) ? 0 : MakerExtras.TOP)
         | (RunMode.hasKey(ex, COMPOSE_KEY) || !RunMode.hasKey(cmd, COMPOSE_KEY) ? 0 : MakerExtras.COMPOSE)
-        | (video.mine() == 0 ? 0 : MakerExtras.MEDIA)
+        | (video.mine() == 0 ? 0 : MakerExtras.MEDIA) | (partsOn ? MakerExtras.PARTS : 0)
+        | (RunMode.hasKey(ex, RKP_ARG) || !RunMode.hasKey(cmd, RKP_ARG) ? 0 : MakerExtras.RKP)
         | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
     String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
@@ -3323,7 +3498,7 @@ public final class VmEngine {
     selStart(c, cmd);
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
-      if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
+      if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd") && !a.equals(Parts.OFF_ARG)) cmd.add(a);
     VmGfx.tune("one_go", 0);  // vinit 说补丁打上了才走新路（composeLine）：没带、认不出这个系统的合成服务，渲染器这边照旧
     batteryBy = GuestDefaults.batteryBy(cmd, ex);
     String carried = carried(c, rom != null, gpuSelftest, gfxSock != null, accel.size() - (accel.contains(RunMode.DIRECT_TITLE) ? 1 : 0), noBuzz, cmd);
@@ -3475,6 +3650,7 @@ public final class VmEngine {
         }
       }
       lastExit = p.waitFor();
+      partsEnded(c, lastExit == REBOOT_EXIT);
     } finally {
       memFlow.end();
       phoneWarn.stop(ctx);
@@ -3733,6 +3909,7 @@ public final class VmEngine {
     if (RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) && !RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) on.add(BootDoctor.Remedy.BATTERY);
     if (RunMode.hasKey(cmd, RunMode.JIT_ARG) && !RunMode.hasKey(ex, RunMode.JIT_ARG)) on.add(BootDoctor.Remedy.JIT);
     if (bootIdModem) on.add(BootDoctor.Remedy.MODEM);
+    if (partsOn) on.add(BootDoctor.Remedy.PARTS);
     bootOn = on;
     bootTest = test;
     bootMeasured = doctor.measured;
@@ -4105,6 +4282,7 @@ public final class VmEngine {
    */
   private void guardEnded(VmConfig c, boolean asked) {
     selBlamed = wifiBlamed = extrasBlamed = gpuBlamed = quickBlamed = false;
+    BootDoctor.Plan key = teeEnded(c, stage >= DONE);
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
@@ -4153,12 +4331,13 @@ public final class VmEngine {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
         recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, r == null && v.systemFault() ? v.cause() + "。" + BootDoctor.faultText(null) + BootDoctor.ASK : v.cause());
         if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + r.title);
+        if (r == null && teeFresh && !hostKilled && TeeKeys.bad(c)) note(TeeKeys.TAG + "没有别的可换了，这台还没用过，下次开机不用它");
         if (gg != null && BootDoctor.gfx(r) && v.kind == BootVerdict.Kind.LOOP) gpuAct(c, gg, gg.loop(v.cause()), false);
         else if (waited && BootDoctor.gfx(r)) gpuAct(c, gg, gg.waited(ms), false);
       }
       doctor = null;  // 下一次是新的一次，从头数
     } else if (trialStep != null || trialing(c) != null) {
-      pl = trialEnded(c, d, v, se != null, restart, at);
+      pl = trialEnded(c, d, v, key != null && key.again ? key.text : se != null ? "SELinux 严格没开成，改用宽容" : null, restart, at);
     } else if (reached && (!restart || v.kind == BootVerdict.Kind.ASKED)) {
       doctor = null;  // 到过桌面以后有人要的重启不是没开成；停了的不自动再开。说不清谁要的、出了事的、想清数据的都接着数
     } else if (se != null && !d.measured) {
@@ -4168,6 +4347,8 @@ public final class VmEngine {
     } else if (!bootTest || restart) {
       pl = d.next(v, reached, restart, bootOn, at);
       if (!pl.again && !reached && restart && v.kind == BootVerdict.Kind.ASKED && quickBoot(c, d)) pl = quickAgain(c, d, QuickStart.backText(v.cause()));  // 一直自己重启，次数用完了
+      // 没看出是密钥服务的错，也可能是系统里别处不认它。没到过桌面的 /data 里没有用户的东西，重新建一份不丢什么
+      if (!pl.again && key == null && teeFresh && !d.measured && !bootTest && !hostKilled && v.kind != BootVerdict.Kind.HOST_KILLED && (restart || v.kind != BootVerdict.Kind.ASKED) && TeeKeys.bad(c)) pl = new BootDoctor.Plan(true, null, TEE_LAST);
       // 系统文件直接映射、新加速开着就先怪它们（boostEnded）
       boolean plain = v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED && v.kind != BootVerdict.Kind.DATA_ERROR && v.kind != BootVerdict.Kind.WIPE_REQUEST;
       String back = reached || d.measured ? "" : adaptBooted(c, false, plain && !hostKilled && !direct.used() && !boost.active() && !extras.active() && !BootDoctor.gfx(pl.remedy));
@@ -4175,6 +4356,11 @@ public final class VmEngine {
       note(BootDoctor.TAG + pl.text);
       if (!reached && !d.measured) recoveryNote(c, d, v, pl);
       if (pl.again && !reached) toast("「" + c.name + "」" + pl.text);
+    }
+    if (key != null && !asked && trialStep == null && trialing(c) == null) {
+      pl = key;
+      note(TeeKeys.TAG + pl.text);
+      if (pl.again) toast("「" + c.name + "」" + pl.text);
     }
     plan = pl;
     if (gg == null) return;
@@ -5089,7 +5275,7 @@ public final class VmEngine {
   }
 
   /** 一次自己试的开机结束了，不是用户停的。严格模式没开成的不算这一次；手机杀的不怪系统 */
-  private BootDoctor.Plan trialEnded(VmConfig c, BootDoctor d, BootVerdict v, boolean strict, boolean restart, String at) {
+  private BootDoctor.Plan trialEnded(VmConfig c, BootDoctor d, BootVerdict v, String redo, boolean restart, String at) {
     RomTrial t = trial;
     RomTrial.Boot b = trialStep == null ? trialResult(c, true) : null;
     RomTrial.Step s;
@@ -5097,7 +5283,7 @@ public final class VmEngine {
       if (t.over() == null) trialClock(t);
       s = trialStep;
       if (s != null || t.over() != null) s = s != null ? s : t.over();
-      else if (strict) s = t.redo("SELinux 严格没开成，改用宽容");
+      else if (redo != null) s = t.redo(redo);
       else if (v.kind == BootVerdict.Kind.HOST_KILLED || hostKilled || lastExit == 137 || lastExit == 9) s = t.broken();
       else if (v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST) s = t.fail(v.cause() + "，没有再开");
       else if (v.kind == BootVerdict.Kind.ASKED && restart) s = t.redo("系统自己要重启");
@@ -5979,9 +6165,11 @@ public final class VmEngine {
 
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
+    teeLine(c, line);
     memFlow.line(line);
     if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
     vib.vinit(line);
+    partsLine(line);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
@@ -6054,6 +6242,7 @@ public final class VmEngine {
           String s = vm == bootedVm && bootedVm != null ? bill.total() : null;
           if (s != null) logOnly(s);
         }, GuestShell.Bill.SECS * 1000L);
+        TeeKeys.reached(c.dir);
         direct.reached();
         boost.reached();
         capBad.reached();
@@ -8085,6 +8274,48 @@ public final class VmEngine {
     if (trialBoot) return "正在自己试，等它试完";
     if (guideBusy) return "正在做，等一下";
     return guestBusy();
+  }
+
+  interface GsfAsked {
+    /** 界面线程。两个都是 null = 谷歌还没给这台发 */
+    void got(String id, String error);
+  }
+
+  volatile boolean gsfBusy;
+
+  /** 谷歌服务框架的设备编号（登记未认证设备用）。拷一份数据库出来读，原来那份不动；编号不进日志 */
+  static final String GSF = GuestShell.raw("D=/data/local/tmp/vmgsf\ntrap 'rm -rf $D' EXIT\nrm -rf $D; mkdir -m 700 $D || exit 1\n"
+      + "S=\nfor p in gsf gms; do f=/data/user/0/com.google.android.$p/databases/gservices.db; [ -s $f ] && S=$f && break; done\n[ -n \"$S\" ] || exit 3\n"
+      + "for x in '' -wal; do [ ! -e $S$x ] || cat $S$x >$D/g.db$x || exit 1; done\n" + GuestClip.BOOTCP
+      + "cat j.jar >$D/j.jar && chmod 444 $D/j.jar || exit 1\ncd /\nCLASSPATH=$D/j.jar timeout 30 app_process /system/bin --nice-name=vmgsf com.xycs.vmclip.Gsf $D/g.db\nexit $?");
+
+  void gsfAsk(VmConfig c, GsfAsked to) {
+    String no = guideCannot(c);
+    if (no != null || gsfBusy) {
+      to.got(null, no != null ? no : "正在看");
+      return;
+    }
+    gsfBusy = true;
+    changed();
+    new Thread(() -> {
+      String id = null, err = null;
+      try (GuestShell.Task t = guest.open()) {
+        BootLoader.copyAsset(ctx, "vmclip.jar", t.file("j.jar"));
+        GuestShell.Res r = t.exec(GSF, 60_000, null);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^gsf=(\\d{6,20})$", java.util.regex.Pattern.MULTILINE).matcher(r.outText());
+        if (m.find()) id = m.group(1);
+        else if (r.rc != 3) err = "代码 " + r.rc + " " + r.errText();
+      } catch (IOException e) {
+        err = String.valueOf(e.getMessage());
+      }
+      if (err != null) note("设备编号没读出来：" + err);
+      gsfBusy = false;
+      String got = id, why = err;
+      ui.post(() -> {
+        changed();
+        to.got(got, why);
+      });
+    }, "gsf-id").start();
   }
 
   /** 问虚拟机：引导是哪个、以后的桌面是哪个、能不能跳过。什么也不改 */
