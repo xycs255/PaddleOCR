@@ -1312,9 +1312,10 @@ static void gpu_adreno_dir(void) {
     " if [ $$c -ne 0 ] && [ $$((c*4)) -ne $$((t-200000)) ]; then echo -n 'vmadreno: screen ok' >/dev/kgsl-3d0; exit 0; fi;" \
     " b=$$((b+1)); if [ $$b -ge 3 ]; then echo -n 'vmadreno: screen black' >/dev/kgsl-3d0; exit 0; fi; sleep 5; done"
 static void gpu_look_rc(void) {
+    const char *dom = "bpfloader";
     char rc[1600];
-    int n = snprintf(rc, sizeof rc, "\non property:sys.boot_completed=1\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"%s\"\n",
-                     sel_on() ? "vm_ctl" : "bpfloader", GPU_LOOK);
+    if (sel_on()) dom = "vm_ctl";   // 自成一行：rom-test.sh 拼对照版时按行去掉 sel_
+    int n = snprintf(rc, sizeof rc, "\non property:sys.boot_completed=1\n    exec_background u:r:%s:s0 root root -- /system/bin/sh -c \"%s\"\n", dom, GPU_LOOK);
     append_file(init_rc(), "init-look.rc", rc, n);
 }
 
