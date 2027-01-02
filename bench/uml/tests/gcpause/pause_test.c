@@ -1,6 +1,7 @@
 /*
  * pause_test.c - kernel/gc_pause.c (um_gc_pause): which mremap() puts a thread ahead of others, and that it is what it was
- * again after the first futex() that wakes somebody, the first UFFDIO_COPY, or 20 ms; whatever else happens, in any order.
+ * again after the first futex() that wakes somebody, the first UFFDIO_COPY, or 20 ms after the first mremap(), however many
+ * more there are, and not again for 20 ms; whatever else happens, in any order.
  * usage: pause_test <seeds>
  */
 #include <stdbool.h>
@@ -52,13 +53,13 @@ int main(int c, char **v)
 	static const int pol[] = { SCHED_NORMAL, SCHED_NORMAL, SCHED_BATCH, SCHED_IDLE, SCHED_FIFO, SCHED_RR }; long ahead = 0, woken = 0, late = 0;
 
 	for (long seed = 1; seed <= atol(v[1]); seed++) {
-		struct signal_struct sig = { 0 }; struct mm_struct m = { { 1 } }; struct task_struct t = { .signal = &sig, .mm = &m }; int base, prio, reset; bool on = false; unsigned long end = 0;
+		struct signal_struct sig = { 0 }; struct mm_struct m = { { 1 } }; struct task_struct t = { .signal = &sig, .mm = &m }; int base, prio, reset; bool on = false, before = false; unsigned long end = 0, over = 0;
 
 		rs = seed * 88172645463325252UL | 1; current = &t; work = NULL; um_gc_pause = !!rnd(8); m.context.cohost = !!rnd(8);
 		sig.oom_score_adj = (int[]) { -900, 0, 100, 101, 900 }[rnd(5)]; t.threads = rnd(8) ? 30 : 1; t.nice = 4;
 		base = t.policy = pol[rnd(6)]; prio = t.rt_priority = base == SCHED_FIFO || base == SCHED_RR ? 1 + rnd(3) : 0; reset = t.sched_reset_on_fork = rnd(2);
 		for (int k = 0; k < 60; k++) {
-			unsigned long flags = HEAP, len = SZ_1M << rnd(9), to = len; unsigned long long t0; bool heap; struct callback_head *was;
+			unsigned long flags = HEAP, len = SZ_1M << rnd(9), to = len; unsigned long long t0; bool heap, fresh = false; struct callback_head *was;
 
 			switch (rnd(6)) {
 			case 0:
@@ -66,27 +67,28 @@ int main(int c, char **v)
 				heap = (flags & 6) == 6 && len == to && len >= SZ_1M && m.context.cohost;
 				t0 = um_gc_move_begin(flags, len, to);
 				if (!!t0 != heap) die("what a heap is");
-				if (heap && !on && um_gc_pause && t.threads > 1 && sig.oom_score_adj <= 100 && (base == SCHED_NORMAL || base == SCHED_BATCH)) { on = true; ahead++; }
+				if (heap && !on && um_gc_pause && !(before && time_before(jiffies, over + 5)) && t.threads > 1 && sig.oom_score_adj <= 100 && (base == SCHED_NORMAL || base == SCHED_BATCH)) { on = fresh = true; ahead++; }
 				if (on && (t.policy != SCHED_FIFO || t.rt_priority != 1 || !t.sched_reset_on_fork)) die("not ahead in its mremap()");
 				was = work;	/* of a pause before this one: gc_pause_late() looks again */
 				for (int j = rnd(12); j--;) { jiffies++; um_gc_pause_tick(); if (work != was && heap) die("the tick ends it in the middle of its mremap()"); }
 				um_gc_pause_tick();
 				um_gc_move_end(t0, to);
-				if (heap) end = jiffies + 5;
+				if (fresh) end = jiffies + 5;
+				fresh = false;
 				break;
 			case 1:
 				um_gc_pause_end();	/* futex(), UFFDIO_COPY */
-				woken += on; on = false;
+				woken += on; if (on) { before = true; over = jiffies; } on = false;
 				break;
 			case 2: case 3: case 4:
 				jiffies += rnd(3);
 				if (rnd(3)) um_gc_pause_tick();
-				if (rnd(3) && work) { struct callback_head *w = work; work = NULL; w->func(w); if (on && time_after_eq(jiffies, end)) { on = false; late++; } }
+				if (rnd(3) && work) { struct callback_head *w = work; work = NULL; w->func(w); if (on && time_after_eq(jiffies, end)) { on = false; late++; before = true; over = jiffies; } }
 				break;
 			case 5:				/* somebody else, or it itself, asks for something */
 				if (rnd(6)) break;
 				nset = 0;
-				if (on) { t.policy = SCHED_FIFO; t.rt_priority = 2; t.sched_reset_on_fork = 0; um_gc_pause_end(); on = false; if (nset) die("another's policy is undone"); }
+				if (on) { t.policy = SCHED_FIFO; t.rt_priority = 2; t.sched_reset_on_fork = 0; um_gc_pause_end(); on = false; before = true; over = jiffies; if (nset) die("another's policy is undone"); }
 				else break;
 				base = SCHED_FIFO; prio = 2; reset = 0;
 				break;
@@ -98,6 +100,17 @@ int main(int c, char **v)
 		/* and with nothing more from it, by the ticks alone */
 		for (int k = 0; k < 8; k++) { jiffies++; um_gc_pause_tick(); if (work) { struct callback_head *w = work; work = NULL; w->func(w); } }
 		if (t.thread.gc.on || t.policy != base) die("it does not end by itself");
+	}
+	/* nothing but mremap()s, each just before the time is up: half of the time at most */
+	{
+		struct signal_struct sig = { 0 }; struct mm_struct m = { { 1 } }; struct task_struct t = { .signal = &sig, .mm = &m, .threads = 2 }; long fifo = 0;
+
+		current = &t; work = NULL; um_gc_pause = 1;
+		for (int k = 0; k < 5000; k++) {
+			um_gc_move_end(um_gc_move_begin(HEAP, SZ_1M, SZ_1M), SZ_1M); jiffies++; um_gc_pause_tick(); if (work) { struct callback_head *w = work; work = NULL; w->func(w); }
+			fifo += t.policy == SCHED_FIFO;
+		}
+		if (fifo > 2600 || fifo < 1000) { printf("(%ld of 5000 ticks) ", fifo); die("mremap() in a loop keeps it ahead"); }
 	}
 	if (ahead < atol(v[1]) / 4 || !woken || !late) die("test: too little of it");
 	printf("ok: %ld times ahead, %ld ended by a wake or a copy, %ld by the tick\n", ahead, woken, late);

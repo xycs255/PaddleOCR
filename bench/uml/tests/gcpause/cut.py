@@ -15,6 +15,10 @@ MUT={ # name: (text, from, to, which test)
  'populate_far':  ('F','	t->pop_to = start + bytes;\n','	t->pop_to = start + len;\n','gc'),
  'swap_marked':   ('P','	if (!how) {\n','	if (!how || !pte_present(pte)) {\n','gc'),
  'swap_lost':     ('P','		WRITE_ONCE(*ptep, pte_mkuptodate(pte));\n','		if (pte_present(pte)) WRITE_ONCE(*ptep, pte_mkuptodate(pte));\n','gc'),
+ 'exist_ignored': ('U','	if (!pte_none(dst_ptep) && !pte_is_uffd_marker(dst_ptep))\n		goto out_unlock;\n','','race'),
+ 'low_silent':   ('F','		if (!down && um_free_is_low())\n			goto single;\n','','gc'),
+ 'pause_loop':    ('G','	if (g->first) {\n','	if (1) {\n','pause'),
+ 'pause_at_once': ('G','	if (g->before && time_before(jiffies, g->ended + msecs_to_jiffies(GC_PAUSE_MS)))\n		return;\n','','pause'),
  'pause_no_end':  ('G','		__um_gc_pause_end();\n	}\n}\n\nstatic void gc_pause_start','	}\n}\n\nstatic void gc_pause_start','pause'),
  'pause_wake':    ('GH','			__um_gc_pause_end();				\\\n','			;						\\\n','pause'),
  'pause_others':  ('G','	if (current->policy == SCHED_FIFO && current->rt_priority == 1)\n','','pause'),
@@ -33,6 +37,8 @@ if M and MUT[M][0]=='P': # ../tlbsync/cut.py has cut the real one
     open(O+'/hdr.inc','w').write(h.replace(old,fn(P,'static inline void um_move_set_ptes(')))
 open(O+'/uffd.inc','w').write('\n'.join([cut(P,'#define arch_mfill_page','#define arch_mfill_end'),'#define arch_mfill_end() um_uffd_release(&current->thread.flt)',
  cut(F,'#define UFFD_ORDER_MAX','void um_block_show(')]))
+# race_test.c: who tells the next sync what the host may fill in, and what that does
+open(O+'/popsync.inc','w').write('\n'.join([fn(F,'void um_block_sync('),fn(F,'void um_populate_run(')]).replace('void um_','static void um_'))
 open(O+'/mfill.inc','w').write('\n'.join([cut(U,'struct mfill_state {','static bool anon_can_userfault'),fn(U,'static struct folio *anon_alloc_folio('),
  'static const struct vm_uffd_ops anon_uffd_ops = { .alloc_folio = anon_alloc_folio };', 'static int mfill_get_vma(struct mfill_state *); static void mfill_put_vma(struct mfill_state *); static int mfill_copy_folio_retry(struct mfill_state *, struct folio *);',
  fn(U,'static int mfill_establish_pmd('),fn(U,'static int mfill_atomic_install_pte('),fn(U,'static int mfill_copy_folio_locked('),

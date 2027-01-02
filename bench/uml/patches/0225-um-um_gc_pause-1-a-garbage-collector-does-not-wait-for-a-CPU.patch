@@ -9,7 +9,8 @@ the longest pause was 1055 ms, and 87% of the time of the long ones was not the 
 The mremap() tells: MREMAP_DONTUNMAP | MREMAP_FIXED, a megabyte or more, nothing else does
 that. From there on the thread is SCHED_FIFO 1, until it wakes somebody up with futex(),
 which is how ART lets the others go on, or copies its first page with UFFDIO_COPY, or 20 ms
-have gone by since the mremap(). Only for processes with an oom_score_adj of 100 or less:
+have gone by since the first such mremap(); and not again for as long, or a program could
+keep a CPU with nothing but mremap(). Only for processes with an oom_score_adj of 100 or less:
 what somebody sees, and the system. Its nice value stays, which is what ART looks at; a
 child it makes meanwhile does not inherit it; and a policy that somebody else gives it
 meanwhile stays.
@@ -59,7 +60,7 @@ diff --git a/arch/um/include/asm/um_gc_pause.h b/arch/um/include/asm/um_gc_pause
 new file mode 100644
 --- /dev/null
 +++ b/arch/um/include/asm/um_gc_pause.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,42 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * um_gc_pause=1: whoever moves the heap with all threads of an app stopped does
@@ -75,7 +76,8 @@ new file mode 100644
 +struct um_gc_task {
 +	struct callback_head work;	/* the end, if the tick calls for it */
 +	unsigned long until;		/* jiffies; only if moving is 0 */
-+	unsigned char on, queued, moving;
++	unsigned long ended;		/* jiffies, the last time, if before */
++	unsigned char on, queued, moving, first, before;
 +	unsigned char policy, reset;	/* what it was before */
 +};
 +
@@ -187,7 +189,7 @@ diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
 diff --git a/arch/um/kernel/fault_block.c b/arch/um/kernel/fault_block.c
 --- a/arch/um/kernel/fault_block.c
 +++ b/arch/um/kernel/fault_block.c
-@@ -441,6 +441,8 @@ void um_uffd_done(struct mm_struct *mm, unsigned long start, unsigned long bytes
+@@ -449,6 +449,8 @@ void um_uffd_done(struct mm_struct *mm, unsigned long start, unsigned long bytes
  	struct um_fault_task *t = &current->thread.flt;
  	bool single = len == PAGE_SIZE && bytes == len;
  
@@ -200,7 +202,7 @@ diff --git a/arch/um/kernel/gc_pause.c b/arch/um/kernel/gc_pause.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/um/kernel/gc_pause.c
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,146 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * um_gc_pause=1 (kernel command line, or /sys/module/kernel/parameters at run time;
@@ -220,8 +222,10 @@ new file mode 100644
 + * draw (um_fifo_ui), and it is what it was again
 + *  - when it wakes somebody up, futex(): that is how ART lets the others go on;
 + *  - or copies the first page, UFFDIO_COPY: that comes after the pause;
-+ *  - or after GC_PAUSE_MS of neither: the tick sees to it. (Not while it is in the
-+ *    mremap() itself: that ends, and it is what everybody waits for.)
++ *  - or GC_PAUSE_MS after the first such mremap() of neither: the tick sees to it. (Not
++ *    while it is in an mremap(): that ends, and it is what everybody waits for.)
++ * And not again for as long: a program that only calls mremap() all the time must not
++ * keep a CPU that way. A collector copies for longer than that before its next pause.
 + * Only if somebody sees it: oom_score_adj up to 100, the app on top, what is visible
 + * otherwise, and the system's own processes. What goes on in the background must not
 + * take a CPU from those.
@@ -269,14 +273,18 @@ new file mode 100644
 +	struct sched_param sp = { .sched_priority = 1 };
 +	struct task_struct *p = current;
 +
-+	if (READ_ONCE(um_gc_pause) <= 0 || (p->policy != SCHED_NORMAL && p->policy != SCHED_BATCH) || thread_group_empty(p) ||
++	if (READ_ONCE(um_gc_pause) <= 0 || thread_group_empty(p) ||
++	    (p->policy != SCHED_NORMAL && p->policy != SCHED_BATCH) ||
 +	    READ_ONCE(p->signal->oom_score_adj) > GC_PAUSE_ADJ)
++		return;
++	if (g->before && time_before(jiffies, g->ended + msecs_to_jiffies(GC_PAUSE_MS)))
 +		return;
 +	g->policy = p->policy;
 +	g->reset = p->sched_reset_on_fork;
 +	if (sched_setscheduler_nocheck(p, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp))
 +		return;
 +	g->on = 1;
++	g->first = 1;
 +	atomic_long_inc(&um_gc_stats.ahead);
 +}
 +
@@ -286,6 +294,8 @@ new file mode 100644
 +	struct sched_param sp = { };
 +
 +	g->on = 0;
++	g->before = 1;
++	g->ended = jiffies;
 +	if (current->policy == SCHED_FIFO && current->rt_priority == 1)
 +		sched_setscheduler_nocheck(current, g->policy | (g->reset ? SCHED_RESET_ON_FORK : 0),
 +					   &sp);
@@ -326,13 +336,17 @@ new file mode 100644
 +
 +	if (likely(!t0))
 +		return;
-+	t = os_prof_clock() - t0;
++	t = os_prof_clock();
++	t = t > t0 ? t - t0 : 0;	/* t0 has its lowest bit set */
 +	atomic_long_inc(&um_gc_stats.moves);
 +	atomic_long_add(len >> PAGE_SHIFT, &um_gc_stats.pages);
 +	atomic_long_add(t, &um_gc_stats.ticks);
 +	if (t > READ_ONCE(um_gc_stats.max))
 +		WRITE_ONCE(um_gc_stats.max, t);
-+	g->until = jiffies + msecs_to_jiffies(GC_PAUSE_MS);
++	if (g->first) {
++		g->until = jiffies + msecs_to_jiffies(GC_PAUSE_MS);
++		g->first = 0;
++	}
 +	g->moving = 0;
 +}
 diff --git a/arch/um/kernel/time.c b/arch/um/kernel/time.c

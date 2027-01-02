@@ -9,6 +9,7 @@
  *    the same for what a fork's child still has, when it goes
  *  - each page is somebody's: none is lost, none handed out or given back twice, none written to while it is free
  *  - a call says it has copied what it has, and nothing more
+ *  - it takes no block while memory is short before it has asked for a page the ordinary way, which wakes kswapd
  */
 #define _GNU_SOURCE
 #define REAL_HOST
@@ -39,7 +40,8 @@ static void *talloc(void) { if (!nfreet && nt == TPAGES) die("test: no table"); 
 #define DPAGES 32768L
 #define POISON 0xdeadbeefdeadbeefUL
 struct page { int ref, order, charged; }; struct folio { struct page page; }; static struct page pages[DPAGES]; static long nused, ncharged;
-static unsigned long (*dmem)[512]; static int refuse_block;
+static unsigned long (*dmem)[512]; static int refuse_block, low_, woken;	/* low_: memory is short, and the call is not for a single page */
+static bool um_free_is_low(void) { return low_; }
 #define page_address(p) ((void *) dmem[(p) - pages])
 #define page_folio(p) ((struct folio *) (p))
 #define PAGEF(f) ((struct page *) (f))
@@ -55,6 +57,7 @@ static struct page *alloc_pages(int gfp, int order)
 	long n = 1L << order, R = order ? DPAGES / n : 4096, i, k, at = rnd(R);
 
 	if (order && gfp & __GFP_RECLAIM) die("it waits for a block");
+	if (!order) woken = 1; else if (low_ && !woken) die("short of memory, a block, and nobody has woken kswapd");
 	if (order && refuse_block && !rnd(refuse_block)) return NULL;
 	for (i = 0; i < DPAGES / n; i++) {
 		struct page *p = &pages[(i / R * R + (at + i) % R) * n];
@@ -303,6 +306,7 @@ static void move(long from, long n, bool back)
 	mmap_write_unlock(mm);
 	for (i = 0; i < n; i++) { want[d + i] = want[s + i]; want[s + i] = (struct want) { }; }
 }
+static long nlow = 1L << 40;	/* so many more calls can find memory short */
 static long copy(long d, long s, long n)
 {
 	struct userfaultfd_ctx ctx = { mm }; long r, good, stop = n, err = 0; int how = bad_how; struct um_fault_task *t = &current->thread.flt;
@@ -313,9 +317,9 @@ static long copy(long d, long s, long n)
 	if ((how == CHARGE || how >= COPY_EFAULT) && bad_at <= stop && bad_at < n) { stop = bad_at; err = how == CHARGE ? -ENOMEM : how == COPY_EFAULT ? -EFAULT : -EAGAIN; }
 	for (good = 0; good < n; good++) have(s + good);		/* the source is read: a page that was not there is now */
 	for (good = 0; good < n; good++) (void) *(volatile char *) ADDR(s + good);
-	t->pop_to = 0;
+	t->pop_to = 0; woken = 0; low_ = n > 1 && nlow-- > 0 && !rnd(3);
 	r = mfill_atomic(&ctx, ADDR(d), ADDR(s), n * PAGE_SIZE, 0);
-	bad_how = OK;
+	bad_how = OK; low_ = 0;
 	if (r != (stop ? stop * PAGE_SIZE : err)) { printf("(%ld pages, said %ld, expected %ld or %ld) ", n, r, stop * PAGE_SIZE, err); die("what a call has copied"); }
 	if (t->pop_to && (t->pop_from != ADDR(d) || t->pop_to != ADDR(d) + stop * PAGE_SIZE)) die("the host is to fill in what was not copied");
 	for (good = 0; good < stop; good++) { have(d + good); memcpy(want[d + good].b, want[s + good].b, PAGE_SIZE); }
@@ -414,7 +418,7 @@ int main(int c, char **v)
 	 * Every other page of a heap is swapped out: a move without marks has nothing to unmap for each of them. (The whole
 	 * target at first, and the old place by 2 MiB, now and at the end of the call.)
 	 */
-	refuse_block = 0; mm->mm_users.c = 2; zap(0, 2 * NPAGES); cohost_sync_user(mm);
+	refuse_block = 0; nlow = 0; mm->mm_users.c = 2; zap(0, 2 * NPAGES); cohost_sync_user(mm);
 	for (i = 0; i < NPAGES; i++) { have(i); *(volatile char *) ADDR(i) = 0; }
 	for (i = 0; i < NPAGES; i += 2) {
 		pte_t *p = pte_at(ADDR(i)); struct page *pg = pte_page_(*p);
