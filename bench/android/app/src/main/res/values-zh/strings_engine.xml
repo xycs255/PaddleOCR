@@ -2324,7 +2324,6 @@
   <string name="engine_passed_failed_unstable">达标 %1$s 项，未达标 %2$s 项，不稳定 %3$s 项</string>
   <string name="engine_passed_failed_unstable_not_rated">达标 %1$s 项，未达标 %2$s 项，不稳定 %3$s 项，未判定 %4$s 项</string>
   <string name="engine_no_rating_yet_measured">暂无结论，已测量 %1$s 项</string>
-  <string name="engine_writes_dont_reach_phones_storage_so">写入未同步到本机存储，无法对比</string>
   <string name="engine_app_phone_larger_so_real_gap_bigger">本机使用大型安装包，实际差距更大</string>
   <string name="engine_doesnt_include_phones_gpu_time">不含本机 GPU 渲染时间</string>
   <string name="engine_open_screen_running">打开界面（进程已运行）</string>

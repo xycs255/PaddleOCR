@@ -37,8 +37,6 @@ final class GapScore {
   static final class Line {
     final String key, name, unit;
     final double ratio, slack, cap;
-    /** 两边量的不是一回事：数照样列，不判，写这句原因 */
-    String cannot = "";
     /** 知道哪边占便宜、又去不掉的：每次都写在这一行后面 */
     String note = "";
     /** 同一项去掉说不清的那一段：它没过，这一项就不能算过线。不单独列 */
@@ -51,11 +49,6 @@ final class GapScore {
       this.ratio = ratio;
       this.slack = slack;
       this.cap = cap;
-    }
-
-    Line cannot(String s) {
-      cannot = s;
-      return this;
     }
 
     Line note(String s) {
@@ -73,8 +66,6 @@ final class GapScore {
     }
   }
 
-  /** 虚拟机的 FLUSH 请求在内核的磁盘驱动里什么也不做（ubd_kern.c：没有 io_desc，轮不到 do_io）。真会落盘以后把两处 cannot 去掉 */
-  private static final String NO_FLUSH = "虚拟机里的落盘现在不会真写到手机闪存，不能比";
   private static final String BIG_APK = "手机这边用的是大安装包，会偏慢，实际差距比这里大";
   private static final String TOUCH_END = "虚拟机这边算到画面交给手机为止，没算手机 GPU 把它画完，会略微低估";
 
@@ -106,8 +97,8 @@ final class GapScore {
     new Line("mem_copy4", "内存拷贝四线程", "MB/s", 1.05, 0, 0),
     new Line("mem_lat", "内存延迟", "ns", 1.10, 0, 0),
     new Line("file_rand4k", "4K 随机读（缓存）", "ns", 1.25, 200, 0),
-    new Line("file_sync4k_p50", "4K 写加落盘", "ms", 1.25, 0.5, 0).cannot(NO_FLUSH),
-    new Line("file_sync4k_p99", "4K 写加落盘 P99", "ms", 1.50, 5, 0).cannot(NO_FLUSH),
+    new Line("file_sync4k_p50", "4K 写加落盘", "ms", 1.25, 0.5, 0),
+    new Line("file_sync4k_p99", "4K 写加落盘 P99", "ms", 1.50, 5, 0),
     new Line("file_small", "建删小文件", "us", 1.25, 10, 0),
     new Line("net_rtt_p50", "网络往返", "us", 0, 500, 0),
     new Line("net_rtt_p99", "网络往返 P99", "us", 0, 2000, 0),
@@ -248,10 +239,6 @@ final class GapScore {
     if (!h.isEmpty()) r.host = median(h);
     if (!b.isEmpty()) r.busy = median(b);
     if (!v.isEmpty()) r.vm = median(v);
-    if (!l.cannot.isEmpty()) {
-      r.why = l.cannot;
-      return r;
-    }
     List<Double> same = new ArrayList<>();
     for (Map.Entry<Integer, Double> x : m.get(VM).entrySet()) {
       Double y = m.get(BUSY).get(x.getKey());

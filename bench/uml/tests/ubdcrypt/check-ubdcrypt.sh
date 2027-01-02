@@ -135,7 +135,8 @@ ASAN_OPTIONS=detect_leaks=0:use_sigaltstack=0 timeout 300 "$OUT/ubd_ubsan" "$DIS
 # ---- as before
 mkdir -p "$OUT/was"; rm -rf "$OUT/was/arch"
 (cd "$S" && cp --parents -r arch/um/drivers arch/um/os-Linux arch/um/include/shared arch/um/kernel/um_arch.c arch/um/kernel/umlstat.c "$OUT/was/")
-# first what came after them: ubd=merge, and cohost_pin's calls in helper.c
+# first what came after them: patches 0235 and 0233, ubd=merge, and cohost_pin's calls in helper.c
+for p in "$REPO"/bench/uml/patches/0235-*.patch "$REPO"/bench/uml/patches/0233-*.patch; do (cd "$OUT/was" && patch -R -p1 -s --no-backup-if-mismatch < "$p"); done
 python3 -I - "$OUT/was/arch/um" <<'PY'
 import re, sys
 p = sys.argv[1] + '/drivers/ubd_kern.c'; s = open(p).read()
@@ -146,7 +147,7 @@ open(p, 'w').write(s)
 p = sys.argv[1] + '/os-Linux/helper.c'; s = open(p).read()
 open(p, 'w').write(s.replace('\tos_cohost_pin_wide();\n', ''))
 PY
-for p in "$REPO"/bench/uml/patches/0142-*.patch "$REPO"/bench/uml/patches/0141-*.patch; do (cd "$OUT/was" && patch -R -p1 -s < "$p"); done
+for p in "$REPO"/bench/uml/patches/0142-*.patch "$REPO"/bench/uml/patches/0141-*.patch; do (cd "$OUT/was" && patch -R -p1 -s --no-backup-if-mismatch < "$p"); done
 ! grep -q "ubd_rw_iov\|ubd_crypt" -r "$OUT/was/arch/um/drivers" || { echo "FAIL: that is not how ubd was before" >&2; exit 1; }
 tree "$OUT/old" "$OUT/was"
 build ubd_old "$OUT/old" -O1 -DOLD
@@ -231,7 +232,7 @@ bad_ubd e-stays $K '/not what a line before/,/crypt = 0/s/ubd_dev->[a-z]* = 0;//
 bad_ubd old-limits $K 's/lim.physical_block_size = UBD_MERGED_BLOCK;//'
 bad_ubd key-in-every-copy $C 's/madvise(p, len, MADV_DONTFORK)/0/'
 bad_ubd signal-stack-in-every-copy $C 's/madvise(ss.ss_sp, ss.ss_size, MADV_DONTFORK);//'
-bad_ubd thread-on-any-stack $U 's/if (ubd_crypt_stack(&stack, &size))/if (0)/'
+bad_ubd thread-on-any-stack $U 's/if (!ubd_crypt_stack(&stack, &size))/if (1)/'
 export KEYFRAME=1
 bad_ubd plain-start-with-e-and-no-key $C 's/else if (want)/else if (0)/'
 bad_ubd two-disks-with-one-key $C 's/if (want > 1)/if (want > 9)/'

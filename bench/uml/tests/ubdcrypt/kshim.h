@@ -52,6 +52,8 @@ typedef int irqreturn_t;
 #define late_initcall(f)
 #define fallthrough __attribute__((__fallthrough__))
 #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define module_param_named(n, v, t, p) static void *param_##n __attribute__((unused)) = &v
 #define DIV_ROUND_UP(a, b) (((a) + (b) - 1) / (b))
 #define KERN_ERR ""
 #define KERN_INFO ""
@@ -174,6 +176,8 @@ struct mc_device { struct list_head list; char *name; int (*config)(char *, char
 
 #define IRQ_HANDLED 1
 #define UBD_IRQ 4
-extern int irq_fd;
-extern irqreturn_t (*irq_handler)(int, void *);
-#define um_request_irq(irq, fd, type, fn, flags, name, dev) (irq_fd = (fd), irq_handler = (fn), 0)
+#define UM_IRQ_ALLOC -1
+// the I/O thread's pipe, and that of the thread for FLUSH (patch 0235)
+extern int irq_fd, flush_irq_fd;
+extern irqreturn_t (*irq_handler)(int, void *), (*flush_irq_handler)(int, void *);
+#define um_request_irq(irq, fd, type, fn, flags, name, dev) ((irq) == UBD_IRQ ? (irq_fd = (fd), irq_handler = (fn), 0) : (flush_irq_fd = (fd), flush_irq_handler = (fn), 0))

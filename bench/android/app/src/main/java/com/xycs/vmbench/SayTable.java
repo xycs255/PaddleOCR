@@ -2780,7 +2780,6 @@ final class SayTable {
     add("过线 {n} 项，没过 {n} 项，不稳 {n} 项", R.string.engine_passed_failed_unstable);
     add("过线 {n} 项，没过 {n} 项，不稳 {n} 项，没判 {n} 项", R.string.engine_passed_failed_unstable_not_rated);
     add("还没有能判的，量到 {n} 项", R.string.engine_no_rating_yet_measured);
-    add("虚拟机里的落盘现在不会真写到手机闪存，不能比", R.string.engine_writes_dont_reach_phones_storage_so);
     add("手机这边用的是大安装包，会偏慢，实际差距比这里大", R.string.engine_app_phone_larger_so_real_gap_bigger);
     add("虚拟机这边算到画面交给手机为止，没算手机 GPU 把它画完，会略微低估", R.string.engine_doesnt_include_phones_gpu_time);
     add("进程在时开界面", R.string.engine_open_screen_running);

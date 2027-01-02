@@ -16,8 +16,8 @@
 #include <sys/wait.h>
 #include <time.h>
 
-int irq_fd = -1;
-irqreturn_t (*irq_handler)(int, void *);
+int irq_fd = -1, flush_irq_fd = -1;
+irqreturn_t (*irq_handler)(int, void *), (*flush_irq_handler)(int, void *);
 extern int klog_on;
 #ifdef OLD
 #define ubd_crypt_boot(c, v) (void)(v)
@@ -83,8 +83,8 @@ static void submit(struct gendisk *d, struct request *r)
 static void wait_for(struct request *r)
 {
 	for (int i = 0; !*(volatile int *)&r->done; i++) {
-		struct pollfd p = { irq_fd, POLLIN };
-		poll(&p, 1, 1000); irq_handler(0, NULL);
+		struct pollfd p[2] = { { irq_fd, POLLIN }, { flush_irq_fd, POLLIN } };
+		poll(p, 2, 1000); irq_handler(0, NULL); if (flush_irq_handler) flush_irq_handler(0, NULL);
 		if (i > 20000) { printf("FAIL: a request never came back\n"); exit(1); }
 	}
 	OK(r->done == 1, "a request came back %d times", r->done);
@@ -192,6 +192,9 @@ static int trace(const char *flags, const char *dir)
 	int cow = !strcmp(flags, "cow");
 	unlink(a); make_file(b, MB); if (!cow) make_file(a, MB + 100);
 	if (chdir(dir)) return 2;
+#ifndef OLD
+	ubd_flush = false;	// ubd.flush=0 is how it was; FLUSH itself: ../ubdqueue
+#endif
 	seed = 99; start();
 	d = cow ? attach("5=trace.img,trace.back") : attach("5%s=trace.img,,number", flags);
 	if (!d) { printf("no disk\n"); return 1; }

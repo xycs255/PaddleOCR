@@ -2324,7 +2324,6 @@
   <string name="engine_passed_failed_unstable">%1$s passed, %2$s failed, %3$s unstable</string>
   <string name="engine_passed_failed_unstable_not_rated">%1$s passed, %2$s failed, %3$s unstable, %4$s not rated</string>
   <string name="engine_no_rating_yet_measured">No rating yet, %1$s measured</string>
-  <string name="engine_writes_dont_reach_phones_storage_so">Writes don’t reach this phone’s storage, so it can’t be compared</string>
   <string name="engine_app_phone_larger_so_real_gap_bigger">The app on this phone is larger, so the real gap is bigger</string>
   <string name="engine_doesnt_include_phones_gpu_time">Doesn’t include this phone’s GPU time</string>
   <string name="engine_open_screen_running">Open screen (running)</string>

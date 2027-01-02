@@ -1,0 +1,390 @@
+Subject: [PATCH] um: ubd: FLUSH is an fdatasync(), by a thread of its own
+
+A FLUSH has no data, so the io thread's loop over the pieces of a request never ran for it, and the
+merged disks returned at once: both said it was done. What the guest's fsync() had promised was in
+the phone's page cache, and in no particular order on its disk. When the phone dies or is switched
+off hard, /data can be damaged, and it is mounted with errors=panic.
+
+Now there is a second host thread, with a pipe and an interrupt of its own, and ubd_submit_request()
+sends FLUSH there: fdatasync() of the disk's file, the COW one if it has one, and its error is the
+guest's. The block layer asks no more of a FLUSH than to cover the writes that are complete, and the
+io thread has given those to the host before it said so. Reads and writes stay where they were and do
+not wait for it, nor do other disks', except for their own FLUSH.
+
+A disk that is written to for a while without a FLUSH, an app being installed, would leave it all to
+that one fdatasync(). So after each 16 MB the io thread has the new thread call sync_file_range(),
+and the host begins. It is only a hint, and nobody waits for it.
+
+Each of the two polls with a pollfd of its own. kill_io_thread() ends both.
+
+A 4 KB write with fdatasync() takes 0.03 ms on the phone, 0.05 ms at P99 [log]; 16 MB some
+27 ms at 600 MB/s [estimate]. ubd.flush=0 on the command line is the old way, without the thread.
+
+bench/uml/tests/ubdqueue runs the whole of ubd_kern.c with both threads and an fdatasync() that
+takes two seconds. Only built, no phone has run it yet.
+
+diff --git a/arch/um/drivers/ubd.h b/arch/um/drivers/ubd.h
+index 4c62d4b..2e9373f 100644
+--- a/arch/um/drivers/ubd.h
++++ b/arch/um/drivers/ubd.h
+@@ -13,6 +13,14 @@ int start_io_thread(struct os_helper_thread **td_out, int *fd_out);
+ void *io_thread(void *arg);
+ extern int kernel_fd;
+ 
++/* FLUSH has a thread and a pipe of its own, see ubd_flush_thread() */
++int start_flush_thread(struct os_helper_thread **td_out, int *fd_out);
++void *ubd_flush_thread(void *arg);
++extern int flush_kernel_fd;
++int ubd_flush_poll(int write);
++/* the host begins to write what the file has dirty, all of it; nobody waits */
++void ubd_start_writeback(int fd);
++
+ extern int ubd_read_poll(int timeout);
+ extern int ubd_write_poll(int timeout);
+ 
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 3caf222..7fae5fa 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -65,6 +65,7 @@ struct io_thread_req {
+ 	int sectorsize;
+ 	int error;
+ 
++	unsigned long *unsynced;	/* ubd_wrote() */
+ 	int merged;	/* of a disk with 'm' or 'e': do_io_merged() */
+ 	int crypt;	/* with 'e' */
+ 	int desc_cnt;
+@@ -133,6 +134,14 @@ static const struct block_device_operations ubd_blops = {
+ static struct openflags global_openflags = OPEN_FLAGS;
+ static bool global_merged;	/* ubd=merge */
+ 
++/*
++ * ubd.flush=1, the default: a FLUSH is an fdatasync() of the disk's file, done by a thread of its
++ * own. 0, the old way: nothing is done for it, and what the guest was told is on the disk may
++ * still be in the phone's page cache when the phone dies.
++ */
++static bool ubd_flush = true;
++module_param_named(flush, ubd_flush, bool, 0444);
++
+ struct cow {
+ 	/* backing file name */
+ 	char *file;
+@@ -155,6 +164,7 @@ struct ubd {
+ 	__u64 size;
+ 	struct openflags boot_openflags;
+ 	struct openflags openflags;
++	unsigned long unsynced;	/* only the io thread has to do with it, see ubd_wrote() */
+ 	unsigned shared:1;
+ 	unsigned no_cow:1;
+ 	unsigned no_trim:1;
+@@ -420,6 +430,7 @@ __uml_help(udb_setup,
+ 
+ /* Only changed by ubd_init, which is an initcall. */
+ static int thread_fd = -1;
++static int flush_fd = -1;	/* to ubd_flush_thread(); -1: there is none */
+ 
+ /* Function to read several request pointers at a time
+ * handling fractional reads if (and as) needed
+@@ -502,13 +513,31 @@ static irqreturn_t ubd_intr(int irq, void *dev)
+ 	return IRQ_HANDLED;
+ }
+ 
++static irqreturn_t ubd_flush_intr(int irq, void *dev)
++{
++	static struct io_thread_req *remainder;
++	static int remainder_size;
++	struct io_thread_req *done[8];
++	int len, i;
++
++	while ((len = bulk_req_safe_read(flush_fd, done, &remainder, &remainder_size,
++					 ARRAY_SIZE(done))) > 0) {
++		for (i = 0; i < len / sizeof(struct io_thread_req *); i++)
++			ubd_end_request(done[i]);
++	}
++	return IRQ_HANDLED;
++}
++
+ /* Only changed by ubd_init, which is an initcall. */
+ static struct os_helper_thread *io_td;
++static struct os_helper_thread *flush_td;
+ 
+ static void kill_io_thread(void)
+ {
+ 	if (io_td)
+ 		os_kill_helper_thread(io_td);
++	if (flush_td)
++		os_kill_helper_thread(flush_td);
+ }
+ 
+ __uml_exitcall(kill_io_thread);
+@@ -1186,6 +1215,17 @@ static int __init ubd_driver_init(void)
+ 			     0, "ubd", ubd_devs);
+ 	if(err < 0)
+ 		printk(KERN_ERR "um_request_irq failed - errno = %d\n", -err);
++
++	if (!ubd_flush)
++		return 0;
++	err = start_flush_thread(&flush_td, &flush_fd);
++	if (err >= 0)
++		err = um_request_irq(UM_IRQ_ALLOC, flush_fd, IRQ_READ, ubd_flush_intr,
++				     0, "ubd-flush", ubd_devs);
++	if (err < 0) {
++		pr_err("ubd: no thread for FLUSH (errno = %d): nothing is done for it\n", -err);
++		flush_fd = -1;
++	}
+ 	return 0;
+ }
+ 
+@@ -1306,6 +1346,7 @@ static struct io_thread_req *ubd_alloc_req(struct ubd *dev, struct request *req,
+ 	io_req->error = 0;
+ 	io_req->sectorsize = SECTOR_SIZE;
+ 	io_req->fds[1] = dev->fd;
++	io_req->unsynced = &dev->unsynced;
+ 	io_req->merged = dev->merged;
+ 	io_req->crypt = dev->crypt;
+ 	io_req->offset = (u64) blk_rq_pos(req) << SECTOR_SHIFT;
+@@ -1324,12 +1365,14 @@ static int ubd_submit_request(struct ubd *dev, struct request *req)
+ {
+ 	int segs = 0;
+ 	struct io_thread_req *io_req;
+-	int ret;
++	int ret, fd = thread_fd;
+ 	enum req_op op = req_op(req);
+ 
+-	if (op == REQ_OP_FLUSH)
++	if (op == REQ_OP_FLUSH) {
+ 		segs = 0;
+-	else if (op == REQ_OP_WRITE_ZEROES || op == REQ_OP_DISCARD)
++		if (flush_fd != -1)
++			fd = flush_fd;
++	} else if (op == REQ_OP_WRITE_ZEROES || op == REQ_OP_DISCARD)
+ 		segs = 1;
+ 	else
+ 		segs = blk_rq_nr_phys_segments(req);
+@@ -1342,7 +1385,7 @@ static int ubd_submit_request(struct ubd *dev, struct request *req)
+ 	if (segs)
+ 		ubd_map_req(dev, io_req, req);
+ 
+-	ret = os_write_file(thread_fd, &io_req, sizeof(io_req));
++	ret = os_write_file(fd, &io_req, sizeof(io_req));
+ 	if (ret != sizeof(io_req)) {
+ 		if (ret != -EAGAIN)
+ 			pr_err("write to io thread failed: %d\n", -ret);
+@@ -1479,14 +1522,6 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
+ 	int n, nsectors, start, end, bit;
+ 	__u64 off;
+ 
+-	/* FLUSH is really a special case, we cannot "case" it with others */
+-
+-	if (req_op(req->req) == REQ_OP_FLUSH) {
+-		/* fds[0] is always either the rw image or our cow file */
+-		req->error = map_error(-os_sync_file(req->fds[0]));
+-		return;
+-	}
+-
+ 	nsectors = desc->length / req->sectorsize;
+ 	start = 0;
+ 	do {
+@@ -1560,7 +1595,7 @@ static void do_io_merged(struct io_thread_req *req)
+ 	static struct iovec iov[MAX_SG];
+ 	int op = req_op(req->req), fd = req->fds[0], i, err;
+ 
+-	/* a FLUSH has no io_desc, and as in do_io() nothing is done for it */
++	/* a FLUSH, with ubd.flush=0: it has no io_desc, and nothing is done for it */
+ 	if (!req->desc_cnt)
+ 		return;
+ 
+@@ -1597,10 +1632,28 @@ static void do_io_merged(struct io_thread_req *req)
+ 	req->error = map_error(-err);
+ }
+ 
++/*
++ * A disk that is written to, and a FLUSH only much later (an app is installed): the host would sit
++ * on hundreds of megabytes, and that fdatasync() would take as long as it takes to write them. So
++ * it is told to begin after each 16 MB. An odd number in the pipe is the file's fd and no request;
++ * nobody answers. If the pipe is full, with the next write.
++ */
++#define UBD_WRITEBACK (16UL << 20)
++
++static void ubd_wrote(struct io_thread_req *req)
++{
++	unsigned long fd = req->fds[1] * 2UL + 1;
++
++	*req->unsynced += blk_rq_bytes(req->req);
++	if (*req->unsynced >= UBD_WRITEBACK && os_write_file(flush_fd, &fd, sizeof(fd)) == sizeof(fd))
++		*req->unsynced = 0;
++}
++
+ /* Changed in start_io_thread, which is serialized by being called only
+  * from ubd_init, which is an initcall.
+  */
+ int kernel_fd = -1;
++int flush_kernel_fd = -1;
+ 
+ /* Only changed by the io thread. XXX: currently unused. */
+ static int io_count;
+@@ -1635,11 +1688,12 @@ void *io_thread(void *arg)
+ 			io_count++;
+ 			if (req->merged) {
+ 				do_io_merged(req);
+-				continue;
++			} else {
++				for (i = 0; !req->error && i < req->desc_cnt; i++)
++					do_io(req, &(req->io_desc[i]));
+ 			}
+-			for (i = 0; !req->error && i < req->desc_cnt; i++)
+-				do_io(req, &(req->io_desc[i]));
+-
++			if (flush_fd != -1 && !req->error && req_op(req->req) == REQ_OP_WRITE)
++				ubd_wrote(req);
+ 		}
+ 
+ 		written = 0;
+@@ -1659,3 +1713,47 @@ void *io_thread(void *arg)
+ 
+ 	return NULL;
+ }
++
++/*
++ * What a FLUSH has to cover are the writes that the guest has seen the end of: io_thread() has
++ * long given them to the host by then. So the order of the two threads does not matter, and reads
++ * and writes go on while the host writes to its disk.
++ */
++void *ubd_flush_thread(void *arg)
++{
++	static struct io_thread_req *reqs[16];
++	static struct io_thread_req *remainder;
++	static int remainder_size;
++	int n, i, err;
++
++	os_fix_helper_thread_signals();
++	os_crash_thread("the disk flush thread", 0);
++
++	while (1) {
++		n = bulk_req_safe_read(flush_kernel_fd, reqs, &remainder, &remainder_size,
++				       ARRAY_SIZE(reqs));
++		if (n <= 0) {
++			if (n == -EAGAIN)
++				ubd_flush_poll(0);
++			continue;
++		}
++
++		for (i = 0; i < n / sizeof(struct io_thread_req *); i++) {
++			struct io_thread_req *req = reqs[i];
++
++			if ((unsigned long) req & 1) {
++				ubd_start_writeback((unsigned long) req / 2);
++				continue;
++			}
++			do {
++				/* fds[0] is the backing file, with a COW one; that is never written */
++				err = os_sync_file(req->fds[1]);
++			} while (err == -EINTR);
++			req->error = map_error(-err);
++			while (os_write_file(flush_kernel_fd, &req, sizeof(req)) != sizeof(req))
++				ubd_flush_poll(1);
++		}
++	}
++
++	return NULL;
++}
+diff --git a/arch/um/drivers/ubd_user.c b/arch/um/drivers/ubd_user.c
+index acb196f..8b6cf65 100644
+--- a/arch/um/drivers/ubd_user.c
++++ b/arch/um/drivers/ubd_user.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <stddef.h>
++#include <fcntl.h>
+ #include <unistd.h>
+ #include <errno.h>
+ #include <sched.h>
+@@ -26,35 +27,33 @@
+ #include <poll.h>
+ 
+ static struct pollfd kernel_pollfd;
++static struct pollfd flush_pollfd;	/* each thread has its own: both wait at the same time */
+ 
+-int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
++static int start_thread(struct os_helper_thread **td_out, int *fd_out, int *kernel_fd_out,
++			struct pollfd *pfd, void *(*routine)(void *), void *stack,
++			unsigned long size)
+ {
+ 	int fds[2], err;
+-	unsigned long size;
+-	void *stack;
+ 
+ 	err = os_pipe(fds, 1, 1);
+ 	if(err < 0){
+-		printk("start_io_thread - os_pipe failed, err = %d\n", -err);
++		printk("%s - os_pipe failed, err = %d\n", __func__, -err);
+ 		goto out;
+ 	}
+ 
+-	kernel_fd = fds[0];
+-	kernel_pollfd.fd = kernel_fd;
+-	kernel_pollfd.events = POLLIN;
++	*kernel_fd_out = fds[0];
++	pfd->fd = fds[0];
++	pfd->events = POLLIN;
+ 	*fd_out = fds[1];
+ 
+ 	err = os_set_fd_block(*fd_out, 0);
+-	err |= os_set_fd_block(kernel_fd, 0);
++	err |= os_set_fd_block(*kernel_fd_out, 0);
+ 	if (err) {
+-		printk("start_io_thread - failed to set nonblocking I/O.\n");
++		printk("%s - failed to set nonblocking I/O.\n", __func__);
+ 		goto out_close;
+ 	}
+ 
+-	if (ubd_crypt_stack(&stack, &size))
+-		err = os_run_helper_thread_on(td_out, io_thread, NULL, stack, size);
+-	else
+-		err = os_run_helper_thread(td_out, io_thread, NULL);
++	err = os_run_helper_thread_on(td_out, routine, NULL, stack, size);
+ 	if (err < 0) {
+ 		printk("%s - failed to run helper thread, err = %d\n",
+ 		       __func__, -err);
+@@ -66,12 +65,39 @@ int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
+  out_close:
+ 	os_close_file(fds[0]);
+ 	os_close_file(fds[1]);
+-	kernel_fd = -1;
++	*kernel_fd_out = -1;
+ 	*fd_out = -1;
+  out:
+ 	return err;
+ }
+ 
++int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
++{
++	unsigned long size = 0;
++	void *stack = NULL;
++
++	if (!ubd_crypt_stack(&stack, &size))
++		stack = NULL;
++	return start_thread(td_out, fd_out, &kernel_fd, &kernel_pollfd, io_thread, stack, size);
++}
++
++int start_flush_thread(struct os_helper_thread **td_out, int *fd_out)
++{
++	return start_thread(td_out, fd_out, &flush_kernel_fd, &flush_pollfd, ubd_flush_thread, NULL, 0);
++}
++
++int ubd_flush_poll(int write)
++{
++	flush_pollfd.events = write ? POLLOUT : POLLIN;
++	return poll(&flush_pollfd, 1, -1);
++}
++
++void ubd_start_writeback(int fd)
++{
++	/* only a hint: where the host cannot do it, the fdatasync() has more to do */
++	sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
++}
++
+ int ubd_read_poll(int timeout)
+ {
+ 	kernel_pollfd.events = POLLIN;

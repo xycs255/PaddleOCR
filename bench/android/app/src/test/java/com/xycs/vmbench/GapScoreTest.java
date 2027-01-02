@@ -92,16 +92,12 @@ public class GapScoreTest {
     assertEquals("同一轮来两遍不加两遍", 100.0 * 30 / 10800, res(g, "scroll_miss").vm, 1e-9);
   }
 
-  /** 虚拟机的 FLUSH 是空的：它的「落盘」只到手机的页缓存，看着比真机快也不能算过线 */
-  @Test public void aSyncThatNeverReachesTheFlashIsNotJudged() {
-    for (String k : new String[] {"file_sync4k_p50", "file_sync4k_p99"})
-      for (double vm : new double[] {0.1, 100}) {
-        GapScore g = runs(k, "ms", new double[] {1, 1, vm}, new double[] {1, 1, vm}, new double[] {1, 1, vm});
-        assertEquals(GapScore.NONE, res(g, k).mark);
-        assertTrue(g.render(), g.render().startsWith("虚拟机 / 虚拟机关着时的手机：还没有能判的") && g.render().contains("虚拟机里的落盘现在不会真写到手机闪存，不能比") && !g.render().contains(" 倍，"));
-        assertFalse("两个数照写，倍数不写", GapScore.numbers(res(g, k)).contains("倍"));
-      }
-    assertEquals("不落盘的照样判", GapScore.PASS, vs("file_rand4k", "ns", 300, 200, 200, 200).mark);
+  /** v185 起虚拟机的 FLUSH 真的写到手机闪存（补丁 0235），落盘两项和别的一样判 */
+  @Test public void aSyncIsJudgedLikeTheRest() {
+    assertEquals(GapScore.PASS, vs("file_sync4k_p50", "ms", 0.03, 0.14, 0.14, 0.14).mark);
+    assertEquals(GapScore.FAIL, vs("file_sync4k_p50", "ms", 0.03, 2, 2, 2).mark);
+    assertEquals(GapScore.PASS, vs("file_sync4k_p99", "ms", 0.05, 4, 4, 4).mark);
+    assertEquals(GapScore.FAIL, vs("file_sync4k_p99", "ms", 0.05, 9, 9, 9).mark);
   }
 
   /** 手机这边的安装包大，起进程以后装载得慢；这一段把差距盖住了就不能写过线 */
