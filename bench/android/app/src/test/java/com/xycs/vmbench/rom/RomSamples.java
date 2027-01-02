@@ -65,6 +65,11 @@ public final class RomSamples {
     return RomStageTest.gz(RomStageTest.tar("x_images/flash_all.sh", RomKit.text(1, 900), "x_images/images/super.img", RomKit.sparse(s, 0, s.length / 4096)));
   }
 
+  /** 只有 system 的一个镜像，外面压了一层 */
+  public static byte[] gzSystem() throws Exception {
+    return RomStageTest.gz(part("system"));
+  }
+
   /** 解压过的文件夹：super 分成几份 */
   public static java.util.Map<String, byte[]> flashFolder() throws Exception {
     byte[] s = superImage();

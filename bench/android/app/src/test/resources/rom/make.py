@@ -2,7 +2,8 @@
 """做「ROM 检查」单元测试用的小镜像。内容全是这里编出来的，没有厂商的文件。
 
 用法（要 root，才能写 SELinux 标签）：python3 -I make.py 一个空目录
-要 mke2fs、e2fsck、debugfs（e2fsprogs）、mkfs.erofs 1.7 以上（带 lz4、lzma、deflate）、libzstd。
+要 mke2fs、e2fsck、debugfs（e2fsprogs）、mkfs.erofs 1.7 以上（带 lz4、lzma、deflate）、libzstd，
+mkfs.f2fs、sload.f2fs（f2fs-tools。发行版里编好的多半不带 lz4，要自己编一份放在 PATH 前面）。
 做好的 *.xz、*.zst 和 tree.txt 拷到这个目录。改了内容要全部重做，几个镜像里装的是同一棵树。
 """
 import ctypes, hashlib, lzma, os, shutil, subprocess, sys
@@ -139,6 +140,37 @@ erofs('erofs-lz4-big.img', '-zlz4hc', '-C65536', '-Eztailpacking')
 erofs('erofs-lz4-frag.img', '-zlz4hc', '-C32768', '-Eall-fragments,dedupe')
 erofs('erofs-lzma.img', '-zlzma', '-C65536', '-Efragments')
 erofs('erofs-deflate.img', '-zdeflate', '-C16384')
+
+
+
+def f2fs(name, size, feature, *a, src=here):
+    p, fc = os.path.join(out, name), os.path.join(out, 'fc')
+    with open(p, 'wb') as f:
+        f.truncate(size)
+    with open(fc, 'w') as f:
+        for l in lines:
+            w = l.split(' ')
+            f.write('%s\t%s\n' % (w[1].replace('.', '[.]') or '/', w[2]))
+    run('mkfs.f2fs', '-q', '-f', '-r', '-T', str(T), '-U', '00000000-0000-0000-0000-000000000001', '-O', feature, p)
+    run('sload.f2fs', '-f', src, '-t', '/', '-s', fc, '-T', str(T), *a, p)
+    run('fsck.f2fs', '-f', p, ok=(0, 1, 255))  # sload 不记哪些块用过了，补上
+    os.remove(fc)
+    done(name)
+
+
+f2fs('f2fs.img', 64 << 20, 'extra_attr,inode_checksum,inode_crtime')
+f2fs('f2fs-old.img', 64 << 20, 'sb_checksum')
+f2fs('f2fs-lz4.img', 64 << 20, 'extra_attr,compression', '-c', '-a', 'lz4', '-L', '3')
+f2fs('f2fs-ro.img', 32 << 20, 'ro,extra_attr,compression', '-c', '-a', 'lz4', '-r')
+# 大到要用间接块的一个文件：每 4 KB 写着自己是第几块
+big = os.path.join(out, 'big')
+os.makedirs(big)
+with open(os.path.join(big, 'big'), 'wb') as f:
+    for i in range(4200):
+        f.write(b'%08d' % i * 512)
+f2fs('f2fs-big.img', 96 << 20, 'extra_attr', src=big)
+f2fs('f2fs-bigz.img', 96 << 20, 'extra_attr,compression', '-c', '-a', 'lz4', src=big)
+shutil.rmtree(big)
 
 # zstd：内容和 data/text、data/mixed 一样
 z = ctypes.CDLL('libzstd.so.1')

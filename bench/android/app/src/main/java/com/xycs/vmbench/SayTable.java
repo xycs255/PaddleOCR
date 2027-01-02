@@ -545,7 +545,7 @@ final class SayTable {
     add("是套在别的压缩包里的 7z，App 不会解，请先解压出 system.img 或 7z 本身再导入", R.string.engine_nested_7z_isnt_supported_extract);
     add("是 rar 压缩包，App 不会解，请先解压出 system.img", R.string.engine_rar_isnt_supported_extract_system);
     add("这是 super（动态分区）镜像，不是单独的 system 镜像", R.string.engine_super_image_not_system_image);
-    add("现在只支持导入 system.img（GSI）", R.string.engine_only_system_img_gsi_supported);
+    add("请先存到手机里，再当刷机包导入", R.string.engine_save_rom_package_first);
     add("认不出「{}」的格式（开头 {}）", R.string.engine_unknown_format);
     add("支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .7z / .tar / .gz / .xz / .lz4 / .bz2", R.string.engine_supports_system_img_sparse_images);
     add("{} 里没有 system.img（里面有：{}）", R.string.engine_no_system_img_has);

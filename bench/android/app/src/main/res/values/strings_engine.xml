@@ -455,7 +455,7 @@
   <string name="engine_nested_7z_isnt_supported_extract">Nested 7z isn’t supported. Extract it first</string>
   <string name="engine_rar_isnt_supported_extract_system">RAR isn’t supported. Extract system.img first</string>
   <string name="engine_super_image_not_system_image">This is a super image, not a system image</string>
-  <string name="engine_only_system_img_gsi_supported">Only system.img (GSI) is supported</string>
+  <string name="engine_save_rom_package_first">Save the ROM package to this device first, then choose it</string>
   <string name="engine_unknown_format">Unknown format: %1$s</string>
   <string name="engine_supports_system_img_sparse_images">Supports system.img, sparse images, and common archives</string>
   <string name="engine_no_system_img_has">No system.img in %1$s (has: %2$s)</string>

@@ -299,7 +299,7 @@ public class RomScanTest {
     assertTrue(s.report.toText(), s.report.canImport());
     assertEquals("刷机包（super.img）", s.report.format);
     assertTrue(s.kept());
-    assertEquals("解好的不用再占地方", 0, s.room(s.report.slot().bytes()));
+    assertEquals("解好的不用再占地方", 0, s.room(s.report.slot()));
     assertEquals("没导入以前看不到", 0, e.store.gsis().size());
     assertTrue(ota.delete());  // 原来的文件用不着了
     imported();
@@ -319,6 +319,18 @@ public class RomScanTest {
     assertNull(s.error, s.error);
     assertFalse(s.kept());
     assertEquals(before, staged());
+  }
+
+  /** 解出来的那份名字认不出、后来才知道是 system：导入还要再写一份，空间要算上 */
+  @Test
+  public void aRenamedSystemNeedsRoomAgain() throws Exception {
+    Files.write(ota.toPath(), RomSamples.gzSystem());
+    assertNull(s.start(Uri.fromFile(ota)));
+    finish();
+    assertNull(s.error, s.error);
+    assertTrue(s.kept());
+    assertEquals("[system]", s.report.slot().names().toString());
+    assertEquals(s.report.slot().bytes(), s.room(s.report.slot()));
   }
 
   /** 解压过的文件夹、一起选的几个文件 */

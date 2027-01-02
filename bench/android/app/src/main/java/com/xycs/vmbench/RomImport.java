@@ -49,7 +49,7 @@ public final class RomImport {
     if (engine.measuring()) return "正在测试，等它做完";
     if (engine.importingSys) return "正在导入系统，等它做完";
     if (engine.job != null) return engine.job + "，等它做完";
-    return VmStore.noSpace(engine.store.ctx.getFilesDir(), engine.rom.room(r.slot().bytes()));
+    return VmStore.noSpace(engine.store.ctx.getFilesDir(), engine.rom.room(r.slot()));
   }
 
   /** 开始导入。界面线程调；开始不了返回原因 */

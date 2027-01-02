@@ -269,6 +269,12 @@ final class RomPackage {
     meta.putAll(p.meta);
     if (p.incremental() && depth < 2) seen.append("metadata 里写着 pre-build-incremental\n");
     List<Bag.Item> use = p.use();
+    if (b.apart) for (List<Bag.Item> l : p.odd.values()) {  // 旁边压缩着的固件之类，不值得为它整个解开
+      if (l.size() > 0 && p.images.size() + p.supers.size() > 0 && !RomStage.holdsFiles(l.get(0), guard)) {
+        use.removeAll(l);
+        l.clear();
+      }
+    }
     for (Bag.Item i : use) if (i.src == null) throw RomException.unpack();
     if (p.nested) {
       if (p.every || use.size() > 1) throw RomException.unpack();  // 要几个一起看的，都交给那边
@@ -322,16 +328,18 @@ final class RomPackage {
     for (Map.Entry<String, List<Bag.Item>> e : p.odd.entrySet()) {
       guard.tick();
       String n = e.getKey();
-      if (!RomName.wanted(n) || parts.containsKey(n)) continue;
+      if (e.getValue().isEmpty() || !RomName.wanted(n) || parts.containsKey(n)) continue;
       plain(e.getValue());
-      Src s = e.getValue().get(0).src;
-      if (!holdsFiles(s)) continue;
-      if (all > 1 || RomKnow.isFilePart(n)) {
-        add(n, joined(n, e.getValue()), true);
+      if (!holdsFiles(e.getValue().get(0).src)) continue;
+      Src s;
+      try {
+        s = joined(n, e.getValue());
+      } catch (RomException x) {  // 旁边的一个不全，不耽误系统
+        if (x.stops() || x.kind == RomException.Kind.UNPACK || all == 1) throw x;
         continue;
       }
-      s = joined(n, e.getValue());  // 只有它一个：可能是改了名字的系统
-      add(guess(RomFs.open(s, cache, guard), n), s, true);
+      if (all == 1 && !RomKnow.isFilePart(n)) n = guess(RomFs.open(s, cache, guard), n);  // 只有它一个：可能是改了名字的系统
+      add(n, s, true);
     }
   }
 

@@ -184,7 +184,7 @@
   <string name="system_f_ap">Choose the file starting with AP</string>
   <string name="system_f_volume">Select all volumes together</string>
   <string name="system_f_chunk">Part %1$s is missing</string>
-  <string name="system_f_super">Super images aren’t supported. Use a full OTA package</string>
+  <string name="system_f_super">Save the ROM package to this device first, then choose it</string>
   <string name="system_f_none">No system image in the file</string>
   <string name="system_f_part">Not a full package. Use a full ROM package</string>
   <string name="system_f_mem">Not enough memory</string>

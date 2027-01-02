@@ -12,6 +12,7 @@ import com.xycs.vmbench.rom.RomCheck;
 import com.xycs.vmbench.rom.RomException;
 import com.xycs.vmbench.rom.RomInput;
 import com.xycs.vmbench.rom.RomReport;
+import com.xycs.vmbench.rom.RomSlot;
 import com.xycs.vmbench.rom.RomStage;
 import java.io.File;
 import java.io.FileInputStream;
@@ -301,13 +302,11 @@ public final class RomScan {
     return y;
   }
 
-  /** 导入还要再写多少 */
-  long room(long all) {
-    synchronized (this) {
-      if (stage == null) return all;
-      for (File f : staged) if (!f.getName().endsWith(".img")) return all;
-      return 0;
-    }
+  /** 导入还要再写多少：解好的里面已经有的不用再写 */
+  synchronized long room(RomSlot s) {
+    long n = 0;
+    for (String p : s.names()) if (stage == null || stage.part(p).length() != s.size(p)) n += s.size(p);
+    return n;
   }
 
   /** 要读的文件全打开。to 里的由叫的人关（{@link #shutAll}） */

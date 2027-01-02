@@ -111,7 +111,10 @@ public class RomStageTest {
   }
 
   private byte[] seven(Object... kv) throws IOException {
-    File f = tmp.newFile();
+    return seven(tmp.newFile(), kv);
+  }
+
+  static byte[] seven(File f, Object... kv) throws IOException {
     try (org.apache.commons.compress.archivers.sevenz.SevenZOutputFile z = new org.apache.commons.compress.archivers.sevenz.SevenZOutputFile(f)) {
       for (int i = 0; i < kv.length; i += 2) {
         org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry e = new org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry();
@@ -148,7 +151,7 @@ public class RomStageTest {
     return RomKit.superImg("system_a", sys, "product_a", prod, "system_ext_a", ext, "vendor_a", vend, "vendor_dlkm_a", ext, "system_b", new byte[0]);
   }
 
-  private static byte[] chunk(byte[] img, int i, int n) {
+  static byte[] chunk(byte[] img, int i, int n) {
     int b = img.length / 4096, e = (b + n - 1) / n;
     return RomKit.sparse(img, i * e, Math.min(e, b - i * e));
   }
@@ -272,6 +275,7 @@ public class RomStageTest {
         "houji_images_1/images/rescue.img", vend, "houji_images_1/images/super.img", RomKit.sparse(s, 0, s.length / 4096), "houji_images_1/images/userdata.img", sys);
     Map<String, byte[]> w = four();
     w.put("cust", vend);
+    w.put("rescue", vend);  // 名字不认识的也留到检查时，用不用由那边看挂载表定
     all("tgz", w, "a.tgz", gz(t));
     assertEquals("刷机包（super.img）", stage.format);
     all("tar.xz", w, "a.tar.xz", xz(t));
@@ -556,6 +560,17 @@ public class RomStageTest {
     refuse(Kind.BROKEN, in("a.tgz", gz(tar("super.img.1", chunk(s, 1, 4), "super.img.2", chunk(s, 2, 4)))));
   }
 
+  /** super 旁边名字不认识的坏了：丢掉它，系统照样要。只有它一个时才说坏了 */
+  @Test public void aBadStrangerDoesNotStopTheSystem() throws Exception {
+    byte[] s = sup(), v = RomKit.sparse(vend, 0, vend.length / 4096), cut = Arrays.copyOf(v, v.length - 5000), sp = RomKit.sparse(s, 0, s.length / 4096);
+    all("tgz", four(), "a.tgz", gz(tar("images/odd.img", cut, "images/super.img", sp)));
+    all("zip", four(), "a.zip", RomKit.zip(false, "odd.img", cut, "super.img", sp));
+    all("缺一份", four(), "a.zip", RomKit.zip(false, "odd.img.0", chunk(vend, 0, 3), "odd.img.2", chunk(vend, 2, 3), "super.img", sp));
+    refuse(Kind.BROKEN, in("a.tgz", gz(tar("images/odd.img", cut))));
+    refuse(Kind.BROKEN, in("a.zip", RomKit.zip(false, "product.img", cut, "super.img", sp)));
+    refuse(Kind.BROKEN, in("a.zip", RomKit.zip(false, "product.img.0", chunk(vend, 0, 3), "product.img.2", chunk(vend, 2, 3), "super.img", sp)));
+  }
+
   @Test public void damagedOnes() throws Exception {
     byte[] s = sup(), z = RomKit.zip(false, "super.img", RomKit.sparse(s, 0, s.length / 4096));
     byte[] b = z.clone();
@@ -621,7 +636,9 @@ public class RomStageTest {
   /** 名字里带着路径的：写不到目录外面 */
   @Test public void namesCannotEscape() throws Exception {
     byte[] s = sup();
-    all("..", four(), "a.zip", RomKit.zip(false, "../../super.img", RomKit.sparse(s, 0, s.length / 4096), "/etc/../x.img", vend));
+    Map<String, byte[]> x = four();
+    x.put("x", vend);
+    all("..", x, "a.zip", RomKit.zip(false, "../../super.img", RomKit.sparse(s, 0, s.length / 4096), "/etc/../x.img", vend));
     byte[] evil = RomKit.superImg("system_a", sys, "../../../evil", prod, "a b", prod, "product_a", prod);
     all("分区的名字", want("system", sys, "product", prod), "a.gz", gz(evil));
     byte[] t = gz(tar("images\\..\\..\\system.img", sys, "../product.img", prod));

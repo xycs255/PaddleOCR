@@ -293,7 +293,7 @@ final class SystemImport {
       return fs;
     }
     if (isSuper(in))
-      throw new IOException("这是 super（动态分区）镜像，不是单独的 system 镜像。现在只支持导入 system.img（GSI）");
+      throw new IOException("这是 super（动态分区）镜像，不是单独的 system 镜像。请先存到手机里，再当刷机包导入");
     throw new IOException("认不出「" + name + "」的格式（开头 " + hex(h, 0, Math.min(n, 8)) + "）。"
         + "支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .7z / .tar / .gz / .xz / .lz4 / .zst / .bz2");
   }

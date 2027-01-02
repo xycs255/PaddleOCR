@@ -76,6 +76,8 @@ public final class RomStage {
     final FileChannel ch = f.getChannel();
     /** 有编号的、没编号的：没编号的只要第一份 */
     boolean whole;
+    /** 写到一半坏了，见 {@link #beside} */
+    volatile RomException bad;
     long size, end;
     final List<Integer> got = new ArrayList<>();
     /** 几份稀疏镜像各写了哪些地方：从哪里到哪里 */
@@ -257,6 +259,7 @@ public final class RomStage {
 
   private void bag(Bag b, int depth) throws IOException {
     RomPick p = new RomPick(b, guard);
+    p.beside = made();
     List<Bag.Item> use = p.use();
     meta.putAll(p.meta);
     if (format.isEmpty()) format = p.label(b);
@@ -293,7 +296,7 @@ public final class RomStage {
       pieces(jobs, "super", p.supers, p.places(p.supers));
       for (Map.Entry<String, List<Bag.Item>> e : p.images.entrySet()) if (RomName.wanted(e.getKey())) pieces(jobs, e.getKey(), e.getValue(), null);
       for (Map.Entry<String, List<Bag.Item>> e : p.odd.entrySet()) {
-        if (!RomName.wanted(e.getKey()) || !holdsFiles(e.getValue().get(0))) continue;
+        if (!RomName.wanted(e.getKey()) || !holdsFiles(e.getValue().get(0), guard)) continue;
         pieces(jobs, e.getKey(), e.getValue(), null);
       }
       if (p.ops != null) ops = RomPick.text(p.ops, MAX_LIST);
@@ -344,23 +347,29 @@ public final class RomStage {
     });
   }
 
-  private byte[] peek(Bag.Item i) throws IOException {
+  private static byte[] peek(Bag.Item i, Guard g) throws IOException {
     try (InputStream in = i.open()) {
-      return Unpack.peek(peel(in));
+      return Unpack.peek(peel(in, g));
     }
   }
 
   private boolean sparse(Bag.Item i) throws IOException {
-    byte[] h = peek(i);
+    byte[] h = peek(i, guard);
     return h.length >= 28 && Src.le32(h, 0) == SparseSrc.MAGIC;
   }
 
-  private boolean holdsFiles(Bag.Item i) throws IOException {
-    return !Unpack.fs(Unpack.head(peek(i))).isEmpty();
+  /** 名字不认识的：压缩着也先看开头，不是文件系统的（固件、图标）就不解。开头就坏了的也不要 */
+  static boolean holdsFiles(Bag.Item i, Guard g) throws IOException {
+    try {
+      return !Unpack.fs(Unpack.head(peek(i, g))).isEmpty();
+    } catch (RomException e) {
+      if (e.stops()) throw e;
+      return false;
+    }
   }
 
   /** 把外面的几层压缩都去掉 */
-  private BufferedInputStream peel(InputStream in) throws IOException {
+  private static BufferedInputStream peel(InputStream in, Guard guard) throws IOException {
     BufferedInputStream b = Unpack.buffer(in);
     for (int i = 0; i < 3; i++) {
       Unpack.Kind k = Unpack.kind(Unpack.peek(b));
@@ -417,7 +426,7 @@ public final class RomStage {
         break;
       case IMAGE:
         if (i.size == 0 || !RomName.wanted(n.part)) break;
-        BufferedInputStream b = peel(in);
+        BufferedInputStream b = peel(in, guard);
         boolean more = n.no >= 0 && RomKnow.isFilePart(n.part);  // 拆开的，后面几份的开头不是文件系统
         byte[] h = Unpack.head(Unpack.peek(b));
         if (more || !Unpack.fs(h).isEmpty() || Unpack.isSuper(h) || Unpack.isGpt(h)) write(n.part, n.slotB, n.no, b, -1);
@@ -445,7 +454,7 @@ public final class RomStage {
   }
 
   private InputStream dat(InputStream in, String name) throws IOException {
-    return RomName.of(name).br ? Unpack.brotli(in) : peel(in);
+    return RomName.of(name).br ? Unpack.brotli(in) : peel(in, guard);
   }
 
   /** 这一份要写到哪里；已经有了、不用再写的是 null */
@@ -466,12 +475,21 @@ public final class RomStage {
 
   /** @param base 不稀疏的从哪里开始写；-1 是接在前面那份的后面 */
   private void write(String part, boolean slotB, int no, InputStream in, long base) throws IOException {
-    BufferedInputStream b = peel(in);
+    BufferedInputStream b = peel(in, guard);
     byte[] h = Unpack.peek(b), x0 = Unpack.head(h);
     if (no < 0 && (Unpack.isSuper(x0) || Unpack.isGpt(x0))) part = "super";  // 名字是 system.img，里面却是整块磁盘（模拟器镜像）
     Target t = claim(part, slotB, no);
     if (t == null) return;
     what = part;
+    try {
+      fill(t, no, b, h, base);
+    } catch (RomException e) {
+      if (e.stops() || RomKnow.isFilePart(part) || part.equals("super")) throw e;
+      t.bad = e;  // 有没有别的能用，全读完才知道
+    }
+  }
+
+  private void fill(Target t, int no, BufferedInputStream b, byte[] h, long base) throws IOException {
     if (h.length >= 28 && Src.le32(h, 0) == SparseSrc.MAGIC) {
       sparse(b, t);
     } else {
@@ -562,12 +580,15 @@ public final class RomStage {
     }
     Target sup = targets.remove("super");
     for (Target t : targets.values()) {
-      if (sup != null && !RomKnow.isFilePart(t.part)) {  // 和 RomPick.use 一样
+      try {
+        if (t.bad != null) throw t.bad;
+        whole(t);
+      } catch (RomException e) {
+        if (!beside(t.part, sup)) throw e;
         t.f.close();
         t.tmp.delete();
         continue;
       }
-      whole(t);
       t.f.setLength(t.size);
       t.ch.force(true);
       t.f.close();
@@ -581,6 +602,11 @@ public final class RomStage {
       split(sup);
     }
     sup.tmp.delete();
+  }
+
+  /** 名字不认识、旁边又有系统的：它坏了不耽误系统 */
+  private boolean beside(String part, Target sup) {
+    return !RomKnow.isFilePart(part) && !part.equals("super") && !part.equals("image") && (sup != null || targets.containsKey("system"));
   }
 
   /** 少了一份的：编号要从 0 或者 1 开始，一个不缺 */

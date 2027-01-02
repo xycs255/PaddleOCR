@@ -178,6 +178,9 @@ final class RomPick {
   /** 套着的几个都要（三星的系统和运营商两份）；不然有一个成了就行 */
   boolean every;
 
+  /** 系统已经有了，这是旁边的另一份（三星的运营商那份）：名字不认识的小镜像也要看 */
+  boolean beside;
+
   /** 要用哪几个；没有能用的就说清楚是什么包 */
   List<Bag.Item> use() throws IOException {
     if (secret) throw new RomException(RomException.Kind.ENCRYPTED, "压缩包有密码，请先解压");
@@ -188,11 +191,9 @@ final class RomPick {
     }
     // 这一行写着不一定真是：镜像是全的就照样用
     if (incremental() && supers.isEmpty() && (!dats.isEmpty() || !loose() && inner.isEmpty() && images.isEmpty())) throw RomPackage.incremental("");
-    if (!supers.isEmpty() || loose() || ap.isEmpty() && sam.isEmpty() && inner.isEmpty() && !images.isEmpty() || inner.isEmpty() && big(odd)) {
+    if (!supers.isEmpty() || loose() || ap.isEmpty() && sam.isEmpty() && inner.isEmpty() && !images.isEmpty() || inner.isEmpty() && (big(odd) || beside && !odd.isEmpty())) {
       r.addAll(supers);
       for (List<Bag.Item> l : images.values()) r.addAll(l);
-      // super 旁边名字不认识的不要：线刷包常带着 rescue 之类，不是系统要挂的
-      if (!supers.isEmpty()) odd.clear();
       for (Map.Entry<String, List<Bag.Item>> e : odd.entrySet()) if (RomName.wanted(e.getKey())) r.addAll(e.getValue());
       r.addAll(dats.values());
       r.addAll(lists.values());

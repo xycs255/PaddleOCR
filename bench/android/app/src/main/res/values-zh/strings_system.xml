@@ -177,7 +177,7 @@
   <string name="system_f_ap">请选择 AP 开头的文件</string>
   <string name="system_f_volume">请同时选择全部分卷</string>
   <string name="system_f_chunk">缺少第 %1$s 份文件</string>
-  <string name="system_f_super">不支持 super 镜像，请使用完整 OTA 包</string>
+  <string name="system_f_super">请先将刷机包保存到本机，再选择文件</string>
   <string name="system_f_none">文件中没有系统镜像</string>
   <string name="system_f_part">不是完整包，请使用完整的刷机包</string>
   <string name="system_f_mem">本机内存不足</string>

@@ -455,7 +455,7 @@
   <string name="engine_nested_7z_isnt_supported_extract">不支持嵌套的 7z，请先解压</string>
   <string name="engine_rar_isnt_supported_extract_system">不支持 rar，请先解压 system.img</string>
   <string name="engine_super_image_not_system_image">这是 super 镜像，不是 system 镜像</string>
-  <string name="engine_only_system_img_gsi_supported">仅支持 system.img（GSI）</string>
+  <string name="engine_save_rom_package_first">请先将刷机包保存到本机，再选择文件</string>
   <string name="engine_unknown_format">无法识别“%1$s”的格式</string>
   <string name="engine_supports_system_img_sparse_images">支持 system.img、稀疏镜像及常见压缩包</string>
   <string name="engine_no_system_img_has">%1$s 中没有 system.img（包含：%2$s）</string>

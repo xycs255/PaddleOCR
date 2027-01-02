@@ -149,9 +149,19 @@ public class RomPackageTest {
   public void imagesBesideSuperAreKept() throws Exception {
     byte[] sys = RomKit.res("ext4.img.xz"), my = RomKit.res("erofs-lz4-big.img.xz"), sup = RomKit.superImg("system_a", sys);
     RomPackage p = RomKit.open(RomKit.zip(true, "super.img", sup, "IMAGES/my_company.img", my, "IMAGES/odd.img", my, "boot.img", new byte[9000]), "a.zip");
-    // 名字不认识的不列：线刷包在 super 旁边常带着 rescue 之类，不是系统要挂的
-    assertEquals("[my_company, system]", p.parts.keySet().toString());
+    // 名字不认识、又装着文件的也列出来：用不用由 RomFacts.roles 看挂载表定
+    assertEquals("[my_company, odd, system]", p.parts.keySet().toString());
     assertEquals("erofs", p.parts.get("my_company").kind);
+    // 旁边的那个缺了一份、坏了：不耽误系统
+    byte[] half = RomKit.sparse(my, 0, my.length / 4096);
+    p = RomKit.open(RomKit.zip(true, "super.img", sup, "odd.img.0", half, "odd.img.2", half), "a.zip");
+    assertEquals("[system]", p.parts.keySet().toString());
+    // 旁边压缩着的固件不用管；压缩着的镜像要解开看
+    byte[] dull = new byte[9000];
+    assertEquals("[system]", RomKit.open(mixed(sup, "super.img", dull), "a.zip").parts.keySet().toString());
+    RomKit.refuse(Kind.UNPACK, mixed(sup, "super.img", my), "a.zip");
+    // 认得的分区缺一份：不能当没看见
+    RomKit.refuse(Kind.BROKEN, RomKit.zip(true, "system.img", sys, "product.img.0", half, "product.img.2", half), "a.zip");
   }
 
   /** 只有一个大镜像时，旁边装着文件的陌生镜像也要列出来；有压缩着的就整个解开再查 */
@@ -162,16 +172,16 @@ public class RomPackageTest {
     byte[] in = RomKit.zip(false, "odd.img", odd, "note.img", new byte[9000]);
     RomZip z = new RomZip(Src.of(in), RomKit.guard());
     assertEquals(false, z.entries.get("odd.img").stored());
-    byte[] both = mixed(sys, odd);
+    byte[] both = mixed(sys, "system.img", odd);
     RomKit.refuse(Kind.UNPACK, both, "a.zip");
     RomKit.refuse(Kind.UNPACK, RomKit.zip(false, "system.img", sys, "product.img", odd), "a.zip");
   }
 
   /** system.img 直接存着，odd.img、note.img 压缩着 */
-  private static byte[] mixed(byte[] sys, byte[] odd) throws Exception {
+  private static byte[] mixed(byte[] sys, String name, byte[] odd) throws Exception {
     java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
     try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(o)) {
-      java.util.zip.ZipEntry s = new java.util.zip.ZipEntry("system.img");
+      java.util.zip.ZipEntry s = new java.util.zip.ZipEntry(name);
       java.util.zip.CRC32 c = new java.util.zip.CRC32();
       c.update(sys);
       s.setMethod(java.util.zip.ZipEntry.STORED);

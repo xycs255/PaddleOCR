@@ -50,7 +50,7 @@ final class RomName {
   private static final Pattern NUMBER = Pattern.compile("^([a-z0-9_-]{1,40}?)(?:\\.sparse|\\.raw)?\\.(?:img|bin|raw|ext4|erofs)[._]?(?:sparse)?(?:chunk)?[._-]?(\\d{1,4})$"),
       CHUNK = Pattern.compile("^([a-z0-9_-]{1,40}?)(?:\\.img)?[._-](?:sparse)?chunk[._-]?(\\d{1,4})(?:\\.(?:img|bin))?$"),
       MIDDLE = Pattern.compile("^(super|system|system_ext|product|vendor|odm)[._-](\\d{1,4})(?:\\.[a-z0-9_-]{1,64})?\\.(?:img|bin|raw)$"),
-      PLAIN = Pattern.compile("^(.{1,100}?)(?:[._-]sparse|[._-]raw)?\\.(?:img|bin|raw|ext4|erofs)(?:\\.(?:sparse|raw))?$"),
+      PLAIN = Pattern.compile("^(.{1,100}?)(?:[._-]sparse|[._-]raw)?\\.(?:img|bin|raw|ext4|erofs)(?:\\.(?:sparse|raw|img|ext4|erofs))?$"),
       SAMSUNG = Pattern.compile("^(ap|csc|home_csc|bl|cp|userdata|cp2)_.{0,200}\\.tar(\\.md5)?$"),
       DATA = Pattern.compile("^([a-z0-9_]{1,40})\\.new\\.dat$");
 
@@ -107,7 +107,7 @@ final class RomName {
   }
 
   private static RomName image(String stem, int no, String base) {
-    RomName n = stem.startsWith("super") && !stem.startsWith("superuser") ? of(Kind.SUPER, "super", no) : of(Kind.IMAGE, stem, no);
+    RomName n = stem.matches("super([^a-z].*)?") ? of(Kind.SUPER, "super", no) : of(Kind.IMAGE, stem, no);
     n.br = base.endsWith(".br");
     return n;
   }

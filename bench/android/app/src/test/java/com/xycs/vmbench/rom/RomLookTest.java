@@ -118,4 +118,15 @@ public class RomLookTest {
       assertEquals(RomLook.Kind.SYSTEM, RomLook.head(new ByteArrayInputStream(cut), "半截.zip", SYS).kind);
     }
   }
+
+  /** 名字的意思：各家的写法 */
+  @Test public void whatNamesMean() {
+    for (String[] x : new String[][] {{"super.img", "SUPER super -1"}, {"super.img.0", "SUPER super 0"}, {"super.img_sparsechunk.12", "SUPER super 12"}, {"super_1.img", "SUPER super 1"}, {"images/super.img.lz4", "SUPER super -1"},
+        {"super.3.abcd1234.img", "SUPER super 3"}, {"superior.img", "IMAGE superior -1"}, {"superuser.img", "IMAGE superuser -1"}, {"system.img.ext4", "IMAGE system -1"}, {"system.ext4.img", "IMAGE system -1"},
+        {"system_a.img", "IMAGE system -1"}, {"vendor.erofs.img.zst", "IMAGE vendor -1"}, {"system_ext.raw.img", "IMAGE system_ext -1"}, {"my_product.img", "IMAGE my_product -1"}, {"payload.bin", "PAYLOAD  -1"},
+        {"HOME_CSC_OXM.tar.md5", "HOME_CSC  -1"}, {"super_empty.img", "SIGN  -1"}, {"../../etc/passwd", "NONE  -1"}}) {
+      RomName n = RomName.of(x[0]);
+      assertEquals(x[0], x[1], n.kind + " " + n.part + " " + n.no);
+    }
+  }
 }
