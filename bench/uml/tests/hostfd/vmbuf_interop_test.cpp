@@ -36,6 +36,8 @@ struct Buf : VmbufBuffer {
     int crc(uint32_t* out) override { return *out = w * 1000 + h, 0; }
 };
 
+static int gFence = -1;
+
 struct Provider : VmbufProvider {
     int find(uint32_t cb, std::shared_ptr<VmbufBuffer>* out) override {
         if (cb == 50) return -EOPNOTSUPP;
@@ -49,6 +51,10 @@ struct Provider : VmbufProvider {
         *out = std::make_shared<Buf>(w, h);
         return 0;
     }
+    int fence(int f) override {
+        if (gFence >= 0) return -EOPNOTSUPP;
+        return gFence = f, 0;
+    }
 };
 
 static void relax() { usleep(100); }
@@ -56,14 +62,14 @@ static void relax() { usleep(100); }
 static vmbuf_rep rep;
 static int fd;
 
-static int ask(uint32_t op, uint32_t cb, uint32_t w = 0, uint32_t h = 0, uint32_t f = 0) {
+static int ask(uint32_t op, uint32_t cb, uint32_t w = 0, uint32_t h = 0, uint32_t f = 0, int give = -1) {
     vmbuf_req q{};
     q.op = op;
     q.cb = cb;
     q.width = w;
     q.height = h;
     q.fourcc = f;
-    int err = vmbuf_user_call(&q, &rep, &fd, relax);
+    int err = vmbuf_user_call(&q, give, &rep, &fd, relax);
     CHECK(err <= 0);
     CHECK((err || rep.err || op != VMBUF_OP_GET) == (fd < 0));
     return err ? err : rep.err;
@@ -99,6 +105,17 @@ int main() {
     CHECK(ask(VMBUF_OP_TEST_FREE, cb) == -ENOENT);
     for (int i = 0; i < kVmbufMaxTests; i++) CHECK(ask(VMBUF_OP_TEST_ALLOC, 0, 8, 8, AB24) == 0);
     CHECK(ask(VMBUF_OP_TEST_ALLOC, 0, 8, 8, AB24) == -ENOSPC);
+
+    /* 栅栏：交过去的是同一个文件，自己那份还在；不收就说不收，没带是参数错 */
+    int pp[2];
+    char c;
+    CHECK(!pipe(pp));
+    CHECK(ask(VMBUF_OP_FENCE, 0, 0, 0, 0, pp[1]) == 0 && gFence >= 0);
+    CHECK(write(gFence, "a", 1) == 1 && read(pp[0], &c, 1) == 1 && c == 'a');
+    CHECK(ask(VMBUF_OP_FENCE, 0, 0, 0, 0, pp[1]) == -EOPNOTSUPP);
+    CHECK(ask(VMBUF_OP_FENCE, 0) == -EINVAL);
+    CHECK(write(pp[1], "b", 1) == 1);
+    close(pp[0]), close(pp[1]), close(gFence);
 
     /* 渲染器重启：下一问自己重连，测试缓冲跟着旧连接没了 */
     s.stop();

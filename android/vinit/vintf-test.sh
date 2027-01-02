@@ -105,7 +105,7 @@ if [ -s "$T/out/hwc3.both" ]; then
     debugfs -R "dump /lib64/lib_renderControl_enc.so $T/real/rcenc.so" "$IMG/vendor.img" 2>/dev/null
     if [ -x "$OBJDUMP" ]; then
         python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.compose"
-        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.every" every
+        python3 -I "$HERE/hwc-compose-check.py" "$OBJDUMP" "$T/real/hwc3" "$T/out/hwc3.every" every pass
         python3 -I - "$OBJDUMP" "$T" <<'PY'
 import re, subprocess, sys
 T = sys.argv[2]

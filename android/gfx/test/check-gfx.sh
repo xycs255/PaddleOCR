@@ -326,8 +326,11 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   MODE=layers
   worse compositor_gl.cpp 's/if (waitForGpu \&\& !direct.fenced)/if (waitForGpu)/'  # 还在干等显卡
   worse texture_draw.cpp 's/m\[i\] \/= layer.alpha/m[i] \/= 1/'                     # 没预乘的图层，整层透明度乘两遍
+  worse compositor_gl.cpp 's/guestFences().apply();//'                               # 客户机还没画完就合成
+  worse display_gl.cpp 's/guestFences().apply(.*);//'                                # 客户机还没画完就送显
+  worse post_async.cpp 's/^    guestFences().settle();.*//'                           # 客户机画得慢就当显卡不响，从此停用
   unset MODE
-  echo "  16 种改坏的都看得出来"
+  echo "  19 种改坏的都看得出来"
   mkdir "$T/noandroid"
   for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
   mkdir "$T/full"

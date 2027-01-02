@@ -37,6 +37,8 @@ static int fake_ioctl(int fd, unsigned long cmd, void *arg);
 // 不问真的内核
 static long fake_next_vsync(long last, unsigned long period);
 #define HWC_ASK_KERNEL(last, period) fake_next_vsync(last, period)
+static int fake_fence;
+#define HWC_ASK_FENCE() fake_fence
 #define main vinit_main
 #ifndef VINIT
 #define VINIT "vinit.c"  // vintf-test.sh 换成写坏的
@@ -1058,6 +1060,7 @@ static void test_hwc(const char *outdir) {
     static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1",
                                       "vm.vsync=0", "vm.vsync", "vm.vsync=", "vm.vsync=11", "xvm.vsync=1",
                                       "vm.hwc.compose=0", "vm.hwc.compose", "vm.hwc.compose=", "vm.hwc.compose=11", "xvm.hwc.compose=1",
+                                      "vm.hwc.fence=1",  // 要直通，也要主机合成
                                       "vm.hwc.bright=1", "vm.hwc.bright", "vm.hwc.bright=0"};  // 原版安卓：亮度怎么写都不打
     fake_vsync = 1;
     for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0 && !hwc_out[0], "%s：%s", OFF[i], hwc_out); SAME(OFF[i]); }
@@ -1188,18 +1191,24 @@ static void test_hwc(const char *outdir) {
         SAME("卸掉以后");
         free(b); free(r2);
     }
-    // 主机合成：自己一个、和别的全部一起（互相不碰同一条，碰了 hwc_patch 会说 word）
-    const int compose = sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0];
+    // 主机合成：自己一个、和别的全部一起（叠着改的那一条由 from 对上，对不上 hwc_patch 会说 word）、直通但内核不会交栅栏、直通但没要交栅栏、没有直通
+    const int compose = sizeof HWC_COMPOSE / sizeof HWC_COMPOSE[0], pass = sizeof HWC_PASS / sizeof HWC_PASS[0];
     fake_vsync = 1;
-    for (int every = 0; every < 2; every++) {
-        rom_on = every;
-        CMD(every ? "vm.fps.modes=1 vm.hwc.compose=1 vm.vsync=1" : "a=1 vm.hwc.compose=1\n");
-        CHECK(hwc_go(every) == 1 && count(hwc_out, "vinit: compose patch ok\n") == 1 && count(hwc_out, "\n") == (every ? 5 : 1), "%s", hwc_out);
+    for (int every = 0; every < 5; every++) {
+        static const char *const ARG[] = {"a=1 vm.hwc.compose=1\n", "vm.fps.modes=1 vm.hwc.compose=1 vm.vsync=1 vm.hwc.fence=1",
+            "vm.hwc.fence=1 vm.hwc.compose=1", "vm.hwc.fence=0 vm.hwc.compose=1", "vm.hwc.fence=1 vm.hwc.compose=1"};
+        static const int LINES[] = {1, 6, 3, 2, 1};
+        const int more[] = {0, 21 + pass - 1, 7, 7, 0};
+        rom_on = every == 1;
+        fake_fence = every == 2 ? -1 : 0;
+        CMD(ARG[every]);
+        CHECK(hwc_go(every >= 1 && every <= 3) == 1 && count(hwc_out, "vinit: compose patch ok\n") == 1 && count(hwc_out, "\n") == LINES[every], "%s", hwc_out);
+        CHECK(count(hwc_out, "vinit: fence pass patch ok\n") == (every == 1) && count(hwc_out, "vinit: fence pass patch skipped (kernel)\n") == (every == 2), "%s", hwc_out);
         char *b = slurp_bin(BIN, &m);
         int words = 0;
         for (size_t i = 0; m == n && i < n; i += 4) words += memcmp(b + i, bin + i, 4) != 0;
-        CHECK(m == n && words == compose + (every ? 21 : 0), "差了 %d 条指令", words);
-        save(outdir, every ? "hwc3.every" : "hwc3.compose", b, m);
+        CHECK(m == n && words == compose + more[every], "差了 %d 条指令", words);
+        if (every < 2) save(outdir, every ? "hwc3.every" : "hwc3.compose", b, m);
         free(b);
         umount2(BIN, 0);
         umount2(RC, 0);

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -879,6 +880,107 @@ static void present(uint32_t target) {
     msg(0, 4, std::string((char*)w, sizeof w));
     call(OP_rcDestroySyncKHRAsync, {(uint32_t)w[0], (uint32_t)(w[0] >> 32)}, 0);
 }
+// 虚拟机内核交栅栏：返回渲染器的回话
+static int giveFence(const std::vector<int>& fds) {
+    static int k = -1;
+    if (k < 0) {
+        k = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        sockaddr_un sun{};
+        sun.sun_family = AF_UNIX;
+        strcpy(sun.sun_path, gVmbuf.c_str());
+        if (connect(k, (sockaddr*)&sun, sizeof(sun))) return -errno;
+    }
+    VmbufReq q{kVmbufMagic, kVmbufFence, 7, 0, 0, 0, 0, 0};
+    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
+    iovec iov = {&q, sizeof(q)};
+    msghdr mh{};
+    mh.msg_iov = &iov, mh.msg_iovlen = 1;
+    if (!fds.empty()) {
+        mh.msg_control = ctl, mh.msg_controllen = CMSG_SPACE(fds.size() * sizeof(int));
+        cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET, cm->cmsg_type = SCM_RIGHTS, cm->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
+        memcpy(CMSG_DATA(cm), fds.data(), fds.size() * sizeof(int));
+    }
+    VmbufRep r{};
+    if (sendmsg(k, &mh, 0) != sizeof(q) || recv(k, &r, sizeof(r), 0) != sizeof(r) || r.seq != 7 || r.op != kVmbufFence) return -EPROTO;
+    return r.err;
+}
+// 客户机的 GPU 还没画完就把栅栏交过来：画面一定是它画完以后的
+static void guestFences(const std::vector<uint32_t>& target, bool direct) {
+    if (!direct) {  // 不是直接送手机的合成器：不收，客户机照旧自己等
+        const int f = eventfd(0, 0);
+        CHECK(giveFence({f}) == -EOPNOTSUPP && giveFence({}) == -EINVAL);
+        close(f);
+        return;
+    }
+    ComposeLayer l{};
+    l.composeMode = HWC2_COMPOSITION_DEVICE, l.blendMode = HWC2_BLEND_MODE_NONE, l.alpha = 1;
+    l.displayFrame = {0, 0, W, H}, l.crop = {0, 0, W, H};
+    usleep(100000);
+    const int fds = openFds();
+    const long long w0 = stat("fence_wait"), f0 = stat("fence"), g0 = stat("frames_guest");
+    std::mt19937 rng(184);
+    for (int k = 0; k < 24; k++) {
+        const bool whole = k % 3 == 2;  // 客户机自己画好的整屏（模糊的时候）
+        Shared& s = gShared[whole ? 3 : k % 3];
+        l.cbHandle = s.handle, gLayers = {l};
+        fill(s, l, 1000 + k);  // 旧的
+        std::vector<int> e;
+        for (int i = 0; i <= k % 4; i++) e.push_back(eventfd(0, EFD_CLOEXEC));
+        for (int f : e) CHECK(giveFence({f}) == 0);
+        std::shuffle(e.begin(), e.end(), rng);  // 响的次序和交的次序没关系
+        std::thread gpu([&] {
+            usleep(20000);
+            fill(s, l, k);
+            const uint64_t one = 1;
+            for (int f : e) { CHECK(write(f, &one, 8) == 8); usleep(1000), close(f); }
+        });
+        if (whole) post(s);
+        else present(target[k % 3]);
+        const auto got = seen();
+        gpu.join();
+        CHECK(worst(got, expect({(uint32_t)k})) <= 1);
+    }
+    CHECK(stat("fence") - f0 == 60 && stat("fence_wait") == w0 && stat("frames_guest") - g0 == 8);
+    // 坏的、多的、没带的：不收，说得出错；没收的客户机自己等
+    const int a = eventfd(0, 0), b = eventfd(0, 0);
+    CHECK(giveFence({}) == -EINVAL && giveFence({a, b}) == -EINVAL && giveFence({a, b, a, b}) == -EINVAL);
+    // 一直没有帧来取：到数就不收，响过的让出位置。坏了的当响了，不等
+    int took = 0;
+    while (took < 100 && giveFence({a}) == 0) took++;
+    CHECK(took == 64 && giveFence({b}) == -EOPNOTSUPP);
+    const uint64_t one = 1;
+    CHECK(write(a, &one, 8) == 8 && giveFence({b}) == 0 && write(b, &one, 8) == 8);
+    close(a), close(b);
+    l.cbHandle = gShared[0].handle, fill(gShared[0], l, 5), gLayers = {l};
+    present(target[0]);
+    CHECK(worst(seen(), expect({5})) <= 1);
+    present(target[0]);  // 上一帧另存的栅栏到这时才关
+    usleep(100000);
+    CHECK(openFds() <= fds + 2);  // 多的一条是 giveFence 的连接（两头都在这个进程里）
+    // 客户机连着几帧都画 600 毫秒（游戏加载），比等显卡的期限还长：照样先回话，不能当成「显卡不响」从此停用
+    const long long t0 = stat("post_timeout"), a0 = stat("post_async");
+    auto lazy = sym<void(int)>("fake_lazy");
+    lazy(1);
+    std::vector<std::thread> gpu;
+    for (int k = 0; k < 5; k++) {
+        const int e = eventfd(0, EFD_CLOEXEC);
+        CHECK(giveFence({e}) == 0);
+        gpu.emplace_back([e] {
+            const uint64_t v = 1;
+            usleep(600000);
+            CHECK(write(e, &v, 8) == 8);
+            close(e);
+        });
+        const int64_t t = nowMs();
+        present(target[k % 3]);
+        if (!k) CHECK(nowMs() - t < 300);  // 后面几帧要等上一帧
+    }
+    for (auto& t : gpu) t.join();
+    lazy(0);
+    present(target[0]);
+    CHECK(stat("post_timeout") == t0 && stat("post_async") - a0 == 6);
+}
 static void layers() {
     const bool direct = !getenv("NODIRECT");
     std::vector<uint32_t> target;
@@ -887,6 +989,7 @@ static void layers() {
     auto upTo = [&](int n) { return (int)(rng() % n); };
     int turns = 0, off = 0;
     gpuSlow(1);
+    const long long h0 = stat("frames_host"), g0 = stat("frames_guest");
     for (int k = 0; k < (direct ? 200 : 40); k++) {
         gLayers.clear();
         std::vector<uint32_t> seeds;
@@ -923,7 +1026,9 @@ static void layers() {
             fprintf(stderr, "失败 第 %d 帧：%d 层，最多差 %d；头一层 转 %d 混合 %d 透明 %.2f\n", k, n, m, gLayers[0].transform, gLayers[0].blendMode, gLayers[0].alpha);
     }
     printf("画面 图层：最多差 %d\n", off);
+    CHECK(stat("frames_host") - h0 == turns && stat("frames_guest") <= g0 + 1);  // 窗口刚接上时重画的一次可能才轮到
     CHECK(stat("compose_wait") == 0);
+    guestFences(target, direct);
     // 安全模式：改成老路，画出来一样，读完才回话
     const long long w0 = stat("compose_wait");
     CHECK(vmgfx_tune("one_go", 0) == 1 && vmgfx_tune("one_go", 2) == -1);
@@ -1035,7 +1140,7 @@ int main(int argc, char** argv) {
     const bool late = mode == "async" || mode == "pick" || mode == "layers";
     if (mode == "layers") setenv("LAYERS", "1", 1);
     setenv("VMGFX_FEATURES", late ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,AhbColorBuffer:enabled" : "GlAsyncSwap:enabled,AsyncComposeSupport:enabled", 1);
-    if (late && !getenv("STUCK")) setenv("VMGFX_POST_WAIT_MS", "5000", 0);  // 机器忙的时候假的显卡会晚，不能算它不响
+    if (late && !getenv("STUCK")) setenv("VMGFX_POST_WAIT_MS", mode == "layers" ? "400" : "5000", 0);  // 机器忙的时候假的显卡会晚，不能算它不响
     if (on || fail || (late && !getenv("NODIRECT"))) setenv("VMGFX_DIRECT", "1", 1);
     if (!dlopen("libandroid.so", RTLD_NOW | RTLD_GLOBAL)) CHECK(!on);
     scScreen = sym<int(void*, int, int, uint32_t*)>("fake_sc_screen");

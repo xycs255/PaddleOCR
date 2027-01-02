@@ -1,6 +1,7 @@
 // 缓冲服务的协议部分（docs/gpu-turnip.md §3.6）：虚拟机内核的 /dev/vmbuf 按 ColorBuffer 编号来要 dma-buf。
 // 只管 socket 和报文，不认识 gfxstream，也不认识 AHardwareBuffer（在 vmbuf_ahb.cpp），云端可以单独测。
 #pragma once
+#include <errno.h>
 #include <stdint.h>
 
 #include <atomic>
@@ -22,7 +23,8 @@ struct VmbufRep {
 static_assert(sizeof(VmbufReq) == 32 && sizeof(VmbufRep) == 56);
 
 constexpr uint32_t kVmbufMagic = 0x31424D56;  // "VMB1"
-enum : uint32_t { kVmbufGet = 1, kVmbufTestAlloc = 0x10, kVmbufTestCheck = 0x11, kVmbufTestFree = 0x12 };
+// FENCE 的请求带一个 fd（sync_file）：客户机接着要合成、送显的缓冲，GPU 画完它才响。回 0 = 收下了，由渲染器的显卡等；别的 = 客户机自己等
+enum : uint32_t { kVmbufGet = 1, kVmbufFence = 2, kVmbufTestAlloc = 0x10, kVmbufTestCheck = 0x11, kVmbufTestFree = 0x12 };
 // 测试缓冲的编号从这里开始；ColorBuffer 的编号从 1 往上数，不会撞
 constexpr uint32_t kVmbufTestBase = 0xFFFF0000u;
 constexpr int kVmbufMaxTests = 16;
@@ -58,6 +60,8 @@ class VmbufProvider {
     // 0；-EINVAL 尺寸或格式不对；其他 -errno 按 -EIO 回
     virtual int testAlloc(uint32_t width, uint32_t height, uint32_t fourcc,
                           std::shared_ptr<VmbufBuffer>* out) = 0;
+    // 收下返回 0，fd 归它；不收返回 -errno，fd 不动
+    virtual int fence(int) { return -EOPNOTSUPP; }
 };
 
 class VmbufServer {
@@ -99,5 +103,5 @@ class VmbufServer {
     std::atomic<bool> mListening{false};
     std::atomic<uint32_t> mConnected{0}, mAccepted{0}, mTests{0};
     std::atomic<uint64_t> mGet{0}, mNoEnt{0}, mNotAhb{0}, mInval{0}, mIo{0}, mNoSpace{0};
-    std::atomic<uint64_t> mTestAlloc{0}, mTestCheck{0}, mTestFree{0};
+    std::atomic<uint64_t> mTestAlloc{0}, mTestCheck{0}, mTestFree{0}, mFence{0}, mFenceNo{0};
 };

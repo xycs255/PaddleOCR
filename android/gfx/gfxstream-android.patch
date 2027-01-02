@@ -1523,10 +1523,10 @@ index 0000000..51209ad
 +}  // namespace gfxstream
 diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
 new file mode 100644
-index 0000000..2bd8dbd
+index 0000000..33aa5ce
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,148 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -1656,6 +1656,11 @@ index 0000000..2bd8dbd
 +    std::atomic<bool> presentFourth{false};
 +    std::atomic<uint64_t> presentDirect{0};  // 真的这样送出去的几帧：开关开着，也可能没走成、退回画窗口
 +    std::atomic<uint64_t> presentAt{0};      // 其中写明了哪次刷新上屏的
++    // 客户机交来的栅栏里没能让显卡等、当场等的几个。收了几个、没收几个在 vmbuf_server 的统计里
++    std::atomic<uint64_t> fencesWaited{0};
++    // 交来的帧：图层由我们合成的、客户机自己整屏画好的
++    std::atomic<uint64_t> framesComposed{0}, framesClient{0};
++    std::atomic<uint32_t> composeTarget{0};  // 最近合成到哪一块：老路上它还要再送一次显，不是客户机画的
 +    // 客户机 GPU 拿走过缓冲（拿过一次就一直是真）
 +    std::atomic<bool> guestGpuActive{false};
 +
@@ -2429,10 +2434,10 @@ index ac20fac..071cd54 100644
  
  typedef std::shared_ptr<ColorBufferGl> ColorBufferGlPtr;
 diff --git a/host/gl/compositor_gl.cpp b/host/gl/compositor_gl.cpp
-index c6ef5f7..969638e 100644
+index c6ef5f7..613e63b 100644
 --- a/host/gl/compositor_gl.cpp
 +++ b/host/gl/compositor_gl.cpp
-@@ -14,11 +14,15 @@
+@@ -14,11 +14,16 @@
  
  #include "compositor_gl.h"
  
@@ -2445,10 +2450,11 @@ index c6ef5f7..969638e 100644
  #include "display_surface_gl.h"
  #include "gfxstream/common/logging.h"
 +#include "gfxstream/host/dma_device.h"
++#include "post_async.h"
  #include "texture_draw.h"
  
  namespace gfxstream {
-@@ -58,12 +62,18 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -58,12 +63,18 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
  
      const uint32_t targetWidth = targetCbGl->getWidth();
      const uint32_t targetHeight = targetCbGl->getHeight();
@@ -2468,7 +2474,7 @@ index c6ef5f7..969638e 100644
      s_gles2.glViewport(0, 0, targetWidth, targetHeight);
      if (!m_composeFbo) {
          s_gles2.glGenFramebuffers(1, &m_composeFbo);
-@@ -73,6 +83,13 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -73,6 +84,16 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
                                     targetTexture,
                                     /*level=*/0);
  
@@ -2479,10 +2485,13 @@ index c6ef5f7..969638e 100644
 +    };
 +    bool waitForGpu = !directTexture && sharedWithGuest(targetCbGl);
 +
++    guestFences().apply();
++    ahbStats().framesComposed++;
++    ahbStats().composeTarget = targetCbGl->getHndl();
      m_textureDraw->prepareForDrawLayer();
  
      for (const CompositionRequestLayer& layer : composeRequest.layers) {
-@@ -87,6 +104,8 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -87,6 +108,8 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
                  continue;
              }
  
@@ -2491,7 +2500,7 @@ index c6ef5f7..969638e 100644
              const GLuint layerTexture = layerCbGl->getTexture();
              GL_SCOPED_DEBUG_GROUP("CompositorGl::compose() from layer texture:%d", layerTexture);
              m_textureDraw->drawLayer(layer.props, targetWidth, targetHeight, layerCbGl->getWidth(),
-@@ -102,7 +121,26 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -102,7 +125,26 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
  
      m_textureDraw->cleanupForDrawLayer();
  
@@ -3122,7 +3131,7 @@ index 0000000..06d7467
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/gl/display_gl.cpp b/host/gl/display_gl.cpp
-index fe04628..f82c8ee 100644
+index fe04628..b61b086 100644
 --- a/host/gl/display_gl.cpp
 +++ b/host/gl/display_gl.cpp
 @@ -14,12 +14,17 @@
@@ -3151,10 +3160,12 @@ index fe04628..f82c8ee 100644
      const auto* surface = getBoundSurface();
      if (!surface) {
          return getCompletedFuture();
-@@ -47,11 +53,161 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -47,11 +53,163 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      }
      const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());
  
++    guestFences().apply(mRecordSurface != nullptr);  // 录屏在另一个 context 里再读一遍
++    if (guest && guest != ahbStats().composeTarget) ahbStats().framesClient++;
 +    bool now = !guest || mAlsoWindow || mRecordSurface;  // 后面还要再读一遍的，都读完再回话
 +    if (staleBuffer())
 +        for (const PostLayer& layer : post.layers)
@@ -3313,7 +3324,7 @@ index fe04628..f82c8ee 100644
  
          if (layer.layerOptions) {
              if (!hasDrawLayer) {
-@@ -73,10 +229,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -73,10 +231,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      if (hasDrawLayer) {
          mTextureDraw->cleanupForDrawLayer();
      }
@@ -4321,13 +4332,14 @@ index 0706010..309b851 100644
          switch (pname) {
 diff --git a/host/gl/post_async.cpp b/host/gl/post_async.cpp
 new file mode 100644
-index 0000000..3fae85f
+index 0000000..53a73ac
 --- /dev/null
 +++ b/host/gl/post_async.cpp
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,209 @@
 +#include "post_async.h"
 +
 +#include <errno.h>
++#include <fcntl.h>
 +#include <poll.h>
 +#include <stdlib.h>
 +#include <string.h>
@@ -4339,6 +4351,7 @@ index 0000000..3fae85f
 +
 +#include "OpenGLESDispatch/DispatchTables.h"
 +#include "ahb_storage.h"
++#include "direct_present.h"
 +#include "frame_times.h"
 +#include "gfxstream/common/logging.h"
 +#include "gfxstream/host/dma_device.h"
@@ -4364,6 +4377,15 @@ index 0000000..3fae85f
 +        if (r < 0 && errno != EINTR) return false;
 +        if (left <= 0) return false;
 +    }
++}
++
++// 响了或者坏了返回真：坏了的（出错、POLLNVAL）没有东西可等
++bool fenceRang(int fd, int ms) {
++    pollfd p = {fd, POLLIN, 0};
++    int r;
++    do r = poll(&p, 1, ms);
++    while (r < 0 && errno == EINTR);
++    return r != 0;
 +}
 +
 +}  // namespace
@@ -4418,14 +4440,14 @@ index 0000000..3fae85f
 +
 +void PostAsync::keep(int fence) {
 +    if (fence < 0) return;
-+    settle();  // 不会有：每件事以前都 settle 过。有也不能漏
++    if (mFence >= 0) settle();  // 不会有：每件事以前都 settle 过。有也不能漏
 +    mFence = fence;
 +    mKept = nowNs();
 +    ahbStats().postAsyncs++;
 +}
 +
 +void PostAsync::settle() {
-+    if (mFence < 0) return;
++    if (mFence < 0) return guestFences().settle();  // 这一帧是当场等完的
 +    static const int ms = [] {
 +        const char* v = getenv("VMGFX_POST_WAIT_MS");
 +        const int n = v ? atoi(v) : 0;
@@ -4434,7 +4456,8 @@ index 0000000..3fae85f
 +    const int fd = std::exchange(mFence, -1);
 +    const int64_t start = nowNs();
 +    const bool was = wait(fd, 0);  // 平时隔了一帧，早就画完了
-+    const bool rang = was || wait(fd, start + ms * 1000000ll);
++    guestFences().settle();        // 客户机自己还在画的时间不算我们的：它画得慢（游戏加载）不等于栅栏不响
++    const bool rang = was || wait(fd, nowNs() + ms * 1000000ll);
 +    int64_t at = rang ? fenceTime(fd) : 0;
 +    close(fd);
 +    AhbStats& stats = ahbStats();
@@ -4461,15 +4484,73 @@ index 0000000..3fae85f
 +    if (g_vmgfx_drawn) g_vmgfx_drawn(at);
 +}
 +
++GuestFences& guestFences() {
++    static GuestFences* f = new GuestFences();  // 不析构：进程退出时送显线程可能还在跑
++    return *f;
++}
++
++bool GuestFences::push(int fd) {
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mFds.size() >= kMax)  // 一直没有帧来取：响过的不用留
++        mFds.erase(std::remove_if(mFds.begin(), mFds.end(), [](int f) { return fenceRang(f, 0) && (close(f), true); }), mFds.end());
++    if (!mReady || mFds.size() >= kMax) return false;
++    mFds.push_back(fd);
++    return true;
++}
++
++void GuestFences::apply(bool now) {
++    const bool on = able() && oneGo() && oneGoNow() && !postAsync().off();
++    mReady = on;
++    std::vector<int> fds;
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        fds.swap(mFds);
++    }
++    for (int fd : fds) {
++        // 另存一份给 settle()；存不下来就当场等
++        const int kept = on && !now ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
++        if (kept >= 0 && gpuWaitFence(fd)) {
++            mGpu.push_back(kept);
++            continue;
++        }
++        if (kept >= 0) close(kept);
++        if (!fenceRang(fd, 0)) ahbStats().fencesWaited++, fenceRang(fd, 3000);
++        close(fd);
++    }
++}
++
++void GuestFences::settle() {
++    const int64_t until = nowNs() + 3000000000ll;
++    for (int fd : mGpu) {
++        fenceRang(fd, (int)std::max<int64_t>(0, (until - nowNs()) / 1000000));
++        close(fd);
++    }
++    mGpu.clear();
++}
++
++bool GuestFences::able() {
++    if (mAble >= 0) return mAble;
++    const int fd = nativeFences() ? exportGpuFence() : -1;
++    mAble = fd >= 0 && gpuWaitFence(fd);
++    if (!mAble && fd >= 0) close(fd);
++    return mAble;
++}
++
++void GuestFences::clear() {
++    std::lock_guard<std::mutex> lock(mLock);
++    for (int fd : mFds) close(fd);
++    mFds.clear();
++}
++
 +}  // namespace gl
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/gl/post_async.h b/host/gl/post_async.h
 new file mode 100644
-index 0000000..50431a6
+index 0000000..f5978f2
 --- /dev/null
 +++ b/host/gl/post_async.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,96 @@
 +// vmgfx：直接送显时不再干等显卡画完（VMGFX_POST_ASYNC，默认开，0 = 每一帧 glFinish，和以前一样）。
 +//
 +// 客户机的 GPU 直接画的整屏（rcFBPost），读完以前客户机不能往里画下一帧。原来的办法是抄进送显的缓冲以后 glFinish，读完才回话：
@@ -4491,6 +4572,8 @@ index 0000000..50431a6
 +#include <stdint.h>
 +
 +#include <atomic>
++#include <mutex>
++#include <vector>
 +
 +namespace gfxstream {
 +namespace host {
@@ -4528,6 +4611,35 @@ index 0000000..50431a6
 +};
 +
 +PostAsync& postAsync();
++
++// 客户机的合成服务交来的栅栏（/dev/vmbuf 的 FENCE，android/README.md 的 v185）：它接着要我们合成或者送显的缓冲，GPU 还没画完。
++// 以前它自己在那边等响了才来说，现在把栅栏交过来就接着走，由我们的显卡等。
++//
++// 次序：客户机收到「收下了」的回话以后才发合成 / 送显的命令，所以送显线程做那一帧的时候，它的栅栏一定已经在这里。收着的可能还有下一帧的，
++// 多等无害，也不会互相等死：能交过来的栅栏，那份活儿已经在显卡里排上了，它等的东西都比这一帧早。
++//
++// 只在合成和送显一次做完、送显不等显卡（post_async.h）、显卡认得栅栏时收。别的时候没人管着「最多一帧没画完」，不收，客户机照旧自己等。
++class GuestFences {
++  public:
++    // 收下的 fd 归这里。false = 不收，fd 不动，客户机自己等。任何线程
++    bool push(int fd);
++    // 送显线程，当前 context 是画这一帧的那个：后面的命令都等它们响。now = 还有别的 context 要读这些缓冲，当场等完
++    void apply(bool now = false);
++    // 送显线程，接着做下一件事以前：显卡在等的那些先响完。最多 3 秒，和客户机自己等的时候一样
++    void settle();
++    // 新的虚拟机连上了，上一台没用上的不要了。任何线程
++    void clear();
++
++  private:
++    bool able();  // 显卡等不等得了，只试一次
++    static constexpr size_t kMax = 64;
++    int mAble = -1;
++    std::vector<int> mGpu;  // 交给显卡等的，另存的一份。只有送显线程碰
++    std::mutex mLock;
++    std::vector<int> mFds;
++    std::atomic<bool> mReady{false};
++};
++GuestFences& guestFences();
 +
 +// 当场等显卡画完，花的时间记进这一帧和统计
 +void finishPost();

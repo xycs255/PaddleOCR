@@ -1,0 +1,276 @@
+Subject: [PATCH] um: vmbuf: a fence of the guest's GPU for the renderer to wait for
+
+The composer of the guest waits with sync_wait() until the GPU is through with each buffer
+before it tells the renderer about the frame, although the renderer's GPU is the same one and
+could wait by itself. With a blurred window on the screen SurfaceFlinger draws the frame on
+the GPU, and that wait is most of what the composer does.
+
+prctl(0x7648, fd of a sync file): the fences in it that are the host's go to the renderer over
+the socket of /dev/vmbuf, as one host fd with a request of their own (VMBUF_OP_FENCE), and the
+renderer's GPU waits. The renderer has the fence before the answer is here, so before the
+composer can send the frame that needs it: the two sockets need no order between them.
+
+Whatever does not fit is an error and the caller waits as before: a fence that is not the
+GPU's and is not done, a renderer that does not know the request or does not want it, no
+renderer. After three times without a good answer in a row nobody asks again.
+
+Nobody calls it so far but the patched composer (vinit: HWC_PASS), and only with
+vm.hwc.fence=1. fd -1 asks if it is there.
+
+diff --git a/arch/um/drivers/kgslpt_fence.c b/arch/um/drivers/kgslpt_fence.c
+index 33eb745..e64d98c 100644
+--- a/arch/um/drivers/kgslpt_fence.c
++++ b/arch/um/drivers/kgslpt_fence.c
+@@ -477,6 +477,22 @@ stop:
+ 	return err;
+ }
+ 
++int kgslpt_fence_get_ours(int fd, int *host_fd, struct kgslpt_tok *tok)
++{
++	struct dma_fence *all = sync_file_get_fence(fd), *f;
++	struct dma_fence_unwrap iter;
++	bool other = false;
++
++	if (!all)
++		return -EINVAL;
++	dma_fence_unwrap_for_each(f, &iter, all)
++		if (!is_ours(f) && !dma_fence_is_signaled(f))
++			other = true;
++	dma_fence_put(all);
++	/* what is done stays done: between here and there nothing new is in it */
++	return other ? -EOPNOTSUPP : kgslpt_fence_get(fd, host_fd, tok);
++}
++
+ void kgslpt_fence_put(struct kgslpt_tok *tok)
+ {
+ 	dma_fence_put(tok->fence);
+diff --git a/arch/um/drivers/kgslpt_fence.h b/arch/um/drivers/kgslpt_fence.h
+index 2802f44..1fa4590 100644
+--- a/arch/um/drivers/kgslpt_fence.h
++++ b/arch/um/drivers/kgslpt_fence.h
+@@ -54,6 +54,11 @@ struct kgslpt_tok {
+  */
+ int kgslpt_fence_get(int fd, int *host_fd, struct kgslpt_tok *tok);
+ void kgslpt_fence_put(struct kgslpt_tok *tok);
++/*
++ * The same without waiting for anything here: -EOPNOTSUPP if there is a fence
++ * in @fd that is not the GPU's and has not signalled.
++ */
++int kgslpt_fence_get_ours(int fd, int *host_fd, struct kgslpt_tok *tok);
+ 
+ /* ---- kgslpt_wait.c ---- */
+ 
+diff --git a/arch/um/drivers/vmbuf.h b/arch/um/drivers/vmbuf.h
+index 28d149f..5d9b5eb 100644
+--- a/arch/um/drivers/vmbuf.h
++++ b/arch/um/drivers/vmbuf.h
+@@ -11,6 +11,12 @@
+ 
+ enum vmbuf_op {
+ 	VMBUF_OP_GET = 1,		/* the reply comes with one fd, a dma-buf (SCM_RIGHTS) */
++	/*
++	 * The request comes with one fd, a sync file of the host: the commands
++	 * that follow on the pipe use a buffer that is ready when it signals. 0:
++	 * the renderer's GPU waits for it; else nobody does.
++	 */
++	VMBUF_OP_FENCE = 2,
+ 	VMBUF_OP_TEST_ALLOC = 0x10,
+ 	VMBUF_OP_TEST_CHECK = 0x11,
+ 	VMBUF_OP_TEST_FREE = 0x12,
+@@ -40,12 +46,13 @@ int vmbuf_user_init(const char *path);
+  * here). Returns 0 with its reply in *p, err in there one of the errors that
+  * /dev/vmbuf may give, and *fd the dma-buf of a good GET, close-on-exec, else
+  * -1. Or -errno: there is no reply to trust, and *fd is -1. The next call makes
+- * a new connection then.
++ * a new connection then. @give: a host fd to send with the request, or -1; it
++ * stays the caller's.
+  *
+  * One call at a time. It waits in the host for a few milliseconds at most and
+  * calls relax() in between, which should sleep.
+  */
+-int vmbuf_user_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd,
++int vmbuf_user_call(const struct vmbuf_req *q, int give, struct vmbuf_rep *p, int *fd,
+ 		    void (*relax)(void));
+ 
+ /* bytes of a pixel, 0 for a format this does not know */
+diff --git a/arch/um/drivers/vmbuf_kern.c b/arch/um/drivers/vmbuf_kern.c
+index ec50e23..746a77f 100644
+--- a/arch/um/drivers/vmbuf_kern.c
++++ b/arch/um/drivers/vmbuf_kern.c
+@@ -26,8 +26,10 @@
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <asm/hostdev.h>
++#include <asm/vmbuf_fence.h>
+ #include <os.h>
+ #include "hostfd.h"
++#include "kgslpt_fence.h"
+ #include "vmbuf.h"
+ #include "vmbuf_uapi.h"
+ 
+@@ -43,6 +45,7 @@ struct vmbuf_file {
+ };
+ 
+ static char *vmbuf_path;
++static bool vmbuf_ready;
+ static DEFINE_MUTEX(vmbuf_lock);	/* the socket: one request, one reply */
+ static atomic_t vmbuf_ntests;
+ static atomic_long_t vmbuf_gets, vmbuf_errs;
+@@ -79,7 +82,7 @@ static int vmbuf_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd, b
+ 		mutex_lock(&vmbuf_lock);
+ 	else if (mutex_lock_killable(&vmbuf_lock))
+ 		return -EINTR;
+-	err = vmbuf_user_call(q, p, fd, vmbuf_relax);
++	err = vmbuf_user_call(q, -1, p, fd, vmbuf_relax);
+ 	mutex_unlock(&vmbuf_lock);
+ 	if (err) {
+ 		pr_warn_ratelimited("vmbuf: no good answer from the renderer to request %#x for buffer %u: %d\n",
+@@ -89,6 +92,39 @@ static int vmbuf_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd, b
+ 	return p->err;
+ }
+ 
++/* no good answer this often in a row: nobody is made to wait for the next one */
++#define VMBUF_FENCE_TRIES	3
++static int vmbuf_fence_bad;		/* vmbuf_lock */
++
++long vmbuf_fence_prctl(int fd)
++{
++	struct vmbuf_req q = { .op = VMBUF_OP_FENCE };
++	struct kgslpt_tok tok;
++	struct vmbuf_rep p;
++	int err, host_fd, none;
++
++	if (!vmbuf_ready || READ_ONCE(vmbuf_fence_bad) >= VMBUF_FENCE_TRIES)
++		return -EOPNOTSUPP;
++	if (fd < 0)
++		return 0;
++	err = kgslpt_fence_get_ours(fd, &host_fd, &tok);
++	if (err || host_fd < 0)
++		return err;
++	err = mutex_lock_killable(&vmbuf_lock);
++	if (!err) {
++		err = vmbuf_user_call(&q, host_fd, &p, &none, vmbuf_relax);
++		vmbuf_fence_bad = err ? vmbuf_fence_bad + 1 : 0;
++		mutex_unlock(&vmbuf_lock);
++		if (err)
++			pr_warn_ratelimited("vmbuf: no good answer from the renderer to a fence: %d\n",
++					    err);
++		else
++			err = p.err;
++	}
++	kgslpt_fence_put(&tok);
++	return err;
++}
++
+ static long vmbuf_get(struct vmbuf_buf __user *arg)
+ {
+ 	struct vmbuf_req q = { .op = VMBUF_OP_GET };
+@@ -292,6 +328,7 @@ static int __init vmbuf_init(void)
+ 		pr_err("vmbuf: no /dev/vmbuf (%s): %d\n", vmbuf_path, err);
+ 		return err;
+ 	}
++	vmbuf_ready = true;
+ 	pr_info("vmbuf: /dev/vmbuf, the renderer is at %s\n", vmbuf_path);
+ 	return 0;
+ }
+diff --git a/arch/um/drivers/vmbuf_user.c b/arch/um/drivers/vmbuf_user.c
+index f4d452e..9db4291 100644
+--- a/arch/um/drivers/vmbuf_user.c
++++ b/arch/um/drivers/vmbuf_user.c
+@@ -218,13 +218,29 @@ static int vmbuf_reply(long n, int *fd)
+ }
+ 
+ /* 0, -EPIPE: the renderer has gone away, or another error */
+-static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
++static int vmbuf_ask(int give, int *fd, long long end, void (*relax)(void))
+ {
+ 	long n;
+ 	int e;
+ 
++	v.iov.iov_base = &v.req;
++	v.iov.iov_len = sizeof(v.req);
++	memset(&v.mh, 0, sizeof(v.mh));
++	v.mh.msg_iov = &v.iov;
++	v.mh.msg_iovlen = 1;
++	if (give >= 0) {
++		struct cmsghdr *c = &v.ctl.align;
++
++		v.mh.msg_control = v.ctl.buf;
++		v.mh.msg_controllen = CMSG_SPACE(sizeof(int));
++		memset(v.ctl.buf, 0, CMSG_SPACE(sizeof(int)));
++		c->cmsg_level = SOL_SOCKET;
++		c->cmsg_type = SCM_RIGHTS;
++		c->cmsg_len = CMSG_LEN(sizeof(int));
++		memcpy(CMSG_DATA(c), &give, sizeof(int));
++	}
+ 	do {
+-		n = send(v.fd, &v.req, sizeof(v.req), MSG_NOSIGNAL);
++		n = sendmsg(v.fd, &v.mh, MSG_NOSIGNAL);
+ 		e = err_of(n);
+ 	} while (e && again(e, end, relax));
+ 	if (n == sizeof(v.req)) {
+@@ -259,7 +275,7 @@ static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
+ 	return -e;
+ }
+ 
+-int vmbuf_user_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd,
++int vmbuf_user_call(const struct vmbuf_req *q, int give, struct vmbuf_rep *p, int *fd,
+ 		    void (*relax)(void))
+ {
+ 	long long end = now_us() + VMBUF_TIMEOUT_MS * 1000LL;
+@@ -277,7 +293,7 @@ int vmbuf_user_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd,
+ 		v.req.magic = VMBUF_MAGIC;
+ 		v.req.seq = ++v.seq;
+ 		v.req.pad = 0;
+-		err = vmbuf_ask(fd, end, relax);
++		err = vmbuf_ask(give, fd, end, relax);
+ 		if (err)
+ 			vmbuf_close();
+ 		/*
+diff --git a/arch/um/include/asm/vmbuf_fence.h b/arch/um/include/asm/vmbuf_fence.h
+new file mode 100644
+index 0000000..a000be0
+--- /dev/null
++++ b/arch/um/include/asm/vmbuf_fence.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_VMBUF_FENCE_H
++#define __ASM_UM_VMBUF_FENCE_H
++
++/*
++ * prctl() option of the patched composer: (fd of a sync file). What follows on
++ * the renderer's pipe uses a buffer that the GPU is done with when that file
++ * signals. 0: nothing to wait for, either it has signalled or the renderer has
++ * the host's fence and its GPU waits; an error: the caller waits itself, as it
++ * always did. The fd stays the caller's. fd -1 asks whether there is a renderer
++ * to ask at all.
++ */
++#define PR_VMBUF_FENCE	0x7648
++long vmbuf_fence_prctl(int fd);
++
++#endif
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 2ed71f6..b1d12f9 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -82,6 +82,9 @@
+ #ifdef CONFIG_UML_GOLDFISH_PIPE
+ #include <asm/gfvsync.h>
+ #endif
++#ifdef CONFIG_UML_KGSLPT
++#include <asm/vmbuf_fence.h>
++#endif
+ 
+ #ifndef SET_UNALIGN_CTL
+ # define SET_UNALIGN_CTL(a, b)	(-EINVAL)
+@@ -2940,6 +2943,10 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ #ifdef CONFIG_UML_GOLDFISH_PIPE
+ 	case PR_GFVSYNC_NEXT:
+ 		return gfvsync_prctl(arg2, arg3);
++#endif
++#ifdef CONFIG_UML_KGSLPT
++	case PR_VMBUF_FENCE:
++		return vmbuf_fence_prctl(arg2);
+ #endif
+ 	default:
+ 		trace_task_prctl_unknown(option, arg2, arg3, arg4, arg5);

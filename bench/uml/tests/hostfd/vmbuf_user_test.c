@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,6 +46,8 @@ static struct {
 	pthread_t th;
 	atomic_int act, conns, reqs, stop;
 	atomic_uint last_seq;
+	atomic_int given;	/* 最近一问带来几个 fd；带来的那个的 inode */
+	atomic_ulong ino;
 	unsigned int seed;
 } srv = { .lfd = -1 };
 
@@ -89,6 +92,32 @@ static void send_with(int c, const void *buf, size_t len, int nfds)
 		close(fds[i]);
 }
 
+/* 收一问和它带来的 fd */
+static ssize_t recv_req(int c, struct vmbuf_req *q)
+{
+	union { struct cmsghdr h; char b[CMSG_SPACE(4 * sizeof(int))]; } ctl;
+	struct iovec iov = { q, sizeof(*q) };
+	struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl.b, .msg_controllen = sizeof(ctl.b) };
+	ssize_t n = recvmsg(c, &mh, MSG_CMSG_CLOEXEC);
+	struct cmsghdr *m = n > 0 ? CMSG_FIRSTHDR(&mh) : NULL;
+	struct stat st;
+	int i, f;
+
+	srv.given = 0;
+	srv.ino = 0;
+	if (!m)
+		return n;
+	CHECK(m->cmsg_type == SCM_RIGHTS && !(mh.msg_flags & MSG_CTRUNC));
+	srv.given = (m->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+	for (i = 0; i < srv.given; i++) {
+		memcpy(&f, CMSG_DATA(m) + i * sizeof(int), sizeof(f));
+		CHECK(!fstat(f, &st));
+		srv.ino = st.st_ino;
+		close(f);
+	}
+	return n;
+}
+
 static void msleep(int ms) { struct timespec t = { ms / 1000, ms % 1000 * 1000000L }; nanosleep(&t, NULL); }
 
 static void serve(int c)
@@ -106,7 +135,7 @@ static void serve(int c)
 				return;
 		if (srv.act == HANGUP_BEFORE)
 			return;		/* 请求还在缓冲区里就关：对面收到 ECONNRESET */
-		if (recv(c, &q, sizeof(q), 0) != sizeof(q))
+		if (recv_req(c, &q) != sizeof(q))
 			return;
 		CHECK(q.magic == VMBUF_MAGIC && q.pad == 0 && q.seq != srv.last_seq);
 		srv.reqs++;
@@ -250,6 +279,7 @@ static void relax(void) { relaxed++; usleep(200); }
 
 static struct vmbuf_rep rep;
 static int got;
+static int give = -1;
 
 static int ask(unsigned int op)
 {
@@ -259,7 +289,7 @@ static int ask(unsigned int op)
 		q = (struct vmbuf_req) { .op = op, .width = 7, .height = 9, .fourcc = RG16 };
 	memset(&rep, 0xee, sizeof(rep));
 	got = 12345;
-	return vmbuf_user_call(&q, &rep, &got, relax);
+	return vmbuf_user_call(&q, give, &rep, &got, relax);
 }
 
 static void good_get(void)
@@ -327,6 +357,28 @@ static void run(void)
 	CHECK(!rep.err && got == -1);
 	CHECK_EQ(srv.conns, 1);
 	CHECK_EQ(buf_fds(), 0);
+	printf("ok: %s\n", scene);
+
+	scene = "带一个栅栏去问";
+	give = memfd_create("fence", MFD_CLOEXEC);
+	{
+		struct stat st;
+
+		CHECK(!fstat(give, &st));
+		CHECK_EQ(ask(VMBUF_OP_FENCE), 0);
+		CHECK(!rep.err && got == -1 && srv.given == 1 && srv.ino == st.st_ino);
+		expect("渲染器不收栅栏", ERR_NODMABUF, VMBUF_OP_FENCE, 0, -EOPNOTSUPP);
+		stop();			/* 断了重连：重发的那一问也要带着 */
+		start();
+		srv.act = GOOD;
+		CHECK_EQ(ask(VMBUF_OP_FENCE), 0);
+		CHECK(srv.given == 1 && srv.ino == st.st_ino);
+		CHECK(!fstat(give, &st));	/* 还是自己的 */
+	}
+	close(give);
+	give = -1;
+	CHECK_EQ(ask(VMBUF_OP_TEST_CHECK), 0);
+	CHECK_EQ(srv.given, 0);		/* 下一问不带上一问的 */
 	printf("ok: %s\n", scene);
 
 	expect("没有这个编号", ERR_ENOENT, VMBUF_OP_GET, 0, -ENOENT);

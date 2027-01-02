@@ -419,6 +419,10 @@ struct NativeFence {
 static std::set<NativeFence*> gNative;
 static std::map<int, EGLSync> gExported;
 static std::atomic<int> gFenceWaits{0};
+// fake_lazy(1)：导进来的不当场等，下一个导出来的栅栏等它们都响了才响（真的显卡就是这样，只是画面不对，不能看）
+static std::atomic<int> gLazy{0};
+static std::vector<int> gLazyFds;
+EXPORT void fake_lazy(int on) { gLazy = on; }
 static NativeFence* native(EGLSync s) {
     std::lock_guard<std::recursive_mutex> l(gLock);
     return gNative.count((NativeFence*)s) ? (NativeFence*)s : nullptr;
@@ -447,6 +451,10 @@ EXPORT EGLBoolean eglDestroySyncKHR(EGLDisplay d, EGLSync s) {
 EXPORT EGLint eglWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags) {
     NativeFence* f = native(s);
     if (!f) return REAL("libEGL.so.1", "eglWaitSyncKHR", PFNEGLWAITSYNCKHRPROC)(d, s, flags);
+    if (gLazy && f->fd >= 0) {
+        std::lock_guard<std::recursive_mutex> l(gLock);
+        return gLazyFds.push_back(fcntl(f->fd, F_DUPFD_CLOEXEC, 0)), EGL_TRUE;
+    }
     pollfd p = {f->fd, POLLIN, 0};
     if (f->fd >= 0) poll(&p, 1, 1000), gFenceWaits++;
     return EGL_TRUE;
@@ -522,13 +530,22 @@ EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSync s) {
             if (gGpu < 0) return gStuck.push_back(own), fd;
         }
         const EGLSync s2 = std::exchange(f->real, EGL_NO_SYNC);
+        std::vector<int> first;
+        {
+            std::lock_guard<std::recursive_mutex> l(gLock);
+            first.swap(gLazyFds);
+        }
         auto done = [=] {
             sleepTo(at);
+            for (int w : first) {
+                pollfd p = {w, POLLIN, 0};
+                poll(&p, 1, 5000), close(w);
+            }
             REAL("libEGL.so.1", "eglClientWaitSyncKHR", PFNEGLCLIENTWAITSYNCKHRPROC)(d, s2, 0, EGL_FOREVER);
             REAL("libEGL.so.1", "eglDestroySyncKHR", PFNEGLDESTROYSYNCKHRPROC)(d, s2);
             ring(own);
         };
-        if (at <= nowNs()) done();  // glFinish 过了
+        if (at <= nowNs() && first.empty()) done();  // glFinish 过了
         else std::thread(done).detach();
         return fd;
     }
