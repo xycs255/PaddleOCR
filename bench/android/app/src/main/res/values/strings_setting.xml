@@ -173,7 +173,7 @@
   <string name="setting_dev_battery">Virtual battery</string>
   <string name="setting_dev_battery_sub">Reports voltage and capacity</string>
   <string name="setting_dev_parts">Device partitions</string>
-  <string name="setting_dev_parts_sub">metadata, misc, frp</string>
+  <string name="setting_dev_parts_sub">metadata, misc</string>
   <string name="setting_dev_battery_need">Turn on Battery in More settings first</string>
   <string name="setting_dev_selinux_sub">Set for each VM</string>
   <string name="setting_dev_nostops">Keep preset components running</string>

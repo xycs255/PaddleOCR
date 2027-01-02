@@ -300,7 +300,6 @@ static const char *hapf_lay(void);                      // 见 hapfile.h
 static void id_props(const char *extra, size_t used);    // 见 id.h
 static size_t sf_timing(char *out, size_t sz, size_t used);   // 见 sftiming.h
 static size_t tee_props(char *out, size_t sz, size_t used);   // 见 tee.h
-static size_t parts_props(char *out, size_t sz, size_t used); // 见 parts.h
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
@@ -336,7 +335,6 @@ static void prop_overrides(void) {
     if (old_api) used = old_props(extra, sizeof extra, used);
     used = sf_timing(extra, sizeof extra, used);
     used = tee_props(extra, sizeof extra, used);
-    used = parts_props(extra, sizeof extra, used);
 
     // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效

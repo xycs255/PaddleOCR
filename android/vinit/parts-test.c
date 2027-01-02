@@ -13,9 +13,8 @@ int main(int argc, char **argv) {
     int has = parts_mount(names, n);
     parts_nodes();
     parts_rules();
-    char out[256] = "a=1\n", ctx[400] = "";
-    parts_props(out, sizeof out, 4);
+    char ctx[400] = "";
     parts_contexts(ctx, sizeof ctx);
-    printf("HAS %d\nPROPS %sCTX %s\nFSTAB %s\n", has, out, ctx, parts_fstab());
+    printf("HAS %d\nCTX %s\nFSTAB %s\n", has, ctx, parts_fstab());
     return 0;
 }
