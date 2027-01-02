@@ -219,7 +219,10 @@ public class RomStageTest {
 
   /** 留着不用的那些：正好是这几个，一字不差 */
   private void more(Object... kv) throws IOException {
-    Map<String, byte[]> w = want(kv);
+    more(want(kv));
+  }
+
+  private void more(Map<String, byte[]> w) throws IOException {
     assertEquals(w.keySet(), RomStage.more(dir).keySet());
     assertEquals(new ArrayList<>(w.keySet()), slot.keptNames());
     for (Map.Entry<String, byte[]> e : w.entrySet()) same(e.getKey(), e.getValue(), Files.readAllBytes(new File(dir, "more/" + e.getKey() + ".img").toPath()));
@@ -654,16 +657,16 @@ public class RomStageTest {
 
   private static final byte[] ZERO = new byte[200000];
 
-  /** 固件是什么后缀、哪里放都留下；B 那一半、全是零的不算；7z 和 zip 一样 */
+  /** 固件是什么后缀、哪里放都留下，B 那一半也是；全是零的不算；7z 和 zip 一样 */
   @Test public void everyPartitionIsKept() throws Exception {
     byte[] s = RomKit.superImg("system_a", sys, "product_a", prod, "odm_a", vend, "odm_dlkm_a", ext, "system_b", ext, "product_b", new byte[0]), p = RomKit.sparse(s, 0, s.length / 4096), gz = gz(junk);
     Object[] kv = {"images/abl.elf", junk, "images/xbl_s.melf", vend, "images/NON-HLOS.bin", ext, "images/tz.mbn", junk, "images/tz.img", ext, "images/boot_a.img", junk, "images/boot_b.img", ext, "images/gpt_main0.bin", RomKit.gpt("x", RomKit.pad(junk, 512)),
         "images/persist.img", ZERO, "images/userdata.img", RomKit.sparse(ZERO, 0, 48), "images/vbmeta.img.gz", gz, "images/flash_all.sh", junk, "images/super.img", p};
-    Object[] want = {"abl", junk, "xbl_s", vend, "non_hlos", ext, "tz", junk, "tz_2", ext, "boot", junk, "gpt_main0", RomKit.gpt("x", RomKit.pad(junk, 512)), "vbmeta", junk, "odm", vend, "odm_dlkm", ext, "system_b", ext};
+    Map<String, byte[]> more = want("abl", junk, "xbl_s", vend, "non_hlos", ext, "tz", junk, "tz_2", ext, "boot", junk, "boot_b", ext, "gpt_main0", RomKit.gpt("x", RomKit.pad(junk, 512)), "vbmeta", junk, "odm", vend, "odm_dlkm", ext, "system_b", ext);
     Map<String, byte[]> w = want("system", sys, "product", prod, "odm", vend);
     for (byte[] b : new byte[][] {gz(tar(kv)), RomKit.zip(false, kv), seven(kv)}) {
       all("压缩的", w, "a", b);
-      more(want);
+      more(more);
       assertEquals("all", slot.keeps());
       assertTrue(slot.lostParts().toString(), slot.lostParts().isEmpty());
     }
@@ -672,7 +675,7 @@ public class RomStageTest {
       List<RomInput> l = in("a.zip", RomKit.zip(true, kv));
       slot = RomSlot.parse("vmrom-facts 1\npart system " + sys.length + " -\npart product " + prod.length + " -\nid " + check(l).id + "\nend\n");
       slot.spare(check(l), null);
-      assertEquals("persist、userdata 要读过才知道是空的", want.length / 2 + 2, slot.spare().size());
+      assertEquals("persist、userdata 要读过才知道是空的", more.size() + 2, slot.spare().size());
       dir = tmp.newFolder();
       RomUnpack u = new RomUnpack(2, null);
       u.lean = lean;
@@ -685,7 +688,7 @@ public class RomStageTest {
       });
       assertEquals(end[1], end[0]);
       if (lean) more();
-      else more(want);
+      else more(more);
       assertEquals(lean ? "lean" : "all", slot.keeps());
     }
   }
@@ -729,22 +732,73 @@ public class RomStageTest {
     }
   }
 
+  /** 三星的 BL、CP：里面有文件系统的也只是留着，和 AP 里重名的两份都留；坏了不耽误系统，说得出是哪个 */
+  @Test public void samsungFirmwareIsKept() throws Exception {
+    byte[] s = sup(), ap = md5(tar("vbmeta.img", junk, "super.img.lz4", lz(RomKit.sparse(s, 0, s.length / 4096)))), bl = md5(tar("vbmeta.img", ext, "dspso.bin", vend, "abl.elf.lz4", lz(junk))), cp = Arrays.copyOf(md5(tar("modem.bin", sys)), 90000);
+    Object[] kv = {"BL_1.tar.md5", bl, "AP_1.tar.md5", ap, "CP_1.tar.md5", cp};
+    for (byte[] b : new byte[][] {RomKit.zip(true, kv), RomKit.zip(false, kv), seven(kv)}) {
+      all("三星", four(), "a", b);
+      Map<String, byte[]> w = want("dspso", vend, "abl", junk, "vendor", vend, "vendor_dlkm", ext, "vbmeta", junk, "vbmeta_2", ext);
+      if (!Arrays.equals(Files.readAllBytes(new File(dir, "more/vbmeta.img").toPath()), junk)) w.putAll(want("vbmeta", ext, "vbmeta_2", junk));  // 7z 里 BL 在前面
+      more(w);
+      assertTrue(slot.lostParts().toString(), slot.lostParts().containsKey("cp_1_tar_md5"));
+    }
+  }
+
+  /** 名字不认识的固件一开头就解不开：不耽误系统。以前这一项根本不看 */
+  @Test public void aStrangeBrokenOneIsSaid() throws Exception {
+    byte[] s = sup(), bad = RomKit.cat(Arrays.copyOf(gz(junk), 12), new byte[9000]);
+    all("坏的", four(), "a", gz(tar("qupv3fw.img", bad, "tz.mbn", bad, "super.img", RomKit.sparse(s, 0, s.length / 4096))));
+    more("vendor", vend, "vendor_dlkm", ext);
+    assertEquals("[qupv3fw, tz]", slot.lostParts().keySet().toString());
+  }
+
+  /** userdata 写着 200 GB，里面只有一点：占用按真有的算，不然会说手机放不下 */
+  @Test public void aHugeEmptyUserdataCostsLittle() throws Exception {
+    byte[] s = sup(), u = RomKit.sparse(RomKit.pad(Arrays.copyOf(junk, 4096), 8192), 0, 1);
+    java.nio.ByteBuffer.wrap(u).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(16, 50 << 20).putInt(u.length - 8, (50 << 20) - 1);
+    staged(in("a", gz(tar("userdata.img", u, "super.img", RomKit.sparse(s, 0, s.length / 4096)))));
+    slot = RomSlot.parse("vmrom-facts 1\npart system " + sys.length + " -\nend\n");
+    slot.spare(check(in("system.img", sys)), stage);
+    assertEquals(50L << 32, new File(dir, "more/userdata.img").length());
+    assertEquals(4096L, (long) slot.spare().get("userdata"));
+  }
+
+  /** 导入时手机忽然放不下、读不了了：系统照样导入成，别的说没留下，不留半个文件 */
+  @Test public void importOutlivesAFullPhone() throws Exception {
+    byte[] zip = RomKit.zip(true, "system.img", sys, "vendor.img", vend, "modem.img", junk);
+    List<RomInput> l = in("a.zip", zip);
+    slot = RomSlot.parse("vmrom-facts 1\npart system " + sys.length + " -\nid " + check(l).id + "\nend\n");
+    dir = tmp.newFolder();
+    RomUnpack u = new RomUnpack(2, null);
+    u.room = n -> {
+      throw new IOException("手机空间不够");
+    };
+    u.run(l, slot, dir, (w, d, a) -> { });
+    assertEquals("short", slot.keeps());
+    assertEquals("[modem, vendor]", slot.lostParts().keySet().toString());
+    assertEquals("[system.img]", Arrays.toString(dir.list()));
+    u.room = n -> { };
+    u.run(l, slot, dir, (w, d, a) -> { });
+    assertEquals("再来一次成了，就不再说没留下", "all{}", slot.keeps() + slot.lostParts());
+  }
+
   /** 相机的配置：名单里的、原样；链接、太大的、名单外的不拿 */
   @Test public void configFilesComeFromOdm() throws Exception {
     RomKit.MemFs odm = new RomKit.MemFs().put("etc/camera/config/oplus_camera_config", "abc\n").put("etc/camera/config/PreloadCamera.json", "{}").put("etc/camera/config/big", RomKit.text(1, RomGive.ONE + 1))
-        .put("etc/camera/fwk_config.json", "{1}").put("etc/camera/other.json", "no").put("lib64/liba.so", "no").put("etc/camera/config/sub/x", "no");
+        .put("etc/camera/fwk_config.json", "no").put("etc/camera/other.json", "no").put("lib64/liba.so", "no").put("etc/camera/config/sub/x", "no");
     Map<String, RomFs> m = new TreeMap<>();
     dir = tmp.newFolder();
     for (boolean apart : new boolean[] {true, false}) {
       m.clear();
       RomKit.MemFs v = new RomKit.MemFs().put("build.prop", "");
-      if (!apart) v.put("odm/etc/camera/fwk_config.json", "{2}");
+      if (!apart) v.put("odm/etc/camera/config/oplus_camera_config", "{2}");
       m.put("vendor", v);
       if (apart) m.put("odm", odm);
       RomGive.take(RomPackage.of(m, RomKit.guard()), dir, RomKit.guard(), new ArrayList<>());
       Map<String, byte[]> got = RomGive.read(dir);
-      assertEquals(apart ? "[/odm/etc/camera/config/oplus_camera_config, /odm/etc/camera/fwk_config.json]" : "[/odm/etc/camera/fwk_config.json]", got.keySet().toString());
-      assertEquals(apart ? "{1}" : "{2}", new String(got.get("/odm/etc/camera/fwk_config.json")));
+      assertEquals("[/odm/etc/camera/config/oplus_camera_config]", got.keySet().toString());
+      assertEquals(apart ? "abc\n" : "{2}", new String(got.get("/odm/etc/camera/config/oplus_camera_config")));
     }
   }
 

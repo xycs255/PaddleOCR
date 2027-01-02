@@ -28,6 +28,8 @@ public final class RomUnpack {
   private final Runnable onThread;
   /** 只留开机要用的 */
   public volatile boolean lean;
+  /** 留着不用的那些写之前问一次手机还有没有地方 */
+  public volatile RomStage.Room room = n -> { };
   /** 每个分区用了多久，给日志看 */
   public final List<String> notes = new ArrayList<>();
 
@@ -96,6 +98,8 @@ public final class RomUnpack {
     if (l != null) for (File f : l) if (!keep.contains(f.getName()) && f.getName().matches("tmp\\d+\\..*|[a-z0-9_]+\\.img")) f.delete();
   }
 
+  private static final String FULL = "手机空间不够";
+
   /** {@link RomStage} 已经解好了的 */
   private static boolean here(File dir, RomPackage.Part x) {
     File f = new File(dir, x.name + ".img");
@@ -106,37 +110,62 @@ public final class RomUnpack {
     File to = new File(dir, RomStage.MORE);
     if (!to.isDirectory() && !to.mkdirs()) throw new IOException("建不了目录 " + to);
     java.util.Map<String, String> sha = new java.util.HashMap<>();
-    long t = System.nanoTime();
+    long t = System.nanoTime(), miss = want.missed();
     for (RomPackage.Part x : l) {
       String n = RomName.tidy(x.name);
       File f = new File(to, n + ".img");
-      if (here(dir, x)) {
-        if (!new File(dir, x.name + ".img").renameTo(f)) throw new IOException("改不了临时文件的名字");
+      if (here(dir, x) && new File(dir, x.name + ".img").renameTo(f)) continue;
+      RomExtract e = new RomExtract(guard, threads, onThread);
+      try {
+        room.need(x.size);
+      } catch (IOException a) {
+        miss += x.size;
+        want.lost(n, FULL);
         continue;
       }
-      RomExtract e = new RomExtract(guard, threads, onThread);
       try {
         String s = e.write(x.src == null ? x.raw : x.src, f, step);
         if (e.any) sha.put(n, s);
         else f.delete();  // 全是零的不算
-      } catch (RomException a) {
-        if (a.stops()) throw a;
+      } catch (IOException | RuntimeException a) {  // 系统已经解好了，别的出什么错都不该让它白做
         f.delete();
-        want.lost(n, x.why == null ? RomReport.plain(a.getMessage()) : x.why);
+        guard.tick();
+        want.lost(n, x.why == null ? RomReport.plain("" + a.getMessage()) : x.why);
       }
     }
-    RomStage s = new RomStage(guard, dir, threads, onThread, n -> { }, (w, d, a) -> { });
-    s.loose(pkg.loose, step);
+    java.util.Map<String, List<Bag.Item>> loose = new java.util.TreeMap<>();
+    for (java.util.Map.Entry<String, List<Bag.Item>> x : pkg.loose.entrySet()) {
+      long n = 0;
+      for (Bag.Item i : x.getValue()) n += Math.max(0, i.size);
+      try {
+        room.need(n);
+        loose.put(x.getKey(), x.getValue());
+      } catch (IOException a) {
+        miss += n;
+        want.lost(x.getKey(), FULL);
+      }
+    }
+    RomStage s = new RomStage(guard, dir, threads, onThread, room, (w, d, a) -> { });
+    try {
+      s.loose(loose, step);
+    } catch (IOException | RuntimeException a) {
+      guard.tick();
+      for (String n : loose.keySet()) if (!s.kept.containsKey(n)) want.lost(n, RomReport.plain("" + a.getMessage()));
+    }
+    if (s.missed() > 0) {
+      miss += s.missed();
+      for (String n : loose.keySet()) want.lost(n, FULL);
+    }
     for (java.util.Map.Entry<String, String> e : s.lost.entrySet()) want.lost(e.getKey(), e.getValue());
     java.util.Map<String, Long> got = RomStage.more(dir);
     java.util.Map<String, String> lines = new java.util.TreeMap<>();
     long sum = 0;
     for (java.util.Map.Entry<String, Long> e : got.entrySet()) {
       lines.put(e.getKey(), e.getValue() + " " + sha.getOrDefault(e.getKey(), "-"));
-      sum += e.getValue();
+      sum += Math.min(e.getValue(), s.kept.getOrDefault(e.getKey(), want.spare().getOrDefault(e.getKey(), e.getValue())));
     }
     to.delete();  // 一个也没有：空目录不留
-    want.kept(want.missed() > 0 ? "short" : "all", lines);
+    want.kept(miss > 0 ? "short" : "all", lines);
     notes.add(String.format(Locale.ROOT, "另外留下 %d 个分区 %.0f MB，%.1f 秒", got.size(), sum / 1048576.0, (System.nanoTime() - t) / 1e9));
   }
 }

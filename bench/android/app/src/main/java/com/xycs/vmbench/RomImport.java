@@ -120,6 +120,8 @@ public final class RomImport {
       long t = System.nanoTime();
       RomUnpack un = new RomUnpack(n, () -> android.os.Process.setThreadPriority(5));  // 和检查时一样，让着界面一点
       un.lean = lean(r);
+      java.io.File to = s.dir;
+      un.room = x -> VmStore.requireSpace(to, x);
       try {
         List<RomInput> in = engine.rom.open(() -> stopping, c, open);
         if (in == null) throw new IOException("打不开这个文件，请重新选一次");

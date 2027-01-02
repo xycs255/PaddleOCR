@@ -303,7 +303,7 @@ final class RomPackage {
     for (Bag.Item i : use) if (i.src == null) throw RomException.unpack();
     List<Bag.Item> used = new java.util.ArrayList<>();
     choose(b, p, use, used, depth);
-    if (p.payload == null) for (Map.Entry<String, List<Bag.Item>> e : p.rest(parts.keySet(), used).entrySet()) if (loose.size() < 1024) loose.putIfAbsent(e.getKey(), e.getValue());
+    for (Map.Entry<String, List<Bag.Item>> e : p.rest(parts.keySet(), used).entrySet()) if (loose.size() < 1024) loose.putIfAbsent(e.getKey(), e.getValue());
   }
 
   /** used 里放进名字和分区对不上的那些 */

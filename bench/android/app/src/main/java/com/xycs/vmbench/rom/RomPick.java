@@ -207,7 +207,7 @@ final class RomPick {
       every = true;
       r.add(ap.get(0));
       if (!csc.isEmpty()) r.add(csc.get(0));
-      for (Bag.Item i : sam) if (!csc.contains(i)) r.add(i);  // BL、CP：引导和基带，只是留下来
+      for (Bag.Item i : sam) if (aside(i)) r.add(i);
       return r;
     }
     if (!sam.isEmpty()) throw RomException.unsupported("是三星线刷包的一部分，要选 AP 开头的那个");
@@ -216,27 +216,27 @@ final class RomPick {
     throw RomPackage.notRom();
   }
 
+  /** 三星的 BL、CP：引导和基带，坏了也不耽误系统 */
+  boolean aside(Bag.Item i) {
+    return sam.contains(i) && !csc.contains(i);
+  }
+
   /**
    * 剩下的镜像：固件、*_dlkm、不认识也不装文件的。一个都不丢，开机不用它们。名字 → 每一份。
    *
-   * @param names 已经用上的分区；同名的是重复的，或者 A/B 的另一半
+   * @param names 已经用上的分区；同名的是重复的
    */
   Map<String, List<Bag.Item>> rest(java.util.Set<String> names, List<Bag.Item> used) {
     Map<String, List<Bag.Item>> r = new TreeMap<>();
     Map<String, Boolean> numbered = new java.util.HashMap<>();
     Map<Bag.Item, Integer> at = new java.util.IdentityHashMap<>();
-    java.util.Set<String> a = new java.util.HashSet<>();
     for (Bag.Item i : all) {
       RomName x = RomName.of(i.name);
-      if (!x.slotB && !x.part.isEmpty()) a.add(x.part);
-    }
-    for (Bag.Item i : all) {
-      RomName x = RomName.of(i.name);
-      if (x.kind != RomName.Kind.IMAGE && x.kind != RomName.Kind.FIRM || i.size == 0 || i.locked || names.contains(x.part) || x.slotB && a.contains(x.part)) continue;
+      if (x.kind != RomName.Kind.IMAGE && x.kind != RomName.Kind.FIRM || i.size == 0 || i.locked || names.contains(x.part)) continue;
       boolean mine = false;
       for (Bag.Item u : used) mine |= u == i;
       if (mine) continue;
-      String n = RomName.tidy(x.part), k = n;
+      String n = RomName.spare(x), k = n;
       boolean more = x.no >= 0 && Boolean.TRUE.equals(numbered.get(n));
       for (int c = 2; !more && r.containsKey(k); c++) k = n + "_" + c;
       if (k.equals(n)) numbered.put(n, x.no >= 0);

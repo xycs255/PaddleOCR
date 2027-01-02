@@ -53,7 +53,7 @@ final class RomExtract {
       f.setLength(s.size());
       any = false;
       Out to = (pos, b, off, len) -> {
-        if (put(ch, pos, b, off, len)) any = true;
+        if (put(ch, pos, b, off, len) > 0) any = true;
       };
       byte[] whole = null;
       if (s instanceof PayloadBin.Part) {
@@ -198,10 +198,10 @@ final class RomExtract {
     return d.digest();
   }
 
-  /** 相邻的非零块一起写。全是零、什么都没写是 false */
-  static boolean put(FileChannel ch, long pos, byte[] b, int off, int len) throws IOException {
+  /** 相邻的非零块一起写。返回真写了多少字节，全是零是 0 */
+  static int put(FileChannel ch, long pos, byte[] b, int off, int len) throws IOException {
     int end = off + len;
-    boolean wrote = false;
+    int wrote = 0;
     for (int i = off; i < end; ) {
       int j = i;
       while (j < end && !zero(b, j, Math.min(BLOCK, end - j))) j += Math.min(BLOCK, end - j);
@@ -211,7 +211,7 @@ final class RomExtract {
       }
       ByteBuffer x = ByteBuffer.wrap(b, i, j - i);
       for (long at = pos + i - off; x.hasRemaining(); ) at += ch.write(x, at);
-      wrote = true;
+      wrote += j - i;
       i = j;
     }
     return wrote;

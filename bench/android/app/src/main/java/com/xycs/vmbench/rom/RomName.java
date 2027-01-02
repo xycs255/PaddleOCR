@@ -128,6 +128,11 @@ final class RomName {
     return s.isEmpty() ? "image" : s.length() > 40 ? s.substring(0, 40) : s;
   }
 
+  /** 留着不用的叫什么。A/B 的另一半也留，名字带着 _b */
+  static String spare(RomName n) {
+    return tidy(n.slotB ? n.part + "_b" : n.part);
+  }
+
   /** 检查、开机用得上吗：系统这一边的、vendor 和 odm（里面有挂载表和属性），还有不认识的。别的也留下，另放一处，见 {@link RomStage#MORE} */
   static boolean wanted(String part) {
     if (!good(part) || part.endsWith("_dlkm") || RomKnow.FIRMWARE.contains(part)) return false;

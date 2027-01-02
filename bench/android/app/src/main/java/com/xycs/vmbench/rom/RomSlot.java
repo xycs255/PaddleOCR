@@ -357,7 +357,7 @@ public final class RomSlot {
       spare.put(e.getKey(), n);
     }
     if (from == null) return;
-    spare.putAll(RomStage.more(from.dir));
+    spare.putAll(from.kept);
     missed = from.missed();
     for (Map.Entry<String, String> e : from.lost.entrySet()) lost(e.getKey(), e.getValue());
   }
@@ -389,6 +389,8 @@ public final class RomSlot {
     facts.remove("keep");
     put("more", how);
     for (Map.Entry<String, String> e : l.entrySet()) put("keep", e.getKey() + " " + e.getValue());
+    List<String> bad = facts.remove("lost");  // 上一次没留成、这次成了的；自己选了不留的也不用说
+    if (bad != null && !how.equals("lean")) for (String x : bad) if (!l.containsKey(x.split(" ")[0])) put("lost", x);
   }
 
   /** 导入时怎么留的：all、lean（只要开机用的）、short（放不下）；空的是 v188 以前导入的，没有留 */
