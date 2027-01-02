@@ -68,7 +68,7 @@ static void um_fault_counts(long v[UM_FLT_KINDS][3]) { memcpy(v, flt, sizeof(flt
 static long gfas[GF_MAP_CNTS];
 static void um_gfas_counts(long v[GF_MAP_CNTS]) { memcpy(v, gfas, sizeof(gfas)); }
 static const char *um_fault_kind_name(int k) { static const char *const n[] = { "ref", "again", "anon", "zero", "cowzero", "cow", "file", "mkwrite", "swap", "bad" }; _Static_assert(sizeof(n) / sizeof(*n) == UM_FLT_KINDS, "names"); return n[k]; }
-static atomic_long_t cohost_pool_short, um_stalls[UM_STALLS];
+static atomic_long_t cohost_pool_short, um_stalls[UM_STALLS], um_ref_kept;
 static int cohost_pool_now(int *entries, int *tlses) { *entries = 188; *tlses = 190; return 256; }
 static unsigned long long os_prof_ns(unsigned long long t) { return t; }
 static unsigned long long os_prof_clock(void) { static unsigned long long t; return t += 1000000; }
@@ -133,6 +133,7 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < UMD_CNTS; i++) um_direct_cnt[i].c = NEXT;
 	for (i = 0; i < GF_MAP_CNTS; i++) gfas[i] = NEXT;
 	cohost_pool_short.c = NEXT;
+	um_ref_kept.c = NEXT;
 	for (i = 0; i < UM_STALLS; i++) um_stalls[i].c = NEXT;
 	for (i = 0; i < 5; i++) node[i] = NEXT;
 	node[WORKINGSET_REFAULT_ANON] = NEXT;
@@ -216,6 +217,10 @@ static void lines(void)
 		for (i = 0; i < t.n && strncmp(t.line[i], PROF_HEAD "mem mb ", strlen(PROF_HEAD "mem mb ")); i++);
 		if (i == t.n || !(end = strstr(t.line[i], pool)) || strcmp(end, pool) || end < strstr(t.line[i], "; free blocks 4:")) die("no \"%s\" at the end: %s", pool, i < t.n ? t.line[i] : "");
 		if (strstr(strstr(t.line[i], " stalls ") + 1, " stalls ") || strstr(end, " free ") || strstr(end, " low ") || strstr(end, " file ") || strstr(end, " anon ")) die("a word that the app looks for is there twice: %s", t.line[i]);
+		/* um_ref_peek, before the list of who made room: that one may be cut off */
+		{ char kept[60]; const char *e; snprintf(kept, sizeof(kept), "; young kept %ld; by ", v[PROF_REF_KEPT]);
+		  for (i = 0; i < t.n && strncmp(t.line[i], PROF_HEAD "flushes ", strlen(PROF_HEAD "flushes ")); i++);
+		  if (v[PROF_REF_KEPT] < 123456 || i == t.n || !(e = strstr(t.line[i], kept))) die("no \"%s\"", kept); }
 		/* nothing is left out, each since the last report */
 #if HAS_DIRECT
 		/* the app reads this one: DirectMap.STAT */

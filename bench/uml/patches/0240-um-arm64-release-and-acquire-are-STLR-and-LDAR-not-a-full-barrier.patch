@@ -1,0 +1,182 @@
+Subject: [PATCH] um: arm64: release and acquire are STLR and LDAR, not a full barrier
+
+asm/barrier.h here has only mb(), rmb() and wmb(). From these asm-generic makes of
+smp_store_release() a "dmb ish" and a store, and of smp_load_acquire() a load and a
+"dmb ish": in every unlock of a spinlock and every rcu_assign_pointer(), some 4960
+and 1870 places, where arm64 has had one instruction since it exists. Nobody chose
+that. On a Snapdragon 8 Elite the store with the barrier takes 3.4 ns (5.0 with all
+eight CPUs at it), STLR 0.9 (v161, the App's probe, run once).
+
+So the two macros of arch/arm64/include/asm/barrier.h. And smp_cond_load_acquire() as
+it is there, but for the WFE: the plain load of asm-generic could go before the STLR
+of an unlock before it, where the LDAR of arm64 cannot.
+
+It orders less than it did, which is as much as Linux asks for. What of ours could
+have lived on the surplus was looked through, each spin_unlock(), write_unlock(),
+smp_store_release() and smp_load_acquire() in arch/um, arch/arm64/um, mm/um_*.c and in
+what the patches add elsewhere:
+ - __schedule() needs a full barrier between rq->curr and the guest, for membarrier(2).
+   An architecture has it in its spin_unlock() or in switch_to(). Here it was both,
+   and is um_note_cur_mm() in __switch_to() from now on: not to be removed.
+ - a PTE, or the mm a CPU runs, written and then something else read: um_note_cur_mm(),
+   mm_runs_nowhere(), flush_tlb_page(), _range() and _mm(), um_tlb_flush_nested(),
+   um_move_pmd_done(), do_op_one_page(): an smp_mb() of their own in each.
+ - sync_ranges.nr, um_cur_mm[], the events of an irq, the trampolines and shadows of
+   cohost_svc, the launches, the profile, cntvct.c, goldfish_pipe: what is published is
+   written before, and nothing is read after that has to come later.
+ - the queue of vector_kern.c: wmb() before the packet counts, and the smp_mb() in
+   netdev_completed_queue() before the slot is free again.
+ - from one host thread to the next, IPIs, idle CPUs: os-Linux/, which uses the
+   compiler's atomics and none of these macros.
+ - cohost_pool_get() reads pool->free behind the unlock: a stale number there, and
+   the refill comes one thread later.
+Mutexes, rwsems and atomics do not change: LDAXR and STLXR already.
+
+It is a guess what it is worth, 0.2% to 1% of the kernel's time: nobody has counted
+the unlocks. Compiled and disassembled; no phone has run it, and a PC cannot show a
+missing barrier, it orders more by itself.
+
+CONFIG_UM_RELACQ, on by default; "n" is the code as it was. There is no switch at run
+time. No structure changes.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index 94e5bb6ef..cb7300000 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -202,3 +202,11 @@ config UM_PERCPU_ATOMIC
+ 	help
+ 	  this_cpu_add() and the like use load and store exclusive, as arm64
+ 	  does, instead of turning the interrupts off and on around each.
++
++config UM_RELACQ
++	bool "Release and acquire with one instruction"
++	default y
++	help
++	  smp_store_release() and smp_load_acquire() are STLR and LDAR, as on
++	  arm64, instead of a store behind and a load before a full barrier.
++	  That is every unlock of a spinlock. "n" is the code as it was.
+diff --git a/arch/arm64/um/asm/barrier.h b/arch/arm64/um/asm/barrier.h
+index b3ec56fa4..1dfc66f79 100644
+--- a/arch/arm64/um/asm/barrier.h
++++ b/arch/arm64/um/asm/barrier.h
+@@ -15,6 +15,108 @@
+ #define dma_rmb()	rmb()
+ #define dma_wmb()	wmb()
+ 
++/*
++ * CONFIG_UM_RELACQ: smp_store_release() and smp_load_acquire() as arm64 has them,
++ * one instruction (STLR, LDAR: every ARMv8 CPU). What asm-generic makes of mb() is
++ * a whole "dmb ish" before each such store and after each such load, that is in
++ * every spin_unlock() and rcu_assign_pointer().
++ *
++ * That is less than it was, and all that Linux promises: STLR orders what came
++ * before it with the store itself, not with what comes after it, and LDAR
++ * nothing that came before it. Who needs a store before a later load says
++ * smp_mb(), here as well: um_note_cur_mm() for a task switch and membarrier(2),
++ * asm/tlbflush.h for a page table.
++ *
++ * The two macros are those of arch/arm64/include/asm/barrier.h, letter for letter.
++ */
++#ifdef CONFIG_UM_RELACQ
++#include <linux/kasan-checks.h>
++
++#define __smp_store_release(p, v)					\
++do {									\
++	typeof(p) __p = (p);						\
++	union { __unqual_scalar_typeof(*p) __val; char __c[1]; } __u =	\
++		{ .__val = (__force __unqual_scalar_typeof(*p)) (v) };	\
++	compiletime_assert_atomic_type(*p);				\
++	kasan_check_write(__p, sizeof(*p));				\
++	switch (sizeof(*p)) {						\
++	case 1:								\
++		asm volatile ("stlrb %w1, %0"				\
++				: "=Q" (*__p)				\
++				: "rZ" (*(__u8 *)__u.__c)		\
++				: "memory");				\
++		break;							\
++	case 2:								\
++		asm volatile ("stlrh %w1, %0"				\
++				: "=Q" (*__p)				\
++				: "rZ" (*(__u16 *)__u.__c)		\
++				: "memory");				\
++		break;							\
++	case 4:								\
++		asm volatile ("stlr %w1, %0"				\
++				: "=Q" (*__p)				\
++				: "rZ" (*(__u32 *)__u.__c)		\
++				: "memory");				\
++		break;							\
++	case 8:								\
++		asm volatile ("stlr %x1, %0"				\
++				: "=Q" (*__p)				\
++				: "rZ" (*(__u64 *)__u.__c)		\
++				: "memory");				\
++		break;							\
++	}								\
++} while (0)
++
++#define __smp_load_acquire(p)						\
++({									\
++	union { __unqual_scalar_typeof(*p) __val; char __c[1]; } __u;	\
++	typeof(p) __p = (p);						\
++	compiletime_assert_atomic_type(*p);				\
++	kasan_check_read(__p, sizeof(*p));				\
++	switch (sizeof(*p)) {						\
++	case 1:								\
++		asm volatile ("ldarb %w0, %1"				\
++			: "=r" (*(__u8 *)__u.__c)			\
++			: "Q" (*__p) : "memory");			\
++		break;							\
++	case 2:								\
++		asm volatile ("ldarh %w0, %1"				\
++			: "=r" (*(__u16 *)__u.__c)			\
++			: "Q" (*__p) : "memory");			\
++		break;							\
++	case 4:								\
++		asm volatile ("ldar %w0, %1"				\
++			: "=r" (*(__u32 *)__u.__c)			\
++			: "Q" (*__p) : "memory");			\
++		break;							\
++	case 8:								\
++		asm volatile ("ldar %0, %1"				\
++			: "=r" (*(__u64 *)__u.__c)			\
++			: "Q" (*__p) : "memory");			\
++		break;							\
++	}								\
++	(typeof(*p))__u.__val;						\
++})
++
++/*
++ * arm64's too, without its WFE, for which UML has no event stream. With LDAR, as
++ * there: asm-generic's plain load and "dmb ishld" may go before the STLR of an
++ * unlock that came before it, and unlock and lock of two locks are to be in order.
++ */
++#define smp_cond_load_acquire(ptr, cond_expr)				\
++({									\
++	typeof(ptr) __PTR = (ptr);					\
++	__unqual_scalar_typeof(*ptr) VAL;				\
++	for (;;) {							\
++		VAL = smp_load_acquire(__PTR);				\
++		if (cond_expr)						\
++			break;						\
++		cpu_relax();						\
++	}								\
++	(typeof(*ptr))VAL;						\
++})
++#endif /* CONFIG_UM_RELACQ */
++
+ #include <asm-generic/barrier.h>
+ 
+ #endif
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index c24db57e0..df19dd901 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -76,6 +76,7 @@ struct task_struct *__switch_to(struct task_struct *from, struct task_struct *to
+ {
+ 	to->thread.prev_sched = from;
+ 	set_current(to);
++	/* its smp_mb() is also the one after rq->curr that membarrier(2) needs: __schedule() */
+ 	um_note_cur_mm(task_thread_info(to)->cpu, to->mm);
+ 	cohost_prof_run(to);
+ 
