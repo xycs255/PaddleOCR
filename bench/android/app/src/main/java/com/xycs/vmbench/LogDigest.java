@@ -1267,7 +1267,7 @@ public final class LogDigest {
     }
 
     private List<String> passes(List<String> l) {
-      if (passCount > 0) l.add("虚拟机里的 GPU 驱动说它怎么画、怎么传图（调试选项 rpnote，不是出错）" + (passCount > passes.size() ? "共 " + passCount + " 行，只列前 " + passes.size() + " 行" : "") + "：");
+      if (passCount > 0) l.add("虚拟机里的 GPU 驱动说它怎么画、怎么传图（不是出错；要看全填调试选项 rpnote）" + (passCount > passes.size() ? "共 " + passCount + " 行，只列前 " + passes.size() + " 行" : "") + "：");
       l.addAll(passes);
       return l;
     }

@@ -1,0 +1,165 @@
+tu: a830: do not store behind the end of a buffer that is not ours
+
+The garbage at the top left of a vendor system is the first 0x1b40 bytes of the
+picture of the rounded corner, overwritten in rows of 5376 bytes (v182, once the
+picture had no UBWC and its bytes could be told apart). 5376 is not a pitch of
+the picture, it is the pitch of the window that is drawn with it: 1296x330,
+linear, allocated by the host.
+
+The blit event that stores a bin writes whole blocks of 16x4. Turnip lets the
+last one reach over the end of an image, because fdl6_layout_image() pads the
+last level to four rows. A window buffer comes from someone else and has no such
+rows: 330 rows are 1774080 bytes, 1777664 with the page rounding. Rows 330 and
+331 end at 1784640 (without the 192 bytes of padding in the last row), 6976 =
+0x1b40 bytes behind it. kgsl puts the objects of a process one behind the other,
+so this is the start of whatever was allocated next, and there is no fault. What
+it writes is what was left in GMEM.
+
+One more thing fits only this: the padding of row 330 (48 pixels) is not
+written. It falls on the bytes 1600-1791 of the picture, which are the pixels
+4-15 x 4-7, and on the screenshot exactly this block is clean.
+
+So: when the rows that are rounded up do not fit in the memory of the image,
+call the store unaligned. It then goes through the 2D engine (3D for a resolve)
+with the exact rectangle, and the layout without the CCU in GMEM is chosen as
+always for such stores. The number that is compared is the size of the BO, so
+buffers whose page rounding has room for it, or whose height is a multiple of
+four (full screen: 2852), keep the fast path.
+
+Reading such a buffer back into GMEM still rounds up. It only reads.
+
+One line for each process on the console of a VM, without a debug option, when
+this happens ("st path=exact ... spill=<bytes>").
+
+Only for chip_id 0x44050001 (Adreno 830, kgsl).
+
+  oldstores        what it was before this patch
+
+Not seen on a phone yet.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5827,6 +5827,43 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+    }
+ }
+ 
++/* How many bytes behind the memory of an image a store of its last rows would
++ * write. The blit event writes whole blocks of gmem_align_h (4) rows. An image
++ * that was laid out here has room for them, see the padding of the last level in
++ * fdl6_layout_image(). A buffer from someone else (a window of Android: linear,
++ * rounded up to a page and no further) ends where its last row ends, and kgsl
++ * puts the next object right behind it, so that the rest of the block lands in
++ * the first bytes of that one and nobody faults.
++ *
++ * Adreno 830 (as kgsl says it) only, that is where the damage was seen.
++ * TU_DEBUG=oldstores turns it off.
++ */
++static uint64_t
++tu8_store_overrun(const struct tu_physical_device *phys_dev,
++                  const struct tu_image_view *iview)
++{
++   const struct tu_image *image = iview->image;
++
++   if (phys_dev->dev_id.chip_id != 0x44050001 || TU_DEBUG(OLD_STORES))
++      return 0;
++
++   /* Sparse images have no memory of their own, lazy memory has no BO yet. Both
++    * are never someone else's.
++    */
++   if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
++       !image->mem || !image->mem->bo)
++      return 0;
++
++   const struct tu_bo *bo = image->mem->bo;
++   const uint64_t rows = ALIGN_POT(iview->view.height,
++                                   phys_dev->info->gmem_align_h);
++   const uint64_t end = iview->view.base_addr +
++      (uint64_t) (iview->vk.layer_count - 1) * iview->view.layer_size +
++      rows * iview->view.pitch;
++
++   return end > bo->iova + bo->size ? end - (bo->iova + bo->size) : 0;
++}
++
+ static bool
+ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+ {
+@@ -5855,10 +5892,12 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+       uint32_t y2 = y1 + render_area->extent.height;
+       /* x2/y2 can be unaligned if equal to the size of the image, since it will
+        * write into padding space. The one exception is linear levels which don't
+-       * have the required y padding in the layout (except for the last level)
++       * have the required y padding in the layout (except for the last level),
++       * and another one are buffers from someone else.
+        */
+       bool need_y2_align =
+-         y2 != iview->view.height || iview->view.need_y2_align;
++         y2 != iview->view.height || iview->view.need_y2_align ||
++         tu8_store_overrun(phys_dev, iview);
+ 
+       if (x1 % phys_dev->info->gmem_align_w ||
+           (x2 % phys_dev->info->gmem_align_w && x2 != iview->view.width) ||
+@@ -6136,6 +6175,22 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+ 
+    assert(cmd->state.gmem_layout == TU_GMEM_LAYOUT_AVOID_CCU);
+ 
++   /* One line for each process, without a debug option: it says that this was a
++    * window that used to damage its neighbour.
++    */
++   const uint64_t overrun =
++      tu8_store_overrun(cmd->device->physical_device, dst_iview);
++   if (unaligned && overrun) {
++      char text[200];
++      snprintf(text, sizeof(text),
++               "st path=exact fmt=%u img=%ux%u pitch=%u mem=%" PRIu64
++               " spill=%" PRIu64,
++               dst->format, dst_iview->view.width, dst_iview->view.height,
++               dst_iview->view.pitch, dst_iview->image->mem->bo->size,
++               overrun);
++      tu_note(TU_NOTE_SPILL, "spill", text);
++   }
++
+    if (TU_DEBUG(RPNOTE)) {
+       const VkRect2D *area = &cmd->state.render_areas[0];
+       char key[40], text[200];
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -33,11 +33,11 @@
+ void
+ tu_note(enum tu_note_kind kind, const char *key, const char *text)
+ {
+-   static const uint8_t quota[TU_NOTE_KINDS] = { 6, 4, 4, 2 };
++   static const uint8_t quota[TU_NOTE_KINDS] = { 6, 4, 4, 2, 1 };
+    static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+    static uint32_t seen[TU_NOTE_KINDS][6];
+    static uint8_t count[TU_NOTE_KINDS];
+-   static char queue[16][300];
++   static char queue[17][300];
+    static unsigned head, tail;
+    static int64_t last;
+    char now[sizeof(queue[0])];
+@@ -132,6 +132,7 @@ static const struct debug_control tu_debug_options[] = {
+    { "nocntl4", TU_DEBUG_NO_CNTL4 },
+    { "noresume", TU_DEBUG_NO_RESUME },
+    { "olduploads", TU_DEBUG_OLD_UPLOADS },
++   { "oldstores", TU_DEBUG_OLD_STORES },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -93,6 +93,7 @@ enum tu_debug_flags : uint64_t
+    TU_DEBUG_NO_CNTL4                 = BITFIELD64_BIT(53),
+    TU_DEBUG_NO_RESUME                = BITFIELD64_BIT(54),
+    TU_DEBUG_OLD_UPLOADS              = BITFIELD64_BIT(55),
++   TU_DEBUG_OLD_STORES               = BITFIELD64_BIT(56),
+ };
+ 
+ /* TU_DEBUG=rpnote: what tu_note() tells apart, each with its own number of
+@@ -104,6 +105,7 @@ enum tu_note_kind
+    TU_NOTE_SINGLE, /* ... of one, or straight to memory */
+    TU_NOTE_UPLOAD, /* buffer to an image of one channel, or 565 */
+    TU_NOTE_STORE,  /* a bin that the 2D or 3D path writes back */
++   TU_NOTE_SPILL,  /* a store that would have written behind its buffer */
+    TU_NOTE_KINDS,
+ };
+ 

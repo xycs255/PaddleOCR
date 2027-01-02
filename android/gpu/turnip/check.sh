@@ -6,6 +6,7 @@
 #   2.5) 补丁 0004、0009、0016–0019：各种芯片和 TU_DEBUG 的词，默认走哪种渲染、每块开头、写回之前、抢占回来写不写那三个寄存器（把那几个函数从源码里剪出来跑）；
 #      补丁 0025：命令流的地址跨 4 GB 时换一块
 #      补丁 0026：只上传一次的图，写回、作废、等待的先后，哪些图不压缩
+#      补丁 0027：分块写回会不会写到别人给的缓冲外面
 #   3) gpu-hello：在 lavapipe 上真的画、真的核对；再逐个注入错误，看它是不是在该报的那一步报 FAIL（分块渲染的只报情况，不算 FAIL）
 # 都不能代替手机：真的 Adreno、kgsl、gralloc 只有真机有。
 #
@@ -142,6 +143,24 @@ snip "$V/tu_cmd_buffer.cc" tu_init_hw | tr -d '\n ' | grep -F 'tu8_careful_uploa
 snip "$V/tu_cmd_buffer.cc" tu_EndCommandBuffer | tr -d '\n ' | grep -F 'if(cmd_buffer->state.unread_uploads)cmd_buffer->state.cache.flush_bits|=TU_CMD_FLAG_WAIT_FOR_IDLE;tu_emit_cache_flush<CHIP>(cmd_buffer);' >/dev/null || fail "补丁 0026：命令缓冲末尾没有等"
 
 snip "$V/tu_cmd_buffer.cc" tu_CmdExecuteCommands | grep -F 'cmd->state.unread_uploads |= secondary->state.unread_uploads;' >/dev/null || fail "补丁 0026：二级命令缓冲里的上传没有记到外面"
+
+# 补丁 0027：分块写回按 4 行取整，别写到窗口缓冲外面去（后面紧挨着别的图）
+S="$OUT/store"; mkdir -p "$S"
+store() { g++ -std=c++20 -Wall -Wno-sign-compare "${SAN[@]}" -I"$1" -I"$OUT" -I"$M/include" -o "$1/t" "$HERE/test/store-overrun-test.cc" && "$1/t"; }
+if snip "$V/tu_clear_blit.cc" tu8_store_overrun tu_attachment_store_unaligned >"$S/store.inc" && store "$S"; then ok store-overrun-test; else fail store-overrun-test; fi
+badstore() { # <哪儿改坏了> <sed 的写法>
+  local d="$OUT/badstore"
+  rm -rf "$d"; mkdir -p "$d"
+  sed "$2" "$S/store.inc" >"$d/store.inc"
+  ! cmp -s "$S/store.inc" "$d/store.inc" || { fail "store-overrun-test：找不到要改坏的地方（$1）"; return; }
+  ! store "$d" >"$d/out.txt" 2>&1 && grep -q '^不对：' "$d/out.txt" && ok "store-overrun-test：$1，报得出来" || fail "store-overrun-test：$1，没报出来"
+}
+badstore "不看写不写得出去" 's/^         tu8_store_overrun(phys_dev, iview);/         false;/'
+badstore "凡是别的高度都走慢的路" 's/return end > bo->iova + bo->size ? .*$/return rows != iview->view.height;/'
+badstore "按系列放开" 's/chip_id != 0x44050001/chip_id == 0/'
+badstore "不认 oldstores" 's/ || TU_DEBUG(OLD_STORES)//'
+# 挑 GMEM 怎么分和真的写回，要看同一个函数，不然会撞上断言
+[ "$(snip "$V/tu_clear_blit.cc" tu_choose_gmem_layout tu_store_gmem_attachment | grep -cF 'tu_attachment_store_unaligned(cmd, ')" = 2 ] || fail "补丁 0027：有一处没看写不写得出去"
 
 # ---------- 3) gpu-hello ----------
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -o "$OUT/gpu-hello.arm64" \
