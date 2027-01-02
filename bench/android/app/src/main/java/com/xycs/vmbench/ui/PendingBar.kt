@@ -22,7 +22,7 @@ internal fun waiting(c: VmConfig): Waiting? {
       VmPending.CPUS -> w(R.string.system_w_set, w(R.string.system_cpu), Words.count(R.plurals.system_n_cores, n.cpus, n.cpus))
       VmPending.RES -> w(R.string.system_w_set, w(R.string.system_res), if (VmStore.isFollow(n.res)) w(QUALITY[VmStore.followQuality(n.res)]) else resName(n.res))
       VmPending.DPI -> w(R.string.system_w_set, w(R.string.system_dpi), dpiName(n.dpi))
-      VmPending.GPU -> w(if (n.gpuPass()) R.string.system_gpu_pass else R.string.system_gpu_std)
+      VmPending.GPU -> if (n.gpuAdreno()) w(R.string.base_dot, w(R.string.system_gpu_pass), w(R.string.system_gpu_own)) else if (n.gpuPass()) w(R.string.base_dot, w(R.string.system_gpu_pass), GpuAdreno.TURNIP_NAME) else w(R.string.system_gpu_std)
       VmPending.SKIA -> on(R.string.system_gpu_vk, n.gpuSkiaVk)
       VmPending.TILE -> on(R.string.system_gpu_tile, !n.gpuTileOff)
       VmPending.NET -> on(R.string.system_net, n.net)

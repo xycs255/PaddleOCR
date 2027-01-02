@@ -212,6 +212,27 @@ class VmSetupUiTest {
     assertEquals(0, VmConfig.load(c.dir).dpi)
   }
 
+  /** 直通打开后才有「GPU 驱动」；换成本机驱动当场变，再点一次「GPU 直通」不会把它换掉；这部手机没有高通驱动，写明现在用的是 Turnip */
+  @Test fun phoneDriverIsPickedUnderPassthrough() {
+    show(Route.Detail(c.id), Route.VmSettings(c.id))
+    not("GPU 驱动", "本机驱动（试验）")
+    pick("显卡", "GPU 直通")
+    AppState.dialog!!.let { d -> AppState.dialog = null; d.onConfirm(""); idle(); tall() }
+    assertEquals("Turnip", picked("GPU 驱动"))
+    not("本机驱动不受支持")
+    pick("GPU 驱动", "本机驱动（试验）")
+    assertEquals("本机驱动（试验）", picked("GPU 驱动"))
+    assertEquals(GpuPass.ADRENO, VmConfig.load(c.dir).gpuMode)
+    has("无法使用时自动改用 Turnip")
+    pick("显卡", "GPU 直通")
+    assertNull(AppState.dialog)
+    assertEquals("本机驱动（试验）", picked("GPU 驱动"))
+    pick("GPU 驱动", "Turnip")
+    assertEquals(GpuPass.TURNIP, VmConfig.load(c.dir).gpuMode)
+    pick("显卡", "兼容图形")
+    not("GPU 驱动")
+  }
+
   /** 开着：每一个能选的都点一遍，点了当场变，正在用的不动；撤销以后全都回去 */
   @Test fun everyChoiceMovesAtOnceAndCanBeUndone() {
     boot()

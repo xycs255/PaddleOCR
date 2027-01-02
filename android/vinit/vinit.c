@@ -21,7 +21,7 @@
 // 调试用（C3 同址模式测试，App 不传）：vm.cohost_selftest=<程序>[,参数…] 在第 1 步之前先跑一个测试程序，
 // 见 selftest()。
 // GPU 直通（docs/gpu-turnip.md）：vm.gpu=turnip 时把 App 拼在 initramfs 里的 Turnip 驱动盖到 vulkan.ranchu.so 上，不通就打
-// 「VMGPU FAIL <原因>」然后关机，见 gpu_turnip_check()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
+// 「VMGPU FAIL <原因>」然后关机，见 gpu_check()；vm.gpu=adreno 换成手机自带的高通驱动（docs/gpu-adreno.md），见 gpu_adreno_dir()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
 // 内核能力：vm.kcheck=only 时只跑 /kcheck 就关机，见 kernel_check()。
 // 厂商整套系统：App 在 initramfs 里放了 /rom/plan 时照它挂 /my_product 这些分区，见 rom.h。
 // 手机信息：App 在 initramfs 里放了 /id/props 时把型号、序列号追加到最后读的那份 build.prop，虚拟基带也由它打开，见 id.h。
@@ -1021,8 +1021,12 @@ static const char *detect_fs(const char *dev) {
 //   open / getprop  打不开手机 GPU、读不到型号    vmbuf 渲染器的缓冲服务没回话
 //   timeout / probe 试探程序卡住、异常退出        nohal / install 镜像里没有 vulkan.ranchu.so、盖不上去
 //   noangle 系统和 vendor 里都没有 ANGLE，没有东西能把 OpenGL 翻成 Vulkan
+// 只有 vm.gpu=adreno 才有的，App 看到就改用 Turnip（上面那些两种都一样走不通）：
+//   alib    initramfs 里缺手机的驱动或者我们的小库    adir 没有合适的目录放、放不进去
 
 static const char GPU_HAL[] = "/vendor/lib64/hw/vulkan.ranchu.so";
+enum { GPU_NONE, GPU_TURNIP, GPU_ADRENO };
+#define ADRENO_SRC GPU_DIR "/adreno"
 
 static void gpu_fail(const char *code, const char *detail) {
     say("VMGPU FAIL %s %s", code, detail);
@@ -1168,12 +1172,20 @@ static int gpu_probe(void) {
     return 0;
 }
 
-// vm.gpu=turnip：挂分区之前先看这条路通不通。不通就打一行 VMGPU FAIL 关机：选哪个 EGL 是内核命令行定的，
-// 客户机这时已经改不了主意，只能让 App 换成兼容图形重开。返回 1 = 要用 Turnip，过了；0 = 命令行没要
-static int gpu_turnip_check(void) {
+// vm.gpu=turnip|adreno：挂分区之前先看这条路通不通。不通就打一行 VMGPU FAIL 关机：选哪个 EGL 是内核命令行定的，
+// 客户机这时已经改不了主意，只能让 App 换一种重开。返回用哪个驱动，过了；GPU_NONE = 命令行没要
+static int gpu_check(void) {
     char v[16];
-    if (!cmdline_get("vm.gpu", v, sizeof v) || strcmp(v, "turnip")) return 0;
+    if (!cmdline_get("vm.gpu", v, sizeof v)) return GPU_NONE;
+    int how = !strcmp(v, "turnip") ? GPU_TURNIP : !strcmp(v, "adreno") ? GPU_ADRENO : GPU_NONE;
+    if (!how) return how;
     if (access(GPU_DIR "/libvulkan_vm.so", R_OK) < 0) gpu_fail("nodriver", GPU_DIR "/libvulkan_vm.so");
+    static const char *const NEED[] = {"vulkan.ranchu.so", "mapper.qti.so", "vulkan.adreno.so", "libgsl.so"};  // 别的缺了，包装驱动加载时会说是哪个
+    for (size_t i = 0; how == GPU_ADRENO && i < sizeof NEED / sizeof *NEED; i++) {
+        char p[128];
+        snprintf(p, sizeof p, ADRENO_SRC "/%s", NEED[i]);
+        if (access(p, R_OK) < 0) gpu_fail("alib", NEED[i]);
+    }
     if (access(DEV_DIR "/kgsl-3d0", F_OK) < 0) gpu_fail("nokgsl", DEV_DIR "/kgsl-3d0");
     if (access(DEV_DIR "/vmbuf", F_OK) < 0) gpu_fail("novmbuf", DEV_DIR "/vmbuf");
     char *argv[] = {"/proc/self/exe", "--gpu-probe", NULL}, *envp[] = {"HOME=/", NULL}, out[200];
@@ -1189,7 +1201,7 @@ static int gpu_turnip_check(void) {
         gpu_fail(out, sp ? sp : "");
     }
     say("GPU 直通：%s", out);
-    return 1;
+    return how;
 }
 
 // 直通时 OpenGL 靠 ANGLE 翻成 Vulkan，由 androidboot.hardwareegl=angle 点名。安卓 15 起的加载器点到 angle 只去 /system/lib64 找（拆过一加
@@ -1213,8 +1225,75 @@ static void gpu_angle(void) {
     say("GPU 直通：系统里没有 ANGLE，用 vendor 的那份");
 }
 
+// ---- 手机自带的高通驱动（docs/gpu-adreno.md） ----
+// 它有一串依赖的库，客户机的链接器只许从 /vendor/lib64 下面加载，那里又不能凭空多出目录（镜像只读，不给整个 lib64 搭一层）：
+// 挑一个现成的、小的子目录，照原样抄一份再加上我们的，盖回去。包装驱动（gpu/adreno/hal.c 的 DIRS）按同样的次序去找。
+// soundfx 在前：音效是按名字一个个加载的。mediacas 放最后：条件接收服务会把那里每个 .so 都加载一遍来找插件，就把显卡驱动也带进去了（拆过安卓 14 镜像里的程序）。
+// 单独挂一层 tmpfs：initramfs 里的文件没法分别记标签（sel.h）；/debug_ramdisk 不许执行，只借它放一下挂载点。抄完一个删一个，不占两份内存
+static const char *const ADRENO_DIRS[] = {"/vendor/lib64/soundfx", "/vendor/lib64/mediadrm", "/vendor/lib64/mediacas"};
+static const char *adreno_dir;       // 盖在哪个上
+static char adreno_so[24][80];       // 我们放进去的文件名：严格模式要给它们记标签
+static int adreno_n;
+
+static int adreno_copy(const char *from, const char *to) {
+    char b[65536];
+    ssize_t n = -1;
+    int in = open(from, O_RDONLY | O_CLOEXEC), out = in < 0 ? -1 : open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    while (out >= 0 && (n = read(in, b, sizeof b)) > 0 && write(out, b, n) == n) {}
+    int bad = n != 0 || fchmod(out, 0644) < 0;
+    int e = errno;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    errno = e;
+    return bad ? -1 : 0;
+}
+
+// src 里的文件 name 抄进 dst；ours：记下名字，抄完删掉原来的
+static void adreno_put(const char *src, const char *name, const char *dst, int ours) {
+    char from[512], to[512];
+    struct stat st;
+    snprintf(from, sizeof from, "%s/%s", src, name);
+    snprintf(to, sizeof to, "%s/%s", dst, name);
+    if (stat(from, &st) == 0 && !S_ISREG(st.st_mode)) return;
+    if (ours && (adreno_n == sizeof adreno_so / sizeof *adreno_so || strlen(name) >= sizeof *adreno_so)) gpu_fail("adir", name);
+    if (adreno_copy(from, to) < 0) {
+        snprintf(to, sizeof to, "%.60s %s", name, strerror(errno));
+        gpu_fail("adir", to);
+    }
+    if (!ours) return;
+    strcpy(adreno_so[adreno_n++], name);
+    unlink(from);
+}
+
+static void adreno_fill(const char *src, const char *dst, int ours) {
+    DIR *d = opendir(src);
+    if (!d) gpu_fail("adir", src);
+    for (struct dirent *e; (e = readdir(d));) adreno_put(src, e->d_name, dst, ours);
+    closedir(d);
+}
+
+static void gpu_adreno_dir(void) {
+    static const char AT[] = NEWROOT "/debug_ramdisk/adreno";
+    char dst[128];
+    for (size_t i = 0; i < sizeof ADRENO_DIRS / sizeof *ADRENO_DIRS && !adreno_dir; i++) if (exists(ADRENO_DIRS[i])) adreno_dir = ADRENO_DIRS[i];
+    if (!adreno_dir) gpu_fail("adir", "none");
+    // 它先认 AIDL 的缓冲分配器，有的话就去找 mapper.<分配器的名字>，不来找我们的 mapper.qti：接不上，不如开机前就说
+    if (exists("/vendor/lib64/hw/mapper.ranchu.so")) gpu_fail("amapper", "mapper.ranchu.so");
+    snprintf(dst, sizeof dst, NEWROOT "%s", adreno_dir);
+    mkdir(AT, 0755);
+    if (mount("tmpfs", AT, "tmpfs", MS_NODEV | MS_NOSUID, "mode=0755,size=192m") < 0) gpu_fail("adir", "tmpfs");
+    adreno_fill(dst, AT, 0);
+    adreno_fill(ADRENO_SRC, AT, 1);
+    // 它不行的时候，每个进程自己换成 Turnip：也放一份在旁边
+    adreno_put(GPU_DIR, "libvulkan_vm.so", AT, 1);
+    if (mount(AT, dst, NULL, MS_BIND, NULL) < 0) gpu_fail("adir", strerror(errno));
+    umount2(AT, MNT_DETACH);
+    rmdir(AT);
+    say("GPU 直通：手机自带的驱动放在 %s（%d 个文件）", adreno_dir, adreno_n);
+}
+
 // 分区和新根的 /dev 都好了以后：放设备节点、让 ueventd 别改掉权限、把驱动盖上去
-static void gpu_turnip_install(void) {
+static void gpu_install(int how) {
     // ueventd 冷启动会把每个设备重设一遍权限，没写规则的杂项设备是 0600，应用就打不开了；同名的规则以后读到的为准，vendor 的这份排在 system 后面
     static const char RULES[] = "/dev/kgsl-3d0             0666   system     graphics\n"
         "/dev/vmbuf                0666   system     graphics\n"
@@ -1227,9 +1306,14 @@ static void gpu_turnip_install(void) {
     append_file(UE, "ueventd.rc", RULES, sizeof RULES - 1);
     snprintf(dst, sizeof dst, NEWROOT "%s", GPU_HAL);
     if (access(dst, F_OK) < 0) gpu_fail("nohal", GPU_HAL);
-    chmod(GPU_DIR "/libvulkan_vm.so", 0644);
-    if (mount(GPU_DIR "/libvulkan_vm.so", dst, NULL, MS_BIND, NULL) < 0) gpu_fail("install", strerror(errno));
-    say("GPU 直通：Turnip 盖到 %s", GPU_HAL);
+    char from[128] = GPU_DIR "/libvulkan_vm.so";
+    if (how == GPU_ADRENO) {
+        gpu_adreno_dir();
+        snprintf(from, sizeof from, NEWROOT "%s/vulkan.ranchu.so", adreno_dir);
+    }
+    chmod(from, 0644);
+    if (mount(from, dst, NULL, MS_BIND, NULL) < 0) gpu_fail("install", strerror(errno));
+    say("GPU 直通：%s盖到 %s", how == GPU_ADRENO ? "包装驱动" : "Turnip ", GPU_HAL);
     gpu_angle();
 }
 
@@ -1973,7 +2057,7 @@ static void fifo_ui(void) {
 }
 
 // 分区和 /debug_ramdisk 都挂好以后，把要改的文件换成 tmpfs 里的副本（镜像不改）。离线测试 old-test.sh 直接调它
-static void setup_root(int turnip) {
+static void setup_root(int gpu) {
     static char props[256 * 1024];
     if (slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0) old_api = old_api_of(prop_sdk(props));
     if (old_api) say("vendor 是 API %d：按安卓 10–13 的官方模拟器镜像处理", old_api);
@@ -2005,8 +2089,8 @@ static void setup_root(int turnip) {
     rom_users();
     id_reset();
     with_modem = id_modem();
-    if (turnip) gpu_turnip_install();
-    hwc_patch(turnip);
+    if (gpu) gpu_install(gpu);
+    hwc_patch(gpu != GPU_NONE);
     old_sdcard();
     sensors_shim();
     vibrator();
@@ -2135,7 +2219,7 @@ int main(int argc, char **argv) {
     selftest();
     gpu_selftest();
     kernel_check();
-    int turnip = gpu_turnip_check();
+    int gpu = gpu_check();
 
     char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
     cmdline_get("vm.disks", disks, sizeof disks);
@@ -2210,7 +2294,7 @@ int main(int argc, char **argv) {
     must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
     zram_start();
     rom_run(names, nnames);
-    setup_root(turnip);
+    setup_root(gpu);
     sel_setup(names, nnames);   // 要在所有改动之后：按挂载表记标签
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）

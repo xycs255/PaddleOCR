@@ -80,6 +80,8 @@ for cc in "${CCS[@]}"; do
 	"$cc" "${CF[@]}" -O2 -o "$OUT/t-$cc-o2" "${SRCS[@]}"
 	"$OUT/t-$cc-o2" >/dev/null
 	ok "$cc: -O2 run clean"
+	KGSLPT_TABLE=qcom "$OUT/t-$cc-o2" >/dev/null
+	ok "$cc: the same with the rules of kgslpt_profile=qcom"
 done
 if [ -z "${SKIP_TSAN:-}" ]; then
 	for cc in "${CCS[@]}"; do

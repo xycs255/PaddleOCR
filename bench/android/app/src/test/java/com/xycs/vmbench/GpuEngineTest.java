@@ -679,4 +679,191 @@ public class GpuEngineTest {
     assertTrue(e.digestNow(c).contains("==G2 自检=="));
     assertNull(e.gpuFailure(c));
   }
+
+  // ---- 手机自带的驱动（GpuAdreno）----
+
+  /** 有五个驱动文件的假手机，和安装包里的小库 */
+  private File adrenoPhone() throws Exception {
+    File d = GpuAdrenoTest.phone(new File(lib, "vendor"), 7);
+    VmEngine.phoneLibs = d;
+    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+    BootLoader.cpioEntry(o, "gpu", 040755, new byte[0]);
+    BootLoader.cpioEntry(o, "gpu/adreno", 040755, new byte[0]);
+    BootLoader.cpioEntry(o, "gpu/adreno/hal.so", 0100644, "OUR-SHIM".getBytes(StandardCharsets.UTF_8));
+    BootLoader.cpioEntry(o, "TRAILER!!!", 0, new byte[0]);
+    BootLoader.shimsForTest = o::toByteArray;
+    e.setGpuMode(c, GpuPass.ADRENO);
+    return d;
+  }
+
+  @After public void noPhone() {
+    VmEngine.phoneLibs = new File("/vendor/lib64");
+    BootLoader.shimsForTest = null;
+  }
+
+  /** adreno、turnip、别的各做什么 */
+  private void kernels(String adreno, String turnip, String std) throws Exception {
+    exe("libumlandroid.so", "#!/bin/sh\necho \"$*\" >>" + lib + "/boots\nfor a; do case \"$a\" in initrd=*) cp \"${a#initrd=}\" " + lib + "/rd;; esac; done\n"
+        + "case \"$*\" in *vm.gpu=adreno*)\n" + adreno + ";;\n*vm.gpu=turnip*)\n" + turnip + ";;\n*)\n" + std + ";;\nesac\n");
+    new File(lib, "boots").delete();
+  }
+
+  private static String say(String s) {
+    return "echo '" + GpuAdrenoTest.said("surfaceflinger " + s) + "'; ";
+  }
+
+  private static final String UP = "echo '" + BOOT + "'; exit 0", FINE = say("ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830") + say("buf 1080x2376 fmt=1 stride=1088") + say("firstframe");
+
+  private String how(int i) throws Exception {
+    String b = boots()[i];
+    return b.contains("vm.gpu=adreno") ? "adreno" : b.contains("vm.gpu=turnip") ? "turnip" : "std";
+  }
+
+  /** 手机上别处都没有厂商的字节：只在那一次的 ramdisk 里，停了就没了 */
+  private void nothingLeft() throws Exception {
+    byte[] mark = "libllvm-glnext.so\0libc++.so".getBytes(StandardCharsets.UTF_8);  // 驱动文件里的名字表
+    try (java.util.stream.Stream<java.nio.file.Path> all = Files.walk(StoreFixture.files().getParentFile().toPath())) {
+      for (java.nio.file.Path f : (Iterable<java.nio.file.Path>) all::iterator)
+        if (Files.isRegularFile(f) && !f.startsWith(lib.toPath()) && Files.size(f) < 64 << 20) assertTrue(f.toString(), BootLoader.indexOf(Files.readAllBytes(f), mark) < 0);
+    }
+  }
+
+  @Test public void thePhonesOwnDriver() throws Exception {
+    File phone = adrenoPhone();
+    assertNull(e.gpuAdrenoWhy(c));
+    kernels(FINE + UP, "exit 1", "exit 1");
+    boot();
+    assertEquals(1, boots().length);
+    for (String a : new String[] {"cohost=all", "kgslpt=1", "kgslpt_profile=qcom", "vm.gpu=adreno", "androidboot.hardwareegl=angle"})
+      assertTrue(a + "\n" + boots()[0], Arrays.asList(boots()[0].split(" ")).contains(a));
+    assertTrue("Turnip 也带着，好退回", hasFile("gpu/libvulkan_vm.so"));
+    assertTrue(inInitrd("OUR-SHIM") && hasFile("gpu/adreno/libllvm-qgl.so"));
+    assertTrue("原样带进去", BootLoader.indexOf(Files.readAllBytes(new File(lib, "rd").toPath()), Files.readAllBytes(new File(phone, "hw/vulkan.adreno.so").toPath())) > 0);
+    assertFalse(new File(StoreFixture.files(), "boot-ramdisk.img").exists());
+    nothingLeft();
+    assertNull(e.gpuAdrenoFailure(c));
+    assertEquals("手机自带驱动：加载✓ 实例✓ 设备✓ 缓冲✓ 第一帧✓；Adreno (TM) 830，驱动 512.800.72", e.gpuAdrenoSteps(c));
+    assertTrue(log(), log().contains("图形方式：GPU 直通，用手机自带的驱动"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("设置：GPU 直通，" + GpuAdreno.TITLE));
+    // 安全模式不带它
+    e.setRunMode(0);
+    kernels("exit 1", "exit 1", UP);
+    boot();
+    assertEquals("std", how(0));
+    assertFalse(boots()[0], boots()[0].contains("kgslpt"));
+    assertFalse(inInitrd("OUR-SHIM"));
+  }
+
+  /** 手机自带的 → Turnip → 兼容图形，一样一样退；两样的「没成」分开记 */
+  @Test public void fallsBackToTurnipFirst() throws Exception {
+    File phone = adrenoPhone();
+    for (String no : new String[] {"echo 'vinit: VMGPU FAIL alib libgsl.so'; exit 0", "exit 1", "echo \"init: Service 'surfaceflinger' (pid 9) received signal 6\"; echo \"init: Service 'surfaceflinger' (pid 10) received signal 6\"; exit 99"}) {
+      e.gpuTryAgain(c);
+      kernels(no, UP, UP);
+      boot();
+      assertEquals(no, 2, boots().length);
+      assertEquals("adreno turnip", how(0) + " " + how(1));
+      assertFalse(boots()[1], boots()[1].contains("kgslpt_profile"));
+      assertFalse(inInitrd("OUR-SHIM") || hasFile("gpu/adreno/libgsl.so"));
+      assertNotNull(e.gpuAdrenoFailure(c));
+      assertNull("直通本身没错", e.gpuFailure(c));
+      assertNull(e.gpuBlockedWhy(c));
+      assertTrue(e.gpuAdrenoWhy(c), e.gpuAdrenoWhy(c).startsWith("上次没成："));
+      assertTrue(log(), log().contains("驱动用 Turnip（选了手机自带的，但上次没成"));
+      nothingLeft();
+    }
+    open();  // 重开 App 也记得
+    boot();
+    assertEquals("turnip", how(2));
+    GpuAdrenoTest.phone(phone, 8);  // 手机升级换了驱动：再试
+    assertNull(e.gpuAdrenoWhy(c));
+    kernels("exit 1", BAD + "exit 0", UP);
+    boot();
+    assertEquals(3, boots().length);
+    assertEquals("adreno turnip std", how(0) + " " + how(1) + " " + how(2));
+    assertNotNull(e.gpuFailure(c));
+    assertTrue("记的是这一次的，不是换驱动以前的", e.gpuAdrenoFailure(c).text.contains("还没开完机虚拟机就停了"));
+    e.gpuTryAgain(c);
+    assertNull(e.gpuFailure(c));
+    assertNull(e.gpuAdrenoFailure(c));
+  }
+
+  /** 图形服务里加载不了：这次它自己换成 Turnip，照样到桌面，不重启；下次直接用 Turnip */
+  @Test public void theWrapperSwitchedByItself() throws Exception {
+    adrenoPhone();
+    kernels(say("ok=cxx,gsl fail=utils r=0 why=cannot locate symbol") + UP, UP, UP);
+    boot();
+    assertEquals(1, boots().length);
+    assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("cannot locate symbol"));
+    assertTrue(e.gpuAdrenoSteps(c), e.gpuAdrenoSteps(c).endsWith("已改用 Turnip"));
+    boot();
+    assertEquals("turnip", how(1));
+  }
+
+  /** 还没到桌面、驱动已经接手才坏的：图形服务自己换不回去，不干等，马上重启换 Turnip */
+  @Test public void brokenBeforeTheDesktop() throws Exception {
+    adrenoPhone();
+    kernels(say("ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830") + say("image 1080x2376 r=-3 mapper=0 fmt=1") + "read x; exit 99", UP, UP);
+    boot();
+    assertEquals(2, boots().length);
+    assertEquals("turnip", how(1));
+    assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("画面缓冲用不了"));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 到了桌面以后图形服务丢了显卡：替用户重启一次，换 Turnip */
+  @Test public void lostOnTheDesktop() throws Exception {
+    adrenoPhone();
+    kernels(FINE + "echo '" + BOOT + "'; sleep 0.5; " + say("lost at=QueueSubmit") + "exec sleep 20", UP, UP);
+    boot();
+    assertEquals(2, boots().length);
+    assertEquals("turnip", how(1));
+    assertTrue(e.gpuAdrenoFailure(c).text, e.gpuAdrenoFailure(c).text.contains("显卡出错"));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 开机途中手机重启、App 被杀：怪手机自带的驱动，不怪直通；留下的 ramdisk 也删掉 */
+  @Test public void killedWhileBooting() throws Exception {
+    adrenoPhone();
+    store.prefs().edit().putString("gpuBooting", c.id).putBoolean("gpuBootingAdreno", true).commit();
+    File rd = new File(StoreFixture.files(), "boot-ramdisk.img");
+    Files.write(rd.toPath(), new byte[] {1});
+    open();
+    assertFalse(rd.exists());
+    assertNotNull(e.gpuAdrenoFailure(c));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 看着能用、带进去的时候出了错（读不出来、手机存不下）：照样开得了机，这次用 Turnip，不留厂商的字节 */
+  @Test public void cannotBeCarriedIn() throws Exception {
+    adrenoPhone();
+    java.util.concurrent.Callable<byte[]> good = BootLoader.shimsForTest;
+    int[] n = {0};
+    BootLoader.shimsForTest = () -> {
+      if (n[0]++ == 0) return good.call();
+      throw new java.io.IOException("No space left on device");
+    };
+    kernels("exit 1", UP, "exit 1");
+    boot();
+    assertEquals(1, boots().length);
+    assertEquals("turnip", how(0));
+    assertFalse(boots()[0], boots()[0].contains("kgslpt_profile"));
+    assertTrue(log(), log().contains("驱动用 Turnip（选了手机自带的，但手机的驱动带不进虚拟机：No space left on device）"));
+    assertNull("不是驱动的错，下次还试", e.gpuAdrenoFailure(c));
+    nothingLeft();
+  }
+
+  /** 手机上没有能用的：开机前就知道，直接用 Turnip，不记成没成 */
+  @Test public void anotherPhone() throws Exception {
+    File phone = adrenoPhone();
+    assertTrue(new File(phone, "libllvm-qgl.so").delete());
+    assertEquals("手机里没有 libllvm-qgl.so", e.gpuAdrenoUnfit());
+    kernels("exit 1", UP, "exit 1");
+    boot();
+    assertEquals(1, boots().length);
+    assertEquals("turnip", how(0));
+    assertTrue(log(), log().contains("驱动用 Turnip（选了手机自带的，但手机里没有 libllvm-qgl.so）"));
+    assertNull(e.gpuAdrenoFailure(c));
+    assertNull("没用过", e.gpuAdrenoSteps(c));
+  }
 }

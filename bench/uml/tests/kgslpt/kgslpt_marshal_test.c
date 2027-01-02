@@ -10,6 +10,8 @@
  *
  *   kgslpt_marshal_test [case ...]      all cases, or just the named ones
  *   KGSLPT_FUZZ_ITERS=<n>               fuzz iterations (default 2000000)
+ *   KGSLPT_TABLE=qcom                   the cases that hold for it as well, with the table of
+ *                                       kgslpt_profile=qcom in the place of the usual one
  *   KGSLPT_CONC_CALLS=<n>               calls per thread in "concurrency" (default 100000)
  */
 #define _GNU_SOURCE
@@ -103,6 +105,9 @@ struct env {
 	struct { uint32_t id; uint64_t size; int used; } q_obj[64];
 	long q_nobj;
 	long q_perf;
+	int q_later, q_later_checks, q_later_full;	/* frees on an event */
+	uint32_t q_later_id;
+	uint64_t q_later_ev, later_seen;	/* the event as the quota hook and as the host got it */
 	uint64_t now;
 	struct kp_log log[64];
 	int nlog;
@@ -256,7 +261,13 @@ static long host_follow(struct env *e, uint32_t cmd, const void *top)
 		struct kgslpt_gpuobj_free f;
 
 		memcpy(&f, top, sizeof(f));
-		return f.priv || f.len || f.flags ? -EFAULT : 0;
+		if (f.flags) {		/* only with the qcom table */
+			if (f.flags != 1 || f.type != 1 || f.len != 8 || !live_range(e, f.priv, 8))
+				return -EFAULT;
+			memcpy(&e->later_seen, (void *)(uintptr_t)f.priv, 8);
+			return 0;
+		}
+		return f.priv || f.len ? -EFAULT : 0;
 	}
 	if (cmd == KGSLPT_IOCTL_GPUOBJ_IMPORT) {
 		struct kgslpt_gpuobj_import i;
@@ -287,7 +298,8 @@ static long host_follow(struct env *e, uint32_t cmd, const void *top)
 		const struct kgslpt_command_syncpoint *sp;
 
 		memcpy(&g, top, sizeof(g));
-		if (g.numcmds == 0 || g.cmdsize != 32 || !live_range(e, g.cmdlist, (uint64_t)g.numcmds * 32))
+		if (g.flags & KGSLPT_CMDBATCH_SYNC ? g.numcmds || g.cmdlist || !g.numsyncs :
+		    g.numcmds == 0 || g.cmdsize != 32 || !live_range(e, g.cmdlist, (uint64_t)g.numcmds * 32))
 			return -EFAULT;
 		if (g.numobjs ? g.objsize != 32 || !live_range(e, g.objlist, (uint64_t)g.numobjs * 32) : g.objlist != 0)
 			return -EFAULT;
@@ -538,6 +550,14 @@ static int quota_fn(void *c, int op, uint32_t id, uint64_t size)
 		e->q_perf++;
 		e->q_res++;
 		return 0;
+	case KP_Q_LATER_CHECK:
+		e->q_later_checks++;
+		return e->q_later_full ? -EINVAL : 0;
+	case KP_Q_LATER_FREE:
+		e->q_later++;
+		e->q_later_id = id;
+		e->q_later_ev = size;
+		return 0;
 	case KP_Q_PERF_COMMIT:
 		e->q_com++;
 		return 0;
@@ -687,6 +707,9 @@ static void env_reset_x(struct env *e, int keep_stats)
 	e->q_cap_ctx = e->q_cap_obj = 1000;
 	e->q_cap_bytes = 1ull << 40;
 	memset(e->q_obj, 0, sizeof(e->q_obj));
+	e->q_later = e->q_later_checks = e->q_later_full = 0;
+	e->q_later_id = 0;
+	e->q_later_ev = e->later_seen = 0;
 }
 
 static void env_reset(struct env *e)
@@ -709,9 +732,11 @@ static long call_tab(struct env *e, const struct kp_table *tab, uint32_t cmd, ui
 	return kp_forward(&o, tab, e->st, cmd, uarg);
 }
 
+static const struct kp_table *g_tab = &kp_g2_table;
+
 static long call(struct env *e, uint32_t cmd, uint64_t uarg)
 {
-	return call_tab(e, &kp_g2_table, cmd, uarg);
+	return call_tab(e, g_tab, cmd, uarg);
 }
 
 /* nothing leaked, nothing freed twice, no canary overwritten, no token left */
@@ -1351,7 +1376,7 @@ static void c_dir_semantics(void)
 {
 	struct env *e = env_new();
 	struct kp_rule rr;
-	struct kp_table tab = { &rr, 1 };
+	struct kp_table tab = { .r = &rr, .n = 1 };
 	uint8_t before[16];
 
 	/* W only (like DRAWCTXT_DESTROY): the host may scribble, the guest's struct is not touched */
@@ -1468,7 +1493,7 @@ static void c_bounce_limit(void)
 {
 	struct env *e = env_new();
 	struct kp_rule rr;
-	struct kp_table tab = { &rr, 1 };
+	struct kp_table tab = { .r = &rr, .n = 1 };
 	uint64_t t[4];
 
 	custom(&rr, MKCMD(3, 32, 0x71), "TWO_BUFS");
@@ -1564,7 +1589,7 @@ static void c_fd_in(void)
 {
 	struct env *e = env_new();
 	struct kp_rule rr;
-	struct kp_table tab = { &rr, 1 };
+	struct kp_table tab = { .r = &rr, .n = 1 };
 	int fd;
 
 	fd_in_rule(&rr, "FD_IN_BUF", 0x72);
@@ -1687,7 +1712,7 @@ static void c_fd_out(void)
 {
 	struct env *e = env_new();
 	struct kp_rule rr;
-	struct kp_table tab = { &rr, 1 };
+	struct kp_table tab = { .r = &rr, .n = 1 };
 	int out[2];
 
 	fd_out_rule(&rr, 2);
@@ -1761,7 +1786,7 @@ static void c_fd_ops_null(void)
 {
 	struct env *e = env_new();
 	struct kp_rule r1, r2;
-	struct kp_table t1 = { &r1, 1 }, t2 = { &r2, 1 };
+	struct kp_table t1 = { .r = &r1, .n = 1 }, t2 = { .r = &r2, .n = 1 };
 
 	fd_in_rule(&r1, "FD_IN_BUF", 0x72);
 	fd_out_rule(&r2, 1);
@@ -1786,7 +1811,7 @@ static const struct kp_rule *rule_of(uint32_t cmd)
 static void c_selfcheck_good_bad(void)
 {
 	struct kp_rule rules[KP_MAX_RULES + 1];
-	struct kp_table tab;
+	struct kp_table tab = { .r = NULL };
 	struct kp_sub sub;
 	const char *why;
 	int n = (int)kp_g2_table.n;
@@ -1850,7 +1875,7 @@ static void c_selfcheck_good_bad(void)
 	memcpy(rules, kp_g2_table.r, sizeof(rules[0]) * n);
 	CHECK(kp_selfcheck(&tab, &why) != 0 && why && *why);
 	{
-		struct kp_table none = { NULL, 0 };
+		struct kp_table none = { .r = NULL };
 
 		CHECK(kp_selfcheck(&none, &why) != 0);
 	}
@@ -2436,6 +2461,7 @@ static void c_quota(void)
 }
 
 #include "kgslpt_turnip_cases.h"
+#include "kgslpt_qcom_cases.h"
 
 /* ---------------------------------------------------------------- main */
 
@@ -2484,12 +2510,26 @@ static const struct tcase cases[] = {
 	{ "perfcounter", c_perfcounter },
 	{ "no_pointer_leaks", c_no_pointer_leaks },
 	{ "fuzz_lists", c_fuzz_lists },
+	{ "qcom_table", c_qcom_table },
+	{ "qcom_getprop", c_qcom_getprop },
+	{ "qcom_sync_submit", c_qcom_sync_submit },
+	{ "qcom_free_later", c_qcom_free_later },
 };
+
+/* they say what the usual table refuses, and the other one does not */
+static int g2_only(const char *name)
+{
+	return !strcmp(name, "getprop_type_gate");
+}
 
 int main(int argc, char **argv)
 {
 	int ran = 0;
 	size_t ncase = sizeof(cases) / sizeof(cases[0]);
+	const char *tab = getenv("KGSLPT_TABLE");
+
+	if (tab && !strcmp(tab, "qcom"))
+		g_tab = &kp_qcom_table;
 
 	for (size_t i = 0; i < ncase; i++) {
 		int want = argc < 2;
@@ -2497,6 +2537,8 @@ int main(int argc, char **argv)
 		for (int a = 1; a < argc; a++)
 			if (!strcmp(argv[a], cases[i].name))
 				want = 1;
+		if (g_tab != &kp_g2_table && g2_only(cases[i].name))
+			want = 0;
 		if (!want)
 			continue;
 		g_case = cases[i].name;

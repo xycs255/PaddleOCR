@@ -72,6 +72,21 @@ public class SayTest {
     eq("Fast mode couldn’t start (startup timed out)", "快速模式没开成（开了很久没到桌面）");
   }
 
+  /** 手机自带的驱动没成：几种原因都译得出来 */
+  @Test
+  @Config(qualifiers = "+en")
+  public void phoneDriverInEnglish() {
+    List<String> l = new ArrayList<>(Arrays.asList(GpuAdreno.TITLE, BootDoctor.Remedy.ADRENO.title, "图形反复崩溃，这就重启一次，驱动换回 Turnip", "手机自带的驱动画不出来，这就重启一次：" + BootDoctor.Remedy.ADRENO.title));
+    for (String s : new String[] {"ok= fail=hmi r=-22 why=dlopen failed: library x not found", "ok=hmi fail=instance r=-3 why=", "ok=hmi fail=create r=-3 why=", "ok=hmi fail=name r=0 why=", "lost at=submit", "image 1 r=-3 mapper=1"}) {
+      GpuAdreno.Progress p = new GpuAdreno.Progress();
+      p.line("[ 9.1] kgslpt: qcom refused cmd=0x4a why=flags flags=0x10", 9);
+      String w = p.line("[ 9.2] kgslpt: note of pid 12 (surfaceflinger) of 12: vmadreno: surfaceflinger " + s, 9);
+      assertTrue(s, w != null);
+      for (boolean again : new boolean[] {true, false}) l.add(GpuGuard.failText("Phone", w, again, true));
+    }
+    allEnglish(l);
+  }
+
   /** 认不得的那句原样，别的句子照样译；没有中文的、空的不动 */
   @Test
   @Config(qualifiers = "+en")

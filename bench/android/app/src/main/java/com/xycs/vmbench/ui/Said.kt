@@ -64,7 +64,7 @@ private val WHY = listOf(
 internal fun failSay(reason: String?): String = reason?.let { WHY.say(it) } ?: Words.get(R.string.phone_why_unknown)
 
 private val WAYS = mapOf(
-  BootDoctor.Remedy.GPU to R.string.phone_way_gpu, BootDoctor.Remedy.DIRECT to R.string.phone_way_direct, BootDoctor.Remedy.ACCEL to R.string.phone_way_accel, BootDoctor.Remedy.BATTERY to R.string.phone_way_battery,
+  BootDoctor.Remedy.ADRENO to R.string.phone_way_turnip, BootDoctor.Remedy.GPU to R.string.phone_way_gpu, BootDoctor.Remedy.DIRECT to R.string.phone_way_direct, BootDoctor.Remedy.ACCEL to R.string.phone_way_accel, BootDoctor.Remedy.BATTERY to R.string.phone_way_battery,
   BootDoctor.Remedy.JIT to R.string.phone_way_jit, BootDoctor.Remedy.MODEM to R.string.phone_way_modem, BootDoctor.Remedy.AGAIN to R.string.phone_way_again, BootDoctor.Remedy.SAFE to R.string.phone_way_safe,
   BootDoctor.Remedy.RAMDISK to R.string.phone_way_root, BootDoctor.Remedy.ARGS to R.string.phone_way_args, BootDoctor.Remedy.BACK to R.string.phone_way_back,
 )

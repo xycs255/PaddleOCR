@@ -213,6 +213,7 @@
   <string name="phone_why_unknown">原因不明</string>
 
   <!-- 换的开机方式 -->
+  <string name="phone_way_turnip">Turnip 驱动</string>
   <string name="phone_way_gpu">兼容图形</string>
   <string name="phone_way_direct">不使用系统文件直接映射</string>
   <string name="phone_way_accel">不使用快速模式加速项</string>

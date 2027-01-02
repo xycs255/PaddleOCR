@@ -47,7 +47,7 @@ public final class VmConfig implements Cloneable {
   public boolean vibrate = true;
   /** 屏幕刷新率：0 = 自动（跟随手机），其余是固定的 Hz（{@link RefreshRate}） */
   public int refresh;
-  /** 图形：{@link GpuPass#STD} 兼容图形（默认）；{@link GpuPass#TURNIP} GPU 直通（实验，只在同址模式下用得上） */
+  /** 图形：{@link GpuPass#STD} 兼容图形（默认）；{@link GpuPass#TURNIP} GPU 直通（实验，只在同址模式下用得上）；{@link GpuPass#ADRENO} 也是直通，用手机自带的驱动 */
   public String gpuMode = GpuPass.STD;
   /** GPU 直通时安卓界面也用 Vulkan 画（不开就是 OpenGL 经 ANGLE 转成 Vulkan） */
   public boolean gpuSkiaVk;
@@ -149,7 +149,12 @@ public final class VmConfig implements Cloneable {
   }
 
   public boolean gpuPass() {
-    return GpuPass.TURNIP.equals(gpuMode);
+    return !GpuPass.STD.equals(GpuPass.mode(gpuMode));
+  }
+
+  /** 直通时想用手机自带的驱动（{@link GpuAdreno}）；用不了的时候还是 Turnip */
+  boolean gpuAdreno() {
+    return GpuPass.ADRENO.equals(gpuMode);
   }
 
   public int[] resolution() {

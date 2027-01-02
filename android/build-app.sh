@@ -11,6 +11,7 @@
 #   app/src/uml/jniLibs/arm64-v8a/libvulkan_vm.so    GPU 直通：客户机里用的 Turnip 驱动（见 gpu/turnip/、docs/gpu-turnip.md）
 #   app/src/uml/jniLibs/arm64-v8a/libgpuhello.so     GPU 直通测试程序（gpu-hello，手机上跑一遍、虚拟机里跑一遍）
 #   app/src/uml/assets/vinit.cpio                    第一阶段启动程序 vinit（initramfs 的第一段）
+#   app/src/uml/assets/adreno.cpio                   「手机自带的 GPU 驱动」要的小库（见 gpu/adreno/、docs/gpu-adreno.md），不含厂商文件
 #   app/src/uml/assets/init_boot.img                 原厂 init_boot（ramdisk 里只有 /init → vinit，见 vinit/mkstock.sh）
 #   app/src/uml/assets/ksu/kernelsu-<家族>.ko         各家 KernelSU 的 LKM（官方、SukiSU Nova），按这个内核编的
 #   app/src/uml/assets/ksu/demo-*.kpm                 KernelPatch 的示例 KPM
@@ -67,6 +68,12 @@ cp "$HERE/.work/vmnet" "$APP/jniLibs/arm64-v8a/libvmnet.so"
 "$HERE/gpu/turnip/build.sh"
 install -m 0755 "$HERE/.work/turnip/libvulkan_vm.so" "$APP/jniLibs/arm64-v8a/libvulkan_vm.so"
 install -m 0755 "$HERE/.work/turnip/gpu-hello" "$APP/jniLibs/arm64-v8a/libgpuhello.so"
+# 手机自带的 GPU 驱动那条路（试验，见 gpu/adreno/、docs/gpu-adreno.md）要的小库，都是我们自己写的；手机厂商的驱动不打包，App 开机时从这部手机的
+# /vendor 读。做成一段 cpio：选了它的虚拟机开机时才拼进 initramfs，在虚拟机里是 /gpu/adreno/
+"$HERE/gpu/adreno/build.sh"
+AD="$HERE/.work/adrenoroot"; rm -rf "${AD:?}" && mkdir -p "$AD/gpu/adreno"
+install -m 0644 "$HERE/.work/adreno/"*.so "$AD/gpu/adreno/"
+(cd "$AD" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 2>/dev/null) > "$APP/assets/adreno.cpio"
 
 R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 # 有函数没人调就停下：多半是合并时丢了 main() 里的一句（例如 char_nodes()），那样的包不能发

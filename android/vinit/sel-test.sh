@@ -33,7 +33,7 @@ run() {   # 目录 vendor镜像 strict|std|none 输出目录。std = 严格，�
         mount -t tmpfs tmpfs /media/debug_ramdisk
         mkdir "$X/r.$$"; mount -t tmpfs tmpfs "$X/r.$$"; r="$X/r.$$"
         mkdir "$r/rfs" "$r/sel"; mount -t ramfs ramfs "$r/rfs"; cp "$SEL"/* "$r/sel/"; cp "$X/cmdline" "$r/cmdline"
-        mkdir "$r/rfs/gpu" "$r/rfs/bpf"; echo GPU > "$r/rfs/gpu/libvulkan_vm.so"; echo S > "$r/rfs/vmsens.so"; echo F > "$r/rfs/sdcard-fuse"; echo W > "$r/rfs/vmvib"; echo QPERF > "$r/rfs/vmqperf.so"
+        mkdir "$r/rfs/gpu" "$r/rfs/bpf"; echo GPU > "$r/rfs/gpu/libvulkan_vm.so"; mkdir "$r/rfs/gpu/adreno"; for i in vulkan.ranchu.so vulkan.adreno.so; do echo "GP $i" > "$r/rfs/gpu/adreno/$i"; done; echo S > "$r/rfs/vmsens.so"; echo F > "$r/rfs/sdcard-fuse"; echo W > "$r/rfs/vmvib"; echo QPERF > "$r/rfs/vmqperf.so"
         echo B > "$r/rfs/bpf/bpfmaps"; echo M > "$r/rfs/bpf/romsoc"; echo U > "$r/rfs/bpf/swcodecui"; echo V > "$r/self"; chmod 755 "$r"/rfs/bpf/* "$r/rfs/sdcard-fuse" "$r/self"; cp "$X/sel-test" "$r/t"
         cp -a /dev/null "$r/null"; exec 5>&1; mount --move "$r" /tmp 2>/dev/null || mount --rbind "$r" /tmp
         mount -t tmpfs tmpfs /dev; cp -a /tmp/null /dev/null

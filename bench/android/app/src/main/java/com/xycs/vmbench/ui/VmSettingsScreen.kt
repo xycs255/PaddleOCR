@@ -42,7 +42,11 @@ private fun PerfPart(c: VmConfig) {
     GlassCard(gap = Dim.Pad) {
       MemBlock(n.memMb, n.system, Modifier.flash(VmAt.MEM), tag(VmPending.MEM)) { setNext(c, VmPending.MEM, it) }
       CpuBlock(n.cpus, Modifier.flash(VmAt.CPU), tag(VmPending.CPUS)) { setNext(c, VmPending.CPUS, it) }
-      GpuBlock(c, Modifier.flash(VmAt.GPU), tag(VmPending.GPU))
+      // 只换了驱动的，「重启后生效」写在驱动那一行
+      val gpuTag = tag(VmPending.GPU)
+      val only = n.gpuPass() && c.gpuPass()
+      GpuBlock(c, Modifier.flash(VmAt.GPU), if (only) null else gpuTag)
+      if (n.gpuPass()) DriverBlock(c, if (only) gpuTag else null)
     }
     GpuNotes(c)
     if (engine.recoverySafe(c)) NoteCard(recoverySafeText(c))

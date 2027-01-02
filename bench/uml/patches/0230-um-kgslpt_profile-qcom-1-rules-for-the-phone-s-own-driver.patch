@@ -1,0 +1,810 @@
+Subject: [PATCH] um: kgslpt_profile=qcom -- rules for the phone's own Vulkan driver in the guest
+
+Not Turnip but the driver that the phone came with can draw in the guest (the App reads
+it from the phone at each start, android/docs/gpu-adreno.md). It asks for a few things that
+Turnip does not. With the parameter, three rules give more than before; without it, the
+table, the log and /proc/kgslpt are what they were.
+
+- GETPROPERTY DEVICE_SHADOW (0x2), 24 bytes, read only. libgsl gives up the device without
+  it. The memory it speaks of stays out of reach: the mapping is refused as before, and
+  libgsl goes on without.
+- GETPROPERTY UCODE_VERSION (0x15), 8 bytes, read only: the version of the GPU's firmware,
+  by which the driver chooses its workarounds.
+- GPU_COMMAND with SYNC (0x400): no commands, no objects, at least one sync point. It is how
+  the driver waits for a fence. When all of the fences are over already there is nothing to
+  send; the host would say -EINVAL, so the call ends here, as done.
+- GPUOBJ_FREE on a time stamp: else what is freed that way is never freed. The context must
+  be of the same open file (the host looks), and the object stays counted until the context
+  has got there, is destroyed, or the file is closed. At most 4096 wait for one context.
+  Anything else that this ioctl is asked for is -EINVAL, never -ENOTTY: libgsl would take
+  that for a kernel without it and read a pointer that it has cleared.
+
+Still refused: user memory, secure memory, LPAC, SETPROPERTY, other performance counters,
+sync sources, timelines.
+
+Which flags the driver gives to its contexts, submissions and allocations could not be found
+out from the outside. So each kind of refusal is on the console, once:
+"kgslpt: qcom refused cmd=.. why=.. flags=..", up to 64 lines per boot.
+
+An idle process may be charged for memory that the host has freed in the meantime, until it
+allocates or frees again.
+
+Off by default. Tested on a PC against a model of the host; no phone has run it yet.
+
+diff --git a/arch/um/drivers/kgslpt_fence.h b/arch/um/drivers/kgslpt_fence.h
+--- a/arch/um/drivers/kgslpt_fence.h
++++ b/arch/um/drivers/kgslpt_fence.h
+@@ -117,6 +117,19 @@ struct kgslpt_obj;
+ struct kgslpt_obj *kgslpt_mem_pin(struct kgslpt_proc *p, u32 id);
+ void kgslpt_mem_unpin(struct kgslpt_proc *p, struct kgslpt_obj *o);
+ 
++/*
++ * The host has been told to free object @id when context @ctx has got to @ts
++ * (kgslpt_profile=qcom): it goes to @later, a list of the open file that the
++ * context belongs to, and stays counted. kgslpt_mem_retired() takes off what
++ * is over: up to @ts, or with @all whatever the context was to do, which is
++ * gone (@ctx 0: all contexts, the file is closed).
++ */
++#define KGSLPT_MAX_LATER	4096	/* of one context */
++void kgslpt_mem_free_later(struct kgslpt_proc *p, struct list_head *later, u32 id, u32 ctx, u32 ts);
++void kgslpt_mem_retired(struct kgslpt_proc *p, struct list_head *later, u32 ctx, u32 ts, bool all);
++/* the next context after @ctx that something waits for, by number, 0: none. *n: how much waits for @ctx itself */
++u32 kgslpt_mem_later_next(struct kgslpt_proc *p, struct list_head *later, u32 ctx, unsigned int *n);
++
+ struct kgslpt_mem_totals {
+ 	unsigned int procs, users, objs, imports;
+ 	u64 bytes;
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -70,6 +70,8 @@
+ #define KGSLPT_RING		32
+ #define KGSLPT_ULL(x)		((unsigned long long)(x))
+ 
++#define KGSLPT_REFUSALS		64		/* lines of kgslpt_refusal() in one boot */
++
+ /* limits per open file, see the header comment; the others are in kgslpt_fence.h */
+ #define KGSLPT_MAX_CTX		16
+ #define KGSLPT_MAX_PERF		64
+@@ -85,12 +87,14 @@ struct kgslpt_file {
+ 	u32 nctx, nperf;
+ 	atomic_t notes;
+ 	struct xarray maps;		/* page number -> the object that is mapped there */
++	struct list_head later;		/* objects the host frees when a context of this file is done; proc->lock */
+ };
+ 
+ /* one ioctl: the engine's ctx */
+ struct kgslpt_call {
+ 	struct kgslpt_file *kf;
+ 	struct gpu_charge *charge;	/* of the dma-buf that is being imported */
++	struct kp_log no;		/* kgslpt_profile=qcom: why it was refused; .kind 0 = it was not */
+ };
+ 
+ struct kgslpt_ring_ent {
+@@ -104,6 +108,22 @@ extern bool kgslpt_enabled;
+ bool kgslpt_enabled;
+ core_param(kgslpt, kgslpt_enabled, bool, 0444);
+ 
++/*
++ * "kgslpt_profile=qcom": the guest may run the phone's own driver as well
++ * (android/docs/gpu-adreno.md). Its rule table, and each kind of refusal once
++ * on the console: nobody has written down what that driver asks for. Anything
++ * else, or nothing: Turnip's rules, and not a line more than before.
++ */
++static char *kgslpt_profile = "";
++core_param(kgslpt_profile, kgslpt_profile, charp, 0444);
++static const struct kp_table *kgslpt_table __ro_after_init = &kp_g2_table;
++static atomic_long_t kgslpt_later_frees;
++
++static bool kgslpt_qcom(void)
++{
++	return kgslpt_table == &kp_qcom_table;
++}
++
+ static LIST_HEAD(kgslpt_files);
+ static DEFINE_SPINLOCK(kgslpt_lock);
+ static atomic_long_t kgslpt_opens, kgslpt_releases, kgslpt_open_err, kgslpt_mmap_err, kgslpt_acl_denied,
+@@ -159,6 +179,42 @@ static void kgslpt_op_free(void *ctx, vo
+ }
+ 
+ /*
++ * What the host was to free later: has it? One question for each context that
++ * something waits for. The context may be lost, then the host has freed it all
++ * the same, but does not say so here: it is counted until the context goes.
++ */
++static void kgslpt_reap(struct kgslpt_file *kf)
++{
++	struct kgslpt_readtimestamp_ctxtid *t;	/* the host writes it: not on the stack */
++	unsigned int n;
++	u32 ctx = 0;
++
++	if (list_empty_careful(&kf->later))
++		return;
++	t = kzalloc_obj(*t);
++	if (!t)
++		return;
++	while ((ctx = kgslpt_mem_later_next(kf->proc, &kf->later, ctx, &n))) {
++		t->context_id = ctx;
++		t->type = KGSLPT_TIMESTAMP_RETIRED;
++		t->timestamp = 0;
++		if (!os_ioctl_generic(kf->hostfd, KGSLPT_IOCTL_READTIMESTAMP_CTXTID, (unsigned long)t))
++			kgslpt_mem_retired(kf->proc, &kf->later, ctx, t->timestamp, false);
++	}
++	kfree(t);
++}
++
++/* one more for the event (ctx in the low half, as in kgslpt_gpu_event_timestamp)? */
++static int kgslpt_later_check(struct kgslpt_file *kf, u64 event)
++{
++	unsigned int n;
++
++	kgslpt_reap(kf);
++	kgslpt_mem_later_next(kf->proc, &kf->later, lower_32_bits(event), &n);
++	return n < KGSLPT_MAX_LATER ? 0 : -EINVAL;
++}
++
++/*
+  * The limits (the engine calls it for the rules that carry .acct). Reserve
+  * before the host call, commit when the call went well, cancel when it did not;
+  * free after a successful free / destroy call.
+@@ -196,7 +252,19 @@ static int kgslpt_op_quota(void *ctx, in
+ 	}
+ 	spin_unlock(&kf->qlock);
+ 	switch (op) {
++	case KP_Q_CTX_FREE:
++		/* the host has freed what waited for it */
++		kgslpt_mem_retired(kf->proc, &kf->later, id, 0, true);
++		break;
++	case KP_Q_LATER_CHECK:
++		err = kgslpt_later_check(kf, size);
++		break;
++	case KP_Q_LATER_FREE:
++		atomic_long_inc(&kgslpt_later_frees);
++		kgslpt_mem_free_later(kf->proc, &kf->later, id, lower_32_bits(size), upper_32_bits(size));
++		break;
+ 	case KP_Q_MEM_RESERVE:
++		kgslpt_reap(kf);
+ 		err = kgslpt_mem_reserve(kf->proc, size);
+ 		break;
+ 	case KP_Q_MEM_COMMIT:
+@@ -323,6 +391,7 @@ static void kgslpt_op_log(void *ctx, con
+ 
+ 	if (rec->kind == KP_L_FD && rec->err == -ERESTARTSYS)
+ 		return;			/* a wait for a fence that a signal ended: nothing was refused */
++	((struct kgslpt_call *)ctx)->no = *rec;
+ 	spin_lock_irqsave(&kgslpt_ring_lock, flags);
+ 	/* a driver that does it for each frame would leave no room for anybody else */
+ 	for (i = 0; i < min_t(u32, kgslpt_ring_seq, KGSLPT_RING); i++) {
+@@ -344,6 +413,86 @@ out:
+ 	spin_unlock_irqrestore(&kgslpt_ring_lock, flags);
+ }
+ 
++static const char *kgslpt_kind_name(u32 kind);
++
++/* where the word is in the ioctl's struct that says what was asked for, and one more; 0xff = none */
++static const struct { u32 cmd; u8 flags, arg; } kgslpt_words[] = {
++	{ KGSLPT_IOCTL_GETPROPERTY, 0, 16 },		/* type, sizebytes */
++	{ KGSLPT_IOCTL_DRAWCTXT_CREATE, 0, 0xff },
++	{ KGSLPT_IOCTL_GPUMEM_ALLOC_ID, 4, 8 },		/* flags, size */
++	{ KGSLPT_IOCTL_GPUOBJ_ALLOC, 8, 0 },
++	{ KGSLPT_IOCTL_GPUOBJ_FREE, 0, 20 },		/* flags, type */
++	{ KGSLPT_IOCTL_GPUOBJ_IMPORT, 16, 24 },
++	{ KGSLPT_IOCTL_GPU_COMMAND, 0, 20 },		/* flags, numcmds */
++	{ KGSLPT_IOCTL_TIMESTAMP_EVENT, 0, 0xff },	/* type */
++	{ KGSLPT_IOCTL_PERFCOUNTER_GET, 0, 4 },		/* groupid, countable */
++	{ KGSLPT_IOCTL_PERFCOUNTER_PUT, 0, 4 },
++	{ KGSLPT_IOC(KGSLPT_IOC_W, 0x32, 24), 0, 16 },	/* SETPROPERTY, no rule: type, sizebytes */
++};
++
++/* the flags of the first few buffers of a submission, together: a kind that has no rule? */
++static u32 kgslpt_cmdlist_flags(const struct kgslpt_gpu_command __user *u)
++{
++	const struct kgslpt_command_object __user *o;
++	u32 i, n, f, all = 0;
++	u64 p;
++
++	if (get_user(p, &u->cmdlist) || get_user(n, &u->numcmds))
++		return 0;
++	o = (const void __user *)untagged_addr((unsigned long)p);
++	for (i = 0; i < min(n, 8U) && !get_user(f, &o[i].flags); i++)
++		all |= f;
++	return all;
++}
++
++/*
++ * The guest's driver asked for something that has no rule: what, once for
++ * each (cmd, reason, flags). It is read again from the guest, and may be
++ * something else by now: this is for people only.
++ */
++static void kgslpt_refusal(const struct kp_log *no, unsigned int cmd, unsigned long arg)
++{
++	static struct { u32 cmd, kind, flags, list; } seen[KGSLPT_REFUSALS];
++	static DEFINE_MUTEX(lock);
++	static unsigned int nseen;
++	const u8 __user *u = (const u8 __user *)untagged_addr(arg);
++	const char *name = "?";
++	u32 flags = 0, a = 0, list = 0, i;
++
++	if (!no->kind || no->kind == KP_L_ROLLBACK || no->kind == KP_L_LEAK ||
++	    READ_ONCE(nseen) >= KGSLPT_REFUSALS)
++		return;
++	for (i = 0; i < ARRAY_SIZE(kgslpt_words); i++) {
++		if (kgslpt_words[i].cmd != cmd)
++			continue;
++		if (get_user(flags, (const u32 __user *)(u + kgslpt_words[i].flags)) ||
++		    (kgslpt_words[i].arg != 0xff && get_user(a, (const u32 __user *)(u + kgslpt_words[i].arg))))
++			flags = a = 0;
++		break;
++	}
++	for (i = 0; i < kgslpt_table->n; i++)
++		if (kgslpt_table->r[i].cmd == cmd)
++			name = kgslpt_table->r[i].name;
++	if (cmd == KGSLPT_IOCTL_GPU_COMMAND)
++		list = kgslpt_cmdlist_flags((const void __user *)u);
++	mutex_lock(&lock);
++	for (i = 0; i < nseen; i++)
++		if (seen[i].cmd == cmd && seen[i].kind == no->kind && seen[i].flags == flags && seen[i].list == list)
++			break;
++	if (i == nseen && nseen < KGSLPT_REFUSALS) {
++		seen[i].cmd = cmd;
++		seen[i].kind = no->kind;
++		seen[i].flags = flags;
++		seen[i].list = list;
++		WRITE_ONCE(nseen, nseen + 1);
++		pr_err("kgslpt: qcom refused cmd=0x%08x %s why=%s err=%d flags=0x%x arg=0x%x list=0x%x aux=0x%llx pid=%d %s\n",
++		       cmd, name, kgslpt_kind_name(no->kind), no->err, flags, a, list,
++		       no->kind == KP_L_EFAULT_PRE || no->kind == KP_L_EFAULT_POST ? 0 : KGSLPT_ULL(no->aux),
++		       task_pid_nr(current), current->comm);
++	}
++	mutex_unlock(&lock);
++}
++
+ /* ---- the device ---- */
+ 
+ static int kgslpt_open(struct inode *inode, struct file *file)
+@@ -380,6 +529,7 @@ static int kgslpt_open(struct inode *ino
+ 	kf->proc = p;
+ 	spin_lock_init(&kf->qlock);
+ 	xa_init(&kf->maps);
++	INIT_LIST_HEAD(&kf->later);
+ 	spin_lock(&kgslpt_lock);
+ 	list_add_tail(&kf->node, &kgslpt_files);
+ 	spin_unlock(&kgslpt_lock);
+@@ -402,6 +552,8 @@ static int kgslpt_release(struct inode *
+ 	spin_unlock(&kgslpt_lock);
+ 	mutex_lock(&p->open_lock);
+ 	os_close_file(kf->hostfd);
++	/* its contexts are gone, and what was to be freed when they are done with it */
++	kgslpt_mem_retired(p, &kf->later, 0, 0, true);
+ 	/* the process's last: the host has freed all of its memory by now */
+ 	if (!--p->nopen)
+ 		kgslpt_mem_drop_all(p);
+@@ -449,8 +601,10 @@ static long kgslpt_ioctl(struct file *fi
+ 
+ 	if (err)
+ 		return err;
+-	err = kp_forward(&ops, &kp_g2_table, &kgslpt_stats, cmd, arg);
++	err = kp_forward(&ops, kgslpt_table, &kgslpt_stats, cmd, arg);
+ 	gpu_charge_put(call.charge);	/* nothing came of the import */
++	if (kgslpt_qcom())
++		kgslpt_refusal(&call.no, cmd, arg);
+ 	return err;
+ }
+ 
+@@ -714,6 +868,9 @@ static int kgslpt_show(struct seq_file *
+ 		   atomic_long_read(&kgslpt_quota_refused));
+ 	kgslpt_err_show(m);
+ 	kgslpt_show_more(m, &hs);
++	if (kgslpt_qcom())
++		seq_printf(m, "qcom later_frees=%ld skipped=%llu\n", atomic_long_read(&kgslpt_later_frees),
++			   KGSLPT_ULL(READ_ONCE(s->skipped)));
+ 	for (i = 0; i < kp_g2_table.n; i++) {
+ 		const struct kp_rule *r = &kp_g2_table.r[i];
+ 		struct kp_cmdstat *c = &s->cmd[i];
+@@ -812,7 +969,9 @@ static int __init kgslpt_init(void)
+ 
+ 	BUILD_BUG_ON(KP_BOUNCE_MAX > KMALLOC_MAX_SIZE);
+ 	BUILD_BUG_ON(KP_ERESTARTSYS != ERESTARTSYS);
+-	if (kp_selfcheck(&kp_g2_table, &why)) {
++	if (!strcmp(kgslpt_profile, "qcom"))
++		kgslpt_table = &kp_qcom_table;
++	if (kp_selfcheck(kgslpt_table, &why)) {
+ 		pr_err("kgslpt: rule table rejected: %s\n", why);
+ 		return -EINVAL;
+ 	}
+@@ -836,6 +995,8 @@ static int __init kgslpt_init(void)
+ 	}
+ 	pr_info("kgslpt: /dev/kgsl-3d0 -> host, %u rules, cohost only, limits %u open / %u per process, %llu MiB\n",
+ 		kp_g2_table.n, KGSLPT_MAX_OPEN, KGSLPT_MAX_OPEN_PROC, gpu_mem_limit() >> 20);
++	if (kgslpt_qcom())
++		pr_info("kgslpt: profile qcom: %u rules for the phone's own driver\n", kgslpt_table->nx);
+ 	return 0;
+ }
+ device_initcall(kgslpt_init);
+diff --git a/arch/um/drivers/kgslpt_marshal.c b/arch/um/drivers/kgslpt_marshal.c
+--- a/arch/um/drivers/kgslpt_marshal.c
++++ b/arch/um/drivers/kgslpt_marshal.c
+@@ -130,19 +130,17 @@ static kp_u32 kp_elem_cost(const struct
+ 	return f->elem + (f->sub ? KP_SUB_PAY + sizeof(void *) : 0);
+ }
+ 
+-int kp_selfcheck(const struct kp_table *tab, const char **why)
++/* NULL or what is wrong with n rules */
++static const char *kp_check_rules(const struct kp_rule *rules, kp_u32 n)
+ {
+-	const char *w = "";
+ 	kp_u32 i, j;
+ 	unsigned k, m;
+ 
+-#define KP_BAD(msg) do { w = (msg); goto bad; } while (0)
+-	if (!tab || !tab->r)
+-		KP_BAD("no table");
+-	if (tab->n > KP_MAX_RULES)
++#define KP_BAD(msg) return msg
++	if (n > KP_MAX_RULES)
+ 		KP_BAD("too many rules");
+-	for (i = 0; i < tab->n; i++) {
+-		const struct kp_rule *r = &tab->r[i];
++	for (i = 0; i < n; i++) {
++		const struct kp_rule *r = &rules[i];
+ 		kp_u64 worst = 0;
+ 
+ 		if (!r->name)
+@@ -225,24 +223,42 @@ int kp_selfcheck(const struct kp_table *
+ 			KP_BAD("accounting id out of the struct");
+ 		if (r->acct == KP_A_MEM_ALLOC && (kp_u32)r->acct_size_off + 8 > r->size)
+ 			KP_BAD("accounting size out of the struct");
++		if (r->later && (r->acct != KP_A_MEM_FREE || r->later > r->nfield ||
++				 r->f[r->later - 1].kind != KP_K_PTR_ARRAY || r->f[r->later - 1].max != 8 ||
++				 r->f[r->later - 1].elem != 1))
++			KP_BAD("bad event of a later free");
+ 		for (j = 0; j < i; j++) {
+-			if (tab->r[j].cmd == r->cmd)
++			if (rules[j].cmd == r->cmd)
+ 				KP_BAD("duplicate cmd");
+-			if (KP_IOC_NR(tab->r[j].cmd) == KP_IOC_NR(r->cmd) &&
+-			    KP_IOC_TYPE(tab->r[j].cmd) == KP_IOC_TYPE(r->cmd))
++			if (KP_IOC_NR(rules[j].cmd) == KP_IOC_NR(r->cmd) &&
++			    KP_IOC_TYPE(rules[j].cmd) == KP_IOC_TYPE(r->cmd))
+ 				KP_BAD("duplicate (type, nr)");
+ 		}
+ 	}
+-	if (why)
+-		*why = "";
+ 	return 0;
+-bad:
+-	if (why)
+-		*why = w;
+-	return -KP_EINVAL;
+ #undef KP_BAD
+ }
+ 
++int kp_selfcheck(const struct kp_table *tab, const char **why)
++{
++	const char *w = "no table";
++	kp_u32 i, j;
++
++	if (tab && tab->r)
++		w = kp_check_rules(tab->r, tab->n);
++	if (!w && tab->nx)
++		w = tab->x ? kp_check_rules(tab->x, tab->nx) : "no table";
++	for (i = 0; !w && i < tab->nx; i++) {
++		for (j = 0; j < tab->n && tab->r[j].cmd != tab->x[i].cmd; j++)
++			;
++		if (j == tab->n)
++			w = "a rule in the place of none";
++	}
++	if (why)
++		*why = w ? w : "";
++	return w ? -KP_EINVAL : 0;
++}
++
+ /* ---- one call ---- */
+ 
+ /* what became of one field */
+@@ -625,7 +641,7 @@ long kp_forward(const struct kp_ops *ops
+ 	struct kp_call c;
+ 	kp_u64 t0 = 0, t1 = 0, t2 = 0, t3, qsize = 0;
+ 	kp_u32 i, ri = 0, qid = 0, rbid = 0;
+-	int qop, qfree, qres = 0, called = 0, e;
++	int qop, qfree, qres = 0, called = 0, over = 0, e;
+ 	long ret;
+ 
+ 	KP_ADD(st->calls, 1);
+@@ -649,6 +665,9 @@ long kp_forward(const struct kp_ops *ops
+ 			break;
+ 		}
+ 	}
++	for (i = 0; r && i < tab->nx; i++)
++		if (tab->x[i].cmd == cmd)
++			r = &tab->x[i];
+ 	if (!r) {
+ 		for (i = 0; i < tab->n; i++) {
+ 			if (KP_IOC_NR(tab->r[i].cmd) == KP_IOC_NR(cmd)) {
+@@ -698,10 +717,32 @@ long kp_forward(const struct kp_ops *ops
+ 			goto out;
+ 	}
+ 
++	if (r->over && r->over(c.top)) {
++		over = 1;
++		KP_ADD(st->skipped, 1);
++		ret = kp_finish(&c, kp_untag(ops, uarg));
++		if (ret) {
++			KP_ADD(st->efault_post, 1);
++			kp_log(ops, cmd, KP_L_EFAULT_POST, (int)ret, uarg);
++		} else {
++			KP_ADD(st->ok, 1);
++		}
++		goto out;
++	}
++
+ 	/* per-open quota: reserved here, so a refusal costs the host nothing */
+ 	qop = ops->quota ? kp_qbase(r->acct, &qfree) : 0;
+ 	if (qop && qfree) {
+ 		qid = kp_ld32(c.top + r->acct_id_off);	/* now: the struct is the host's to write from here on */
++		if (r->later && c.f[r->later - 1].len == 8) {
++			qsize = kp_ld64(c.f[r->later - 1].b);
++			e = ops->quota(ops->ctx, KP_Q_LATER_CHECK, qid, qsize);
++			if (e) {
++				ret = kp_no(&c, KP_L_EINVAL, e, qid);
++				goto out;
++			}
++			qop = KP_Q_LATER_FREE - 3;
++		}
+ 	} else if (qop) {
+ 		if (r->acct == KP_A_MEM_ALLOC) {
+ 			qsize = kp_ld64(c.top + r->acct_size_off);
+@@ -735,7 +776,7 @@ long kp_forward(const struct kp_ops *ops
+ 	if (qres)
+ 		qid = kp_ld32(c.top + r->acct_id_off);
+ 	else if (qop)	/* freed is freed, whether or not the guest's struct can be written back */
+-		ops->quota(ops->ctx, qop + 3, qid, 0);
++		ops->quota(ops->ctx, qop + 3, qid, qsize);
+ 
+ 	e = kp_finish(&c, kp_untag(ops, uarg));
+ 	for (i = 0; i < r->nfield; i++) {
+@@ -775,7 +816,7 @@ out:
+ 			kp_hist_add(st->cmd[ri].host, host);
+ 			kp_hist_add(st->cmd[ri].ovh, all > host ? all - host : 0);
+ 		}
+-	} else if (ret != -KP_ERESTARTSYS) {
++	} else if (!over && ret != -KP_ERESTARTSYS) {
+ 		KP_ADD(st->cmd[ri].refused, 1);
+ 	}
+ 	return ret;
+diff --git a/arch/um/drivers/kgslpt_marshal.h b/arch/um/drivers/kgslpt_marshal.h
+--- a/arch/um/drivers/kgslpt_marshal.h
++++ b/arch/um/drivers/kgslpt_marshal.h
+@@ -130,6 +130,12 @@ enum kp_qop {	/* four per resource, in t
+ 	KP_Q_CTX_RESERVE = 1, KP_Q_CTX_COMMIT, KP_Q_CTX_CANCEL, KP_Q_CTX_FREE,
+ 	KP_Q_MEM_RESERVE, KP_Q_MEM_COMMIT, KP_Q_MEM_CANCEL, KP_Q_MEM_FREE,
+ 	KP_Q_PERF_RESERVE, KP_Q_PERF_COMMIT, KP_Q_PERF_CANCEL, KP_Q_PERF_FREE,
++	/*
++	 * A free that the host does when an event comes (kp_rule.later): id = the object, size = the
++	 * 8 bytes of the event. CHECK before the host call may refuse it, FREE after the host took it.
++	 * The object stays counted until the event has come: whether it has is for the hook to find out.
++	 */
++	KP_Q_LATER_CHECK, KP_Q_LATER_FREE,
+ };
+ 
+ struct kp_rule {
+@@ -151,10 +157,21 @@ struct kp_rule {
+ 	kp_u8  acct;                /* enum kp_acct                                                      */
+ 	kp_u16 acct_id_off;         /* u32 id: an output of the CREATE / ALLOC / IMPORT calls, an input of the others */
+ 	kp_u16 acct_size_off;       /* MEM_ALLOC: u64 requested size                                     */
++	kp_u8  later;               /* MEM_FREE: 1 + the field with the event; 0 = it is freed at once. A call without an event is, too */
++	/*
++	 * optional; runs when the fields are prepared: 1 = there is nothing left to do for the host (its
++	 * answer would be an error). The call is a success then, with what the hook left in the struct.
++	 */
++	int (*over)(void *top);
+ };
+ 
+-struct kp_table { const struct kp_rule *r; kp_u32 n; };   /* n <= KP_MAX_RULES */
++/*
++ * n <= KP_MAX_RULES. x: rules that take the place of those in r with the same cmd; each
++ * of them has one there, whose number is theirs in kp_stats.
++ */
++struct kp_table { const struct kp_rule *r; kp_u32 n; const struct kp_rule *x; kp_u32 nx; };
+ extern const struct kp_table kp_g2_table;                 /* kgslpt_rules.c: what Turnip needs */
++extern const struct kp_table kp_qcom_table;               /* ... and the phone's own driver: kgslpt_profile=qcom */
+ 
+ enum { KP_L_UNKNOWN = 1, KP_L_MISMATCH, KP_L_E2BIG, KP_L_EINVAL, KP_L_EFAULT_PRE, KP_L_EFAULT_POST,
+        KP_L_ROLLBACK, KP_L_LEAK, KP_L_REFUSED,
+@@ -199,6 +216,7 @@ struct kp_stats {
+ 	kp_u64 efault_pre, efault_post, rollback, rollback_fail, bounce_max, refused;
+ 	kp_u64 fd_err;		/* calls given up because of an fd: not translated, or not handed out     */
+ 	kp_u64 sync_drop;	/* sync points the host never saw: the fd was already waited for          */
++	kp_u64 skipped;		/* calls that had nothing left for the host (kp_rule.over)                */
+ 	struct kp_cmdstat cmd[KP_MAX_RULES];
+ };
+ 
+diff --git a/arch/um/drivers/kgslpt_mem.c b/arch/um/drivers/kgslpt_mem.c
+--- a/arch/um/drivers/kgslpt_mem.c
++++ b/arch/um/drivers/kgslpt_mem.c
+@@ -19,6 +19,10 @@
+  * Freed is not gone: the host keeps the memory as long as it is mapped, and so
+  * it stays counted, or a guest could have any amount of it. The memory of an
+  * imported dma-buf from the heap goes with the last of its file and its objects.
++ *
++ * Nor is it gone when the host is to free it later (kgslpt_mem_free_later()).
++ * Nobody tells when it did, so that is looked up when the process wants more
++ * memory: until then the count may be too high, by what an idle process has left.
+  */
+ #include <linux/err.h>
+ #include <linux/pid.h>
+@@ -31,7 +35,9 @@ struct kgslpt_obj {
+ 	union {
+ 		struct rb_node rb;	/* p->objs, by id, the older one of two equals first */
+ 		struct list_head spare;	/* p->spare */
++		struct list_head later;	/* of an open file: the host frees it when ctx gets to ts */
+ 	};
++	u32 ctx, ts;
+ 	u32 id;
+ 	bool import;
+ 	bool freed;			/* in no tree any more, but maps is not 0 */
+@@ -255,6 +261,60 @@ void kgslpt_mem_free(struct kgslpt_proc
+ 		kgslpt_mem_gone(o);
+ }
+ 
++void kgslpt_mem_free_later(struct kgslpt_proc *p, struct list_head *later, u32 id, u32 ctx, u32 ts)
++{
++	struct kgslpt_obj *o;
++
++	spin_lock(&p->lock);
++	o = kgslpt_mem_find(p, id, true);
++	if (o) {
++		rb_erase(&o->rb, &p->objs);
++		o->ctx = ctx;
++		o->ts = ts;
++		list_add_tail(&o->later, later);
++	}
++	spin_unlock(&p->lock);
++}
++
++void kgslpt_mem_retired(struct kgslpt_proc *p, struct list_head *later, u32 ctx, u32 ts, bool all)
++{
++	struct kgslpt_obj *o, *n;
++	LIST_HEAD(gone);
++
++	spin_lock(&p->lock);
++	list_for_each_entry_safe(o, n, later, later) {
++		if (ctx && (o->ctx != ctx || (!all && (s32)(ts - o->ts) < 0)))
++			continue;
++		p->nobj--;
++		p->nimport -= o->import;
++		o->freed = true;
++		list_del(&o->later);
++		if (o->maps)
++			continue;		/* the unmap is what frees it */
++		p->bytes -= o->size;
++		list_add(&o->later, &gone);
++	}
++	spin_unlock(&p->lock);
++	list_for_each_entry_safe(o, n, &gone, later)
++		kgslpt_mem_gone(o);
++}
++
++u32 kgslpt_mem_later_next(struct kgslpt_proc *p, struct list_head *later, u32 ctx, unsigned int *n)
++{
++	struct kgslpt_obj *o;
++	u32 next = 0;
++
++	*n = 0;
++	spin_lock(&p->lock);
++	list_for_each_entry(o, later, later) {
++		*n += o->ctx == ctx;
++		if (o->ctx > ctx && (!next || o->ctx < next))
++			next = o->ctx;
++	}
++	spin_unlock(&p->lock);
++	return next;
++}
++
+ struct kgslpt_obj *kgslpt_mem_pin(struct kgslpt_proc *p, u32 id)
+ {
+ 	struct kgslpt_obj *o;
+diff --git a/arch/um/drivers/kgslpt_rules.c b/arch/um/drivers/kgslpt_rules.c
+--- a/arch/um/drivers/kgslpt_rules.c
++++ b/arch/um/drivers/kgslpt_rules.c
+@@ -526,6 +526,145 @@ static const struct kp_rule kgslpt_g2_ru
+ 	},
+ };
+ 
++/*
++ * kgslpt_profile=qcom (android/docs/gpu-adreno.md): three rules more loosely
++ * than above, for the phone's own Vulkan driver in the guest. Without the
++ * parameter none of this is used. What each of them lets through, and no more:
++ *
++ *  - GETPROPERTY: DEVICE_SHADOW, without which libgsl does not open the
++ *    device (it is where the timestamps could be mapped and how large that
++ *    is; the mapping itself is still refused, there is no object of that
++ *    number), and the version of the GPU's firmware. Exactly their size.
++ *  - GPU_COMMAND with SYNC: no commands, no objects, wait for sync points.
++ *    That is how the driver waits for a fence from somewhere else.
++ *  - GPUOBJ_FREE with FREE_ON_EVENT, for a timestamp: else the memory would
++ *    never be freed. It stays counted until then (kgslpt_mem.c). The host
++ *    takes only a context of the same open file. What is refused here is
++ *    -EINVAL and never -ENOTTY: libgsl takes that for a kernel without this
++ *    ioctl, and then reads a pointer that it has just cleared.
++ */
++static int kgslpt_pre_getprop_qcom(void *top, kp_size n)
++{
++	const struct kgslpt_device_getproperty *p = top;
++
++	if (n >= sizeof(*p) && p->type == KGSLPT_PROP_DEVICE_SHADOW)
++		return p->sizebytes == 24 ? 0 : -KP_EINVAL;
++	if (n >= sizeof(*p) && p->type == KGSLPT_PROP_UCODE_VERSION)
++		return p->sizebytes == 8 ? 0 : -KP_EINVAL;
++	return kgslpt_pre_getprop(top, n);
++}
++
++static int kgslpt_pre_obj_free_qcom(void *top, kp_size n)
++{
++	const struct kgslpt_gpuobj_free *p = top;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	if (!p->flags)
++		return kgslpt_pre_obj_free(top, n);
++	if (p->flags != KGSLPT_GPUOBJ_FREE_ON_EVENT || p->type != KGSLPT_GPU_EVENT_TIMESTAMP ||
++	    p->len != sizeof(struct kgslpt_gpu_event_timestamp))
++		return -KP_EINVAL;
++	return 0;
++}
++
++static int kgslpt_chk_event(const void *arr, kp_u32 n)
++{
++	const struct kgslpt_gpu_event_timestamp *e = arr;
++
++	return n != sizeof(*e) || !e->context_id ? -KP_EINVAL : 0;
++}
++
++static int kgslpt_pre_gpu_command_qcom(void *top, kp_size n)
++{
++	const struct kgslpt_gpu_command *p = top;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	if (!(p->flags & KGSLPT_CMDBATCH_SYNC))
++		return p->numcmds ? kgslpt_pre_gpu_command(top, n) : -KP_EINVAL;
++	if (p->flags & ~(kp_u64)(KGSLPT_CMDBATCH_SYNC | KGSLPT_CMDBATCH_SUBMIT_IB_LIST))
++		return -KP_EINVAL;
++	return p->numcmds || p->numobjs || !p->numsyncs ? -KP_EINVAL : 0;
++}
++
++/* all it was to wait for has come: the host says -EINVAL to a list of nothing. A SYNC has no timestamp: 0 */
++static int kgslpt_over_gpu_command_qcom(void *top)
++{
++	struct kgslpt_gpu_command *p = top;
++
++	if (!(p->flags & KGSLPT_CMDBATCH_SYNC) || p->numsyncs)
++		return 0;
++	p->timestamp = 0;
++	return 1;
++}
++
++static const struct kp_rule kgslpt_qcom_rules[] = {
++	{
++		.cmd = KGSLPT_IOCTL_GETPROPERTY,
++		.size = sizeof(struct kgslpt_device_getproperty),
++		.nfield = 1,
++		.name = "GETPROPERTY",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_device_getproperty, value),
++			.len_off = __builtin_offsetof(struct kgslpt_device_getproperty, sizebytes),
++			.kind = KP_K_PTR_BYTES, .dir = KP_F_IN | KP_F_OUT, .len_w = 8, .max = KP_PTR_MAX,
++		} },
++		.pre = kgslpt_pre_getprop_qcom,
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUOBJ_FREE,
++		.size = sizeof(struct kgslpt_gpuobj_free),
++		.nfield = 1,
++		.name = "GPUOBJ_FREE",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_gpuobj_free, priv),
++			.len_off = __builtin_offsetof(struct kgslpt_gpuobj_free, len),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = 1, .esz_off = KP_NO_OFF,
++			.min = 0, .max = sizeof(struct kgslpt_gpu_event_timestamp), .chk = kgslpt_chk_event,
++		} },
++		.pre = kgslpt_pre_obj_free_qcom,
++		.acct = KP_A_MEM_FREE,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_gpuobj_free, id),
++		.later = 1,
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPU_COMMAND,
++		.size = sizeof(struct kgslpt_gpu_command),
++		.nfield = 3,
++		.name = "GPU_COMMAND",
++		.f = { {
++			/* as above, but for the .min: the pre-check says when there may be none */
++			.off = __builtin_offsetof(struct kgslpt_gpu_command, cmdlist),
++			.len_off = __builtin_offsetof(struct kgslpt_gpu_command, numcmds),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_command_object),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpu_command, cmdsize),
++			.min = 0, .max = KGSLPT_MAX_CMDS, .chk = kgslpt_chk_cmds,
++		}, {
++			.off = __builtin_offsetof(struct kgslpt_gpu_command, objlist),
++			.len_off = __builtin_offsetof(struct kgslpt_gpu_command, numobjs),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_command_object),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpu_command, objsize),
++			.min = 0, .max = KGSLPT_MAX_OBJS, .chk = kgslpt_chk_objs,
++		}, {
++			.off = __builtin_offsetof(struct kgslpt_gpu_command, synclist),
++			.len_off = __builtin_offsetof(struct kgslpt_gpu_command, numsyncs),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_command_syncpoint),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpu_command, syncsize),
++			.min = 0, .max = KGSLPT_MAX_SYNCS, .sub = &kgslpt_syncpoints,
++		} },
++		.pre = kgslpt_pre_gpu_command_qcom,
++		.over = kgslpt_over_gpu_command_qcom,
++	},
++};
++
++const struct kp_table kp_qcom_table = {
++	.r = kgslpt_g2_rules,
++	.n = sizeof(kgslpt_g2_rules) / sizeof(kgslpt_g2_rules[0]),
++	.x = kgslpt_qcom_rules,
++	.nx = sizeof(kgslpt_qcom_rules) / sizeof(kgslpt_qcom_rules[0]),
++};
++
+ const struct kp_table kp_g2_table = {
+ 	.r = kgslpt_g2_rules,
+ 	.n = sizeof(kgslpt_g2_rules) / sizeof(kgslpt_g2_rules[0]),
+diff --git a/arch/um/drivers/kgslpt_uapi.h b/arch/um/drivers/kgslpt_uapi.h
+--- a/arch/um/drivers/kgslpt_uapi.h
++++ b/arch/um/drivers/kgslpt_uapi.h
+@@ -25,6 +25,8 @@ _Static_assert(sizeof(void *) == 8, "kgs
+ #define KGSLPT_IOC_R 2u
+ 
+ #define KGSLPT_PROP_DEVICE_INFO   0x1u
++#define KGSLPT_PROP_DEVICE_SHADOW 0x2u	/* struct kgsl_shadowprop, 24 bytes: only with kgslpt_profile=qcom */
++#define KGSLPT_PROP_UCODE_VERSION 0x15u	/* two u32: the same */
+ #define KGSLPT_PROP_GPU_RESET_STAT 0x9u	/* in: a context id, out: KGSL_CTX_STAT_*, 0 = nothing happened to it */
+ #define KGSLPT_PROP_SECOND_PTR_A  0x27u	/* GETPROPERTY types whose value holds a pointer: never forwarded (and not in the allowlist) */
+ #define KGSLPT_PROP_SECOND_PTR_B  0x28u
+@@ -87,6 +89,8 @@ _Static_assert(sizeof(void *) == 8, "kgs
+ #define KGSLPT_CMDBATCH_SUBMIT_IB_LIST 0x4u
+ #define KGSLPT_CMDBATCH_PROFILING      0x10u
+ #define KGSLPT_CMDBATCH_FLAGS_OK  (KGSLPT_CMDBATCH_SUBMIT_IB_LIST | KGSLPT_CMDBATCH_PROFILING)
++/* only with kgslpt_profile=qcom, and only as a submission without commands that waits for its sync points */
++#define KGSLPT_CMDBATCH_SYNC      0x400u
+ #define KGSLPT_CMDLIST_IB         0x1u	/* a plain command buffer; not the preamble kinds */
+ #define KGSLPT_OBJLIST_MEMOBJ     0x8u
+ #define KGSLPT_OBJLIST_PROFILE    0x10u
+@@ -94,6 +98,10 @@ _Static_assert(sizeof(void *) == 8, "kgs
+ #define KGSLPT_SYNCPOINT_FENCE     1u
+ #define KGSLPT_SYNCPOINT_TIMELINE  2u	/* no rule */
+ 
++/* GPUOBJ_FREE: when the event has come, and not now. Only with kgslpt_profile=qcom, only for a timestamp */
++#define KGSLPT_GPUOBJ_FREE_ON_EVENT 1u
++#define KGSLPT_GPU_EVENT_TIMESTAMP 1u
++
+ #define KGSLPT_TIMESTAMP_EVENT_FENCE 2u
+ #define KGSLPT_TIMESTAMP_CONSUMED  1u	/* READTIMESTAMP_CTXTID.type: consumed, retired, queued */
+ #define KGSLPT_TIMESTAMP_RETIRED   2u
+@@ -239,6 +247,12 @@ struct kgslpt_gpuobj_free {
+ 	kgslpt_u32 pad_;
+ };
+ 
++/* kgsl_gpu_event_timestamp: what priv points to with FREE_ON_EVENT */
++struct kgslpt_gpu_event_timestamp {
++	kgslpt_u32 context_id;
++	kgslpt_u32 timestamp;
++};
++
+ struct kgslpt_gpuobj_import {
+ 	kgslpt_u64 priv;		/* struct kgslpt_fd * for a dma-buf */
+ 	kgslpt_u64 priv_len;
+@@ -422,6 +436,9 @@ _Static_assert(__builtin_offsetof(struct
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_alloc, metadata) == 40, "gpuobj_alloc.metadata");
+ _Static_assert(sizeof(struct kgslpt_gpuobj_free) == 32, "gpuobj_free");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_free, id) == 16, "gpuobj_free.id");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_free, type) == 20, "gpuobj_free.type");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_free, len) == 24, "gpuobj_free.len");
++_Static_assert(sizeof(struct kgslpt_gpu_event_timestamp) == 8, "gpu_event_timestamp");
+ _Static_assert(sizeof(struct kgslpt_gpuobj_import) == 32, "gpuobj_import");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_import, priv_len) == 8, "gpuobj_import.priv_len");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_import, type) == 24, "gpuobj_import.type");

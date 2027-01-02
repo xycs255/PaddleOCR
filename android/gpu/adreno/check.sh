@@ -1,0 +1,111 @@
+#!/bin/bash
+# 「手机自带驱动」那条路客户机一侧的云端自检：不开虚拟机，也不碰任何厂商文件。
+#   1) mapper.qti.so：假 /dev/vmbuf，好坏句柄、坏回答、fd 借还
+#   2) 包装驱动：假的「高通驱动」和「Turnip」，逐步注入失败，看它是不是当场换成 Turnip、把步骤说对；成功时该改的改了没有
+#   3) 故意改坏源码，上面两项必须报得出来
+#   4) 交叉编译（build.sh 自己核对导出、依赖、对齐）
+# 不能代替手机：真的驱动只有真机有。
+#
+# 用法：check.sh [新的空目录]      默认 mktemp -d。环境变量：NDK
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+NDK="${NDK:-${ANDROID_HOME:-/opt/android-sdk}/ndk/30.0.16248370}"
+SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+OUT="${1:-$(mktemp -d)}"
+mkdir -p "$OUT/inc/android" && OUT="$(cd "$OUT" && pwd)"
+[ -z "${1:-}" ] || [ ! -e "$OUT/d" ] || { echo "$OUT 用过了，换一个空目录" >&2; exit 1; }
+echo "输出目录：$OUT"
+FAILED=0
+ok() { echo "ok: $*"; }
+fail() { echo "FAIL: $*" >&2; FAILED=1; }
+# 只借 NDK 的 Vulkan 头，别的用本机的
+ln -sfn "$SYSROOT/vulkan" "$OUT/inc/vulkan"
+ln -sfn "$SYSROOT/vk_video" "$OUT/inc/vk_video"
+printf '#define ANDROID_LOG_WARN 5\nint __android_log_write(int, const char *, const char *);\n' >"$OUT/inc/android/log.h"
+CF=(-std=gnu11 -D_GNU_SOURCE -g -O1 -Wall -Wextra -Wno-unused-parameter -fPIC -I"$OUT/inc")
+SAN=(-fsanitize=address,undefined -fno-sanitize-recover=undefined)
+SF=surfaceflinger
+
+# ---------- 假的驱动，摆成客户机里那个目录的样子 ----------
+D="$OUT/d"; mkdir -p "$D"
+gcc "${CF[@]}" -shared -DADRENO -o "$D/vulkan.adreno.so" "$HERE/test/fake-drv.c"
+gcc "${CF[@]}" -shared -o "$D/libvulkan_vm.so" "$HERE/test/fake-drv.c"
+gcc "${CF[@]}" -shared -DWINDOW -o "$D/libnativewindow.so" "$HERE/test/fake-drv.c"
+for n in libvmqcxx libgsl libadreno_utils libllvm-glnext libllvm-qgl libmapperutils vendor.qti.hardware.display.mapperextensions@1.1 vendor.qti.hardware.display.mapper@{2.0,3.0,4.0}; do
+  gcc "${CF[@]}" -shared -DSHELL="x$(tr -dc a-z0-9 <<<"$n")" -o "$D/$n.so" "$HERE/test/fake-drv.c"
+done
+cat >"$OUT/mapper.c" <<'C'
+#include "shim.h"
+SHIM_API int vmshim_info(const void *h, struct vmshim_buf *o) { *o = (struct vmshim_buf){ 1472, 3168, 1 }; return 0; }
+SHIM_API void vmshim_end(void) { }
+C
+gcc "${CF[@]}" -I"$HERE" -shared -o "$D/mapper.qti.so" "$OUT/mapper.c"
+
+mapper() { # <源码目录>
+  gcc "${CF[@]}" "${SAN[@]}" -o "$OUT/mapper-test" "$1/test/mapper-test.c" -lpthread && "$OUT/mapper-test" >"$OUT/mapper.txt" 2>&1
+}
+SEQ=0
+hal() { # <源码目录>：全部场景
+  local bad=0
+  gcc "${CF[@]}" "${SAN[@]}" -DKGSL='"kgsl"' -DDIRS='"./no1", ".", "./no2"' -DWINDOW_SO='"./libnativewindow.so"' -o "$OUT/hal-test" "$1/test/hal-test.c" -ldl -lpthread || return 1
+  : >"$OUT/hal.txt"
+  # <进程名> <注入> <缺哪个文件> <该用谁> <该有的日志> [不该有的]
+  one() {
+    local dd f
+    SEQ=$((SEQ + 1)); dd="$OUT/run$SEQ"; mkdir "$dd"
+    for f in "$D"/*; do [ "${f##*/}" = "$3" ] || ln -s "$f" "$dd/"; done
+    (export AD_FAKE="$2"; [ -n "$2" ] || unset AD_FAKE; export ASAN_OPTIONS=detect_leaks=0; exec -a "$1" "$OUT/hal-test" "$dd" "$4" "$5" "${6:-}") >>"$OUT/hal.txt" 2>&1 ||
+      { echo "场景：$1 注入=$2 缺=$3" >>"$OUT/hal.txt"; bad=1; }
+  }
+  local all="cxx,gsl,utils,glnext,qgl,stub,mapper,adreno,hmi"
+  one $SF "" "" adreno "vmadreno: $SF ok=all v=512.800.72 api=1.3 device=Adreno (TM) 830|buf 1440x3168 fmt=1 stride=1472|firstframe" "fail=|lost"
+  one com.app "" "" adreno "" "ok=|buf|firstframe|lost"
+  one $SF lost "" adreno "lost at=QueueSubmit" "fail="
+  one $SF import "" adreno "image 1440x3168 r=-1000072003 mapper=0 fmt=1" "fail="
+  one com.app instance "" turnip "vmadreno: com.app ok=$all fail=instance r=-3" "ok=all|firstframe"
+  one $SF device "" turnip "ok=$all,instance fail=device r=0 why=none" "ok=all|firstframe"
+  one $SF name "" turnip "fail=name r=0 why=Null device"
+  one $SF turnip "" turnip "fail=name r=0 why=Turnip Adreno"
+  one $SF create "" turnip "fail=create r=-4"
+  one $SF hmi "" turnip "qgl,stub,mapper,adreno fail=hmi"
+  one $SF "" libvmqcxx.so turnip "ok= fail=cxx r=0 why="
+  one $SF "" libgsl.so turnip "ok=cxx fail=gsl r=0 why=./libgsl.so"
+  one $SF "" vendor.qti.hardware.display.mapper@4.0.so turnip "ok=cxx,gsl,utils,glnext,qgl,stub fail=stub"
+  one $SF "" mapper.qti.so turnip "fail=mapper"
+  one $SF "" vulkan.adreno.so turnip "ok=cxx,gsl,utils,glnext,qgl,stub,mapper fail=adreno"
+  one zygote64 "" "" turnip "" "vmadreno"
+  return $bad
+}
+mapper "$HERE" && ok "mapper-test" || { fail mapper-test; cat "$OUT/mapper.txt" >&2; }
+hal "$HERE" && ok "hal-test：16 个场景" || { fail hal-test; cat "$OUT/hal.txt" >&2; }
+
+# ---------- 故意改坏 ----------
+broken() { # <mapper|hal> <说明> <sed 脚本>
+  SEQ=$((SEQ + 1))
+  local d="$OUT/broken$SEQ" f
+  mkdir -p "$d/adreno" "$d/include"
+  cp -r "$HERE/../include/." "$d/include/"; cp -r "$HERE"/*.[ch] "$HERE/test" "$d/adreno/"
+  f="$d/adreno/$1.c"
+  sed -i "$3" "$f"
+  cmp -s "$f" "$HERE/$1.c" && { fail "改坏没改到：$2"; return; }
+  if "$1" "$d/adreno" 2>"$OUT/broken.txt"; then fail "改坏了却没认出来：$2"
+  elif grep -q 'error:' "$OUT/broken.txt"; then fail "改坏后编不过，等于没测：$2"; cat "$OUT/broken.txt" >&2
+  else ok "改坏认得出：$2"; fi
+}
+broken mapper "行宽按像素还是字节弄混" 's|v = i.pitch / i.bpp; break;|v = i.pitch; break;|'
+broken mapper "借出去的 fd 不收" 's|^		close(lent);|		;|'
+broken mapper "不核对装不装得下" 's/ || b.size < (uint64_t)b.stride \* b.height//'
+broken mapper "8 字节的像素还按 64 对齐" 's/bpp == 8 ? 128 : 64/64/'
+broken mapper "BGRA 的记号没带" 's/ | (f == 5 ? BGRA : 0)//'
+broken hal "失败了不拆高通的实例" 's|^		destroy(\*out, al);|		;|'
+broken hal "不认空设备" 's/if (!strstr(p.deviceName, "Adreno") || /if (/'
+broken hal "行宽没换成真的" 's/^		b->stride = (int)v.stride;/		;/'
+broken hal "行宽改了不还" 's/^	b->stride = was;/	;/'
+broken hal "时间线信号量没藏" 's/^	return !strcmp(ext, VK_KHR.*/	return ext == NULL;/'
+broken hal "在 zygote 里就决定" 's/zygote() ? TURNIP : UNKNOWN/UNKNOWN/'
+broken hal "图形服务导入的缓冲没看" 's/IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID \&\&/IMPORT_MEMORY_FD_INFO_KHR \&\&/'
+broken hal "在全局里找系统的函数" 's/dlsym(nw, "AHard/dlsym(RTLD_DEFAULT, "AHard/'
+broken hal "device lost 不报" 's/^	lost(at, r);/	(void)at;/'
+
+"$HERE/build.sh" "$OUT/arm64" >"$OUT/build.txt" 2>&1 && ok "交叉编译" || { fail "交叉编译"; cat "$OUT/build.txt" >&2; }
+[ "$FAILED" = 0 ] && echo "全部通过" || { echo "有没过的" >&2; exit 1; }

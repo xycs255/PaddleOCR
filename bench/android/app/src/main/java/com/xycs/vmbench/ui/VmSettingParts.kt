@@ -97,11 +97,24 @@ internal fun GpuBlock(c: VmConfig, modifier: Modifier, tag: String?) {
   val name = stringResource(R.string.system_gpu)
   SetBlock(name, stringResource(R.string.system_gpu_only), modifier, tag) {
     Seg(listOf(stringResource(R.string.system_gpu_std), stringResource(R.string.system_gpu_pass)), if (on) 1 else 0, {
-      if (it == 1) gpuPassOn(c, last) else {
+      if (it == 1) { if (!on) gpuPassOn(c, last) } else {
         engine.setGpuMode(c, GpuPass.STD)
         AppState.refresh()
       }
     }, label = name)
+  }
+}
+
+/** 直通用哪个驱动：Turnip / 本机自带的（试验，用不了时引擎自己换回 Turnip，原因在 [GpuNotes]）。下次开机生效 */
+@Composable
+internal fun DriverBlock(c: VmConfig, tag: String?) {
+  val name = stringResource(R.string.system_gpu_driver)
+  SetBlock(name, null, Modifier, tag) {
+    Seg(listOf(GpuAdreno.TURNIP_NAME, stringResource(R.string.system_gpu_own)), if (c.after().gpuAdreno()) 1 else 0, {
+      engine.setGpuMode(c, if (it == 1) GpuPass.ADRENO else GpuPass.TURNIP)
+      AppState.refresh()
+    }, label = name)
+    Under(stringResource(R.string.system_gpu_own_sub))
   }
 }
 
@@ -130,6 +143,9 @@ internal fun GpuNotes(c: VmConfig) {
   val running = e.isRunning(c)
   val fail = e.gpuFailure(c)
   val why = rememberOff<String?>(null, c.id, on, AppState.tick) { e.gpuBlockedWhy(c.after()) }
+  val own = c.after().gpuAdreno()
+  // 手机上的驱动用不了（不支持、上次没成）：直通还在，只是换成 Turnip
+  val ownWhy = rememberOff<String?>(null, c.id, own, AppState.tick) { if (own) e.gpuAdrenoWhy(c.after()) else null }
   if (!on) return
   val std = stringResource(R.string.system_gpu_now_std)
   Column(verticalArrangement = Arrangement.spacedBy(Dim.Gap)) {
@@ -143,6 +159,16 @@ internal fun GpuNotes(c: VmConfig) {
     else if (running && !e.gpuPassNow(c) && e.needsRelaunch(c))
       // 刚改的：底下滑出来的那条就有「重启」
       NoteCard(stringResource(R.string.system_gpu_reopen), std, if (e.shuttingDown || c.next.has(VmPending.GPU)) null else stringResource(R.string.base_restart) to { restartVm(c) })
+    if (own && fail == null && why == null && ownWhy != null) {
+      val bad = e.gpuAdrenoFailure(c)
+      val now = stringResource(R.string.system_gpu_now_turnip)
+      if (bad == null) NoteCard(stringResource(R.string.system_gpu_own_cannot), now)
+      else NoteCard(stringResource(R.string.system_gpu_own_failed), stringResource(R.string.base_dot, now, relTime(bad.time)), stringResource(R.string.system_retry) to {
+        e.gpuTryAgain(c)
+        AppState.refresh()
+        AppState.host.toast(Words.get(R.string.base_after_restart))
+      })
+    }
     if (e.gpuFence(c) != null) NoteCard(stringResource(R.string.system_gpu_fence))
     if (!running) GpuSoftCallout(c)
     NoteCard(stringResource(R.string.system_gpu_risk), stringResource(R.string.system_gpu_risk_sub))

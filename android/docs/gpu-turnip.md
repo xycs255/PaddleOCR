@@ -15,7 +15,7 @@
 
 和旧设计（自写 gralloc / hwcomposer，`gpu-all-versions.md` §5 的 S2）相比，客户机的 HAL 全部保留，不用重做，也不绑安卓版本。
 
-只做 D2（Turnip）。D1（搬手机原厂库）和 R1 留作 D2 在真机上失败时的后备，v134 不做。
+只做 D2（Turnip）。D1（搬手机原厂库）和 R1 留作 D2 在真机上失败时的后备，v134 不做。（D1 后来做成了可选的试验，见 `gpu-adreno.md`；默认还是 Turnip。）
 
 只在同址模式（`cohost=all`）可用。默认关，每台虚拟机单独开。
 
