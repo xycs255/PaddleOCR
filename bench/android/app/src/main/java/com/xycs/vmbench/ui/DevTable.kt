@@ -214,12 +214,15 @@ internal val DEV: List<DevSection> = listOf(
       { engine.direct.mode() }, { engine.direct.setMode(it) }, { directSub() },
     ),
     toggle(MemCap.PREF, R.string.setting_dev_mem_cap, true, "按手机的余量给虚拟机内存 手机紧张时少用 放开 压缩 被清理 关掉 杀 o-kill um_mem_hold", now = RESTART, put = { engine.setMemCap(it) }),
+    toggle(MemCap.GAME_PREF, R.string.setting_dev_mem_game, false, "游戏管理 限额 内存上限 o-kill 一加 oppo realme 卡顿 games", R.string.setting_dev_mem_game_sub, RESTART,
+      shown = { pref(MemCap.PREF, true) && MemCap.gameFits(VmEngine.memLimits(), store.totalRamMb()) }),
     DevGo("direct-del", R.string.setting_dev_direct_del, "", value = { VmStore.sizeText(directKept()) }, gone = { directKept() == 0L }) { Thread({ engine.direct.deleteAll() }, "direct-delete").start() },
     toggle(MemFlow.CACHE_PREF, R.string.setting_dev_flow_cache, false, "手机内存不够时 也按余量丢文件缓存 归还内存 文件缓存", now = NOW, shown = { pref(MemFlow.PREF) }),
     toggle(MemFlow.TRIM_PREF, R.string.setting_dev_flow_trim, false, "手机很紧张时先关虚拟机里的后台应用 归还内存 后台应用", now = NOW, shown = { pref(MemFlow.PREF) }),
   )),
   DevSection(DevPart.Memory, "maker", R.string.setting_dev_maker, listOf(
     toggle(MemAuto.PREF, R.string.setting_dev_mem_auto, false, "手机空得多时多给内存 厂商系统 一加 oppo realme 运存 自动内存 6 gb ram", now = RESTART),
+    toggle(BootTrim.PREF, R.string.setting_dev_trim, true, "厂商系统 一加 oppo realme 空进程 后台应用 刚开机 卡顿 boottrim lag", R.string.setting_dev_trim_sub, RESTART),
   )),
   // ---------------- 画面 ----------------
   DevSection(DevPart.Graphics, "gfx", R.string.setting_dev_g_render, listOf(
