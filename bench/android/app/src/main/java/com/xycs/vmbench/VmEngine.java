@@ -645,6 +645,7 @@ public final class VmEngine {
     capOff(capBad.killed(gone != null && (gone.kind == AppExit.Kind.MEMORY || gone.innocentBoot())));
     boolean byGpu = gpuKilled(gone);
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
+    selKilled(gone, byGpu);
     boolean innocent = byGpu || gone != null && gone.innocentBoot();
     innocent |= extras.killed(innocent) != null;  // 关掉了的话，设置里和以后每次开机都会说
     videoSay = video.opened(gone != null && gone.kind == AppExit.Kind.NATIVE, innocent);
@@ -3953,6 +3954,8 @@ public final class VmEngine {
     if (trialBoot) trialTick(c, p, g);
     kernTicks = kernStill = kernStage = 0;
     if (kernDoubt) kernWatch(p);
+    SelinuxMode.Watch sw = sel;
+    if (sw != null && sw.known) selStill(c, p, v, SelinuxMode.KNOWN_STILL_MS);
     ui.postDelayed(() -> {
       if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
@@ -4039,8 +4042,11 @@ public final class VmEngine {
     selStage = 0;
     selMoving = false;
     selStageAt = SystemClock.elapsedRealtime();
-    sel = new SelinuxMode.Watch(want, strict, bootExtra);
+    SelinuxMode.Watch w = new SelinuxMode.Watch(want, strict, bootExtra);
+    w.known = strict && store.isMaker(c) && !TeeKeys.fresh(c) && !TeeKeys.blank(c.userdata());
+    sel = w;
     selVm = c.id;
+    if (w.known && !bootTest) store.prefs().edit().putString(SEL_BOOT, c.id).commit();
     String line = SelinuxMode.bootLine(want, strict, why, bootExtra);
     writeLog(line);
     post(line);
@@ -4060,6 +4066,41 @@ public final class VmEngine {
     note(BootDoctor.TAG + t);
     toast("「" + c.name + "」" + t);
     changed();
+  }
+
+  /** 正用严格开着一台以前开过机的厂商系统，还没到桌面：那台的编号 */
+  private static final String SEL_BOOT = "selBooting";
+
+  /** App 刚起来：上次用严格开厂商系统，还没到桌面就把 App 划掉了。等了一会儿的，和按停止一样算没开成，下一次用宽容。other = 已经怪了别的 */
+  private void selKilled(AppExit x, boolean other) {
+    String id = store.prefs().getString(SEL_BOOT, null);
+    if (id == null) return;
+    store.prefs().edit().remove(SEL_BOOT).apply();
+    VmConfig c = store.find(id);
+    if (other || c == null || x == null || x.kind != AppExit.Kind.USER || x.ms() < SelinuxMode.KNOWN_WAIT_MS) return;
+    SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, "");
+    selSave(c, w, SelinuxMode.closedText(x.ms()));
+  }
+
+  /** 以前开过机的厂商系统，严格时停住 {@link SelinuxMode#KNOWN_STILL_MS} 就换成宽容，不等 {@link CohostGuard#SLOW_MS}。该先怪新内核、快速模式的，照它们的来 */
+  private void selStill(VmConfig c, Process p, BootVerdict v, long in) {
+    ui.postDelayed(() -> {
+      if (vm != p || verdict != v || v.ours || stopping || shuttingDown || rebootReqAt != 0 || stage >= DONE || bootSlow || bootTest || trialBoot) return;
+      selStep();
+      long left = SelinuxMode.KNOWN_STILL_MS - (SystemClock.elapsedRealtime() - selStageAt);
+      if (left > 0) selStill(c, p, v, left);
+      else if (!kernCanRestart(v) && !quickCanRestart(c, v) && selCanRestart())
+        selRestart(v, SelinuxMode.slowText(STAGES[stage][1], SystemClock.elapsedRealtime() - gpuArmedAt));
+    }, in);
+  }
+
+  /** 到桌面了。刚从严格退回来的说一声，不然用户只看到它自己重启过 */
+  private void selDesk(VmConfig c) {
+    SelinuxMode.Watch w = sel;
+    BootDoctor d = doctor;
+    if (w == null) return;
+    if (w.known) store.prefs().edit().remove(SEL_BOOT).apply();
+    if (w.chosen && !w.strict && d != null && d.strictWhy != null) toast("「" + c.name + "」" + SelinuxMode.BACK);
   }
 
   private void selStep() {
@@ -4312,6 +4353,7 @@ public final class VmEngine {
   private void guardEnded(VmConfig c, boolean asked) {
     kernBlamed = selBlamed = wifiBlamed = extrasBlamed = gpuBlamed = quickBlamed = false;
     BootDoctor.Plan key = teeEnded(c, stage >= DONE);
+    store.prefs().edit().remove(SEL_BOOT).apply();
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
@@ -4369,7 +4411,7 @@ public final class VmEngine {
       }
       doctor = null;  // 下一次是新的一次，从头数
     } else if (trialStep != null || trialing(c) != null) {
-      pl = trialEnded(c, d, v, key != null && key.again ? key.text : kp != null ? kp.text : se != null ? "SELinux 严格没开成，改用宽容" : null, restart, at);
+      pl = trialEnded(c, d, v, key != null && key.again ? key.text : kp != null ? kp.text : se != null ? SelinuxMode.BACK : null, restart, at);
     } else if (kp != null) {
       pl = kp;
       note(BootDoctor.TAG + pl.text);
@@ -6542,6 +6584,7 @@ public final class VmEngine {
           String s = vm == bootedVm && bootedVm != null ? bill.total() : null;
           if (s != null) logOnly(s);
         }, GuestShell.Bill.SECS * 1000L);
+        selDesk(c);
         TeeKeys.reached(c.dir);
         direct.reached();
         boost.reached();

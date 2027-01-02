@@ -335,6 +335,36 @@ public class SelinuxTest {
     assertTrue(loose(boot(DESK + "exit 0")[0]));
   }
 
+  /** 以前开过机的厂商系统：平常半分钟就到桌面，停住两分钟就换；等了一分多钟自己关掉的也算，不再回回都用严格黑着 */
+  @Test public void aMakerSystemDoesNotStayBlackForTenMinutes() throws Exception {
+    SystemImport g = StoreFixture.gsi(store, "厂商包");
+    StoreFixture.put(new File(g.dir, "ROM"), ("vmrom-facts 1\npart system 1 " + "a".repeat(64) + "\nblank my_company\nend").getBytes(StandardCharsets.UTF_8));
+    c.system = VmConfig.gsi(g.id());
+    c.save();
+    StoreFixture.reopen();
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    store = e.store;
+    c = store.find(c.id);
+    assertTrue(store.isMaker(c));
+    StoreFixture.put(c.userdata(), new byte[2 << 20]);
+    e.setSelinux(c, SelinuxMode.STRICT);
+    strictKernel(WAITS);
+    pump(20, 1);
+    assertEquals(1, boots().length);
+    pump(1, 1);
+    idle();
+    assertEquals(e.exportLog(), 2, boots().length);
+    assertTrue(strict(boots()[0]) && loose(boots()[1]));
+    assertEquals("开了 2 分钟还没到桌面，卡在「安卓 init 启动」", e.selinuxRecord(c).why);
+    e.setSelinux(c, SelinuxMode.STRICT);
+    strictKernel(WAITS);
+    pump(20, 1);
+    e.forceStop();
+    idle();
+    assertEquals("开了 1 分钟没到桌面，被你关掉了", e.selinuxRecord(c).why);
+    assertTrue(loose(boot(DESK + "exit 0")[0]));
+  }
+
   /** 宽容时照旧：App 不停它 */
   @Test public void aSlowPermissiveBootIsLeftAlone() throws Exception {
     kernelIs(INIT + "exec sleep 600");
@@ -461,6 +491,20 @@ public class SelinuxTest {
     assertNull(SelinuxMode.status(false, null, "", false, w));
     for (int i = 0; i < 5000; i++) w.line(avc("read", "a" + i, "b", "file", 0));
     assertTrue(w.kinds() <= 600);
+  }
+
+  /** 厂商系统：多少个只记录、多少个真拦，照实写；没算出来也照实写 */
+  @Test public void howManyAreOnlyLogged() {
+    SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, "");
+    w.line("[    1.0] VMSEL soft=358 hard=80 ms=40");
+    w.line("VMSEL on labels=54");
+    w.line("VMSEL_NOW=Enforcing");
+    assertTrue(w.loaded);
+    assertEquals("下次开机生效。现在实际是严格（getenforce 答 Enforcing）。358 类系统服务只记录不拦截", SelinuxMode.status(true, null, "", true, w));
+    assertTrue(SelinuxMode.section(true, null, w).contains("\n厂商系统：358 类系统服务只记录不拦截，应用和 shell 照拦（80 类）\n"));
+    w.line("VMSEL soft=0 parens");
+    assertTrue(SelinuxMode.section(true, null, w).contains("没算出哪些只记录，全部照拦"));
+    assertFalse(SelinuxMode.status(true, null, "", true, w).contains("只记录"));
   }
 
   @Test public void theLastBootInTheLogFile() throws Exception {

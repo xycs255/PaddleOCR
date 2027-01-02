@@ -466,6 +466,24 @@ public class AppExitTest {
     assertEquals("头一次带直通，等了 120 秒没到桌面", e.gpuFailure(c).text);
   }
 
+  /** 厂商系统用严格开着黑屏，等了一会儿把 App 划掉：和按停止一样算没开成，下次用宽容。刚开就划掉的、手机清理的不算 */
+  @Test public void swipingAwayABlackStrictBootCounts() throws Exception {
+    c.selinux = SelinuxMode.STRICT;
+    c.save();
+    Object[][] all = {{30_000, 10, 22, false}, {90_000, 13, 24, false}, {90_000, 10, 22, true}};
+    for (Object[] a : all) {
+      long t = System.currentTimeMillis() - 400_000;
+      org.robolectric.shadows.ShadowActivityManager.reset();
+      died(t + (Integer) a[0], (Integer) a[1], (Integer) a[2], 0, "x");
+      left(t);
+      store.prefs().edit().putString("selBooting", c.id).commit();
+      open();
+      assertEquals(a[0] + " " + a[1], a[3], e.selinuxRecord(c) != null);
+      assertFalse(store.prefs().contains("selBooting"));
+    }
+    assertEquals("开了 1 分钟没到桌面，被你关掉了", e.selinuxRecord(c).why);
+  }
+
   /** 一加的 o-kill 没写原因：还没到桌面的照样换稳妥的开法，不然次次都一样被关；到过桌面的不怪直通 */
   @Test public void theMakersKillerWhileBootingStillFallsBack() throws Exception {
     long t = System.currentTimeMillis() - 300_000;

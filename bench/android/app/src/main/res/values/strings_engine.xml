@@ -289,8 +289,10 @@
   <string name="engine_enforcing_violations_are_blocked">Enforcing: violations are blocked, like a regular phone</string>
   <string name="engine_some_systems_may_not_start_some">Some systems may not start and some features may not work</string>
   <string name="engine_numens_own_controls_arent_affected">Numen’s own controls aren’t affected</string>
-  <string name="engine_permissive_by_default_enforcing">Permissive by default. Enforcing hasn’t been tested on a phone</string>
-  <string name="engine_switches_permissive_if_startup">Switches to permissive if startup fails or is stuck for %1$s min</string>
+  <string name="engine_enforcing_manufacturer_systems">On manufacturer systems, enforcing blocks apps and only logs system services</string>
+  <string name="engine_system_services_only_logged">%1$s system service types are only logged</string>
+  <string name="engine_permissive_by_default">Permissive by default</string>
+  <string name="engine_switches_permissive_if_startup">Switches to permissive if startup fails or gets stuck</string>
   <string name="engine_takes_effect_after_restart">Restart to apply</string>
   <string name="engine_enforcing">Enforcing</string>
   <string name="engine_permissive">Permissive</string>

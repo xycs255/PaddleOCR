@@ -365,8 +365,10 @@ final class SayTable {
     add("严格：违反的真的拦下，和真手机一样", R.string.engine_enforcing_violations_are_blocked);
     add("坏处是有的系统可能开不了机，个别功能可能用不了", R.string.engine_some_systems_may_not_start_some);
     add("App 自己的管理通道不受限制", R.string.engine_numens_own_controls_arent_affected);
-    add("严格还没有在手机上试过，所以默认宽容", R.string.engine_permissive_by_default_enforcing);
-    add("开不成、或者卡住 {n} 分钟以上，会自动改用宽容重开", R.string.engine_switches_permissive_if_startup);
+    add("厂商系统用严格时，应用真的拦，系统服务只记录", R.string.engine_enforcing_manufacturer_systems);
+    add("{n} 类系统服务只记录不拦截", R.string.engine_system_services_only_logged);
+    add("默认宽容", R.string.engine_permissive_by_default);
+    add("开不成、或者一直卡住，会自动改用宽容重开", R.string.engine_switches_permissive_if_startup);
     add("下次开机生效", R.string.engine_takes_effect_after_restart);
     add("严格", R.string.engine_enforcing);
     add("宽容", R.string.engine_permissive);

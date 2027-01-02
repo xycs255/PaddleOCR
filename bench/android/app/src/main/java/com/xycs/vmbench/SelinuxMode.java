@@ -20,11 +20,14 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 每台虚拟机自己选的 SELinux：严格（违反规则的真的拦下）还是宽容（只记不拦）。默认宽容：严格还没有在手机上开过机。只有纯逻辑，
- * 引擎那边的几处接法在 {@link VmEngine} 里叫 sel… 的方法里。
+ * 每台虚拟机自己选的 SELinux：严格（违反规则的真的拦下）还是宽容（只记不拦）。默认宽容。严格在手机上开到过桌面的是安卓 14 和 17 的
+ * GSI，厂商系统还没有。只有纯逻辑，引擎那边的几处接法在 {@link VmEngine} 里叫 sel… 的方法里。
  *
  * <p>宽容靠两个启动参数（内核补丁 0018 的 selinux_permissive=1，和 init 认的 androidboot.selinux=permissive）；严格就是两个都不带，另外带上
  * {@link #ARG}，让 vinit 把我们的规则和标签加进去（android/vinit/sel.h）。界面上「实际」写的是在虚拟机里跑 getenforce 得到的，不按选的猜。
+ *
+ * <p>厂商系统的严格（v189）：它们的系统服务要的规则在自家手机的 vendor 策略里，我们的底座没有。应用和 shell 的域真的拦，其余的域由 vinit 从策略里算出来、
+ * 标成只记录（android/vinit/sel_soft.h），getenforce 照样答 Enforcing。有多少个照实写出来（{@link Watch#soft}）。
  *
  * <p>保险：选了严格却没开到桌面（自己停了、反复崩溃、卡住不动，或者到了桌面以后系统服务反复崩溃），记一份 {@link Record}，下一次用宽容。只换这一次、不算
  * {@link BootDoctor} 的次数，也不怪到直通和加速头上；宽容还是开不成，才轮到它从头数起。用户再点一次「严格」就清掉记录。
@@ -41,12 +44,19 @@ final class SelinuxMode {
   static final String ABOUT = "安卓自己的一道防线：每个程序只准碰规则里写明的东西。\n\n"
       + "宽容：违反的只记录、不拦截，最不挑系统。坏处是程序被攻破、拿到 root 以后少一层阻拦，少数应用会拒绝运行。\n\n"
       + "严格：违反的真的拦下，和真手机一样。坏处是有的系统可能开不了机，个别功能可能用不了。App 自己的管理通道不受限制。\n\n"
-      + "严格还没有在手机上试过，所以默认宽容。开不成、或者卡住 " + CohostGuard.SLOW_MS / 60_000 + " 分钟以上，会自动改用宽容重开。下次开机生效。";
+      + "厂商系统用严格时，应用真的拦，系统服务只记录。\n\n"
+      + "默认宽容。开不成、或者一直卡住，会自动改用宽容重开。下次开机生效。";
 
   /** 严格开了这么久还没到桌面、用户等不下去自己关掉的，算没开成（平时十几秒到一两分钟）；更早关掉的说明不了什么 */
   static final long WAIT_MS = 2 * 60_000L;
   /** 开了 {@link CohostGuard#SLOW_MS} 以后，开机步骤又有这么久没往前走，就是卡住了 */
   static final long STILL_MS = 3 * 60_000L;
+
+  /**
+   * 厂商系统、以前开过机的（{@link Watch#known}）：平常半分钟上下就到桌面，第一次开也就一分多钟。按上面的数要黑着等十分钟，等不到的人关掉、划掉再开，
+   * 两分钟不到又不算，就一直是严格、一直进不去。所以停住这么久就换，自己关掉的过了 {@link #KNOWN_WAIT_MS} 就算。算错了也只是用宽容开一次
+   */
+  static final long KNOWN_STILL_MS = 2 * 60_000L, KNOWN_WAIT_MS = 60_000L;
 
   private SelinuxMode() {}
 
@@ -103,6 +113,7 @@ final class SelinuxMode {
         "avc:\\s+denied\\s+\\{ ([a-z0-9_ ]+) \\}.* scontext=u:(?:object_)?r:([\\w-]+):\\S* tcontext=u:(?:object_)?r:([\\w-]+):\\S* tclass=([a-z0-9_]+)(.*)");
     private static final Pattern STATUS = Pattern.compile("\\benforcing=([01]) old_enforcing=[01]\\b");
     private static final Pattern LABELS = Pattern.compile("VMSEL labels ok=(\\d+) bad=(\\d+)");
+    private static final Pattern SOFT = Pattern.compile("VMSEL soft=(\\d+)(?: hard=(\\d+))?");
     private static final int KINDS = 600;
 
     private static final class Hit {
@@ -117,6 +128,10 @@ final class SelinuxMode {
     String failed;
     boolean loaded;
     int labels = -1, bad;
+    /** 厂商系统里只记录不拦的域、真拦的域各多少个。-1 = 没有这一行（不是厂商系统，或者旧的 vinit）；0 = 没算出来，全都拦 */
+    int soft = -1, hard;
+    /** 厂商系统，而且这台以前开过机：见 {@link #KNOWN_STILL_MS} */
+    boolean known;
     /** 在虚拟机里问到的 getenforce，没问到是空串 */
     String now = "";
     /** 内核自己记的最后一次切换：-1 没见过 */
@@ -160,6 +175,9 @@ final class SelinuxMode {
         } else if ((m = LABELS.matcher(s)).lookingAt()) {
           labels = Integer.parseInt(m.group(1));
           bad = Integer.parseInt(m.group(2));
+        } else if ((m = SOFT.matcher(s)).lookingAt()) {
+          soft = Integer.parseInt(m.group(1));
+          hard = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
         }
         return;
       }
@@ -253,7 +271,7 @@ final class SelinuxMode {
     if (reached) return w.crashSaid ? w.crashText() : null;
     if (!w.loaded) return null;  // 还没到装规则那一步就停了：和它没关系
     if (v.diskErrors()) return null;  // 盘上真的有错：换成宽容也一样，再开只会更糟
-    if (asked) return v.stuck() || v.looping() ? v.cause() : ms >= WAIT_MS ? "开了 " + ms / 60_000 + " 分钟没到桌面，被你关掉了" : null;
+    if (asked) return v.stuck() || v.looping() ? v.cause() : ms >= (w.known ? KNOWN_WAIT_MS : WAIT_MS) ? closedText(ms) : null;
     if (v.kind == BootVerdict.Kind.ASKED) return null;
     if (v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping()) return null;
     // init 说挂不上，盘上却没有出错的记录：多半是检查、挂载磁盘的程序被规则拦了。别说成数据坏了
@@ -261,8 +279,24 @@ final class SelinuxMode {
     return v.cause();
   }
 
+  /** 退回来以后说的 */
+  static final String BACK = "SELinux 严格没开成，改用宽容";
+
+  static String closedText(long ms) {
+    return "开了 " + ms / 60_000 + " 分钟没到桌面，被你关掉了";
+  }
+
   static String slowText(String stage) {
-    return "开了 " + CohostGuard.SLOW_MS / 60_000 + " 分钟还没到桌面，卡在「" + stage + "」";
+    return slowText(stage, CohostGuard.SLOW_MS);
+  }
+
+  static String slowText(String stage, long ms) {
+    return "开了 " + ms / 60_000 + " 分钟还没到桌面，卡在「" + stage + "」";
+  }
+
+  /** 厂商系统那些只记录的：一行。没有是 "" */
+  static String softText(Watch w) {
+    return w.soft > 0 ? w.soft + " 类系统服务只记录不拦截" : "";
   }
 
   /** 开了很久，可是还在往前走 */
@@ -336,7 +370,7 @@ final class SelinuxMode {
     if (running && w != null) {
       if (w.differs()) return "注意：这次开机用的是" + title(w.strict) + "，虚拟机里实际是 " + w.now + (w.strict && w.maybe != null ? "（附加内核参数里有 " + w.maybe + "）" : "");
       if (chosen != w.strict) return "现在开着的是" + title(w.strict) + "，下次开机换成" + title(chosen);
-      if (!w.now.isEmpty()) return "下次开机生效。现在实际是" + title(w.now.equals("Enforcing")) + "（getenforce 答 " + w.now + "）";
+      if (!w.now.isEmpty()) return "下次开机生效。现在实际是" + title(w.now.equals("Enforcing")) + "（getenforce 答 " + w.now + "）" + (w.soft > 0 && w.now.equals("Enforcing") ? "。" + softText(w) : "");
     }
     return chosen && m != null ? "附加内核参数里有 " + m + "，" + MAYBE : null;
   }
@@ -356,6 +390,8 @@ final class SelinuxMode {
         if (w.labels >= 0) b.append("，标签改好 ").append(w.labels).append(" 个").append(w.bad > 0 ? "，没改成 " + w.bad + " 个" : "");
         else if (w.loaded) b.append("，没看到改标签的记录");
         b.append('\n');
+        if (w.soft > 0) b.append("厂商系统：").append(softText(w)).append("，应用和 shell 照拦（").append(w.hard).append(" 类）\n");
+        else if (w.soft == 0) b.append("厂商系统：没算出哪些只记录，全部照拦\n");
       }
       if (w.blocked > 0) {
         b.append("真拦下 ").append(w.blocked).append(" 条，").append(w.kinds()).append(" 种，最多的：\n");

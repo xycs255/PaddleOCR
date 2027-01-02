@@ -289,8 +289,10 @@
   <string name="engine_enforcing_violations_are_blocked">严格：拦截违规访问，与普通手机一致</string>
   <string name="engine_some_systems_may_not_start_some">部分系统可能无法开机，个别功能可能不可用</string>
   <string name="engine_numens_own_controls_arent_affected">灵卓的管理功能不受影响</string>
-  <string name="engine_permissive_by_default_enforcing">默认为宽容，严格模式未经实机测试</string>
-  <string name="engine_switches_permissive_if_startup">开机失败或停滞 %1$s 分钟后自动改为宽容</string>
+  <string name="engine_enforcing_manufacturer_systems">厂商系统使用严格时拦截应用，系统服务仅记录</string>
+  <string name="engine_system_services_only_logged">%1$s 类系统服务仅记录，不拦截</string>
+  <string name="engine_permissive_by_default">默认为宽容</string>
+  <string name="engine_switches_permissive_if_startup">开机失败或停滞时自动改为宽容</string>
   <string name="engine_takes_effect_after_restart">重启后生效</string>
   <string name="engine_enforcing">严格</string>
   <string name="engine_permissive">宽容</string>
