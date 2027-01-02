@@ -19,6 +19,7 @@ static int fake_sync(int fd, unsigned long cmd, const void *a)
 static const char *dir;
 static int failed;
 int __android_log_write(int p, const char *t, const char *s) { (void)p, (void)t, (void)s; return 0; }
+int android_get_device_api_level(void) { return getenv("AD_SDK") ? atoi(getenv("AD_SDK")) : 36; }
 #define CK(c) do { if (!(c)) { printf("FAIL hal-test.c:%d %s\n", __LINE__, #c); failed = 1; } } while (0)
 static int *var(const char *so, const char *name)
 {
@@ -28,6 +29,112 @@ static int *var(const char *so, const char *name)
 	snprintf(p, sizeof(p), "./%s", so);
 	h = dlopen(p, RTLD_NOW | RTLD_NOLOAD);
 	return h ? dlsym(h, name) : NULL;
+}
+
+/* 老系统的 Skia 放视频的那一路，一步不差（GrAHardwareBufferUtils、GrVkImageView、GrVkSampler）。old = 该不该换成我们编的外部格式 */
+static void old_video(struct vk_hal *hal, VkInstance in, bool yes, const char *name)
+{
+	static const struct { uint32_t hal; bool yuv; } fmt[] = { { 1, false }, { 0x23, true }, { 0x32315659, true }, { 0x13, true }, { 0x36, true }, { 0x22, true } };
+	const VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pEngineName = name };
+	const VkInstanceCreateInfo ic = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
+	const VkDeviceCreateInfo dc = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+	int *seen[3], *conv = var("vulkan.adreno.so", "drv_conv");
+	VkInstance ui;
+	VkPhysicalDevice pd;
+	VkDevice dev;
+
+	seen[0] = var("vulkan.adreno.so", "drv_image"), seen[1] = var("vulkan.adreno.so", "drv_view"), seen[2] = var("vulkan.adreno.so", "drv_alpha");
+#define G(n) PFN_vk##n n = (PFN_vk##n)hal->gipa(ui, "vk" #n)
+	CK(((PFN_vkCreateInstance)hal->gipa(NULL, "vkCreateInstance"))(&ic, NULL, &ui) == 0);
+	G(EnumeratePhysicalDevices);
+	G(CreateDevice);
+	G(GetDeviceProcAddr);
+	G(DestroyDevice);
+	G(DestroyInstance);
+	for (int turn = 0; turn < 2; turn++) { /* 头一回：界面问完设备，别的实例也问到同一个，那个设备就不是界面的 */
+		const bool old = yes && turn;
+		uint32_t n = 1;
+
+		CK(EnumeratePhysicalDevices(ui, &n, &pd) == 0 && n == 1);
+		if (!turn)
+			CK(EnumeratePhysicalDevices(in, &n, &pd) == 0);
+		CK(CreateDevice(pd, &dc, NULL, &dev) == 0);
+#define H(n) PFN_vk##n n = (PFN_vk##n)GetDeviceProcAddr(dev, "vk" #n)
+		if (turn) { /* 安卓 10、11：传图片的那个设备建了又拆，界面的照旧算；拆掉的编号给了别人，不算 */
+			VkAndroidHardwareBufferFormatPropertiesANDROID f = { .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
+			VkAndroidHardwareBufferPropertiesANDROID p = { .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &f };
+			const uint32_t b = 0x23;
+			VkPhysicalDevice pd2;
+			VkDevice d2, d3;
+			PFN_vkGetAndroidHardwareBufferPropertiesANDROID ask = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)GetDeviceProcAddr(dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+
+			CK(CreateDevice(pd, &dc, NULL, &d2) == 0 && d2 != dev);
+			CK(ask(d2, (const void *)&b, &p) == 0 && !f.format == old);
+			DestroyDevice(d2, NULL);
+			CK(EnumeratePhysicalDevices(in, &n, &pd2) == 0);
+			CK(CreateDevice(pd2, &dc, NULL, &d3) == 0 && d3 == d2);
+			CK(ask(d3, (const void *)&b, &p) == 0 && f.format);
+			DestroyDevice(d3, NULL);
+		}
+		H(GetAndroidHardwareBufferPropertiesANDROID);
+		H(CreateImage);
+		H(CreateImageView);
+		H(CreateSampler);
+		H(CreateSamplerYcbcrConversionKHR);
+		H(DestroySamplerYcbcrConversionKHR);
+		for (size_t k = 0; k < sizeof(fmt) / sizeof(fmt[0]); k++) {
+			const bool ext = old && fmt[k].yuv;
+			VkAndroidHardwareBufferFormatPropertiesANDROID f = { .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
+			VkAndroidHardwareBufferPropertiesANDROID p = { .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &f };
+			const uint32_t b = fmt[k].hal;
+
+			CK(GetAndroidHardwareBufferPropertiesANDROID(dev, (const void *)&b, &p) == 0);
+			CK((f.format == VK_FORMAT_UNDEFINED) == ext && (f.externalFormat != 37) == ext && (f.suggestedYcbcrModel != 0) == ext);
+			CK(!(f.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT) == !ext);
+			if (!ext)
+				continue;
+			VkExternalMemoryImageCreateInfo em = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+			VkExternalFormatANDROID x = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID, .pNext = &em, .externalFormat = f.externalFormat };
+			const VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &x, .extent = { 64, 64, 1 } };
+			VkImage im;
+			CK(CreateImage(dev, &ii, NULL, &im) == 0 && *seen[0] == VK_FORMAT_R8G8B8A8_UNORM && x.externalFormat == f.externalFormat);
+			VkExternalFormatANDROID xc = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID, .externalFormat = f.externalFormat };
+			const VkSamplerYcbcrConversionCreateInfo yc = { .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO, .pNext = &xc, .ycbcrModel = f.suggestedYcbcrModel };
+			VkSamplerYcbcrConversion c = VK_NULL_HANDLE;
+			CK(CreateSamplerYcbcrConversionKHR(dev, &yc, NULL, &c) == 0 && c);
+			/* 排在链的头上，和排在后面 */
+			for (int j = 0; j < 2; j++) {
+				VkSamplerYcbcrConversionInfo ci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, .conversion = c };
+				VkImageViewUsageCreateInfo us = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .pNext = &ci };
+				const VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = j ? (void *)&us : (void *)&ci, .image = im };
+				const VkSamplerCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .pNext = vi.pNext };
+				VkImageView v;
+				VkSampler s;
+				CK(CreateImageView(dev, &vi, NULL, &v) == 0 && *seen[1] == VK_FORMAT_R8G8B8A8_UNORM && *seen[2] == VK_COMPONENT_SWIZZLE_ONE);
+				CK(CreateSampler(dev, &si, NULL, &s) == 0 && us.pNext == &ci);
+			}
+			DestroySamplerYcbcrConversionKHR(dev, c, NULL);
+			CK(*conv == 0);
+		}
+		if (turn) { /* 真的转换原样给驱动 */
+			const VkSamplerYcbcrConversionCreateInfo yc = { .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO };
+			VkSamplerYcbcrConversion c;
+			VkSamplerYcbcrConversionInfo ci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO };
+			const VkSamplerCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .pNext = &ci };
+			const VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &ci, .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM };
+			VkImageView v;
+			VkSampler s;
+			CK(CreateSamplerYcbcrConversionKHR(dev, &yc, NULL, &c) == 0);
+			ci.conversion = c;
+			CK(CreateSampler(dev, &si, NULL, &s) == 0 && CreateImageView(dev, &vi, NULL, &v) == 0 && *seen[1] == (int)vi.format && !*seen[2]);
+			DestroySamplerYcbcrConversionKHR(dev, c, NULL);
+			CK(*conv == 4);
+		}
+		DestroyDevice(dev, NULL);
+	}
+	DestroyInstance(ui, NULL);
+#undef G
+#undef H
 }
 
 int main(int argc, char **argv)
@@ -177,6 +284,9 @@ int main(int argc, char **argv)
 	for (int k = 0; k < 6; k++)
 		CK(QueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE) == sr);
 	CK(QueueSignalReleaseImageANDROID(NULL, 0, NULL, im, &fd) == 0);
+
+	if (getenv("AD_SDK"))
+		old_video(hal, in, strstr(argv[0], "com.app") && atoi(getenv("AD_SDK")) <= 34, getenv("AD_ENGINE"));
 
 	/* 没用上的那一份不许留着实例、设备 */
 	int *i = var("vulkan.adreno.so", "drv_instances"), *k = var("vulkan.adreno.so", "drv_devices");
