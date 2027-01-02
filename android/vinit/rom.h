@@ -22,6 +22,8 @@
 //   hapfiles <目录> <后缀> <名字,名字…>        只有标准布局能写。放一个厂商找波形文件的目录，见 hapfile.h；也不算在 rom done 里
 //   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
+//   give <目录>                             厂商系统会读、底座没有的配置，App 从刷机包的 odm 里原样取的，在 /rom/give<目录> 里。只读放到原路径，
+//                                          目录写死在 rom_gives()。现在只有相机这一组，这次开着相机才放，见 rom_do_give()
 //   app-back <包名>                         开机时把这个包给 0 号用户放回去（App 停过它，停了以后更糟，或者用户按了放回），见 rom_back()
 //   end                                    最后一行，没有就是文件不全
 //
@@ -52,6 +54,12 @@
 #endif
 #ifndef ROM_DIR     // 重做目录用的 tmpfs，做好了再挪走
 #define ROM_DIR "/rom/dir"
+#endif
+#ifndef ROM_GIVE    // App 放配置的地方；ROM_GIVEN 是拷过去的那份内存盘
+#define ROM_GIVE "/rom/give"
+#endif
+#ifndef ROM_GIVEN
+#define ROM_GIVEN "/rom/given"
 #endif
 #ifndef ROM_SYSRQ
 #define ROM_SYSRQ "/proc/sysrq-trigger"
@@ -271,12 +279,15 @@ static int rom_sysconfig(const char *p) {
     return 0;
 }
 
+// give 能放的目录，要多放一组就在这里加一个（App 那边是 RomGive.FILES）。只许 /odm/etc 下面的，父目录底座里可以没有
+static int rom_gives(const char *p) { return !strcmp(p, "/odm/etc/camera"); }
+
 static int hapf_line(char *const w[]);   // 见 hapfile.h
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words, oplus; } V[] = {   // words：0 = 后面整段算一个；oplus：1 = 标准布局不认，-1 = 只有标准布局认
         { "disk", 2, 1 }, { "part", 3, 0 }, { "link", 2, 0 }, { "empty", 1, 1 }, { "bind", 2, 1 }, { "overlay", 2, 0 }, { "disable", 2, 0 }, { "apex", 4, 0 }, { "app-back", 1, 0 }, { "vendor-ndk", 1, 0 }, { "prop", 0, 0 },
-        { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "hapfiles", 3, -1 }, { "group", 0, 0 }, { "passwd", 0, 0 },
+        { "file", 0, 0 }, { "blank", 1, 1 }, { "feature-off", 2, 1 }, { "haptics", 4, 1 }, { "hapfiles", 3, -1 }, { "give", 1, 0 }, { "group", 0, 0 }, { "passwd", 0, 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -300,6 +311,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     case 'a': if (l->verb[2] == 'p') { good = 1; break; }   // app-back，在下面看
               good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
                      w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
+    case 'g': good = l->verb[1] == 'r' ? w[0][0] && w[0][0] != ' ' : rom_gives(w[0]); break;
     case 'h': good = l->verb[3] == 'f' ? hapf_line(w) : !strcmp(w[0], ROM_WAVES) && !strcmp(w[1], ROM_LMOTOR) && !strcmp(w[2], ROM_QMOTOR) && !strcmp(w[3], ROM_XMOTOR); break;
     case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
     default: good = w[0][0] && w[0][0] != ' ';
@@ -659,6 +671,82 @@ static void rom_do_file(const char *path, const char *text) {
     else rom_good("file", path, "");
 }
 
+// 目录拷一份，只要普通文件和一层子目录。返回几个文件，-1 是没拷成
+static int rom_give_copy(int from, int to, int depth, const char *skip) {
+    int d = openat(from, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), k = 0, bad = 0;
+    DIR *l = d < 0 ? NULL : fdopendir(d);
+    if (!l) return -1;
+    for (struct dirent *e; !bad && (e = readdir(l));) {
+        struct stat st;
+        const char *n = e->d_name;
+        if (!strcmp(n, ".") || !strcmp(n, "..") || !strcmp(n, skip)) continue;
+        int f = openat(d, n, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), o = -1;
+        bad = f < 0 || fstat(f, &st) < 0;
+        if (!bad && S_ISDIR(st.st_mode) && depth) {
+            int r = mkdirat(to, n, 0755) < 0 || (o = openat(to, n, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 ? -1 : rom_give_copy(f, o, depth - 1, skip);
+            bad = r < 0;
+            k += bad ? 0 : r;
+        } else if (!bad && S_ISREG(st.st_mode)) {
+            char b[8192];
+            ssize_t r = 0;
+            o = openat(to, n, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            bad = o < 0;
+            while (!bad && (r = read(f, b, sizeof b)) > 0) bad = write(o, b, r) != r;
+            bad |= r < 0;
+            k += !bad;
+        }
+        int err = errno;
+        if (o >= 0) close(o);
+        if (f >= 0) close(f);
+        errno = err;
+    }
+    int err = errno;
+    closedir(l);
+    errno = err;
+    return bad ? -1 : k;
+}
+
+// 一加的相机先查 /odm/etc/camera/config 里的名单，打不开就当没授权，初始化没做完就崩（日志 config file not exist）。底座没有 odm。
+// 系统里的 /odm 是真目录，里面的 etc 是指到 /vendor/odm/etc 的链接；底座里可能没有那个 etc，就连它一起添进 /vendor/odm。
+// 内容拷到一块单独的只读内存盘，不连着 initramfs；目录 0755、文件 0644，SELinux 严格时的标签见 sel.h（vendor_configs_file，哪个域都能读）。
+// 只在这次开着相机时放：相机关着没有镜头可开，放了只会让系统多走几步；相机因为开机不成被放下时，这份也跟着放下。
+// 附加内核参数 vm.rom.give=0 不放；=config 只放相机应用读的 config/，不放相机服务读的 fwk_config.json（里面有按应用限制画面大小的规则）
+static int camera_lens(void);   // 见 vinit.c
+static void rom_do_give(const char *path) {
+    char v[16] = "", p[200], note[40];
+    const char *why = NULL, *name = strrchr(path, '/') + 1;
+    int e = 0, k = 0, c = -1;
+    cmdline_get("vm.rom.give", v, sizeof v);
+    if (!strcmp(v, "0")) { rom_good("give", path, "启动参数说不放"); return; }
+    if (!camera_lens()) { rom_good("give", path, "这次没开相机，不放"); return; }
+    int have = rom_open(path, O_PATH);
+    if (have >= 0) { close(have); rom_bad("give", path, "本来就有，没有动", 0); return; }
+    snprintf(p, sizeof p, ROM_GIVE "%s", path);
+    int from = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    mkdir(ROM_GIVEN, 0755);
+    if (from < 0) why = "没带来";
+    else if (mount("tmpfs", ROM_GIVEN, "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,size=2m") < 0) why = "挂不上内存盘";
+    if (why) { rom_bad("give", path, why, errno); if (from >= 0) close(from); return; }
+    snprintf(p, sizeof p, ROM_GIVEN "/etc/%s", name);
+    mode_t um = umask(0);
+    if (mkdir(ROM_GIVEN "/etc", 0755) < 0 || mkdir(p, 0755) < 0 || (c = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 || (k = rom_give_copy(from, c, 1, !strcmp(v, "config") ? "fwk_config.json" : "")) < 0 ||
+        mount(NULL, ROM_GIVEN, NULL, MS_REMOUNT | MS_RDONLY | MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL) < 0) { why = "拷不过去"; e = errno; }
+    umask(um);
+    if (!why && rom_add("/odm/etc", name, c) < 0) {
+        int etc = errno == ENOENT ? open(ROM_GIVEN "/etc", O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;   // 底座的 /vendor/odm 里没有 etc
+        if (etc < 0 || rom_add("/vendor/odm", "etc", etc) < 0) { why = "添不进去"; e = errno; }
+        if (etc >= 0) close(etc);
+    }
+    if (!why && (have = rom_dir(path)) < 0) { why = "放好了，系统的路径走不到"; e = errno; }
+    if (!why) close(have);
+    if (c >= 0) close(c);
+    close(from);
+    umount2(ROM_GIVEN, MNT_DETACH);
+    snprintf(note, sizeof note, "%d 个文件", k);
+    if (why) rom_bad("give", path, why, e);
+    else rom_good("give", path, note);
+}
+
 static void rom_do_blank(const char *path) {
     int old = rom_file(rom_root, path), c;
     if (old < 0 && errno == ENOENT) { rom_good("blank", path, "没有，不用换"); return; }
@@ -986,6 +1074,7 @@ static void rom_run(char *const names[], int nnames) {
         else if (rom_is(i, "blank")) rom_do_blank(l->w[0]);
         else if (rom_is(i, "feature-off")) rom_do_feature(l->w[0], l->w[1]);
         else if (rom_is(i, "file")) rom_do_file(l->w[0], l->w[1]);
+        else if (rom_is(i, "give")) rom_do_give(l->w[0]);
     }
     // 我们写了 ro.soc.model=vsoc_arm64，厂商的看门狗发现系统服务卡死时就不是只重启它，而是往这里写 b 把整台虚拟机当场重启，
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。

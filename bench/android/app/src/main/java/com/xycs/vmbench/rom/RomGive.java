@@ -13,17 +13,21 @@ import java.util.TreeMap;
  * 开机时随 /rom 带进去，由 vinit（{@code give}，见 android/vinit/rom.h）只读地放到原来的路径。
  *
  * <p>只收纯配置，名单写死在 {@link #FILES}；程序、库、驱动、固件一概不收。每个文件都和包里的一字不差：不改、不拼、不补，
- * 包里没有的就没有（相机授权那份也是）。以后要加别的一组，在这里加路径，并在 rom.h 的 rom_gives 里放行那个目录。
+ * 包里没有的就没有（相机授权那份也是）。以后要加别的一组，在这里加路径（FILES、DIRS），并在 rom.h 的 rom_gives 里放行那个目录。
  */
 public final class RomGive {
   /** 系统目录里的子目录，里面按原来的路径放 */
   public static final String DIR = "give";
+  /** 在 initramfs 里的哪（rom.h 的 ROM_GIVE） */
+  public static final String GUEST = "rom/give";
   /**
    * 现在只有相机这一组，一加的包里十几个文件、三百 KB 左右。日志里：一加相机打不开 config/oplus_camera_config，
    * 授权检查接着说「config file not exist」，初始化没做完就崩；相机服务打不开 fwk_config.json。
    * {@code *} 是这个目录里的每个普通文件，不进子目录。
    */
   static final String[] FILES = {"/odm/etc/camera/config/*", "/odm/etc/camera/fwk_config.json"};
+  /** vinit 按目录放，这几个和 rom.h 的 rom_gives 一样 */
+  static final String[] DIRS = {"/odm/etc/camera"};
   /** 不拿的：PreloadCamera.json 列着要提前读进内存的厂商库，我们都没有 */
   private static final List<String> NOT = java.util.Arrays.asList("PreloadCamera.json");
   /** 一个、一共最多多大：开机时在内存里 */
@@ -88,6 +92,15 @@ public final class RomGive {
       }
     }
     return m;
+  }
+
+  /** 清单（rom.h）里加上 give 那一行，在 end 前面。放不下（ROM_LINES、ROM_BYTES）就不加：清单超了整台都开不了 */
+  public static String into(String plan, Map<String, byte[]> files) {
+    if (!plan.endsWith("\nend\n")) return plan;
+    String s = plan.substring(0, plan.length() - 4);
+    for (String d : DIRS) if (files.keySet().stream().anyMatch(x -> x.startsWith(d + "/"))) s += "give " + d + "\n";
+    s += "end\n";
+    return s.chars().filter(c -> c == '\n').count() > 256 || s.length() > 64 << 10 ? plan : s;
   }
 
   private static void wipe(File f) {

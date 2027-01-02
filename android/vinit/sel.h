@@ -161,6 +161,8 @@ static void sel_covers(void) {
         used += n - 1;
         // 厂商的 my_*：真机上它们的根和里面大多是 system_file。我们用空目录代替的、绑到根目录去的都一样
         if (!strncmp(sel_m[i].root, "/vendor/my_", 11) || !strncmp(p, "/mnt/vendor/my_", 15)) strcpy(label, SEL_T("system_file"));
+        // 取出来的厂商配置（rom_do_give）：/vendor/odm 里没有 etc 时，跟着父目录会变成 vendor_file，别的域读不了。策略里这一片本来就写着它
+        else if (!strncmp(p, "/vendor/odm/etc", 15) || !strncmp(p, "/odm/etc", 8)) strcpy(label, SEL_T("vendor_configs_file"));
         else if (!sel_label(at, label, sizeof label))
             strcpy(label, !strncmp(p, "/vendor/", 8) || !strncmp(p, "/odm/", 5) ? SEL_T("vendor_configs_file") : SEL_T("system_file"));
         sel_put(label, p);

@@ -2728,16 +2728,19 @@ public final class VmEngine {
         String buzzFiles = MakerBuzz.line(gsi, rom, RomLog.old(c), this::note);
         boolean noKsu = d.off.contains(BootDoctor.Remedy.RAMDISK);
         String romPlan = rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()), buzzFiles);
+        // 相机开着才带；真放不放由 vinit 看这次有没有 vm.camera（自动恢复把相机放下了，这份也跟着放下）
+        Map<String, byte[]> give = rom == null || CamHub.OFF.equals(c.camera) ? java.util.Collections.emptyMap() : com.xycs.vmbench.rom.RomGive.read(gsi.dir);
+        if (romPlan != null) romPlan = com.xycs.vmbench.rom.RomGive.into(romPlan, give);
         String who = identPrepare(c, id, rom != null, gfxSock != null, d), desc;
         try {
-          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who, tee);
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who, tee, give);
         } catch (IOException | OutOfMemoryError e) {
           // 手机的驱动三十来 MB：读到一半出错、手机存不下、内存不够，都别连累开机，这次用 Turnip；不是它的错的话，下面照样报出来
           if (gpuAdreno == null) throw e;
           initrd.delete();
           gpuAdreno = null;
           gpuAdrenoNo = "手机的驱动带不进虚拟机：" + GpuPass.clean(String.valueOf(e.getMessage()));
-          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who, tee);
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who, tee, give);
         }
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");

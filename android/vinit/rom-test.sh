@@ -149,6 +149,12 @@ put "$I/prodstd/etc/build.prop" 'p=1\nro.two=maker\nro.product.first_api_level=3
 put "$I/prodold/default.prop" 'd=1'; put "$I/prodold/build.prop" 'b=1\n'; put "$I/prodold/etc/sysconfig/a.xml" '<config/>\n'; put "$I/prodold/etc/x" 'X\n'
 cp -a "$I/prodstd" "$I/prodlink"; ln -sf /dev/r/secret "$I/prodlink/etc/build.prop"
 for i in prodstd prodold prodlink; do img $i erofs; done
+# 相机配置：系统里 /odm 是真目录，里面是指到 /vendor/odm 的链接；底座的 /vendor/odm 里没有 etc、有别的、已经有一份
+cp -a "$I/sys" "$I/sysodm"; mkdir "$I/sysodm/odm"; ln -s /vendor/odm/etc "$I/sysodm/odm/etc"; ln -s /vendor/odm/lib64 "$I/sysodm/odm/lib64"
+cp -a "$I/vendor" "$I/vodm"; put "$I/vodm/odm/lib64/x" 'X\n'
+cp -a "$I/vodm" "$I/vodmetc"; put "$I/vodmetc/odm/etc/y" 'Y\n'
+cp -a "$I/vodm" "$I/vodmthere"; put "$I/vodmthere/odm/etc/camera/own" 'O\n'
+img sysodm ext4; for i in vodm vodmetc vodmthere; do img $i erofs; done
 for i in vibvendor vib vibnodecl vibnotable vibodd vibmore; do img $i erofs; done
 img sysq ext4; img sysqnors ext4; img extq erofs; img feat erofs; img featoff erofs; img featodd erofs
 img prodov erofs; img ovreg erofs; img ovprod erofs
@@ -169,6 +175,7 @@ run() {
         mount -t tmpfs tmpfs "$T/r"; mkdir "$T/r/r" "$T/r/r/canary"
         cp "$T/cmdline" "$T/i/vndksrc/system/apex/com.android.vndk.current.apex" "$T/r/r/"; mv "$T/r/r/com.android.vndk.current.apex" "$T/r/r/want.apex"
         [ ! -e "$T/plan" ] || cp "$T/plan" "$T/r/r/"
+        [ ! -e "$T/give" ] || cp -r "$T/give" "$T/r/r/"
         mkdir "$T/r/r/bpf"; [ "$w" = soc-none ] || { echo x > "$T/r/r/bpf/romsoc"; chmod 755 "$T/r/r/bpf/romsoc"; }
         [ "$w" = vib-noprog ] || echo OURS > "$T/r/r/vmvib"
         [ "$w" = perf-noshim ] || echo shim > "$T/r/r/vmqperf.so"
@@ -713,6 +720,28 @@ if grep -q '^vinit: rom done ok=4 warn=0 fail=0$' "$T/log"; then ok "[more-my] �
 # 两边的名单：App 认为能挂的，vinit 也要认
 KEEP="$(sed -n '/ROOT_KEEP = /,/);/p' "$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomKnow.java" | grep -o '"[^"]*"' | head -2 | tr -d '"' | tr ' ' '\n' | sed '/^$/d' | sort)"
 if diff <(echo "$KEEP") <(sed -n '/KEEP\[\] = {/,/};/p' "$HERE/rom.h" | grep -o '"[^"]*"' | tr -d '"' | sort) > "$T/diff"; then ok "[more] 不能挂的名单和 App 一样"; else no "[more] 名单（< App，> vinit）"; cat "$T/diff"; fi
+
+echo "== 相机配置"
+printf 'vmrom 1\ngive /odm/etc/camera\nend\n' > "$T/plan"
+G="$T/give/odm/etc/camera"
+put "$G/config/oplus_camera_config" 'a=1\n'; put "$G/config/camera_unit_config" 'u\n'; put "$G/fwk_config.json" '{}\n'; chmod -R go= "$T/give"
+give() {  # 哪一种 启动参数 系统 vendor 日志里说的
+    local ARGS="$2"
+    expect "$1" 0 "system=$3 vendor=$4 system_ext=ext product=product"
+    if [ "$(sed -n 's/^vinit: rom \(.*\/odm\/etc\/camera.*\)/\1/p' "$T/log")" = "$5" ]; then ok "[$1] $5"; else no "[$1] 日志：$(grep 'rom .*give' "$T/log")"; fi
+}
+give give "vm.camera=both" sysodm vodm "ok give /odm/etc/camera 3 个文件"
+give give-etc "vm.camera=back" sysodm vodmetc "ok give /odm/etc/camera 3 个文件"
+give give-config "vm.camera=both vm.rom.give=config" sysodm vodm "ok give /odm/etc/camera 2 个文件"
+give give-off "vm.camera=both vm.rom.give=0" sysodm vodm "ok give /odm/etc/camera 启动参数说不放"
+give give-nocam "" sysodm vodm "ok give /odm/etc/camera 这次没开相机，不放"
+give give-there "vm.camera=both" sysodm vodmthere "warn give /odm/etc/camera 本来就有，没有动"
+give give-noodm "vm.camera=both" sys vendor "warn give /odm/etc/camera 添不进去（No such file or directory）"
+rm -r "$T/give"
+give give-gone "vm.camera=both" sysodm vodm "warn give /odm/etc/camera 没带来（No such file or directory）"
+
+# 两边的名单：App 会取的目录，vinit 要认
+if diff <(sed -n 's/.*DIRS = {\(.*\)};/\1/p' "$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomGive.java" | grep -o '"[^"]*"' | sort) <(sed -n 's/^static int rom_gives(.*{\(.*\)}.*/\1/p' "$HERE/rom.h" | grep -o '"[^"]*"' | sort) > "$T/diff"; then ok "[give] 目录和 App 一样"; else no "[give] 目录（< App，> vinit）"; cat "$T/diff"; fi
 
 echo "== 十六块盘"
 { printf 'vmrom 1\n'; for i in 1 2 3 4 5 6 7 8 9; do echo "disk my_$i /mnt/vendor/my_$i"; done; printf '%s\nend\n' "$APEX"; } > "$T/plan"
