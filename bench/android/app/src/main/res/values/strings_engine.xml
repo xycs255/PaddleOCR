@@ -242,6 +242,8 @@
   <string name="engine_other_start_settings_wouldnt_help">Other start settings wouldn’t help</string>
   <string name="engine_no_other_start_settings_try">No other start settings to try</string>
   <string name="engine_next_start_uses_original_settings">Next start uses the original settings. If it fails, tries: %1$s</string>
+  <string name="engine_previous_kernel">Previous kernel</string>
+  <string name="engine_next_start_previous_kernel">%1$s. Next start uses the previous kernel</string>
   <string name="engine_restarting_4">Restarting: %1$s</string>
   <string name="engine_next_start_may_try_other_settings">Next start may try other settings</string>
   <string name="engine_not_related_graphics">Not related to graphics</string>

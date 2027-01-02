@@ -375,7 +375,7 @@ public final class KPerfRun {
     new Thread(() -> {
       File f = file(VM, true);
       try {
-        String kernel = new File(ctx().getApplicationInfo().nativeLibraryDir, "libumlandroid.so").getCanonicalPath();  // /proc 里写的是真路径
+        String kernel = e.kernelFile().getCanonicalPath();  // /proc 里写的是真路径
         android.os.Process.setThreadPriority(5);  // 程序跟着这个优先级：别和虚拟机抢
         settle(VM);
         if (!f.getParentFile().isDirectory()) f.getParentFile().mkdirs();

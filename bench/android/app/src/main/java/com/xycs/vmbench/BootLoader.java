@@ -132,19 +132,24 @@ final class BootLoader {
    * tee 不为空：这台有自己的密钥，vinit 看到 /tee/on 才从控制台来要；/tee/att 是用它推出来的密钥包好的证书，根密钥不在这里。
    */
   static String prepareInitrd(Context c, File dir, File out, File driver, File hello, java.util.Map<String, File> adreno, boolean stock, String plan, String ident, TeeKeys.Boot tee) throws IOException {
+    return prepareInitrd(c, dir, out, driver, hello, adreno, stock, plan, ident, tee, null);
+  }
+
+  /** prev 不为空：这次用包里的上一版内核，init_boot 里的 kernelsu.ko 换成和它配套的那份 */
+  static String prepareInitrd(Context c, File dir, File out, File driver, File hello, java.util.Map<String, File> adreno, boolean stock, String plan, String ident, TeeKeys.Boot tee, KernelTrust.Prev prev) throws IOException {
     java.util.Map<String, File> gpu = new java.util.LinkedHashMap<>();
     if (driver != null) gpu.put("gpu/libvulkan_vm.so", driver);
     if (hello != null) gpu.put("gpu/gpu-hello", hello);
     gpu.putAll(adreno);
-    return prepareInitrd(c, dir, out, gpu, stock, plan, ident, tee);
+    return prepareInitrd(c, dir, out, gpu, stock, plan, ident, tee, prev);
   }
 
   /** 不进安卓的测试用：原厂 ramdisk，中间多带一个程序，在虚拟机里是 /名字 */
   static void prepareTestInitrd(Context c, File out, String name, File prog) throws IOException {
-    prepareInitrd(c, null, out, java.util.Collections.singletonMap(name, prog), true, null, null, null);
+    prepareInitrd(c, null, out, java.util.Collections.singletonMap(name, prog), true, null, null, null, null);
   }
 
-  private static String prepareInitrd(Context c, File dir, File out, java.util.Map<String, File> extra, boolean stock, String plan, String ident, TeeKeys.Boot tee) throws IOException {
+  private static String prepareInitrd(Context c, File dir, File out, java.util.Map<String, File> extra, boolean stock, String plan, String ident, TeeKeys.Boot tee, KernelTrust.Prev prev) throws IOException {
     byte[] rd;
     String desc;
     byte[] tail = null;  // 不为空：init_boot 的 ramdisk 解压后的样子，加上换 kernelsu.ko 的那一段
@@ -163,7 +168,7 @@ final class BootLoader {
           byte[] ko = cpioFile(cpio, "kernelsu.ko");
           if (ko != null) {
             String fam = indexOf(ko, "com.sukisu.nova".getBytes(StandardCharsets.US_ASCII)) >= 0 ? "nova" : "official";
-            byte[] mine = readAsset(c, "ksu/kernelsu-" + fam + ".ko");
+            byte[] mine = prev != null ? prev.ko(c, fam) : readAsset(c, "ksu/kernelsu-" + fam + ".ko");
             if (!java.util.Arrays.equals(ko, mine)) {
               java.io.ByteArrayOutputStream t = new java.io.ByteArrayOutputStream(cpio.length + mine.length + 1024);
               t.write(cpio);
@@ -171,7 +176,7 @@ final class BootLoader {
               cpioEntry(t, "kernelsu.ko", 0100644, mine);
               cpioEntry(t, "TRAILER!!!", 0, new byte[0]);
               tail = t.toByteArray();
-              desc += "\ninit_boot 里的 kernelsu.ko 不是给这个内核编的（多半是 App 升级前修补的），"
+              desc += "\ninit_boot 里的 kernelsu.ko 不是给这个内核编的（" + (prev != null ? "这次用上一版内核" : "多半是 App 升级前修补的") + "），"
                   + "这次开机换成 APK 里的 kernelsu-" + fam + ".ko（分区不改）";
             }
           }

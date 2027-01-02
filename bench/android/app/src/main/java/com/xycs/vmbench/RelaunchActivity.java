@@ -26,7 +26,7 @@ public final class RelaunchActivity extends Activity {
   /** 主进程和虚拟机进程最多等这么久；再久也照样打开（那台开机会报错，总比卡在这一页强） */
   private static final long WAIT_MS = 6000, POLITE_MS = 1500;
   /** 我们自己起的程序（在原生库目录里）：主进程没了它们还可能活一会儿，占着 /data 和网络 */
-  private static final String[] CHILDREN = {"libumlandroid.so", "libstubexe.so", "libvmnet.so"};
+  private static final String[] CHILDREN = {KernelTrust.LIB, KernelTrust.STUB, KernelTrust.PREV_LIB, KernelTrust.PREV_STUB, "libvmnet.so"};
 
   static Intent intent(Context c, int mainPid, String bootId) {
     return new Intent(c, RelaunchActivity.class).putExtra(EXTRA_PID, mainPid).putExtra(EXTRA_BOOT, bootId);

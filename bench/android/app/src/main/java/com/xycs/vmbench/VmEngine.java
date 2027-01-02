@@ -1258,6 +1258,7 @@ public final class VmEngine {
     String cs = tr != null ? tr.section(sm != null ? Tombstones.BUDGET_WITH_SMOOTH : Tombstones.BUDGET, isRunning(c)) : "";
     BootDoctor.Memory rm = c != null ? BootDoctor.Memory.load(recoveryFile(c)) : null;
     if (rm != null) cs = rm.section(mine && trying()) + cs;
+    if (c != null) cs = kernRecord(c).section(kernHave()) + cs;
     AppExit gone = c != null ? AppExit.load(exitFile(c)) : null;
     cs = AppExit.section(gone, AppExit.recent(ctx, store.prefs())) + cs;
     if (c != null) cs = romLog.why(c) + cs;
@@ -2375,8 +2376,8 @@ public final class VmEngine {
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       ctxRelief.stopped();
       videoLook();
-      memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
-      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || (wifiRan != null || extras.active() || quickBoot(c, doctor) || verdict != null && verdict.gpuNew) && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
+      memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled && !kernDoubt);  // 手机杀的不怪它
+      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || kernDoubt || (wifiRan != null || extras.active() || quickBoot(c, doctor) || verdict != null && verdict.gpuNew) && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
       BootDoctor d = doctor;
       guardEnded(c, asked);
       videoEnded(asked, lastExit == 137 || lastExit == 9 || hostKilled);
@@ -2392,7 +2393,7 @@ public final class VmEngine {
         boolean restart = restartPending;
         restartPending = false;
         // 退出码 99 的在 runVm 的循环里已经接着开了，这里只管停掉的：换个方式再开一次
-        boolean again = pl != null && pl.again && (tried || kind == END_BOOT_FAILED && lastExit != REBOOT_EXIT);
+        boolean again = pl != null && pl.again && (tried || (kind == END_BOOT_FAILED || kernBlamed) && lastExit != REBOOT_EXIT);
         boolean late = again && stopping != asked;  // 定下来的这一小会儿里按了停止
         VmConfig next = startNext != null ? store.find(startNext) : null;
         startNext = null;
@@ -2439,7 +2440,7 @@ public final class VmEngine {
       if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !wifiBlamed && !extrasBlamed && !gpuBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
       if (failed || kind == END_CRASHED || asked && gaveUp()) keepFailedLog(c, stage < DONE ? d : null);
       if (tried && failed && kind == END_OFF) notFailed(c);
-      if (kind == END_CRASHED) {
+      if (kind == END_CRASHED && !(kernBlamed && nr != null)) {  // 换上一版内核马上再开的，已经说过了
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
       }
@@ -2706,9 +2707,12 @@ public final class VmEngine {
         d.trial = rom != null;
         boolean noArgs = d.off.contains(BootDoctor.Remedy.ARGS);
         if (!noArgs) d.args = extraArgs();
-        bootExtra = noArgs ? "" : d.args;
+        final KernelTrust.Record kr = kernRecord(c);
+        d.good = kr.goodOf(kernSys(c));
+        bootExtra = noArgs ? d.keptArgs() : d.args;
         bootMode = d.off.contains(BootDoctor.Remedy.SAFE) ? 0 : wantMode;
         if (!RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+")))) store.memSafe(c);
+        kernPick(c, kr);
         if (!teePrepare(c, gsi)) return "（密钥打不开，没有开）";
         if (quickBoot(c, d)) note(BootDoctor.TAG + "第一次用快速模式，开不成会换回安全模式");
         if (!d.off.isEmpty()) note(BootDoctor.TAG + "这次开机：" + String.join("、", BootDoctor.names(d.off)));
@@ -2730,21 +2734,21 @@ public final class VmEngine {
         String romPlan = rom == null ? null : com.xycs.vmbench.rom.HapFiles.into(rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed), adaptOf(c).backs()), buzzFiles);
         String who = identPrepare(c, id, rom != null, gfxSock != null, d), desc;
         try {
-          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who, tee);
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, gpuAdreno == null ? java.util.Collections.emptyMap() : gpuAdreno.files, noKsu, romPlan, who, tee, kernPrev);
         } catch (IOException | OutOfMemoryError e) {
           // 手机的驱动三十来 MB：读到一半出错、手机存不下、内存不够，都别连累开机，这次用 Turnip；不是它的错的话，下面照样报出来
           if (gpuAdreno == null) throw e;
           initrd.delete();
           gpuAdreno = null;
           gpuAdrenoNo = "手机的驱动带不进虚拟机：" + GpuPass.clean(String.valueOf(e.getMessage()));
-          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who, tee);
+          desc = BootLoader.prepareInitrd(ctx, dir, initrd, nativeLib(GpuPass.DRIVER), null, java.util.Collections.emptyMap(), noKsu, romPlan, who, tee, kernPrev);
         }
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
         String end;
         try {
-          end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu, d, r);
+          end = bootKernel(c, kernelFile(), initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu, d, r);
         } finally {
           bootCohostAll = false;
           if (gpuAdreno != null) initrd.delete();  // 里面有手机厂商的文件，用完不留
@@ -2766,8 +2770,8 @@ public final class VmEngine {
         guardEnded(c, asked);
         boostEnded(verdict.kind == BootVerdict.Kind.ASKED, hostKilled);
         ctxRelief.stopped();
-        memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
-        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed);
+        memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled && !kernBlamed);
+        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || kernBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed);
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
@@ -3407,7 +3411,7 @@ public final class VmEngine {
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
-    File stubExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libstubexe.so");
+    File stubExe = kernPrev != null ? kernPrev.stub : nativeLib(KernelTrust.STUB);
     boolean stubArgGiven = false;
     for (String a : bootExtra.split("\\s+")) if (a.startsWith("stub_exe=")) stubArgGiven = true;
     if (stubExe.isFile() && !stubArgGiven) cmd.add("stub_exe=" + stubExe.getPath());
@@ -3513,6 +3517,10 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd") && !a.equals(Parts.OFF_ARG)) cmd.add(a);
+    if (kernPrev != null) {
+      List<String> gone = kernPrev.strip(cmd);
+      if (!gone.isEmpty()) note(KernelTrust.TAG + KernelTrust.TITLE + "不认识的参数没有带：" + TextUtils.join(" ", gone));
+    }
     VmGfx.tune("one_go", 0);  // vinit 说补丁打上了才走新路（composeLine）：没带、认不出这个系统的合成服务，渲染器这边照旧
     batteryBy = GuestDefaults.batteryBy(cmd, ex);
     String carried = carried(c, rom != null, gpuSelftest, gfxSock != null, accel.size() - (accel.contains(RunMode.DIRECT_TITLE) ? 1 : 0), noBuzz, cmd);
@@ -3720,7 +3728,7 @@ public final class VmEngine {
 
   /** 测试都过了、用户点了带加速开机：以前换过的开机方式也不要了，不然加速带不上 */
   void clearGuard(VmConfig c) {
-    recoveryForget(c);
+    recoveryDrop(c);
     clearGuardNote();
   }
 
@@ -3734,7 +3742,7 @@ public final class VmEngine {
 
   /** 还在试的几样，一次只怪一个：带着系统文件直接映射的先怪它（最新），然后是新加速、同址加速（{@link CohostGuard} 自己看），都没带才怪通用加速 */
   private void boostEnded(boolean asked, boolean host) {
-    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed, mapped = direct.used(), boosted = boost.active();
+    boolean crash = !sawPowerDown && !explained(), innocent = host || bootTest || kernBlamed || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed, mapped = direct.used(), boosted = boost.active();
     directOff(direct.ended(stage >= DONE, asked, crash, innocent));
     boolean capped = capBad.now() != 0;
     String w = capBad.ended(stage >= DONE, asked, crash, innocent || mapped);
@@ -3838,7 +3846,7 @@ public final class VmEngine {
   }
 
   private void videoEnded(boolean asked, boolean host) {
-    boolean other = bootTest || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed;
+    boolean other = bootTest || kernBlamed || selBlamed || wifiBlamed || extrasBlamed || gpuBlamed || quickBlamed;
     videoTell(video.ended(stage >= DONE, asked, !sawPowerDown && !explained(), host || other), true);
   }
 
@@ -3925,6 +3933,8 @@ public final class VmEngine {
     if (bootIdModem) on.add(BootDoctor.Remedy.MODEM);
     if (partsOn) on.add(BootDoctor.Remedy.PARTS);
     bootOn = on;
+    doctor.now = kernSet(on, old);
+    kernGiveUp = null;
     bootTest = test;
     bootMeasured = doctor.measured;
     bootSlow = false;
@@ -3941,7 +3951,7 @@ public final class VmEngine {
     ui.postDelayed(() -> {
       if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
-      if (quickSlow(c, p) || selSlow(c, p) || trialing(c) != null) return;
+      if (kernSlow(c, p) || quickSlow(c, p) || selSlow(c, p) || trialing(c) != null) return;
       boolean first = gpuCanRestart(verdict);  // 先怪直通，不怪厂商系统那几个开关，也不怪 Wi-Fi
       if (first ? gpuSlow(c, p, gg) : extrasSlow(p)) return;
       note(BootDoctor.TAG + BootDoctor.slowText());
@@ -3960,7 +3970,7 @@ public final class VmEngine {
         if (stage >= ZYGOTE_STAGE) crashSoon(c, 2500);  // Java 异常没有别的行能看出来
         loopSay(c, v);
       }
-      if (v.stuck() && !quickLoop(c, v) && !bootTest && trialing(c) == null) {  // 进程还在，等多久都没用：马上说，但不替用户停
+      if (v.stuck() && !kernLoop(c, v) && !quickLoop(c, v) && !bootTest && trialing(c) == null) {  // 进程还在，等多久都没用：马上说，但不替用户停
         note(BootDoctor.TAG + BootDoctor.stuckText(v));
         setStatus("开机失败：" + BootDoctor.stuckText(v), ERR);
       }
@@ -4246,7 +4256,7 @@ public final class VmEngine {
   private synchronized void loopSay(VmConfig c, BootVerdict v) {
     if (v != verdict || !v.looping() || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0 || v.ours || bootTest) return;
     BootDoctor d = doctor;
-    if (d == null || quickLoop(c, v) || selLoop(c, v) || trialing(c) != null) return;  // 自己试的由 trialTick 看
+    if (d == null || kernLoop(c, v) || quickLoop(c, v) || selLoop(c, v) || trialing(c) != null) return;  // 自己试的由 trialTick 看
     boolean gpu = gpuGuard != null && d.gpuFirst(v);  // 崩在图形的库里，或者直通还没到过桌面：先怪直通，不怪厂商系统那几个开关
     if (!gpu && extrasCanRestart(v)) {
       extrasRestart(v, v.cause());
@@ -4295,7 +4305,7 @@ public final class VmEngine {
    * 由 {@link GpuGuard} 记下来，一次只怪一样。asked = 用户让它停 / 重启的：不算没成，也不用什么办法。
    */
   private void guardEnded(VmConfig c, boolean asked) {
-    selBlamed = wifiBlamed = extrasBlamed = gpuBlamed = quickBlamed = false;
+    kernBlamed = selBlamed = wifiBlamed = extrasBlamed = gpuBlamed = quickBlamed = false;
     BootDoctor.Plan key = teeEnded(c, stage >= DONE);
     CohostGuard g = guard;
     guard = null;
@@ -4318,7 +4328,7 @@ public final class VmEngine {
     if (waited) bootSlow = true;
     Tombstones.Record cr = c.id.equals(crashVm) ? crashes : null;
     if (!reached && cr != null && cr.found != null) v.crashes(cr.found);
-    v.end(lastExit, stage, bootSlow && (asked || selGaveUp() || quickGiveUp != null || extrasGiveUp != null || gg != null && gg.gaveUp) || gg != null && gg.gaveUp && gg.dead());
+    v.end(lastExit, stage, bootSlow && (asked || kernGiveUp != null || selGaveUp() || quickGiveUp != null || extrasGiveUp != null || gg != null && gg.gaveUp) || gg != null && gg.gaveUp && gg.dead());
     boolean late = gpuLate && reached;
     gpuLate = false;
     if (bootTest || late) v.kind = BootVerdict.Kind.ASKED;  // 测完就关机，没到桌面是对的；到了桌面以后 App 自己重启的，也不是又出了错
@@ -4327,7 +4337,10 @@ public final class VmEngine {
     BootDoctor.Plan pl = null;
     // 要解开整个 ramdisk 才知道，没到桌面时才看
     if (!reached && !d.off.contains(BootDoctor.Remedy.RAMDISK) && BootLoader.patchedFamily(c.dir) != null) bootOn.add(BootDoctor.Remedy.RAMDISK);
-    BootDoctor.Plan se = quickEnded(c, d, v, reached, restart, asked, at);  // 第一次用快速模式的：先换回安全模式，别的都不怪
+    if (bootOn.contains(BootDoctor.Remedy.RAMDISK)) d.now.put(BootDoctor.Remedy.RAMDISK, String.valueOf(BootLoader.patchedFamily(c.dir)));
+    BootDoctor.Plan kp = kernEnded(c, d, v, gg, reached, restart, asked, at);  // 内核还没转正：先换上一版，别的都不怪
+    if (kp != null) quickGiveUp = extrasGiveUp = null;
+    BootDoctor.Plan se = kp != null ? kp : quickEnded(c, d, v, reached, restart, asked, at);  // 第一次用快速模式的：先换回安全模式，别的都不怪
     if (se != null) {
       wifiRan = null;
       wifiSkipped = false;
@@ -4344,14 +4357,18 @@ public final class VmEngine {
       if (se == null && (bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
         recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, r == null && v.systemFault() ? v.cause() + "。" + BootDoctor.faultText(null) + BootDoctor.ASK : v.cause());
-        if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + r.title);
+        if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + String.join("、", BootDoctor.names(d.off)));
         if (r == null && teeFresh && !hostKilled && TeeKeys.bad(c)) note(TeeKeys.TAG + "没有别的可换了，这台还没用过，下次开机不用它");
         if (gg != null && BootDoctor.gfx(r) && v.kind == BootVerdict.Kind.LOOP) gpuAct(c, gg, gg.loop(v.cause()), false);
         else if (waited && BootDoctor.gfx(r)) gpuAct(c, gg, gg.waited(ms), false);
       }
       doctor = null;  // 下一次是新的一次，从头数
     } else if (trialStep != null || trialing(c) != null) {
-      pl = trialEnded(c, d, v, key != null && key.again ? key.text : se != null ? "SELinux 严格没开成，改用宽容" : null, restart, at);
+      pl = trialEnded(c, d, v, key != null && key.again ? key.text : kp != null ? kp.text : se != null ? "SELinux 严格没开成，改用宽容" : null, restart, at);
+    } else if (kp != null) {
+      pl = kp;
+      note(BootDoctor.TAG + pl.text);
+      toast("「" + c.name + "」" + pl.text);
     } else if (reached && (!restart || v.kind == BootVerdict.Kind.ASKED)) {
       doctor = null;  // 到过桌面以后有人要的重启不是没开成；停了的不自动再开。说不清谁要的、出了事的、想清数据的都接着数
     } else if (se != null && !d.measured) {
@@ -4379,7 +4396,7 @@ public final class VmEngine {
     plan = pl;
     if (gg == null) return;
     if (!asked && se == null && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && BootDoctor.gfx(pl.remedy));
-    boolean plainAgain = pl != null && pl.again && pl.remedy == BootDoctor.Remedy.AGAIN;  // 还要带着它原样再开：这次先不怪
+    boolean plainAgain = pl != null && pl.again && (pl.remedy == BootDoctor.Remedy.AGAIN || pl.whole);  // 还要带着它原样再开：这次先不怪
     boolean spared = gg.adreno != null && !asked && se == null && !gg.reached() && !gg.failed() && !bootMeasured && v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping() && adrenoSpare(c.id);
     gpuAct(c, gg, gg.ended(asked || se != null || plainAgain || v.notGpu() || spared, at), pl != null && pl.again && BootDoctor.gfx(pl.remedy));
     gpuBlamed = !reached && se == null && v.gpuNew && gg.failed();
@@ -4393,6 +4410,10 @@ public final class VmEngine {
 
   private void guardAct(VmConfig c, CohostGuard g, int act) {
     if (act == CohostGuard.NONE) return;
+    if (kernDoubt && !bootMeasured) {  // 丢过进程的新内核不能转正；加速先不怪
+      kernOut(c, g.why());
+      return;
+    }
     store.prefs().edit().remove(ACCEL_BOOT).apply();
     // 只关这次真的带着的，提示里也只写关掉了的
     List<String> off = new ArrayList<>(g.accel);
@@ -4589,6 +4610,211 @@ public final class VmEngine {
     }, STEADY_MS);
   }
 
+  // ---- 内核转正（KernelTrust）：新内核没转正就开不成，换包里的上一版再开，排在所有别的退路前面 ----
+
+  /** 这次（没开着就是上次）开机用的上一版内核；用自带的是 null */
+  private volatile KernelTrust.Prev kernPrev;
+  /** 这次用的是自带的内核，它还没转正，而且有上一版可换 */
+  private volatile boolean kernDoubt;
+  /** 这台的这个系统以前到过桌面：什么样的开不成都先怪新内核；没到过的只认内核自己停了的 */
+  private volatile boolean kernHad;
+  private volatile String kernMode = KernelTrust.SAFE;
+  /** App 自己重启它、好换上一版内核的原因；没有是 null */
+  private volatile String kernGiveUp;
+  /** 刚结束的这次怪的是新内核：别的一样都不记 */
+  private volatile boolean kernBlamed;
+  /** 没能写进 kernel.json 的（存储满了）：App 开着时照样算数 */
+  private final java.util.Map<String, KernelTrust.Record> kernUnsaved = new java.util.concurrent.ConcurrentHashMap<>();
+  private final Object kernSync = new Object();
+
+  /** 正在跑（没开着就是上次用）的内核 */
+  File kernelFile() {
+    KernelTrust.Prev p = kernPrev;
+    return p != null ? p.kernel : nativeLib(KernelTrust.LIB);
+  }
+
+  /** 包里能用的上一版；没带、和自带的是同一份都是 null */
+  private KernelTrust.Prev kernHave() {
+    KernelTrust.Prev p = KernelTrust.Prev.load(ctx);
+    String sha = p == null ? null : KernelTrust.sha(nativeLib(KernelTrust.LIB));
+    return sha == null || sha.equals(p.sha) ? null : p;
+  }
+
+  private static File kernFile(VmConfig c) {
+    return new File(c.dir, KernelTrust.FILE);
+  }
+
+  /** 这台的记录。要读文件 */
+  private KernelTrust.Record kernRecord(VmConfig c) {
+    KernelTrust.Record r = kernUnsaved.get(c.id);
+    return r != null ? r : KernelTrust.Record.load(kernFile(c), KernelTrust.sha(nativeLib(KernelTrust.LIB)));
+  }
+
+  private void kernSave(VmConfig c, KernelTrust.Record r) {
+    try {
+      r.save(kernFile(c));
+      kernUnsaved.remove(c.id);
+    } catch (IOException e) {
+      kernUnsaved.put(c.id, r);
+      note("注意：记不下内核的情况（" + e.getMessage() + "）");
+    }
+  }
+
+  private String kernSys(VmConfig c) {
+    return c.system + "|" + store.infoOf(c);
+  }
+
+  /** 这台现在（没开着就是下次）用上一版内核；点过「按原来的方式再试」的，开着时也不算了 */
+  private boolean kernOld(VmConfig c) {
+    return (!isRunning(c) || kernPrev != null) && kernRecord(c).old && kernHave() != null;
+  }
+
+  /** 这次开机用哪份内核 */
+  private void kernPick(VmConfig c, KernelTrust.Record r) {
+    KernelTrust.Prev p = kernHave();
+    kernMode = RunMode.wantsCohostAll(bootMode, Arrays.asList(bootExtra.split("\\s+"))) ? KernelTrust.ALL : KernelTrust.SAFE;
+    kernPrev = r.old ? p : null;
+    kernDoubt = p != null && !r.old && !r.ok.contains(kernMode);
+    kernHad = r.good != null ? r.sys.equals(kernSys(c)) : c.bootSec > 0;
+    String t = KernelTrust.TAG + (kernPrev != null ? "这次用上一版（" + p.from + " 的 " + KernelTrust.cut(p.sha) + "），App 自带的 " + KernelTrust.cut(r.sha) + " 没开成过：" + r.why
+        : "App 自带的 " + KernelTrust.cut(r.sha) + (kernDoubt ? "，还没转正，开不成就换上一版（" + p.from + "）" : p == null ? "，包里没有上一版" : "，已转正"));
+    writeLog(t);
+    post(t);
+  }
+
+  /** 这次带着的每一样和它的值，转正时存成「上次能开的整套」 */
+  private java.util.Map<BootDoctor.Remedy, String> kernSet(java.util.Set<BootDoctor.Remedy> on, List<String> accel) {
+    java.util.Map<BootDoctor.Remedy, String> m = new java.util.EnumMap<>(BootDoctor.Remedy.class);
+    for (BootDoctor.Remedy r : on) m.put(r, "");
+    if (on.contains(BootDoctor.Remedy.ACCEL)) m.put(BootDoctor.Remedy.ACCEL, String.join("、", accel) + "|" + boost.now() + "|" + tune.active());
+    if (on.contains(BootDoctor.Remedy.ARGS)) m.put(BootDoctor.Remedy.ARGS, bootExtra);
+    if (on.contains(BootDoctor.Remedy.JIT)) m.put(BootDoctor.Remedy.JIT, String.valueOf(bpfJit()));
+    return m;
+  }
+
+  /** 到桌面了：稳这么久就转正 */
+  private void kernBooted(VmConfig c) {
+    Process p = vm;
+    BootDoctor d = doctor;
+    ui.postDelayed(() -> {
+      if (vm != p || p == null || d == null || stage < DONE || stopping || shuttingDown || rebootReqAt != 0) return;
+      new Thread(() -> {
+        if (vm == p) kernSteady(c, d);
+      }, "kernel-ok").start();  // 要解开 ramdisk、写文件
+    }, KernelTrust.STEADY_MS);
+  }
+
+  /** 这样能开：自带的内核在这种模式里转正，这一整套记下来。测试、自己试的那几次不算 */
+  private void kernSteady(VmConfig c, BootDoctor d) {
+    if (bootTest || trialBoot || d.measured) return;
+    synchronized (kernSync) {
+      KernelTrust.Record r = kernRecord(c);
+      KernelTrust.Prev p = kernPrev;
+      if (p != null) r.oldWorks = true;
+      else if (r.old) return;  // 这次丢过进程（kernOut），或者用户刚换了主意
+      else if (r.ok.add(kernMode) && kernHave() != null) logOnly(KernelTrust.TAG + "App 自带的 " + KernelTrust.cut(r.sha) + " 转正了");
+      r.sys = kernSys(c);
+      r.good = new java.util.EnumMap<>(BootDoctor.Remedy.class);
+      r.good.putAll(d.now);
+      String ksu = d.off.contains(BootDoctor.Remedy.RAMDISK) ? null : BootLoader.patchedFamily(c.dir);
+      if (ksu != null) r.good.put(BootDoctor.Remedy.RAMDISK, ksu);
+      r.goodSha = p != null ? p.sha : r.sha;
+      r.goodTime = System.currentTimeMillis();
+      kernSave(c, r);
+      kernDoubt = false;
+    }
+  }
+
+  /** 新内核不行：以后用上一版 */
+  private void kernOut(VmConfig c, String why) {
+    synchronized (kernSync) {
+      KernelTrust.Record r = kernRecord(c);
+      if (r.old) return;
+      r.bad(why, STAGES[stage][1], System.currentTimeMillis());
+      kernSave(c, r);
+    }
+    note(KernelTrust.TAG + why + "，以后开机用上一版");
+  }
+
+  /**
+   * 一次开机结束了：没转正的新内核没开成（或者到了桌面没稳住）就换上一版。返回接着怎么办；null = 不怪内核，照平常的。
+   * 手机杀的、虚拟机里要求重启的、看得出是直通的错的不算；用户自己停的，要等得够久、或者已经看得出开不成才算。
+   */
+  private BootDoctor.Plan kernEnded(VmConfig c, BootDoctor d, BootVerdict v, GpuGuard gg, boolean reached, boolean restart, boolean asked, String at) {
+    boolean gave = kernGiveUp != null && !reached;
+    kernGiveUp = null;
+    if (reached && (restart ? asked || v.kind == BootVerdict.Kind.ASKED : sawPowerDown || lastExit == 0)) {  // 干净关机
+      kernSteady(c, d);
+      return null;
+    }
+    if (kernPrev != null && !reached && !asked && !bootTest && !d.measured && !hostKilled && v.kind != BootVerdict.Kind.HOST_KILLED && v.kind != BootVerdict.Kind.ASKED) {
+      synchronized (kernSync) {
+        KernelTrust.Record r = kernRecord(c);
+        if (r.old && !r.oldWorks && !r.oldFailed) {
+          r.oldFailed = true;
+          kernSave(c, r);
+        }
+      }
+    }
+    if (!kernDoubt || bootTest || d.measured || v.kind == BootVerdict.Kind.ASKED) return null;
+    if (!gave) {
+      if (hostKilled || v.kind == BootVerdict.Kind.HOST_KILLED || !asked && (lastExit < 0 || lastExit == 137 || lastExit == 9)) return null;
+      if (!reached && gg != null && gg.failed()) return null;
+      if (asked && (reached || !kernHad || !bootSlow && !v.looping() && !v.stuck() && SystemClock.elapsedRealtime() - gpuArmedAt < BadBoots.WAITED_MS)) return null;
+      if (!reached && !kernHad && !KernelTrust.died(v)) return null;
+    }
+    String why = v.kind == BootVerdict.Kind.UNKNOWN && v.reason.isEmpty() && !asked ? v.cause() + "（" + exitReason(lastExit) + "）" : asked && !v.looping() && !v.stuck() ? "开了很久没到桌面" : v.cause();
+    kernOut(c, why);
+    if (v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST) return null;  // 照平常的停下来说清楚，下次用上一版
+    kernBlamed = true;
+    if (asked) {
+      String t = why + "，下次开机用上一版内核";
+      note(BootDoctor.TAG + t);
+      toast("「" + c.name + "」" + t);
+    }
+    return new BootDoctor.Plan(true, null, why + "。这就再开一次：" + KernelTrust.TITLE);
+  }
+
+  private boolean kernCanRestart(BootVerdict v) {
+    BootDoctor d = doctor;
+    return kernDoubt && kernHad && v != null && !v.ours && kernGiveUp == null && d != null && !d.measured && !bootTest && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
+  }
+
+  /** 看得出开不成了（反复崩、停住不动）：替用户重启，换上一版内核 */
+  private boolean kernLoop(VmConfig c, BootVerdict v) {
+    if (!kernCanRestart(v)) return false;
+    kernRestart(v, v.cause());
+    return true;
+  }
+
+  /** 开了很久没到桌面：停住了就换上一版内核，还在往前走就过一会儿再看，和 {@link #selSlow} 一样 */
+  private boolean kernSlow(VmConfig c, Process p) {
+    BootVerdict v = verdict;
+    if (!kernCanRestart(v)) return false;
+    selStep();
+    long left = SelinuxMode.STILL_MS - (SystemClock.elapsedRealtime() - selStageAt);
+    if (left <= 0) {
+      kernRestart(v, SelinuxMode.slowText(STAGES[stage][1]));
+      return true;
+    }
+    ui.postDelayed(() -> {
+      if (vm == p && verdict == v) kernSlow(c, p);
+    }, left);
+    return true;
+  }
+
+  private void kernRestart(BootVerdict v, String why) {
+    kernGiveUp = why;
+    v.ours = true;
+    String t = why + "。这就重启一次：" + KernelTrust.TITLE;
+    note(BootDoctor.TAG + t);
+    toast(t);
+    setStatus(t, WORK);
+    failedGone();
+    if (!v.stuck()) rebootOurs(false);
+    else if (vm != null) vm.destroy();  // vinit 停在那儿等，里面没有人接重启
+  }
+
   // ---- 自动恢复（BootVerdict / BootDoctor）：没到桌面就看原因，少带一样再开一次；能到桌面的办法按虚拟机记着 ----
 
   private volatile BootVerdict verdict;
@@ -4658,8 +4884,18 @@ public final class VmEngine {
     recoveryFile(c).delete();
   }
 
-  /** 用户点了「按原来的方式再试一次」 */
+  /** 用户点了「按原来的方式再试一次」：换成上一版内核的，也重新试自带的 */
   void recoveryForget(VmConfig c) {
+    KernelTrust.Record r = kernRecord(c);
+    if (r.old) {
+      r.again();
+      kernSave(c, r);
+    }
+    recoveryDrop(c);
+  }
+
+  /** 某一样换过了，记着的办法不算：内核是另一回事，不动 */
+  private void recoveryDrop(VmConfig c) {
     BootDoctor.Memory m = recovery(c);
     recoveryFile(c).delete();
     if (m != null && (m.has(BootDoctor.Remedy.GPU) || m.has(BootDoctor.Remedy.ADRENO))) gpuTryAgain(c);
@@ -4669,14 +4905,14 @@ public final class VmEngine {
   /** init_boot 换过了：以前记着「不带 KernelSU」的，按原来的方式再试，不然新装的加载不上 */
   private void recoveryRamdisk(VmConfig c) {
     BootDoctor.Memory m = recovery(c);
-    if (m != null && m.has(BootDoctor.Remedy.RAMDISK)) recoveryForget(c);
+    if (m != null && m.has(BootDoctor.Remedy.RAMDISK)) recoveryDrop(c);
   }
 
   /** 用户重新打开了这一样：记着「不带它」的那几台，按原来的方式再试 */
   void recoveryAllow(BootDoctor.Remedy r) {
     for (VmConfig c : store.list()) {
       BootDoctor.Memory m = recovery(c);
-      if (m != null && m.has(r)) recoveryForget(c);
+      if (m != null && m.has(r)) recoveryDrop(c);
     }
   }
 
@@ -4761,7 +4997,9 @@ public final class VmEngine {
     if (!wantsBattery() || RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) off.remove(BootDoctor.Remedy.BATTERY);
     if (bpfJit() == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG)) off.remove(BootDoctor.Remedy.JIT);
     if (c.ident == null || !c.ident.modem) off.remove(BootDoctor.Remedy.MODEM);
-    return off.isEmpty() ? null : String.join("、", BootDoctor.names(off));
+    List<String> l = BootDoctor.names(off);
+    if (kernOld(c)) l.add(0, KernelTrust.TITLE);
+    return l.isEmpty() ? null : String.join("、", l);
   }
 
   /** 设置里的「编译 bpf 程序」：{@link RunMode#JIT_VALUES} 的第几个 */
@@ -6285,6 +6523,7 @@ public final class VmEngine {
         }
         doctorBooted(c);
         quickBooted(c);
+        kernBooted(c);
         crashBegin(c);
         adaptBooted(c, true, false);
         c.bootSec = (int) sec;
@@ -8199,7 +8438,8 @@ public final class VmEngine {
     d.setExecutable(true, false);
     for (String[] f : KSU_FAMILIES) {
       File ko = new File(d, "kernelsu-" + f[0] + ".ko");
-      BootLoader.copyAsset(ctx, "ksu/kernelsu-" + f[0] + ".ko", ko);
+      if (kernPrev != null) java.nio.file.Files.write(ko.toPath(), kernPrev.ko(ctx, f[0]));  // 和正在跑的内核配套
+      else BootLoader.copyAsset(ctx, "ksu/kernelsu-" + f[0] + ".ko", ko);
       ko.setReadable(true, false);
     }
     String[] assets = ctx.getAssets().list("ksu");
