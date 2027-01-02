@@ -150,13 +150,15 @@ class MemFlow {
     Thread t = new Thread(cur, "mem-flow");
     t.setDaemon(true);
     t.start();
-    if (cap != null) cur.weighing();
+    if (cap != null && cap.lines != null) cur.weighing();  // 没有那条线的手机，量了也没人用
   }
 
   /** 手机的清理说我们占得太多（{@link PhoneWarn}）。kill = 马上要关了；pss = 它量到的 MB，没说是 -1 */
   void warned(boolean kill, long pss, String say) {
     Session s = cur;
-    if (s != null && s.running) io.later(() -> s.warned(kill, pss, say));  // 广播在主线程里来，不能在那里等锁
+    // 广播在主线程里来，不能在那里等锁
+    if (s != null && s.running) io.later(() -> s.warned(kill, pss, say));
+    else io.log(LogDigest.WARN + (kill ? "马上要关掉 App" : "说 App 占得太多") + "（" + say + "）");
   }
 
   /** 虚拟机停了。之后 {@link #judge} 还要用 */
@@ -435,6 +437,8 @@ class MemFlow {
             gap = MemWeigh.GAP;
           }
           for (long end = now() + gap; running && now() < end; ) SystemClock.sleep(500);
+          // 量一个进程时它改不了自己的映射：手正在滑就让一让
+          for (long since = now(), most = since - began < MemWeigh.EARLY_MS ? 4_000 : 20_000; running && SlideWatch.wait(now(), since, most) > 0; ) SystemClock.sleep(500);
         }
       }, "mem-weigh");
       t.setDaemon(true);

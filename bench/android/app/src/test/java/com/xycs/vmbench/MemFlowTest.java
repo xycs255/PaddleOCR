@@ -194,6 +194,9 @@ public class MemFlowTest {
     assertTrue("这一行留着，不让后面的换掉", MemBox.read(MemBox.file(ctl)).rows.toString().contains("手机：Excessive PSS Usage"));
     MemFlow.prepare(ctl);
     assertEquals("新开的一次从头记", null, MemBox.read(MemBox.file(ctl)));
+    logs.clear();
+    m.warned(true, -1, "没带着它开");
+    assertTrue("不归它管的时候也记一行", log(LogDigest.WARN).contains("马上要关掉 App（没带着它开）"));
   }
 
   @Test public void anOlderKernelIsNotAskedToSize() throws Exception {

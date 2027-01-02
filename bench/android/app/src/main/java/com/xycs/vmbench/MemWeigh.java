@@ -40,10 +40,15 @@ class MemWeigh {
       return anon + file + swap + Math.max(0, shmem - held);
     }
 
+    /** 量全了：读不到的进程不多，虚拟机的内存也看见了一大半（手机会压走一截）。不全的时候加出来的偏少，当真了会多给虚拟机，照样被关 */
+    boolean whole() {
+      return missed * 8 <= procs && shmem * 3 >= held;
+    }
+
     /** 写进日志的一行，证实用：量一次要多久、几样各多少 */
     String line() {
-      return String.format(Locale.ROOT, "%d 个进程%s，用了 %d 毫秒：匿名 %d 文件 %d 共享 %d（虚拟机要走 %d）换出 %d，App 显存 %s%s", procs, missed > 0 ? "（" + missed + " 个读不到）" : "", ms,
-          anon, file, shmem, held, swap, gfx < 0 ? "?" : String.valueOf(gfx), kgsl < 0 ? "" : "，驱动记在虚拟机名下 " + kgsl);
+      return String.format(Locale.ROOT, "%d 个进程%s，用了 %d 毫秒：匿名 %d 文件 %d 共享 %d（虚拟机要走 %d）换出 %d，App 显存 %s%s%s", procs, missed > 0 ? "（" + missed + " 个读不到）" : "", ms,
+          anon, file, shmem, held, swap, gfx < 0 ? "?" : String.valueOf(gfx), kgsl < 0 ? "" : "，驱动记在虚拟机名下 " + kgsl, whole() ? "" : "；没量全，先不用");
     }
   }
 
@@ -175,7 +180,7 @@ class MemWeigh {
   /** n = 上一次量的（null = 还没有），app = App 自己现在便宜的那个数，vmGpu = 虚拟机的内核说它要了多少显存（不知道是 -1），direct = 直通 */
   static Rest rest(Now n, long app, long vmGpu, boolean direct) {
     long a = Math.max(app, 0);
-    if (n == null) return new Rest(Math.max(a, APP_LEAST), direct ? Math.max(GPU, vmGpu) : GPU_SOFT, FILES, false, 0);
+    if (n == null || !n.whole()) return new Rest(Math.max(a, APP_LEAST), direct ? Math.max(GPU, vmGpu) : GPU_SOFT, FILES, false, 0);
     long gpu = Math.max(n.gfx, 0);
     if (direct) gpu += n.kgsl >= 0 ? Math.max(n.kgsl, vmGpu) : vmGpu >= 0 ? vmGpu : GPU;
     else if (n.gfx <= 0) gpu = GPU_SOFT;

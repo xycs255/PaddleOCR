@@ -70,6 +70,19 @@ public class MemWeighTest {
     assertEquals(840, scale(40).weigh(200, 4200).rest());
   }
 
+  /** 有的进程读不到、没看见虚拟机的内存：加出来的偏少，还是按估的 */
+  @Test public void halfAWeighingIsNotOne() throws Exception {
+    fresh();
+    for (int i = 0; i < 10; i++) assertTrue(new File(proc, "" + (600 + i)).mkdir());
+    MemWeigh.Now n = scale(40).weigh(200, 3900);
+    assertEquals(11, n.missed);
+    assertFalse(MemWeigh.rest(n, 220, 500, true).sure);
+    assertTrue(n.line(), n.line().endsWith("；没量全，先不用"));
+    fresh();
+    assertTrue(new File(proc, "200/smaps_rollup").delete() && new File(proc, "200").delete());
+    assertFalse("看不见虚拟机", MemWeigh.rest(scale(40).weigh(200, 3900), 220, 500, true).sure);
+  }
+
   @Test public void theDriversOwnCountIsBetter() throws Exception {
     fresh();
     for (String k : new String[] {"gpumem_mapped", "gpumem_unmapped", "imported_mem"}) put(new File(sys, "class/kgsl/kgsl/proc/200/" + k), (300L << 20) + "\n");

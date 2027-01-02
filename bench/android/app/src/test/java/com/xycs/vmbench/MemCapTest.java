@@ -152,23 +152,53 @@ public class MemCapTest {
     for (long t = 0; t < 300; t += 2) p.next(phone(5000, false), guest(60, p.hold()), rest(1000), p.use, t * 1000);
     long front = p.use, t = 300;
     assertTrue("" + front, front >= 3700);
-    for (; t < 328; t += 2) p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
-    assertEquals("看一眼通知就回来的不收", front, p.use);
+    for (; t < 358; t += 2) p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
+    assertEquals("回个消息就回来的不收", front, p.use);
     MemCap.Size z = null;
-    for (; t < 360; t += 2) z = p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
-    assertTrue("一分钟里到位：" + p.use, p.use + 1000 <= 4000 - MemCap.MARGIN_SURE && p.use >= 2560);
+    for (; t < 400; t += 2) z = p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
+    assertEquals("先只收到线的四分之三：再少就来回读", 2976, p.use);
+    assertTrue("已经留到最少了，就别当成过线一直使劲压、丢缓存：" + z.squeeze + " " + z.floor, z.squeeze <= 96 && z.floor != 768 && z.floor != 1152);
+    for (; t < 660; t += 2) z = p.next(phone(3000, true), guest(300, p.hold()), rest(1000), p.use, t * 1000);
+    assertTrue("待久了真的收到线以下：" + p.use, p.use + 1000 <= 4000 - MemCap.MARGIN_SURE && p.use >= 2560);
     assertNotEquals("后台丢得起缓存", MemPlan.Ask.NO_CACHE, z.floor);
     for (int i = 0; i < 3; i++, t += 2) z = p.next(phone(3000, false), guest(300, p.hold()), rest(1000), p.use, t * 1000);
     assertEquals("回来马上还完", front, p.use);
     assertEquals(MemPlan.Ask.NO_CACHE, z.floor);
-    // 开机时切走的多等一会儿；后台被关过的少等一会儿
+    // 开机头三分钟不收；后台被关过的少等一会儿
     for (int k = 0; k < 2; k++) {
       p = new MemCap.Plan(6144, TOTAL, 8295, new MemCap.Lines(5000, 3800, k == 1), true, true, 0, -1);
       p.desktop = k == 1;
       long u = p.use;
       for (t = 0; p.use == u && t < 200; t += 2) p.next(phone(5000, true), guest(2000, p.hold()), rest(1180), p.use, t * 1000);
-      assertEquals(k == 1 ? 16 : 60, (t - 2 + 1) / 2 * 2, 2);
+      assertEquals(k == 1 ? 16 : 180, (t - 2 + 1) / 2 * 2, 2);
     }
+  }
+
+  /**
+   * v182 那份日志：给 4608，开机第 1.3 秒就切走，34.5 秒到桌面，276 秒回来；手机可用照日志里的。v182 第 24 秒就收到 2688、48 秒 2432，
+   * 一直来回读，滑动每 100 帧少 23.6。开机那阵子不收，以后也不掉进 2.4–2.8 GB
+   */
+  @Test public void switchedAwayRightAfterTheStart() {
+    long[][] log = {{0, 6731}, {10, 4041}, {20, 3179}, {30, 2232}, {40, 2074}, {50, 1768}, {60, 1473}, {70, 1605}, {80, 1384}, {100, 1541}, {121, 1821}, {141, 1826}, {161, 1459}, {181, 1415}, {201, 1264}, {221, 1644}, {241, 1720}, {262, 2290}, {276, 2350}, {320, 1651}};
+    MemCap.Plan p = plan(4608, 6731, true);
+    long least = p.use, boot = p.use, turns = 0;
+    for (int t = 0, i = 1; t < 320; t += 2) {
+      while (i < log.length - 1 && t > log[i][0]) i++;
+      long avail = log[i - 1][1] + (log[i][1] - log[i - 1][1]) * (t - log[i - 1][0]) / (log[i][0] - log[i - 1][0]), was = p.use;
+      p.desktop = t >= 34;
+      // 用满了，一直在读一点文件
+      MemPlan.Guest g = guest(t < 34 ? 1500 : 200, p.hold());
+      g.refault = t * 5L;
+      p.next(phone(avail, t > 1 && t < 276), g, rest(900), t < 34 ? 2400 : p.use, t * 1000L);
+      if (t < 180) boot = Math.min(boot, p.use);
+      least = Math.min(least, p.use);
+      if (p.use != was) turns++;
+      if (t == 284) assertTrue("回来几秒就还完：" + p.use, p.use >= 3584);
+    }
+    assertTrue("开机头三分钟：" + boot, boot >= 3200);
+    assertTrue("" + least, least >= 2976);
+    assertTrue("来回倒了几次：" + turns, turns <= 16);
+    assertTrue("" + p.peak, p.peak <= 4750);
   }
 
   /** 要收的收不动：别为了凑数一直压 */

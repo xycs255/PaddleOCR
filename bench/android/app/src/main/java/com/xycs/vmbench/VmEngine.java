@@ -718,7 +718,8 @@ public final class VmEngine {
 
   private MemBox.Last memBox(AppExit x) {
     VmConfig c = store.find(x.run.vm);
-    return c == null ? null : MemBox.read(MemBox.file(MemFlow.file(c.dir)));
+    File f = c == null ? null : MemBox.file(MemFlow.file(c.dir));
+    return f == null || f.lastModified() < x.run.start ? null : MemBox.read(f);  // 更早的哪次留下的：那次没带着它开
   }
 
   /** 这家手机会按一个应用一共占多少来关 */
@@ -3437,7 +3438,7 @@ public final class VmEngine {
       });
       memFlowT0 = t0;
       memDirect = gpu;
-      phoneWarn.listen(ctx);
+      if ("all".equals(RunMode.finalPolicy(cmd, ex))) phoneWarn.listen(ctx);  // 安全模式照旧
       if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl, cap);
       else if (rom != null || boost.stock()) memFlow.sayOff();
       if (r != null) unlock(r.lock);
