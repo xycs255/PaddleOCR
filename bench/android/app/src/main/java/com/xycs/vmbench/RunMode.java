@@ -81,10 +81,11 @@ final class RunMode {
 
   /**
    * 同址模式里开机都带的内核参数（v160 起厂商系统，治桌面卡顿；v170 起原版也带，见 {@link CommonTune}）：踢映射时跳过没在跑这个进程的核；多余的缺页不再踢一遍；自旋锁等久了睡一会，
-   * 把手机的核让出去；连续写按线程认；改权限没收走什么就不拆映射；应用一启动必写的页，fork 时就抄好（后两样 v179，没在手机上跑过）。
+   * 把手机的核让出去；连续写按线程认；改权限没收走什么就不拆映射；应用一启动必写的页，fork 时就抄好（后两样 v179，没在手机上跑过）；
+   * um_fork_copy=2（v185，没在手机上跑过）：zygote 被压走的页，孩子读回来过、还在内存里的，顺手接回 zygote，下一个应用不用再缺页。
    * 不认识它们的内核当没看见。附加内核参数里写了同名的以它为准。
    */
-  static final List<String> TUNE_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=1");
+  static final List<String> TUNE_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1", "um_mprot_keep=1", "um_fork_copy=2");
   /**
    * 应用回收 Java 内存时少停一会（v184，给安卓 14 起的 CMC 回收；后两样没在手机上跑过）：搬堆时目标位置已经整段拆空，不用再一页页记账；回收时抄过去的页成块拿，
    * 下次搬堆手机要拆的映射少；应用全停着的那一小段，回收线程不排队等处理器。第一样要「新进程按需映射」开着才起作用，以前在新加速第 2 档里，

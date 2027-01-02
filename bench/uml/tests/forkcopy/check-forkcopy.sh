@@ -1,7 +1,8 @@
 #!/bin/bash
 # check-forkcopy.sh - host unit test of um_fork_copy= (kernel/fork_copy.c, mm/memory.c's copy_pte_range()), cloud only: which pages the
 #   first three apps make the list of; what a child reads, who has which page, rss and charges after each fork, with no memory,
-#   no large blocks, a full memory cgroup, a page that cannot be copied; the marks its first sync goes by. Then ways to break it
+#   no large blocks, a full memory cgroup, a page that cannot be copied; the marks its first sync goes by; which pages come
+#   back to the zygote from the swap cache (2), and what a fork and an exit in the middle of that find. Then ways to break it
 #   (MUT in cut.py), each of which must be noticed. What other threads and processes do to these pages meanwhile: tests/tlbsync.
 # usage: KSRC=<kernel tree> bash check-forkcopy.sh [outdir]; under a minute
 set -euo pipefail

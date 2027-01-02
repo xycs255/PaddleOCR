@@ -1,0 +1,233 @@
+Subject: [PATCH] um: fork: the zygote takes back what its children have read from swap
+
+When the zygote's pages have been swapped out, every app inherits swap entries, and takes a fault
+for each page it needs. The first app reads the page back. It is in the swap cache from then on, for
+as long as the zygote has the entry; but the zygote sleeps and never touches it, so its page table
+keeps the entry and the next app takes the same fault again: some 1400 for each app in the worst log
+[log of v173], a few in most.
+
+Now a fork of a zygote that has something swapped out queues a work for a second later, when the new
+child has read what it needs, at most one every five seconds. It walks the zygote's anonymous
+mappings and looks each swap entry up in the swap cache. What is there and read is mapped, with
+handle_mm_fault(), as the zygote's own read fault would do it. What is not in memory is left alone:
+nothing is read from swap, and no memory is taken. The pages that um_fork_copy= copies ahead are
+there again, too.
+
+A fork of the zygote's goes first. The work only tries for the mmap lock, gives it back after 64
+pages, and stops before the next fault when somebody waits for it; what is left waits for the next
+time. A page that is locked is not waited for. The mm_users it needs is given back before the lock,
+or um_fork_batch_more() would find a second user and copy nothing ahead. Nothing is done below the
+low watermarks.
+
+um_fork_copy=2 is with this, 1 as it was, 0 all off. It can be changed at run time.
+
+bench/uml/tests/forkcopy swaps a zygote's pages out, with a fork, an exit, a full memory and the
+switch in the middle of the work. Only built, no phone has run it yet.
+
+diff --git a/arch/um/kernel/fork_copy.c b/arch/um/kernel/fork_copy.c
+index 31a39f9..c11a191 100644
+--- a/arch/um/kernel/fork_copy.c
++++ b/arch/um/kernel/fork_copy.c
+@@ -2,7 +2,8 @@
+ /*
+  * um_fork_copy=1 (kernel command line, or /sys/module/kernel/parameters at run
+  * time; 0, off, by default): what every app writes to at once is its own from
+- * fork on.
++ * fork on. 2: and the zygote takes back what its children have read from swap,
++ * see fork_attach().
+  *
+  * An app is a fork child of the zygote's, and in its first two seconds it
+  * takes a write fault on each of some 650 of the zygote's pages, never less
+@@ -36,14 +37,20 @@
+ #include <linux/mm.h>
+ #include <linux/slab.h>
+ #include <linux/sort.h>
++#include <linux/swap.h>
++#include <linux/hugetlb.h>
++#include <linux/leafops.h>
+ #include <linux/sched.h>
+ #include <linux/jiffies.h>
+ #include <linux/refcount.h>
+ #include <linux/memcontrol.h>
+ #include <linux/moduleparam.h>
++#include <linux/pagewalk.h>
++#include <linux/workqueue.h>
+ #include <linux/um_fork_copy.h>
+ #include <asm/um_fault.h>
+ #include <os.h>
++#include "../../../mm/swap.h"
+ 
+ int um_fork_copy;
+ core_param(um_fork_copy, um_fork_copy, int, 0644);
+@@ -56,6 +63,9 @@ atomic_long_t um_fork_early_pages, um_fork_early_runs;
+ #define FORK_KID_FEW	64		/* faults: less, and it is no app */
+ #define FORK_LIST	1024U		/* pages, of a child's faults and of the list */
+ #define FORK_BATCH	32U
++#define FORK_ATTACH	64		/* pages, until the zygote's lock is free for a moment */
++#define FORK_ATTACH_WAIT HZ		/* after a fork: the child reads from swap what it needs */
++#define FORK_ATTACH_TIME (5 * HZ)	/* no more often */
+ 
+ struct um_fork_kid {
+ 	refcount_t ref;			/* the child's mm, and the zygote's */
+@@ -70,8 +80,20 @@ struct um_zygote {
+ 	struct um_fork_kid *kid[FORK_KIDS];
+ 	unsigned int nr;		/* the list, sorted; once it is there it stays as it is */
+ 	unsigned long *vpn;
++	struct mm_struct *mm;		/* for the work, which has a mmgrab() of it while it is queued */
++	unsigned long attach_next;	/* not before */
++	struct delayed_work attach;
+ };
+ 
++/* addresses in the zygote whose pages are in the swap cache */
++struct um_fork_attach {
++	unsigned long next;		/* to look at next */
++	int n;
++	unsigned long addr[FORK_ATTACH];
++};
++
++static void fork_attach(struct work_struct *work);
++
+ static void kid_put(struct um_fork_kid *k)
+ {
+ 	if (k && refcount_dec_and_test(&k->ref))
+@@ -82,10 +104,18 @@ static void kid_put(struct um_fork_kid *k)
+ void um_fork_copy_exec(void)
+ {
+ 	struct mm_struct *mm = current->mm;
++	struct um_zygote *z;
+ 
+-	if (READ_ONCE(um_fork_copy) > 0 && !mm->context.zygote &&
+-	    !strncmp(current->comm, "app_process", 11))
+-		mm->context.zygote = kzalloc(sizeof(struct um_zygote), GFP_KERNEL);
++	if (READ_ONCE(um_fork_copy) <= 0 || mm->context.zygote ||
++	    strncmp(current->comm, "app_process", 11))
++		return;
++	z = kzalloc(sizeof(*z), GFP_KERNEL);
++	if (!z)
++		return;
++	z->mm = mm;
++	z->attach_next = jiffies;
++	INIT_DELAYED_WORK(&z->attach, fork_attach);
++	mm->context.zygote = z;
+ }
+ 
+ /* destroy_context(): nobody uses the mm any more */
+@@ -171,6 +201,90 @@ static void fork_list_make(struct um_zygote *z)
+ 	}
+ }
+ 
++/* in one page table of the zygote's: what is swapped out, and in memory all the same */
++static int fork_attach_pmd(pmd_t *pmd, unsigned long addr, unsigned long end, struct mm_walk *walk)
++{
++	struct um_fork_attach *a = walk->private;
++	spinlock_t *ptl;
++	pte_t *start = pte_offset_map_lock(walk->mm, pmd, addr, &ptl), *pte = start;
++
++	a->next = end;
++	if (!start)
++		return 0;
++	for (; addr < end && a->n < FORK_ATTACH; addr += PAGE_SIZE, pte++) {
++		softleaf_t entry = softleaf_from_pte(ptep_get(pte));
++		struct folio *folio;
++
++		if (!softleaf_is_swap(entry))
++			continue;
++		folio = swap_cache_get_folio(entry);	/* the lock keeps the entry */
++		if (!folio)
++			continue;
++		if (folio_test_uptodate(folio))
++			a->addr[a->n++] = addr;
++		folio_put(folio);
++	}
++	pte_unmap_unlock(start, ptl);
++	a->next = addr;
++	return a->n == FORK_ATTACH || mmap_lock_is_contended(walk->mm);
++}
++
++/* only where there can be anonymous pages: 1 is "not this one" */
++static int fork_attach_vma(unsigned long addr, unsigned long end, struct mm_walk *walk)
++{
++	return !walk->vma->anon_vma || is_vm_hugetlb_page(walk->vma);
++}
++
++static const struct mm_walk_ops fork_attach_ops = {
++	.pmd_entry	= fork_attach_pmd,
++	.test_walk	= fork_attach_vma,
++	.walk_lock	= PGWALK_RDLOCK,
++};
++
++/*
++ * um_fork_copy=2, a second after a fork. When the zygote's pages have been
++ * swapped out, every child inherits swap entries, and takes a fault for each
++ * page it needs, even for those that an earlier child has read back and that
++ * are in memory since: in the swap cache, for as long as the zygote still has
++ * the entry. The zygote itself sleeps, and never touches them. So they are
++ * mapped here again, as its own read fault would do it, and the next child
++ * finds them, um_fork_batch_more() too.
++ *
++ * Nothing is read from swap for it, and no memory is taken: what is not in
++ * memory was needed by no child that is still alive. It may be swapped out
++ * again like anything else.
++ *
++ * A fork of the zygote's comes first. It waits for one fault here at most; if
++ * it is there already or has come, the rest is left for the next time. It must
++ * not find another user of the mm either (see um_fork_batch_more()), so that
++ * is over before the lock is given back. mmput_async(): the zygote may have
++ * exited meanwhile, and the last mmput() wants the lock.
++ */
++static void fork_attach(struct work_struct *work)
++{
++	struct um_zygote *z = container_of(to_delayed_work(work), struct um_zygote, attach);
++	struct mm_struct *mm = z->mm;
++	struct um_fork_attach a = { .next = 0 };
++	bool more = true;
++	int i;
++
++	while (more && READ_ONCE(um_fork_copy) > 1 && !um_free_is_low() && mmap_read_trylock(mm)) {
++		more = mmget_not_zero(mm);
++		if (more) {
++			a.n = 0;
++			more = walk_page_range(mm, a.next, TASK_SIZE, &fork_attach_ops, &a) > 0;
++			for (i = 0; i < a.n && !mmap_lock_is_contended(mm); i++)
++				handle_mm_fault(vma_lookup(mm, a.addr[i]), a.addr[i],
++						FAULT_FLAG_REMOTE | FAULT_FLAG_ALLOW_RETRY |
++						FAULT_FLAG_RETRY_NOWAIT, NULL);
++			mmput_async(mm);
++		}
++		mmap_read_unlock(mm);
++		cond_resched();
++	}
++	mmdrop(mm);		/* and with it z, if it was the last */
++}
++
+ /*
+  * arch_dup_mmap(): the zygote has a new child, with the write lock of the
+  * zygote's mmap lock. First what the earlier ones have to say, for the next
+@@ -182,6 +296,13 @@ void um_fork_copy_dup(struct mm_struct *oldmm, struct mm_struct *mm)
+ 	struct um_fork_kid *k;
+ 	int i, ready = 0, want = -1;
+ 
++	if (READ_ONCE(um_fork_copy) > 1 && get_mm_counter(oldmm, MM_SWAPENTS) &&
++	    !time_before(jiffies, z->attach_next)) {
++		z->attach_next = jiffies + FORK_ATTACH_TIME;
++		mmgrab(oldmm);
++		if (!queue_delayed_work(system_dfl_wq, &z->attach, FORK_ATTACH_WAIT))
++			mmdrop(oldmm);		/* it is queued already */
++	}
+ 	if (READ_ONCE(um_fork_copy) <= 0 || z->vpn || !z->forks++)
+ 		return;
+ 	for (i = 0; i < FORK_KIDS; i++) {
+diff --git a/include/linux/um_fork_copy.h b/include/linux/um_fork_copy.h
+index 60a5b08..4f7524e 100644
+--- a/include/linux/um_fork_copy.h
++++ b/include/linux/um_fork_copy.h
+@@ -1,7 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * um_fork_copy=1: a zygote's child gets the pages that every app writes to at
+- * once as its own, already at fork. arch/um/kernel/fork_copy.c says how.
++ * once as its own, already at fork. 2: and the zygote gets back what was swapped
++ * out and is in memory again. arch/um/kernel/fork_copy.c says how.
+  */
+ #ifndef _LINUX_UM_FORK_COPY_H
+ #define _LINUX_UM_FORK_COPY_H

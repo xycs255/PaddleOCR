@@ -40,6 +40,27 @@ MUT = {
  # its first sync
  'not_mapped':    ('t', '			if (keep)\n				continue;\n', ''),
  'all_mapped':    ('t', 'pte_present(val) && pte_young(val);', 'pte_present(val);'),
+ # um_fork_copy=2: back in the zygote
+ 'reads_swap':    ('c', '		if (!folio)\n			continue;\n		if (folio_test_uptodate(folio))\n			a->addr[a->n++] = addr;\n', '		a->addr[a->n++] = addr;\n		if (!folio)\n			continue;\n'),
+ 'not_read_yet':  ('c', '		if (folio_test_uptodate(folio))\n', ''),
+ 'waits_locked':  ('c', 'FAULT_FLAG_REMOTE | FAULT_FLAG_ALLOW_RETRY |\n						FAULT_FLAG_RETRY_NOWAIT', 'FAULT_FLAG_REMOTE'),
+ 'all_at_once':   ('c', '#define FORK_ATTACH	64', '#define FORK_ATTACH	4096'),
+ 'fork_waits':    ('c', 'i < a.n && !mmap_lock_is_contended(mm)', 'i < a.n'),
+ 'walk_waits':    ('c', ' || mmap_lock_is_contended(walk->mm)', ''),
+ 'second_user':   ('c', '			mmput_async(mm);\n		}\n		mmap_read_unlock(mm);\n', '		}\n		mmap_read_unlock(mm);\n		if (more || i) mmput_async(mm);\n'),
+ 'exited':        ('c', '		more = mmget_not_zero(mm);\n', '		more = mmget_not_zero(mm) || mm->mm_users.c++ >= 0;\n'),
+ 'not_held':      ('c', '		mmgrab(oldmm);\n', ''),
+ 'held_for_ever': ('c', '			mmdrop(oldmm);		/* it is queued already */', '			;'),
+ 'work_keeps_it': ('c', '	mmdrop(mm);		/* and with it z, if it was the last */\n', ''),
+ 'every_fork':    ('c', '		z->attach_next = jiffies + FORK_ATTACH_TIME;\n', ''),
+ 'at_once':       ('c', '&z->attach, FORK_ATTACH_WAIT)', '&z->attach, 0)'),
+ 'in_1_too':      ('c', 'um_fork_copy) > 1 && get_mm_counter(oldmm, MM_SWAPENTS)', 'um_fork_copy) > 0 && get_mm_counter(oldmm, MM_SWAPENTS)'),
+ 'nothing_out':   ('c', ' && get_mm_counter(oldmm, MM_SWAPENTS)', ''),
+ 'goes_on_off':   ('c', 'READ_ONCE(um_fork_copy) > 1 && !um_free', '!um_free'),
+ 'goes_on_low':   ('c', ' && !um_free_is_low() && mmap_read', ' && mmap_read'),
+ 'skips':         ('c', '	a->next = addr;\n', ''),
+ 'first_64':      ('c', '&fork_attach_ops, &a) > 0;', '&fork_attach_ops, &a) < 0;'),
+ 'everywhere':    ('c', '!walk->vma->anon_vma || ', ''),
 }
 if M:
     v, a, b = MUT[M]; assert F[v].count(a) == 1, (M, F[v].count(a)); F[v] = F[v].replace(a, b)
