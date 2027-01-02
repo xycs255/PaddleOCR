@@ -1,7 +1,7 @@
 #!/bin/bash
 # check-ubdqueue.sh - host unit test of the disk when things take long, cloud only: the pipe to the I/O thread is full (patch 0233), and FLUSH
 # is an fdatasync() by a thread of its own (patch 0235). ubd_kern.c, ubd_user.c, file.c and helper.c of arch/um as they are, with their real
-# threads and pipes, on real files: ubdq_test.c. Then ways to break them, each of which must be noticed. Never boots anything.
+# threads and pipes, on real files: ubdq_test.c. At the end a power cut after each of 2000 FLUSHes on plain, merged, encrypted and COW disks. Then ways to break them, each of which must be noticed. Never boots anything.
 # What a phone needs for an fdatasync() is not tested here. The disk's other halves (merged requests, encryption): ../ubdcrypt.
 #
 # usage: bash bench/uml/tests/ubdqueue/check-ubdqueue.sh [outdir]     (default: a mktemp -d); two minutes
@@ -83,6 +83,7 @@ kern/ubd_kern.c||s/^#define UBD_WRITEBACK .*/#define UBD_WRITEBACK (160UL << 20)
 kern/ubd_kern.c||s/^#define UBD_WRITEBACK .*/#define UBD_WRITEBACK (8UL << 20)/
 kern/ubd_kern.c||s/^		\*req->unsynced = 0;/		;/
 kern/ubd_kern.c||s/req_op(req->req) == REQ_OP_WRITE)$/1)/
+kern/ubd_kern.c||s/req->error = update_bitmap(req, desc);/;/
 kern/ubd_kern.c||s/^		os_kill_helper_thread(flush_td);/		;/
 kern/ubd_kern.c|off|s/^	if (!ubd_flush)$/	if (0)/
 user/ubd_user.c||s/SYNC_FILE_RANGE_WRITE/SYNC_FILE_RANGE_WAIT_AFTER/

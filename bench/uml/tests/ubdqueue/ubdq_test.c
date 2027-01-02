@@ -17,11 +17,23 @@ static int bad, checks;
 #define OK(c, ...) do { checks++; if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); _exit(1); } } while (0)
 #define MB (1024 * 1024)
 
-// ---- what it needs from the rest: no encrypted disk here, that is ubdcrypt's
-int ubd_crypt_ready(void) { return 0; }
+// ---- what it needs from the rest. The real encryption is ubdcrypt's; here it is an XOR, so that one can tell
+int ubd_crypt_ready(void) { return 1; }
 int ubd_crypt_stack(void **b, unsigned long *n) { return 0; }
 void ubd_crypt_thread(void) { }
-int ubd_crypt_rw_iov(int fd, const struct iovec *v, int n, unsigned long long off, int w) { abort(); }
+int ubd_crypt_rw_iov(int fd, const struct iovec *v, int n, unsigned long long off, int w)
+{
+	static char b[4096];
+
+	for (; n; n--, v++) {
+		OK(v->iov_len == sizeof(b), "a piece of %zu", v->iov_len);
+		if (w) for (int i = 0; i < 4096; i++) b[i] = ((char *)v->iov_base)[i] ^ 0x5a;
+		if ((w ? pwrite(fd, b, 4096, off) : pread(fd, b, 4096, off)) != 4096) return -EIO;
+		if (!w) for (int i = 0; i < 4096; i++) ((char *)v->iov_base)[i] = b[i] ^ 0x5a;
+		off += 4096;
+	}
+	return 0;
+}
 void os_crash_thread(const char *name, int keep) { }
 
 // ---- the host
@@ -38,8 +50,34 @@ ssize_t __real_pread(int, void *, size_t, off_t);
 int __real_fdatasync(int);
 ssize_t __wrap_pwrite(int fd, const void *p, size_t n, off_t o) { held(&hold_write); return __real_pwrite(fd, p, n, o); }
 ssize_t __wrap_pwritev(int fd, const struct iovec *v, int n, off_t o) { held(&hold_write); return __real_pwritev(fd, v, n, o); }
+// a disk with power that can go: what fdatasync() has found in the file when it began is on it once it has returned 0
+#define PDISKS 4
+#define PSIZE (256 * 1024)
+#define PFILE (PSIZE + 65536)		// a COW file has a header and a bitmap, too
+static int power;
+static ino_t p_ino[PDISKS];
+static char p_safe[PDISKS][PFILE], p_try[PFILE];
+static int p_syncs[PDISKS], p_err[PDISKS];
+static int power_sync(int fd)
+{
+	static unsigned d = 5;
+	int i = 0;
+
+	while (i < PDISKS && p_ino[i] != ino(fd)) i++;
+	OK(i < PDISKS, "fdatasync() of a file that is no disk");
+	memset(p_try, 0, PFILE);
+	OK(__real_pread(fd, p_try, PFILE, 0) >= 0, "pread");
+	d = d * 1103515245 + 12345;
+	usleep((d >> 16) % 400);
+	p_syncs[i]++;
+	p_err[i] = (d >> 8) % 16 ? 0 : EIO;
+	if (p_err[i]) { errno = EIO; return -1; }
+	memcpy(p_safe[i], p_try, PFILE);
+	return 0;
+}
 int __wrap_fdatasync(int fd)
 {
+	if (power) return power_sync(fd);
 	sync_ino = ino(fd);
 	if (__real_pread(fd, saw, sizeof(saw), want_at) < 0) memset(saw, 0, sizeof(saw));
 	__atomic_add_fetch(&n_sync, 1, __ATOMIC_SEQ_CST);
@@ -213,6 +251,74 @@ static void t_race(void)		// both threads poll at the same time, each for its ow
 	OK(n_sync == 3000, "%d fdatasync()", n_sync);
 	detach(a);
 }
+// Many requests of four kinds of disks at once, in any order, FLUSH among them. Each write that was done when a FLUSH was
+// asked for has to be there after a power cut, once the FLUSH is done; and if the host could not, the FLUSH has to say so.
+#define PBLK (PSIZE / 4096)
+static void t_power(void)
+{
+	static const char *how[PDISKS] = { "0d=%s", "1dm=%s", "2de=%s", "3=%s,%s" };
+	static struct { struct request r; char buf[4096] __attribute__((aligned(4096))); int blk; unsigned stamp; } w[PDISKS][6];
+	static struct request f[PDISKS];
+	static unsigned done[PDISKS][PBLK], must[PDISKS][PBLK], stamp;
+	static bool busy[PDISKS][PBLK];
+	struct gendisk *d[PDISKS];
+	unsigned dice = 77, flushes = 0, failed = 0, looked = 0;
+	char name[8] = "p0";
+
+	make_file("back", PSIZE);
+	for (int i = 0; i < PDISKS; i++) {
+		name[1] = '0' + i;
+		if (i == 3) unlink(at(name)); else make_file(name, PSIZE);
+		d[i] = attach(how[i], at(name), at("back"));
+		p_ino[i] = ino_of(name);
+		f[i].done = 1;
+		for (int j = 0; j < 6; j++) w[i][j].r.done = 1, w[i][j].blk = -1;
+	}
+	power = 1;
+	for (int turn = 0; flushes < 2000 && turn < 4000000; turn++) {
+		int i = (dice = dice * 1103515245 + 12345) >> 30, j = (dice >> 20) % 6, b = (dice >> 8) % PBLK;
+
+		if ((dice >> 5) % 4 == 0) { usleep(1); irq_handler(0, NULL); flush_irq_handler(0, NULL); }
+		if (w[i][j].r.done && w[i][j].blk >= 0) {
+			OK(!w[i][j].r.status, "a write failed");
+			done[i][w[i][j].blk] = w[i][j].stamp; busy[i][w[i][j].blk] = false; w[i][j].blk = -1;
+		}
+		if (w[i][j].r.done && !busy[i][b]) {
+			w[i][j].r = (struct request){ .op = REQ_OP_WRITE, .pos = b * 8, .nr = 1, .bv = { { w[i][j].buf, 4096 } } };
+			w[i][j].stamp = ++stamp; w[i][j].blk = b; busy[i][b] = true;
+			for (int k = 0; k < 1024; k++) ((unsigned *)w[i][j].buf)[k] = stamp;
+			OK(!give(d[i], &w[i][j].r), "not taken");
+		}
+		if (!f[i].done) continue;
+		if (f[i].op == REQ_OP_FLUSH && f[i].q) {
+			struct cow *c = &ubd_devs[i].cow;
+			int n = p_syncs[i];
+
+			flushes++; failed += !!p_err[i];
+			OK(n == 1 && f[i].status == (p_err[i] ? BLK_STS_IOERR : BLK_STS_OK), "disk %d: %d fdatasync(), errno %d, status %d", i, n, p_err[i], f[i].status);
+			for (int k = 0; k < PBLK && !p_err[i]; k++) for (int m = 0; m < 4096 && must[i][k]; m += 512) {
+				unsigned v;
+				int sec = k * 8 + m / 512;
+
+				memcpy(&v, p_safe[i] + k * 4096 + m + (i == 3 ? c->data_offset : 0), 4);
+				if (i == 2) v ^= 0x5a5a5a5a;
+				if (i == 3) OK(p_safe[i][c->bitmap_offset + sec / 8] >> sec % 8 & 1, "COW: sector %d would be read from the old file", sec);
+				OK(v >= must[i][k], "disk %d block %d: after a power cut there is %u, and %u was promised", i, k, v, must[i][k]);
+				looked++;
+			}
+		}
+		if ((dice >> 12) % 3 == 0) {
+			memcpy(must[i], done[i], sizeof(must[i]));
+			p_syncs[i] = 0; f[i] = FLUSH;
+			OK(!give(d[i], &f[i]), "FLUSH not taken");
+		} else f[i].q = NULL;
+	}
+	for (int i = 0; i < PDISKS; i++) { OK(come(&f[i], 5000), "lost"); for (int j = 0; j < 6; j++) OK(come(&w[i][j].r, 5000), "lost"); }
+	power = 0;
+	OK(flushes == 2000 && failed > 20 && looked > 100000, "too little: %u %u %u", flushes, failed, looked);
+	for (int i = 0; i < PDISKS; i++) detach(d[i]);
+	printf("plain, merged, encrypted and COW: %u FLUSHes, %u of them failed, and a power cut after each loses nothing that was promised\n", flushes, failed);
+}
 static int threads(void) { int n = 0; DIR *d = opendir("/proc/self/task"); struct dirent *e; while ((e = readdir(d))) n += e->d_name[0] != '.'; closedir(d); return n; }
 
 int main(int ac, char **av)
@@ -234,7 +340,7 @@ int main(int ac, char **av)
 		OK(!n_sync && !n_range, "ubd.flush=0: %d %d", n_sync, n_range);
 		printf("ubd.flush=0: as ever, nothing is done for a FLUSH\n");
 	} else {
-		t_slow(); t_errors(); t_cow(); t_writeback(); t_race();
+		t_slow(); t_errors(); t_cow(); t_writeback(); t_race(); t_power();
 	}
 	kill_io_thread();
 	for (int i = 0; threads() > n0 && i < 1000; i++) usleep(1000);
