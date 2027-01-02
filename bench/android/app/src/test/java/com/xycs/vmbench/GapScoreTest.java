@@ -92,7 +92,7 @@ public class GapScoreTest {
     assertEquals("同一轮来两遍不加两遍", 100.0 * 30 / 10800, res(g, "scroll_miss").vm, 1e-9);
   }
 
-  /** v185 起虚拟机的 FLUSH 真的写到手机闪存（补丁 0235），落盘两项和别的一样判 */
+  /** v184 起虚拟机的 FLUSH 真的写到手机闪存（补丁 0235），落盘两项和别的一样判 */
   @Test public void aSyncIsJudgedLikeTheRest() {
     assertEquals(GapScore.PASS, vs("file_sync4k_p50", "ms", 0.03, 0.14, 0.14, 0.14).mark);
     assertEquals(GapScore.FAIL, vs("file_sync4k_p50", "ms", 0.03, 2, 2, 2).mark);
