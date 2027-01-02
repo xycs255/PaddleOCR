@@ -344,11 +344,10 @@ static int t_exec(const char *path, char *const argv[]) {
             CHECK(!umount("/vendor/bin/hw/android.hardware.vibrator-service.example") && !umount("/vendor/etc/init/vibrator-default.rc") && same("/vendor/bin/hw/android.hardware.vibrator-service.example", "SAMPLE\n"), "退路");
         } else CHECK(access("/vendor/etc/awa", F_OK) == (there ? 0 : -1) && (!there || same("/vendor/etc/awa/10_back.he", "maker\n")), "不该动");
     } else if (!strncmp(which, "give", 4)) {   // 取出来的相机配置：内容、权限、只读，原来的都还在
-        const char *CAM = "/odm/etc/camera", *FWK = "/odm/etc/camera/fwk_config.json";
-        int on = !strcmp(which, "give") || !strcmp(which, "give-etc") || !strcmp(which, "give-config");
+        const char *CAM = "/odm/etc/camera";
+        int on = !strcmp(which, "give") || !strcmp(which, "give-etc");
         if (on) {
             CHECK(same("/odm/etc/camera/config/oplus_camera_config", "a=1\n") && !strcmp(ls("/vendor/odm/etc/camera/config"), "camera_unit_config oplus_camera_config"), "%s", ls("/odm/etc/camera/config"));
-            CHECK(strcmp(which, "give-config") ? same(FWK, "{}\n") : access(FWK, F_OK) != 0, "相机服务的那份");
             CHECK(!stat(CAM, &st) && (st.st_mode & 07777) == 0755 && !stat("/odm/etc/camera/config", &st) && (st.st_mode & 07777) == 0755, "%o", st.st_mode);
             CHECK(!stat("/odm/etc/camera/config/camera_unit_config", &st) && (st.st_mode & 07777) == 0644 && !st.st_uid && !st.st_gid && ro(CAM) && ro("/odm/etc/camera/config") && ro("/vendor/odm"), "%o", st.st_mode);
             CHECK(!at(outer, ROM_GIVEN, m) && same("/vendor/odm/lib64/x", "X\n") && same("/odm/lib64/x", "X\n"), "%s", m);

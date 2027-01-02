@@ -724,15 +724,14 @@ if diff <(echo "$KEEP") <(sed -n '/KEEP\[\] = {/,/};/p' "$HERE/rom.h" | grep -o 
 echo "== 相机配置"
 printf 'vmrom 1\ngive /odm/etc/camera\nend\n' > "$T/plan"
 G="$T/give/odm/etc/camera"
-put "$G/config/oplus_camera_config" 'a=1\n'; put "$G/config/camera_unit_config" 'u\n'; put "$G/fwk_config.json" '{}\n'; chmod -R go= "$T/give"
+put "$G/config/oplus_camera_config" 'a=1\n'; put "$G/config/camera_unit_config" 'u\n'; chmod -R go= "$T/give"
 give() {  # 哪一种 启动参数 系统 vendor 日志里说的
     local ARGS="$2"
     expect "$1" 0 "system=$3 vendor=$4 system_ext=ext product=product"
     if [ "$(sed -n 's/^vinit: rom \(.*\/odm\/etc\/camera.*\)/\1/p' "$T/log")" = "$5" ]; then ok "[$1] $5"; else no "[$1] 日志：$(grep 'rom .*give' "$T/log")"; fi
 }
-give give "vm.camera=both" sysodm vodm "ok give /odm/etc/camera 3 个文件"
-give give-etc "vm.camera=back" sysodm vodmetc "ok give /odm/etc/camera 3 个文件"
-give give-config "vm.camera=both vm.rom.give=config" sysodm vodm "ok give /odm/etc/camera 2 个文件"
+give give "vm.camera=both" sysodm vodm "ok give /odm/etc/camera 2 个文件"
+give give-etc "vm.camera=back" sysodm vodmetc "ok give /odm/etc/camera 2 个文件"
 give give-off "vm.camera=both vm.rom.give=0" sysodm vodm "ok give /odm/etc/camera 启动参数说不放"
 give give-nocam "" sysodm vodm "ok give /odm/etc/camera 这次没开相机，不放"
 give give-there "vm.camera=both" sysodm vodmthere "warn give /odm/etc/camera 本来就有，没有动"

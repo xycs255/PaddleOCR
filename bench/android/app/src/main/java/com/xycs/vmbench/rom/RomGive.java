@@ -22,10 +22,11 @@ public final class RomGive {
   public static final String GUEST = "rom/give";
   /**
    * 现在只有相机这一组，一加的包里十几个文件、三百 KB 左右。日志里：一加相机打不开 config/oplus_camera_config，
-   * 授权检查接着说「config file not exist」，初始化没做完就崩；相机服务打不开 fwk_config.json。
+   * 授权检查接着说「config file not exist」，初始化没做完就崩。
+   * 旁边的 fwk_config.json 不拿：是相机服务读的，没有它只报一行错；有了它，扫码、微信这些应用会按真机的镜头被限制画面大小。
    * {@code *} 是这个目录里的每个普通文件，不进子目录。
    */
-  static final String[] FILES = {"/odm/etc/camera/config/*", "/odm/etc/camera/fwk_config.json"};
+  static final String[] FILES = {"/odm/etc/camera/config/*"};
   /** vinit 按目录放，这几个和 rom.h 的 rom_gives 一样 */
   static final String[] DIRS = {"/odm/etc/camera"};
   /** 不拿的：PreloadCamera.json 列着要提前读进内存的厂商库，我们都没有 */
@@ -67,9 +68,10 @@ public final class RomGive {
           }
           sum += b.length;
         }
-      } catch (RomException e) {  // odm 坏了不耽误系统
-        if (e.stops()) throw e;
-        no.add(d + "：" + RomReport.plain(e.getMessage()));
+      } catch (IOException | RuntimeException e) {  // odm 坏了、写不下，都不耽误系统
+        g.tick();
+        if (!(e instanceof RomException)) wipe(new File(dir, DIR));  // 写了一半的不能留
+        no.add(d + "：" + RomReport.plain("" + e.getMessage()));
       }
     }
     notes.add("厂商配置 " + count + " 个 " + sum / 1024 + " KB" + (no.isEmpty() ? "" : "，没有拿的 " + String.join("、", no)));

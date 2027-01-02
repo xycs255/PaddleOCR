@@ -672,18 +672,18 @@ static void rom_do_file(const char *path, const char *text) {
 }
 
 // 目录拷一份，只要普通文件和一层子目录。返回几个文件，-1 是没拷成
-static int rom_give_copy(int from, int to, int depth, const char *skip) {
+static int rom_give_copy(int from, int to, int depth) {
     int d = openat(from, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), k = 0, bad = 0;
     DIR *l = d < 0 ? NULL : fdopendir(d);
     if (!l) return -1;
     for (struct dirent *e; !bad && (e = readdir(l));) {
         struct stat st;
         const char *n = e->d_name;
-        if (!strcmp(n, ".") || !strcmp(n, "..") || !strcmp(n, skip)) continue;
+        if (!strcmp(n, ".") || !strcmp(n, "..")) continue;
         int f = openat(d, n, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), o = -1;
         bad = f < 0 || fstat(f, &st) < 0;
         if (!bad && S_ISDIR(st.st_mode) && depth) {
-            int r = mkdirat(to, n, 0755) < 0 || (o = openat(to, n, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 ? -1 : rom_give_copy(f, o, depth - 1, skip);
+            int r = mkdirat(to, n, 0755) < 0 || (o = openat(to, n, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 ? -1 : rom_give_copy(f, o, depth - 1);
             bad = r < 0;
             k += bad ? 0 : r;
         } else if (!bad && S_ISREG(st.st_mode)) {
@@ -710,7 +710,7 @@ static int rom_give_copy(int from, int to, int depth, const char *skip) {
 // 系统里的 /odm 是真目录，里面的 etc 是指到 /vendor/odm/etc 的链接；底座里可能没有那个 etc，就连它一起添进 /vendor/odm。
 // 内容拷到一块单独的只读内存盘，不连着 initramfs；目录 0755、文件 0644，SELinux 严格时的标签见 sel.h（vendor_configs_file，哪个域都能读）。
 // 只在这次开着相机时放：相机关着没有镜头可开，放了只会让系统多走几步；相机因为开机不成被放下时，这份也跟着放下。
-// 附加内核参数 vm.rom.give=0 不放；=config 只放相机应用读的 config/，不放相机服务读的 fwk_config.json（里面有按应用限制画面大小的规则）
+// 附加内核参数 vm.rom.give=0 不放
 static int camera_lens(void);   // 见 vinit.c
 static void rom_do_give(const char *path) {
     char v[16] = "", p[200], note[40];
@@ -729,7 +729,7 @@ static void rom_do_give(const char *path) {
     if (why) { rom_bad("give", path, why, errno); if (from >= 0) close(from); return; }
     snprintf(p, sizeof p, ROM_GIVEN "/etc/%s", name);
     mode_t um = umask(0);
-    if (mkdir(ROM_GIVEN "/etc", 0755) < 0 || mkdir(p, 0755) < 0 || (c = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 || (k = rom_give_copy(from, c, 1, !strcmp(v, "config") ? "fwk_config.json" : "")) < 0 ||
+    if (mkdir(ROM_GIVEN "/etc", 0755) < 0 || mkdir(p, 0755) < 0 || (c = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 || (k = rom_give_copy(from, c, 1)) < 0 ||
         mount(NULL, ROM_GIVEN, NULL, MS_REMOUNT | MS_RDONLY | MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL) < 0) { why = "拷不过去"; e = errno; }
     umask(um);
     if (!why && rom_add("/odm/etc", name, c) < 0) {
