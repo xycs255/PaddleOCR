@@ -44,6 +44,23 @@ final class MemCap {
   /** o-kill 后面的数：应用占的内存太多，前台、后台（在后台也见过 109） */
   private static final List<String> TOO_BIG = Arrays.asList("109", "70");
 
+  /**
+   * 用户说已经把灵卓加进游戏助手的「游戏管理」（默认关，App 自己看不出来）。加进去以后手机按游戏算：前台不按占多少来关，后台的线 4800
+   * （反编译同型号公开系统，没在手机上核对过）。所以前台最多让虚拟机用到 GAME_MB，不再为那条线往回收；开机头两分钟显存、映射的文件最多，正是缺的时候。
+   * 不再往上放：一切走就得收回后台的线以下，多给的收不及。带着它还因为占得太多被关，就是没加进去或者说得不对，自动关掉，原来的线不动
+   */
+  static final String GAME_PREF = "memCapGame";
+  static final int GAME_MB = 4096, GAME_BACK = 4800;
+
+  /** 只有 16 GB 的那一档有依据，别的手机上不显示，也不起作用 */
+  static boolean gameFits(boolean limits, long total) {
+    return limits && total >= 13_000;
+  }
+
+  private static boolean game(SharedPreferences p, boolean limits, long total) {
+    return gameFits(limits, total) && p.getBoolean(GAME_PREF, false);
+  }
+
   private MemCap() {}
 
   /** 手机自带的清理说应用占的内存太多 */
@@ -70,8 +87,15 @@ final class MemCap {
     final long front, back;
     /** 后台也因为这个被关过 */
     final boolean backHit;
+    /** 已经加进游戏助手 */
+    final boolean game;
 
     Lines(long front, long back, boolean backHit) {
+      this(front, back, backHit, false);
+    }
+
+    Lines(long front, long back, boolean backHit, boolean game) {
+      this.game = game;
       this.front = front;
       this.back = back;
       this.backHit = backHit;
@@ -85,6 +109,7 @@ final class MemCap {
   /** limits = 这家手机会这样关（{@link #limits}） */
   static Lines lines(SharedPreferences p, boolean limits, long total) {
     if (!limits) return null;
+    if (game(p, true, total)) return new Lines(line(p, total, false), GAME_BACK, false, true);
     return new Lines(line(p, total, false), line(p, total, true), p.contains(LINE_BACK_PREF));
   }
 
@@ -137,6 +162,10 @@ final class MemCap {
     if (!run || x == null) return false;
     SharedPreferences.Editor ed = p.edit().remove(GOOD_PREF);
     if (limits && tooBig(x.raw)) {
+      if (game(p, true, total)) {  // 换了一种算法，以前记的线不该跟着变
+        ed.putBoolean(GAME_PREF, false).apply();
+        return true;
+      }
       boolean back = last != null ? last.back : x.raw.importance > 100;
       long now = line(p, total, back), l = last != null && last.top > 0 ? Math.min(now, last.top) : now;
       ed.putInt(back ? LINE_BACK_PREF : LINE_PREF, (int) Math.max(line(total, back) * LINE_LEAST / 100, l - LINE_STEP));
@@ -160,7 +189,7 @@ final class MemCap {
     SharedPreferences.Editor ed = p.edit().remove(GOOD_PREF);
     if (strict(p) > 1) ed.putInt(TIGHT_PREF, strict(p) - 1);
     else ed.remove(TIGHT_PREF);
-    for (boolean back : new boolean[] {false, true}) {
+    if (!p.getBoolean(GAME_PREF, false)) for (boolean back : new boolean[] {false, true}) {  // 当游戏算的时候没试过这两条线，不拿来放宽
       String k = back ? LINE_BACK_PREF : LINE_PREF;
       if (!p.contains(k)) continue;
       long l = line(p, total, back) + LINE_STEP;
@@ -276,7 +305,7 @@ final class MemCap {
      */
     private long lineLeast(boolean back, long now) {
       boolean hard = warned(now) || lines.backHit || awayLong;
-      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, !back ? 2816 : hard ? 2304 : Math.max(2304, lines.back * 3 / 4 / 32 * 32)));
+      return Math.min(mem, Math.max(VmStore.MIN_MEM_MB, !back ? lines.game && !warned(now) ? GAME_MB : 2816 : hard ? 2304 : Math.max(2304, lines.back * 3 / 4 / 32 * 32)));
     }
 
     /** 手机剩得少时，最少也留这么多。再往下收，换来的都是读回来的 */
@@ -393,7 +422,7 @@ final class MemCap {
         away = awayLong = false;
       } else {
         if (awayAt < 0) awayAt = now;
-        boolean hit = lines != null && lines.backHit;
+        boolean hit = lines != null && (lines.backHit || lines.game);  // 当游戏算的前台用得多，一切走就得收
         away = warned(now) || now - awayAt >= (hit ? AWAY_HIT_MS : AWAY_MS) && (hit || now >= BOOT_MS);
         awayLong = now - awayAt >= AWAY_LONG_MS;
       }
@@ -493,7 +522,7 @@ final class MemCap {
       if (!why.isEmpty()) b.append("（最近：").append(why).append("）");
       if (all >= 0) b.append("；合计约 ").append(all).append("（虚拟机 ").append(held).append(" ").append(r.text()).append(bias > 0 ? "，少算过 " + bias : "").append("）");
       if (peak > 0) b.append("，最高 ").append(peak).append("（第 ").append(peakAt / 1000).append(" 秒）");
-      if (lines != null) b.append("，线 ").append(lines.of(p.back)).append(lines.of(p.back) < line(total, p.back) ? "（被关过，往下挪了）" : "");
+      if (lines != null) b.append("，线 ").append(lines.of(p.back)).append(lines.of(p.back) < line(total, p.back) ? "（被关过，往下挪了）" : "").append(lines.game ? "，已加入游戏助手" : "");
       if (low != Long.MAX_VALUE) b.append("；手机可用最低 ").append(low).append("（第 ").append(lowAt / 1000).append(" 秒）");
       if (g != null) {
         long out = Math.max(Math.max(0, g.squeezed), g.swapout);

@@ -639,7 +639,9 @@ public final class VmEngine {
     boolean capped = capBad.left() != 0;
     MemBox.Last box = gone == null ? null : memBox(gone);
     if (box != null && gone.trace.isEmpty() && (gone.kind == AppExit.Kind.MEMORY || gone.okill() || gone.raw == null)) gone = gone.with(box.say(), false);
+    boolean game = store.prefs().getBoolean(MemCap.GAME_PREF, false);
     MemCap.killed(store.prefs(), gone, box, memLimits(), store.totalRamMb());  // 因为内存被关的，下次多让一点
+    if (game && !store.prefs().getBoolean(MemCap.GAME_PREF, false)) capSay = "当它已加入游戏助手来用内存，还是因为占得太多被关了，先把「已加入游戏助手」关掉";
     capOff(capBad.killed(gone != null && (gone.kind == AppExit.Kind.MEMORY || gone.innocentBoot())));
     boolean byGpu = gpuKilled(gone);
     if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
@@ -3401,7 +3403,7 @@ public final class VmEngine {
     // 手机宽裕、一点也没扣的那次不算它的：没开好多半是别的
     if (cap != null && cap.hold() > 0) capBad.begin(1);
     else capBad.without();
-    if (cap != null) note(MemCap.TITLE + "：给 " + cap.mem + " MB，先用 " + cap.use + "，以后有余量再放开" + (cap.lines == null ? "" : "；整个 App 的线：前台 " + cap.lines.front + "、后台 " + cap.lines.back) + (cap.strict > 0 ? "；手机内存不够关过，给手机多留 " + cap.strict * MemCap.STRICT_MB : ""));
+    if (cap != null) note(MemCap.TITLE + "：给 " + cap.mem + " MB，先用 " + cap.use + "，以后有余量再放开" + (cap.lines == null ? "" : "；整个 App 的线：前台 " + cap.lines.front + "、后台 " + cap.lines.back + (cap.lines.game ? "；已加入游戏助手，前台最多用到 " + Math.min(cap.mem, MemCap.GAME_MB) : "")) + (cap.strict > 0 ? "；手机内存不够关过，给手机多留 " + cap.strict * MemCap.STRICT_MB : ""));
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -6309,6 +6311,7 @@ public final class VmEngine {
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
         if (romOplus) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
+        if (romLogs && !trialBoot && !labBoot && !bootMeasured) trimBooted(bootedVm, bootCohostAll && store.prefs().getBoolean(BootTrim.PREF, true));
         if (vib.makerOn()) onceBooted("「响铃时振动」没打开", RING_BUZZ);
         vib.booted();
         final Process buzzVm = vm;
@@ -8699,6 +8702,34 @@ public final class VmEngine {
         note(sorry + "：" + e.getMessage());
       }
     }, "vm-settings");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** 刚开机少留空进程（{@link BootTrim}）。不带的那次只看有没有上次留下的，有就删掉 */
+  private void trimBooted(Process p, boolean on) {
+    if (on) {
+      trimRun(p, true);
+      ui.postDelayed(() -> trimRun(p, false), BootTrim.MS);  // 到点就还原，不等手停
+    } else {
+      trimRun(p, false);
+    }
+  }
+
+  private void trimRun(Process p, boolean on) {
+    if (vm != p || p == null || stopping) return;
+    Thread t = new Thread(() -> {
+      String say;
+      try {
+        GuestShell.Res r = auto(BootTrim.TITLE, on ? BootTrim.on() : BootTrim.off(), 20_000, false);
+        String out = new String(r.out, StandardCharsets.UTF_8).trim().replace('\n', ' ');
+        if (r.rc == 0 && !on && out.isEmpty()) return;  // 没有要删的
+        say = (r.rc != 0 ? "没做成，退出码 " + r.rc + " " : on ? "写好了 " : "还原了 ") + LogDigest.cut(out, 200);
+      } catch (IOException e) {
+        say = "没做成：" + e.getMessage();
+      }
+      if (vm == p) logOnly(BootTrim.TITLE + "：" + say);
+    }, "boot-trim");
     t.setDaemon(true);
     t.start();
   }

@@ -247,7 +247,11 @@
   <string name="setting_dev_flow_trim">Close VM background apps when memory is low</string>
   <string name="setting_dev_flow_note">More options appear with “%1$s” at level 4 or higher</string>
   <string name="setting_dev_mem_cap">Adjust VM memory to available memory</string>
+  <string name="setting_dev_mem_game">Added to Game Assistant</string>
+  <string name="setting_dev_mem_game_sub">Add Numen under “Manage games” first, or it may be closed</string>
   <string name="setting_dev_mem_auto">Raise automatic memory to 6 GB</string>
+  <string name="setting_dev_trim">Trim background at startup</string>
+  <string name="setting_dev_trim_sub">Keeps fewer background apps for 3 minutes</string>
 
   <!-- 画面 -->
   <string name="setting_dev_g_render">Rendering</string>

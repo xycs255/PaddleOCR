@@ -405,6 +405,45 @@ public class MemCapTest {
     assertFalse("不知道为什么关的不算", MemCap.killed(prefs, y, last(false, 4700), true, TOTAL));
   }
 
+  /** 已加入游戏助手：前台不为那条线往回收；一切走马上收到后台的线以下；带着它还被关就自动关掉，原来的线不动 */
+  @Test public void addedToTheGameAssistant() {
+    prefs.edit().putInt(MemCap.LINE_PREF, 4850).putBoolean(MemCap.GAME_PREF, true).commit();
+    assertFalse("别的档没有依据", MemCap.lines(prefs, true, 11500).game);
+    MemCap.Lines l = MemCap.lines(prefs, true, TOTAL);
+    assertTrue(l.game && l.back == MemCap.GAME_BACK);
+    // v185 那次的数：给 4608，第 50 秒以后别的一共 1425，手机剩 2000 上下，虚拟机一直在读回
+    long[] got = new long[2];
+    for (int k = 0; k < 2; k++) {
+      MemCap.Plan p = new MemCap.Plan(4608, TOTAL, 5000, k == 1 ? l : new MemCap.Lines(4850, 4000, false), true, true, 0, -1);
+      p.desktop = true;
+      long t = 0;
+      for (; t < 70; t += 2) {
+        MemPlan.Guest g = guest(200, p.hold());
+        g.refault = t * 20;
+        p.next(phone(2000, false), g, rest(t < 30 ? 800 : 1425), p.use, t * 1000);
+      }
+      got[k] = p.use;
+      if (k == 0) continue;
+      assertTrue("不超过 4096：" + p.use, p.use <= MemCap.GAME_MB);
+      for (; t < 110; t += 2) p.next(phone(2000, true), guest(300, p.hold()), rest(900), p.use, t * 1000);
+      assertTrue("开机头三分钟里切走也收：" + p.use, p.use + 900 <= MemCap.GAME_BACK - MemCap.MARGIN_SURE);
+      p.warn(5600, t * 1000);
+      p.next(phone(2000, false), guest(300, p.hold()), rest(1425), p.use, t * 1000);
+      assertTrue("手机说占得太多：照旧马上收", p.use < 3584);
+    }
+    assertEquals("4096 比 " + got[0], MemCap.GAME_MB, got[1]);
+    assertTrue("" + got[0], got[0] <= 3264);
+    for (int i = 0; i < 4; i++) MemCap.good(prefs, TOTAL);
+    assertEquals("当游戏算的时候没试过这条线，不放宽", 4850, prefs.getInt(MemCap.LINE_PREF, 0));
+    for (String n : new String[] {"109", "70"}) {
+      prefs.edit().putBoolean(MemCap.GAME_PREF, true).commit();
+      assertTrue(died(killed("[UNKNOWN] o-kill(" + n + ")"), last(n.equals("70"), 5600), true));
+      assertFalse(prefs.getBoolean(MemCap.GAME_PREF, false));
+      assertEquals(4850, MemCap.lines(prefs, true, TOTAL).front);
+      assertFalse(MemCap.lines(prefs, true, TOTAL).backHit);
+    }
+  }
+
   @Test public void closedBecauseThePhoneRanOutKeepsMoreForIt() {
     AppExit.Raw r = new AppExit.Raw();
     r.reason = 3;
